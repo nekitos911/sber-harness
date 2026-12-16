@@ -1554,6 +1554,7 @@ function gigaModelNotFound(failure) {
 
 const gigacodeLauncher = () => {
   const base = geminiFamily('gigacode', {
+    editorHint: 'Перед правкой существующего файла прочитай нужный участок через read_file в этой сессии. После отказа сверь путь и перечитай его перед повтором. Не заменяй файл целиком ради обхода отказа.',
     acpFlag: '--experimental-acp', quickArgs: ['--safe-mode'], compressCommand: '/compress', contextCommand: '/context', command: 'gigacode', settingsEnv: GIGA_SETTINGS_ENV, firstEventTimeoutMs: 120000,
     continueArgs: ['-c'], approvalModeMap: { auto: 'auto-edit' }, allowedToolsFlag: '--allowed-tools', allowedTools: DEFAULT_ALLOWED_TOOLS, autoSandbox: null,
     partialMessagesFlag: null /* opt-in: on the target 2 of 3 tool calls then came without arguments (VERIFY) */, stripModelSuffix: true,

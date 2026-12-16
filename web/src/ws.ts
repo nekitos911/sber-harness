@@ -3,12 +3,14 @@ import { activeTabOfView, batch, closeSessionTab, getState, hasFeature, reconcil
 import { desktopNotify } from './lib/notify'
 import { saveDraft } from './lib/draft'
 import { StreamBatch } from './lib/streamBatch'
+import { createWorktreeLoader } from './lib/worktreeLoading'
 import { stateAgents } from './lib/apiShapes'
 import { isHistoryAsk, legacyPage, PAGE_SIZE, pendingMessage, type MessagePage, type PageTarget, type TranscriptMeta, type TranscriptSearch } from './lib/transcriptPages'
 import { applyJobEvent } from './lib/jobs'
 import { applyAgentCatalog, mergeAgentSnapshot, updateCatalogMeta } from './lib/agents'
 import { loadRecovery } from './lib/recovery'
 import { normalizePlans, sddKey } from './lib/sdd'
+import { publishUiVersion, type UiAvailable } from './lib/uiVersion'
 import type { AppState, ClientEvent, Message, ServerEvent, Session, SubAgent, Worktree } from './types'
 
 type TermListener = (data: string, replay: boolean) => void
@@ -347,39 +349,18 @@ export async function loadSubagents(sessionId: string) {
   } catch { /* older server or no registry: nothing to show */ }
 }
 
-/** A project's worktrees; `enrich` adds dirty/ahead (a git call per worktree, cached on the server) — only for open projects. */
-/** Several repositories' worktree lists in one state change (each change redraws the sidebar). */
-const worktreeRequests = new Map<string, symbol>()
+/** A project's worktrees; enrich adds dirty/ahead for open projects. */
+export const worktreeLoader = createWorktreeLoader(
+  (id, enrich) => api<Worktree[]>('GET', '/workspaces/' + encodeURIComponent(id) + '/worktrees' + (enrich ? '?enrich=1' : ''), undefined, { timeoutMs: 30_000 }),
+  id => getState().worktrees[id],
+  changes => setState(s => ({ worktrees: { ...s.worktrees, ...changes } })),
+)
 
 export async function loadWorktreesOf(workspaceIds: string[], enrich = false) {
-  if (!workspaceIds.length) return
-  const responses = await Promise.all([...new Set(workspaceIds)].map(async id => {
-    const ticket = Symbol()
-    worktreeRequests.set(id, ticket)
-    try {
-      const list = await api<Worktree[]>('GET', '/workspaces/' + encodeURIComponent(id) + '/worktrees' + (enrich ? '?enrich=1' : ''))
-      return { id, ticket, list: arr(list) }
-    } catch { return { id, ticket, list: null } }
-  }))
-  const changes: Record<string, Worktree[]> = {}
-  for (const { id, ticket, list } of responses) {
-    if (worktreeRequests.get(id) !== ticket) continue
-    worktreeRequests.delete(id)
-    if (!list) continue
-    const previous = getState().worktrees[id]
-    const byPath = new Map((previous ?? []).map(w => [wtKey(w.path), w]))
-    const next = enrich ? list : list.map(w => {
-      const old = byPath.get(wtKey(w.path))
-      return old && old.head === w.head && old.branch === w.branch && old.available !== false && w.available !== false && w.dirty == null
-        ? { ...w, dirty: old.dirty, ahead: old.ahead } : w
-    })
-    if (!sameJson(previous, next)) changes[id] = next
-  }
-  if (Object.keys(changes).length) setState(s => ({ worktrees: { ...s.worktrees, ...changes } }))
+  await Promise.all([...new Set(workspaceIds)].map(id => worktreeLoader.load(id, enrich ? 'enrich' : 'fast')))
 }
 
-/** A reload equal to what is held changes nothing: a new worktrees object rebuilt the whole sidebar tree on every turn. */
-export const sameJson = (a: unknown, b: unknown) => a !== undefined && JSON.stringify(a) === JSON.stringify(b)
+export { sameJson } from './lib/worktreeLoading'
 
 export const loadWorktrees = (workspaceId: string, enrich = false) => loadWorktreesOf([workspaceId], enrich)
 
@@ -395,8 +376,11 @@ function noteStart(s: Session) {
   setState((st) => ({ slowStarts: { ...st.slowStarts, [s.id]: [...(st.slowStarts[s.id] ?? []), ms].slice(-3) } }))
 }
 
-function apply(ev: Frame) {
+function apply(ev: Frame | UiAvailable) {
   switch (ev.t) {
+    case 'ui.available':
+      publishUiVersion(ev.version)
+      break
     case 'setup.changed':
       setState(s => ({ defaultAgent: ev.defaultAgent, ...(s.settings && { settings: {
         ...s.settings, defaultAgent: ev.defaultAgent, user: { ...s.settings.user, setupDone: ev.done },

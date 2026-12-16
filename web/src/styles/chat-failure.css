@@ -27,6 +27,23 @@
 .chat-review-details .row { margin-top: 6px; gap: 6px; flex-wrap: wrap; }
 .chat-review-details pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
+.chat-review-strip:has(> .turn-pulls) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 4px;
+}
+.chat-review-strip > .turn-pulls { display: contents; }
+.chat-review-strip > .turn-pulls > .chat-review-toggle { grid-area: 1 / 2; justify-self: end; }
+.chat-review-strip:has(> .turn-pulls) > :is(.chat-review-details, [role=status]),
+.chat-review-strip > .turn-pulls > .chat-review-details { min-width: 0; grid-column: 1 / -1; }
+.turn-pulls .chat-review-details { padding: 0 4px 4px; }
+.turn-pulls ul { list-style: none; margin: 0; padding: 0; }
+.turn-pulls li { padding: 6px 0; border-top: 1px solid var(--rule); }
+.turn-pull-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.turn-pull-heading strong { min-width: 0; color: var(--ink); }
+.turn-pull-branches { overflow-wrap: anywhere; }
+.turn-pulls a { display: inline-block; padding-block: 4px; }
+
 .chat-failure {
   --failure-edge: var(--rule);
   min-width: 0;

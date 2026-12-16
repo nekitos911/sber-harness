@@ -154,10 +154,10 @@ export function SettingsView() {
   if (!form && loadError) return <Shell><div className="empty" role="alert"><h2>Настройки недоступны</h2><p>{loadError}</p></div></Shell>
   if (!form) return <Shell><div className="settings"><div className="settings-body"><Skeleton rows={10} label="Загрузка настроек…" /></div></div></Shell>
 
-  const update = (next: Settings) => {
+  const update = (next: Settings, settingLabel?: string) => {
     const { label, text } = input.current
     input.current = { label: '', text: false }
-    updateSettings(form, next, label, text)
+    updateSettings(form, next, settingLabel ?? label, !settingLabel && text)
   }
   const fieldError = (field: string) => errors.find((edit) => FIELD_HINTS.find(([pattern]) => pattern.test(edit.path.join('.')))?.[1] === field)?.error
   const main = mainAgent(form)
@@ -481,11 +481,20 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError, initial
   const policyRevision = useStore(s => JSON.stringify([
     s.settings?.agents[agentId]?.mcpExclude, s.settings?.orchestration?.subagentMcpExclude, s.settings?.agents[agentId]?.userHooks,
   ]))
+  const profile = form.agents[agentId]
+  const startupSkills = !workspaceId && profile?.launcher === 'gigacode' && profile.enabled !== false &&
+    form.orchestration?.smartFeatures?.skills !== false && Array.isArray(profile.startupSkills) ? {
+      value: profile.startupSkills,
+      onSave: (value: string[]) => update({
+        ...form, agents: { ...form.agents, [agentId]: { ...profile, startupSkills: value } },
+      }, 'При запуске чата'),
+    } : undefined
   if (selection.project && !project) return <div className="git-empty" role="status">Проект недоступен.
     <Button size="sm" onClick={() => selectProject('')}>Открыть общие настройки</Button></div>
   return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины openspec opsx sdd mcp расширения">
     <h2 className="sr-only">Каталог инструментов</h2>
     <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId, treePath } : undefined} category={query ? undefined : initial?.tool} query={query} policyRevision={policyRevision}
+      startupSkills={startupSkills}
       skillControls={gigaProfiles.some(a => a.id === agentId) && !workspaceId ? <details className="extension-methods">
         <summary>Навык оркестрации Harness</summary>
         <HarnessSkillInstall id={agentId} />
@@ -637,7 +646,7 @@ function McpTimeoutsRows({ form, update }: Omit<SectionProps, 'fieldError'>) {
   )
 }
 
-interface SectionProps { form: Settings; update: (s: Settings) => void; fieldError: (f: string) => string | undefined }
+interface SectionProps { form: Settings; update: (s: Settings, label?: string) => void; fieldError: (f: string) => string | undefined }
 
 // ---------- agent (GigaCode first) ----------
 

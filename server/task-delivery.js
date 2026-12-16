@@ -21,6 +21,12 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
   verificationPolicy, dispatchRepair, dispatchVerifier, commitRepair, reportSourceRepair }) {
   const records = store.db.targetDeliveries ||= {};
   const running = new Map(), starting = new Map(), finishing = new Set(), publishing = new Set(), settling = new Set();
+  let activeUpdates = 0;
+  async function trackUpdate(run) {
+    activeUpdates++;
+    try { return await run(); }
+    finally { activeUpdates--; }
+  }
   const selectionOf = (task) => JSON.stringify([task.workspaceId, task.branch, task.targets, task.publishTargets ?? [],
     task.description, task.sourceSnapshot?.digest ?? null]);
   const active = (task, run) => !run.sourceRepair && records[task.id] === run && tasks.find(task.id) === task &&
@@ -365,17 +371,19 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     return savePort(task, { ...current, ...changes, [key]: { ...current[key], ...patch } });
   }
   const delivery = {
+    hasUpdateActivity: () => activeUpdates > 0 || running.size > 0 || starting.size > 0 ||
+      finishing.size > 0 || publishing.size > 0 || settling.size > 0,
     start(task, worker, evidence, completion) {
       if (starting.has(task.id)) return starting.get(task.id);
       const start = (async () => {
         const selection = selectionOf(task);
-        const sources = await Promise.all(evidence.map(async (item) => {
+        const sources = await Promise.all(evidence.map(item => trackUpdate(async () => {
           const workspaceId = item.workspaceId ?? task.worktrees?.find((tree) => samePath(tree.path, item.cwd))?.workspaceId ?? worker.workspaceId ?? task.workspaceId;
           const manifest = await capture(task, { workspaceId, cwd: item.cwd, evidence: item });
           const identity = await gitIdentity(item.cwd);
           return { manifest, repoId: manifest.repoId ?? identity.repo, fingerprint: manifest.fingerprint,
             workspaceId: manifest.workspaceId ?? workspaceId, cwd: item.cwd, head: item.head, evidence: item.fingerprint };
-        }));
+        })));
         if (!sources.length) fail('Нет принятых рабочих деревьев оригинала');
         const run = { owner: worker.id, targets: [...task.targets], publishTargets: [...(task.publishTargets ?? [])], selection, sources, completion };
         if (task.assigneeSessionId !== worker.id) fail('Сессия больше не владеет задачей');
@@ -424,7 +432,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
       const run = records[task.id];
       if (!run || !active(task, run)) return;
       const current = running.get(run);
-      if (current) void current.finally(() => active(task, run) && launch(task, run, false));
+      if (current) void trackUpdate(() => current.finally(() => active(task, run) && launch(task, run, false)));
       else launch(task, run, false);
     },
     async repairReport(actor, args) {
@@ -541,8 +549,8 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         launch(task, run, false);
       }
     },
-    canMarkDone: (task) => assertReady(task, records[task.id], { refresh: true }),
-    async canPush(task, cwd, branch, head, inspect = false) {
+    canMarkDone: (task) => trackUpdate(() => assertReady(task, records[task.id], { refresh: true })),
+    canPush: (task, cwd, branch, head, inspect = false) => trackUpdate(async () => {
       const run = records[task.id];
       await assertReady(task, run, { checksOnly: true, inspect });
       const matched = run.sources.some(source => run.targets.some(target => {
@@ -550,15 +558,15 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         return row?.cwd && samePath(row.cwd, cwd) && row.branch === branch && row.head === head;
       }));
       if (!matched) fail('Ветка и HEAD не соответствуют проверенной цели задачи');
-    },
-    async managedWorktree(cwd) {
+    }),
+    managedWorktree: (cwd) => trackUpdate(async () => {
       const { tree } = await gitIdentity(cwd).catch(() => ({ tree: cwd }));
       return tasks.all().find((task) => (managedDelivery(task) || records[task.id]) &&
         (task.ports.some((row) => row.cwd && samePath(row.cwd, tree)) ||
          (sessions.find(task.assigneeSessionId)?.cwd && samePath(sessions.find(task.assigneeSessionId).cwd, tree)) ||
          task.worktrees?.some((entry) => samePath(entry.path, tree))));
-    },
-    async updateExisting(task, targets) {
+    }),
+    updateExisting: (task, targets) => trackUpdate(async () => {
       const run = records[task.id];
       await assertReady(task, run, { checksOnly: true });
       const results = [];
@@ -568,7 +576,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         results.push(await delivery.pull(task, { cwd: row.cwd, base: target, expectedHead: row.head, automatic: true, updateOnly: true }));
       }
       return results;
-    },
+    }),
     async pull(task, { cwd, base: target, title, body, expectedHead, observe = false, automatic = false, updateOnly = false }) {
       const run = records[task.id];
       const source = run?.sources.find((entry) => {

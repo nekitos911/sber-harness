@@ -11,9 +11,11 @@ import { diagnosticText, errorDiagnostic } from '../../lib/errorDiagnostic'
 import { HookFailureHeading } from './HookFailure'
 import { ErrorDetails } from './ErrorDetails'
 import { compressionDetail } from './contextCompaction'
+import { needsPullReview, TurnPulls } from './TurnPulls'
 
 interface Props {
   session: Session
+  active?: boolean
   summary: string
   errorMessage?: Message | null
   reviveOn: boolean
@@ -22,7 +24,7 @@ interface Props {
   onRecoveryStart: () => void
 }
 
-export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnect, reset, onRecoveryStart }: Props) {
+export function ChatFailure({ session, active, summary, errorMessage, reviveOn, reconnect, reset, onRecoveryStart }: Props) {
   const hook = errorMessage ? hookDiagnostic(errorMessage, session.launcherId) : null
   const technical = !hook && errorMessage ? errorDiagnostic(errorMessage, session.launcherId) : null
   const hideRawDiagnostics = !!hook
@@ -42,8 +44,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
   const transferred = session.continuedTo
   const interrupted = session.interrupted
   const unknown = interrupted?.reason === 'unknown_result'
-  const unknownPr = unknown && !session.pushReviewRevision &&
-    /^(?:mcp__[\w.-]+__)?git_create_pull_request(?:\s|$)/i.test(interrupted?.lastActivity ?? '')
+  const unknownPr = needsPullReview(session)
   const reconciliation = session.startBlocked === 'reconciliation'
   const checking = session.status === 'running' || session.turnClosing || session.executionQueued
   const inspectionQueued = session.queue?.some(q => q.recoveryReadOnly)
@@ -150,7 +151,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
         {checkTurn
           ? <Button size="sm" variant="ghost" busy={busy} onClick={() => void run('revive')}
             tip="Проверить выполненные действия без повторной отправки задания">{exhausted ? 'Повторить сверку' : 'Сверить ход'}</Button>
-          : <Button size="sm" variant="ghost" onClick={() => openScreen('prs')}>Список PR</Button>}
+          : null}
       </div>
       <div className="chat-review-details" id={detailsId} hidden={!showReview}>
         {checkTurn ? <>
@@ -173,6 +174,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
         </div>
         {log && <pre tabIndex={0}>{diagnosticText(log)}</pre>}
       </div>
+      {unknownPr && <TurnPulls session={session} active={active} />}
       {feedback && <span role="status">{feedback}</span>}
     </section>
   }
@@ -301,6 +303,7 @@ export function ChatFailure({ session, summary, errorMessage, reviveOn, reconnec
       </div>
     </div>
     {feedback && <p className="field-error" role="status">{feedback}</p>}
+    {unknownPr && <TurnPulls session={session} active={active} />}
     <ErrorDetails text={hook?.details ?? technical?.details ?? null} metadata={technical?.metadata} />
     <details className="chat-failure-details">
       <summary>{hideRawDiagnostics ? 'Действия' : 'Диагностика'}</summary>

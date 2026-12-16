@@ -598,7 +598,14 @@ test('installed poison and absent full-task produce the same native provider pro
   const a = (await absent.open(implementation)).body;
   const b = (await installed.open(implementation)).body;
   const [first, second] = await Promise.all([absent.prompt(a.id), installed.prompt(b.id)]);
-  assert.equal(first.replaceAll(absent.a, '<workspace>'), second.replaceAll(installed.a, '<workspace>'));
+  const canonical = async (server, id, prompt) => {
+    const source = (await server.messages(id)).find(m => m.kind === 'user' && m.from === 'user');
+    assert.ok(source?.id && (source.requestText ?? source.text) === implementation);
+    const ref = `source_message_id="${source.id}"`;
+    assert.equal(prompt.split(ref).length, 2, 'assessment refers to this request exactly once');
+    return prompt.replaceAll(server.a, '<workspace>').replace(ref, 'source_message_id="<source>"');
+  };
+  assert.equal(await canonical(absent, a.id, first), await canonical(installed, b.id, second));
   assert.doesNotMatch(first, /FULL_TASK_POISON/);
 });
 

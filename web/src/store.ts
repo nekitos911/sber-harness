@@ -14,7 +14,7 @@ export type Screen = 'home' | 'board' | 'agents' | 'prs' | 'inbox' | 'settings' 
 /** The build the server runs, as the status bar shows it (version + build time). */
 export type AppVersion = { version: string; build: string | null; builtAt: string | null }
 
-export type RecordedEditRef = { sessionId: string; messageId: string }
+export type RecordedEditRef = { sessionId: string; messageId: string; file?: string }
 
 /** A tab always lives in one worktree (cwd): chats and terminals by their session cwd, files and diffs by theirs. */
 export type Tab =
@@ -200,7 +200,8 @@ function validTab(value: unknown): value is Tab {
   if (t.kind === 'session') return typeof t.id === 'string'
   if (typeof t.cwd !== 'string' || !t.cwd) return false
   if (t.kind === 'recorded-diff') return typeof t.path === 'string' && Array.isArray(t.refs) && t.refs.length > 0 &&
-    t.refs.every((r) => r && typeof r.sessionId === 'string' && typeof r.messageId === 'string')
+    t.refs.every((r) => r && typeof r.sessionId === 'string' && typeof r.messageId === 'string' &&
+      (r.file === undefined || typeof r.file === 'string'))
   if (t.kind === 'history') return typeof t.id === 'string' && typeof t.agent === 'string' && typeof t.title === 'string'
   if (t.kind === 'file') return typeof t.path === 'string'
   return t.kind === 'diff' && (typeof t.path === 'string' || t.path === null) && (t.rev === undefined || typeof t.rev === 'string')

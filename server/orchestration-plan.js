@@ -257,12 +257,15 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   let wake = false;
   let lastStarted;
   const launches = new Set();
+  let recoveries = 0;
   let paused = startPaused;
   const limit = (value) => typeof value === 'function' ? value() : value;
   const plans = () => Object.values(records);
   const dependency = (plan, id) => plan.nodes.find((node) => node.id === id);
   const slots = (plan) => plan.nodes.filter((node) => ACTIVE.has(node.state) && !parked(node)).length;
   const ownerPlan = (owner) => plans().find((plan) => plan.owner === owner);
+  const pending = (node) => node.state === 'pending' && !node.clarification;
+  const canSettle = (plan) => plan.nodes.every((node) => terminal.has(node.state) && !node.unknown);
   const pendingNode = (owner, node) => {
     const profileIssue = checkProfile(owner, node);
     return profileIssue ? { ...node, state: 'blocked', reason: profileIssue.reason, profileIssue } : {
@@ -272,6 +275,10 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   function tick() {
     wake = true;
     if (paused || draining) return;
+    if (!plans().some(plan => !plan.settledAt && (plan.nodes.some(pending) || canSettle(plan)))) {
+      wake = false;
+      return;
+    }
     draining = Promise.resolve().then(async () => {
       while (wake) {
         wake = false;
@@ -291,7 +298,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
           };
           for (const node of nodes) {
             if (!isCurrent()) break;
-            if (node.state !== 'pending' || node.clarification) continue;
+            if (!pending(node)) continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));
             if (deps.some((dep) => BLOCKED.has(dep.state) && !dep.unknown)) {
               node.state = 'blocked';
@@ -363,7 +370,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
           if (waitsChanged && isCurrent()) save(plan);
         }
         for (const plan of plans()) {
-          if (!plan.settledAt && plan.nodes.every((node) => terminal.has(node.state) && !node.unknown)) {
+          if (!plan.settledAt && canSettle(plan)) {
             plan.settledAt = Date.now();
             save(plan);
             onSettled(plan);
@@ -378,6 +385,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   }
 
   return {
+    hasUpdateActivity: () => !!draining || launches.size > 0 || recoveries > 0,
     submit(owner, input, baselines, targets, goalConditions = [], workScope) {
       const nodes = validatePlan(input, allowedWorkspace, baselines);
       const signature = JSON.stringify(nodes);
@@ -589,33 +597,36 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       return node;
     },
     async recover(inspect) {
-      const completed = [];
-      for (const plan of plans()) {
-        for (const node of plan.nodes) {
-          if (!OWNS_ATTEMPT.has(node.state)) continue;
-          const attempt = node.attemptId;
-          const previous = node.state;
-          let result;
-          if (inspect) result = await inspect(plan, node);
-          if (!result && (previous === 'dispatching' || !node.sessionId)) {
-            const candidate = node.integration ?? node.checkpoint;
-            result = { state: 'blocked', unknown: true,
-              reason: 'Эффект запуска до перезапуска неизвестен' +
-                (candidate ? `. Проверьте подготовленный путь: ${candidate.cwd}` : '') };
+      recoveries++;
+      try {
+        const completed = [];
+        for (const plan of plans()) {
+          for (const node of plan.nodes) {
+            if (!OWNS_ATTEMPT.has(node.state)) continue;
+            const attempt = node.attemptId;
+            const previous = node.state;
+            let result;
+            if (inspect) result = await inspect(plan, node);
+            if (!result && (previous === 'dispatching' || !node.sessionId)) {
+              const candidate = node.integration ?? node.checkpoint;
+              result = { state: 'blocked', unknown: true,
+                reason: 'Эффект запуска до перезапуска неизвестен' +
+                  (candidate ? `. Проверьте подготовленный путь: ${candidate.cwd}` : '') };
+            }
+            if (result && records[plan.id] === plan && plan.nodes.includes(node) && node.state === previous && node.attemptId === attempt) {
+              Object.assign(node, result);
+              if (terminal.has(node.state)) completed.push({ plan, node });
+            }
           }
-          if (result && records[plan.id] === plan && plan.nodes.includes(node) && node.state === previous && node.attemptId === attempt) {
-            Object.assign(node, result);
-            if (terminal.has(node.state)) completed.push({ plan, node });
-          }
+          save(plan);
         }
-        save(plan);
-      }
-      checkpoint();
-      for (const { plan, node } of completed) {
-        if (records[plan.id] === plan && plan.nodes.includes(node) && terminal.has(node.state)) onTerminal(plan, node);
-      }
-      paused = false;
-      tick();
+        checkpoint();
+        for (const { plan, node } of completed) {
+          if (records[plan.id] === plan && plan.nodes.includes(node) && terminal.has(node.state)) onTerminal(plan, node);
+        }
+        paused = false;
+        tick();
+      } finally { recoveries--; }
     },
     interrupt(meta, kind, reason) {
       const { plan, node } = this.assert(meta);

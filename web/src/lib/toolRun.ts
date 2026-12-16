@@ -196,7 +196,12 @@ export function missingEditTarget(tool: ToolCall, live: boolean) {
   return safeToolText(first)
 }
 
-export const toolStatus = (tool: ToolCall) => toolKind(tool.name) === 'shell' ? shellDetails(tool, 'summary').status : tool.status
+export function toolStatus(tool: ToolCall): ToolCall['status'] {
+  const kind = toolKind(tool.name)
+  if (kind === 'shell') return shellDetails(tool, 'summary').status
+  if (kind === 'edit' && tool.status === 'ok' && tool.exitCode != null && tool.exitCode !== 0) return 'error'
+  return tool.status
+}
 
 // Only an explicit no-op from Harness can explain this operation. Historical
 // access denials and other MCP failures retain their original status.

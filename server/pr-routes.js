@@ -9,13 +9,16 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
 
   // ---- PR status of tasks (observe-only) ----
   let prTimer = null;
+  let closed = false;
   let prRefreshing = false;
+  let collecting = 0;
   async function refreshPrs() {
-    if (prRefreshing) return;
+    if (closed || prRefreshing) return;
     prRefreshing = true;
-    for (const key of [...prsCache.keys()].filter((k) => k.endsWith('|open'))) collectPrs(...key.split('|'), true).catch(() => {}); // the «Пулл-реквесты» screen stays fresh (open PRs: merged/closed lists refresh on demand)
     try {
+      for (const key of [...prsCache.keys()].filter((k) => k.endsWith('|open'))) collectPrs(...key.split('|'), true).catch(() => {}); // merged/closed lists refresh on demand
       for (const t of db.tasks) {
+        if (closed) break;
         const ws = t.branch && db.workspaces.find((w) => w.id === t.workspaceId);
         if (ws) await refreshTaskPr({ config, mcp, tasks, task: t, cwd: ws.path }).catch(() => {});
       }
@@ -30,12 +33,14 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
    */
   const prsCache = new Map(); // `${scope}|${state}` -> { at, data: Promise }
   /** scope: mine (my PRs), review (where I am a reviewer), tracked (task branches / worktrees), all; state: open|merged|declined|all. */
-  function collectPrs(scope, state = 'open', fresh = false) {
+  async function collectPrs(scope, state = 'open', fresh = false) {
+    if (closed) fail(409, 'Harness останавливается');
     if (!prEnabled(config, mcp)) fail(501, 'интеграция PR выключена (integrations.pr.enabled)');
     if (!config.integrations.pr.listTool) fail(501, 'не настроен integrations.pr.listTool');
     const cacheKey = `${scope}|${state}`;
     const hit = prsCache.get(cacheKey);
     if (!fresh && hit && Date.now() - hit.at < 180000) return hit.data;
+    collecting++;
     const data = (async () => {
       const started = Date.now();
       const observed = new Set();
@@ -72,7 +77,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
       const items = dedupePrs(lists.flat()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
       if (observed.size) sessions?.confirmOpenPulls(started, observed);
       return { me, meSource, items, errors, at: Date.now() };
-    })();
+    })().finally(() => { collecting--; });
     prsCache.set(cacheKey, { at: Date.now(), data });
     data.catch(() => { if (prsCache.get(cacheKey)?.data === data) prsCache.delete(cacheKey); });
     return data;
@@ -117,10 +122,11 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
 
   function schedulePrs() {
     clearInterval(prTimer);
+    if (closed) return;
     const cfg = config.integrations.pr;
     const sec = Number(cfg?.refreshSec) || 0;
     if (!prEnabled(config, mcp) || !cfg.listTool || sec <= 0) return;
-    prTimer = setInterval(() => { if (wss.clients.size > 0) refreshPrs(); }, Math.max(sec, 30) * 1000);
+    prTimer = setInterval(() => { if (wss.clients.size > 0) refreshPrs().catch(() => {}); }, Math.max(sec, 30) * 1000);
     prTimer.unref?.();
   }
   route('GET', '/api/prs', async ({ query }) => {
@@ -203,5 +209,9 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
     return r;
   });
 
-  return { schedulePrs, invalidate: () => prsCache.clear(), close: () => clearInterval(prTimer) };
+  return {
+    schedulePrs, invalidate: () => prsCache.clear(),
+    hasUpdateActivity: () => prRefreshing || collecting > 0,
+    close() { closed = true; clearInterval(prTimer); },
+  };
 }

@@ -149,32 +149,46 @@ export function RecordedDiffView({ tab, active }: { tab: Extract<Tab, { kind: 'r
   const scroll = useRef<HTMLDivElement>(null)
   const position = useRef(0)
   useEffect(() => {
-    let live = true
-    if (!loaded) return
+    if (!loaded || !active) return
+    const controller = new AbortController()
+    const { signal } = controller
     const state = getState()
-    const ids = [...new Set(refs.map((ref) => ref.sessionId))]
-    void Promise.all(ids.map(async (id) => {
-      const cached = new Map(state.messages[id]?.map((m) => [m.id, m]))
-      if (refs.every((r) => r.sessionId !== id || cached.has(r.messageId))) return [id, cached] as const
-      const messages = await api<Message[]>('GET', `/sessions/${encodeURIComponent(id)}/messages`).catch(() => [])
-      return [id, new Map(messages.map((m) => [m.id, m]))] as const
-    })).then((entries) => {
-      if (!live) return
-      const transcripts = new Map(entries)
+    void (async () => {
+      const transcripts = new Map<string, Map<string, Message>>()
       const titles = new Map(state.sessions.map((session) => [session.id, session.title]))
       const lines: DiffLine[] = []
       let missing = 0
       for (const ref of refs) {
-        const m = transcripts.get(ref.sessionId)?.get(ref.messageId)
-        const edit = m?.kind === 'tool' && m.tool ? chatDiff(m.tool) : null
-        if (!m || !edit) { missing++; continue }
-        lines.push({ kind: 'hunk', text: `${titles.get(ref.sessionId) ?? ref.sessionId} · ${fullTime(m.at)}`, old: null, new: null })
-        for (const line of edit.lines) lines.push(line)
+        if (signal.aborted) return
+        const base = '/sessions/' + encodeURIComponent(ref.sessionId)
+        if (!transcripts.has(ref.sessionId)) {
+          transcripts.set(ref.sessionId, new Map(state.messages[ref.sessionId]?.map(m => [m.id, m])))
+        }
+        let m = transcripts.get(ref.sessionId)?.get(ref.messageId)
+        let diff: DiffLine[] | undefined | null
+        if (ref.file) {
+          // A single call can modify several files. Bind the read to both the original ID and path.
+          const item = await api<{ lines: DiffLine[] | null }>('GET',
+            base + '/turn-edits' + qs({ message: ref.messageId, file: ref.file }), undefined, { signal }).catch(() => null)
+          diff = item?.lines
+        } else {
+          if (!m) {
+            const page = await api<{ items: Message[] }>('GET', base + '/messages' + qs({
+              view: 'page', around: ref.messageId, limit: 1,
+            }), undefined, { signal }).catch(() => null)
+            m = page?.items?.find(row => row.sessionId === ref.sessionId && row.id === ref.messageId)
+          }
+          diff = m?.kind === 'tool' && m.tool ? chatDiff(m.tool)?.lines : null
+        }
+        if (!diff?.length) { missing++; continue }
+        const title = titles.get(ref.sessionId) ?? ref.sessionId
+        lines.push({ kind: 'hunk', text: m ? `${title} · ${fullTime(m.at)}` : title, old: null, new: null })
+        for (const line of diff) lines.push(line)
       }
-      setRecord({ lines, count: lines.length - (refs.length - missing), missing })
-    })
-    return () => { live = false }
-  }, [refs, loaded])
+      if (!signal.aborted) setRecord({ lines, count: lines.length - (refs.length - missing), missing })
+    })()
+    return () => controller.abort()
+  }, [refs, loaded, active])
   useLayoutEffect(() => {
     if (active && scroll.current) scroll.current.scrollTop = position.current
   }, [active, record])

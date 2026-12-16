@@ -36,7 +36,8 @@
  */
 import os from 'node:os';
 import { toolResultValue, serverDefs } from '../mcp-client.js';
-import { remoteInfo } from '../git.js';
+import { git, remoteInfo } from '../git.js';
+import { redactHistory } from '../acp-recovery.js';
 import { getPath } from './tasks.js';
 import { jobStep } from '../jobs.js';
 import { mutationReceipt, pendingMutations, reconcileMutation, runMutation } from './mutations.js';
@@ -58,7 +59,12 @@ async function listPulls(cfg, mcp, args) {
   const pulls = [];
   let page = Number(args.page) || 1;
   for (let count = 0; count < 20; count++, page++) {
-    const value = toolResultValue(await readTool(mcp, cfg.server, cfg.listTool, { ...args, page }));
+    const raw = await readTool(mcp, cfg.server, cfg.listTool, { ...args, page });
+    const value = toolResultValue(raw);
+    // Error envelopes can still carry cached or partial rows, including a matching branch.
+    if (raw?.isError || raw?.error || value?.isError || value?.error) {
+      throw Object.assign(new Error(cfg.listTool + ': failed to confirm pull request list'), { status: 502 });
+    }
     const rows = getPath(value, cfg.listItemsPath ?? 'pulls');
     if (!Array.isArray(rows)) throw Object.assign(new Error(cfg.listTool + ': invalid pull request list'), { status: 502 });
     pulls.push(...rows);
@@ -294,6 +300,73 @@ function identifies(p, target) {
 const validRef = v => typeof v === 'string' && v.length > 0 && v === v.trim();
 const requestKey = (cfg, project, repository, head, base) =>
   JSON.stringify([cfg?.server ?? 'sourcecontrol', repoKey({ project, repository }), head, base]);
+
+function turnPullOrigin(remote) {
+  try {
+    const url = new URL(remote.replace(/^[^@/\\]+@([^:/]+):(?=[^/])/, 'ssh://$1/'));
+    if (url.protocol === 'ssh:') return { hostname: url.hostname };
+    if (['http:', 'https:'].includes(url.protocol)) return { hostname: url.hostname, origin: url.origin };
+  } catch { /* Local origins do not authorize a web link. */ }
+  return null;
+}
+
+function turnPullResult(tool, input, origin, cfg) {
+  if (tool.status !== 'ok' || tool.mcpIdentityConflict || tool.stillRunning || tool.bgShell ||
+      tool.mcpCall && tool.mcpCall !== tool.name || tool.exitCode != null && tool.exitCode !== 0 ||
+      !input.project || !input.repository || !input.head || !input.base || input.head === input.base) return null;
+  try {
+    const raw = typeof tool.output === 'string' ? JSON.parse(tool.output) : tool.output;
+    if (!raw || raw.isError || raw.error) return null;
+    const pr = toolResultValue(raw);
+    if (!pr || pr.isError || pr.error || pr.head?.name !== input.head || pr.base?.name !== input.base ||
+        !identifies(pr, { ...input, index: pr.index })) return null;
+    const state = pullState(pr);
+    const url = new URL(getPath(pr, cfg.urlPath ?? 'html_url'));
+    const path = /\/([^/]+)\/([^/]+)\/(?:pulls|pull-requests)\/(\d+)\/?$/i.exec(url.pathname);
+    if (!state || !path || Number(path[3]) !== pr.index || !['https:', 'http:'].includes(url.protocol) ||
+        url.username || url.password || url.search || url.hash ||
+        repoKey({ project: path[1], repository: path[2] }) !== repoKey(input)) return null;
+    if (origin && (origin.hostname !== url.hostname ||
+        (origin.origin ? origin.origin !== url.origin : url.protocol !== 'https:' || !!url.port))) return null;
+    return {
+      state, index: pr.index,
+      title: typeof pr.title === 'string' ? redactHistory(pr.title).slice(0, 1000) : null,
+      url: origin ? url.href : null,
+    };
+  } catch { return null; }
+}
+
+/** Project saved create receipts for one session and turn. No MCP calls or recovery transitions. */
+export async function turnPulls({ config, session, messages }) {
+  const cfg = config.integrations?.pr;
+  if (!cfg?.server || !Number.isSafeInteger(session.turnCount) || session.turnCount < 1) return [];
+  const name = cfg.tool || 'git_create_pull_request';
+  const registered = `mcp__${cfg.server}__${name}`;
+  const attempts = messages.filter(message => message.sessionId === session.id && message.turn === session.turnCount &&
+    message.kind === 'tool' && [registered, name].includes(message.tool?.name) && message.tool.status !== 'skipped');
+  if (!attempts.length) return [];
+  const origin = attempts.some(({ tool }) => tool.name === registered && tool.status === 'ok') && session.cwd
+    ? await git(session.cwd, ['remote', 'get-url', 'origin'], { timeoutSec: 2 })
+      .then(result => turnPullOrigin(result.stdout.trim()), () => null)
+    : null;
+  const exactRef = value => validRef(value) && value.length <= 1024 &&
+    !/[\s\p{Cc}\p{Cf}:\\~^?*\[]/u.test(value) && redactHistory(value) === value ? value : null;
+  const repoPart = value => typeof value === 'string' && /^[\w.-]{1,128}$/.test(value) && !/^\.{1,2}$/.test(value) ? value : null;
+  const seen = new Set();
+  return attempts.flatMap(({ tool }, index) => {
+    const input = {
+      project: repoPart(tool.input?.project), repository: repoPart(tool.input?.repository),
+      head: exactRef(tool.input?.head), base: exactRef(tool.input?.base),
+    };
+    const fact = tool.name === registered ? turnPullResult(tool, input, origin, cfg) : null;
+    if (fact) {
+      const key = JSON.stringify([requestKey(cfg, input.project, input.repository, input.head, input.base), fact.index]);
+      if (seen.has(key)) return [];
+      seen.add(key);
+    }
+    return [{ attempt: index + 1, ...input, ...(fact ?? { state: 'unknown', index: null, title: null, url: null }) }];
+  });
+}
 
 // Match only observed results. A model's summary or a successful push cannot
 // establish that the PR exists. This check never sends a request.

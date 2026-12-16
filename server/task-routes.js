@@ -9,10 +9,19 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
   let tasksProblem = null;
   let syncing = null;
   let syncTimer = null;
+  let closed = false;
+  let activeUpdates = 0;
+  async function trackUpdate(fn) {
+    if (closed) fail(409, 'Harness останавливается');
+    activeUpdates++;
+    try { return await fn(); }
+    finally { activeUpdates--; }
+  }
   const syncStatus = () => ({
     tasksCheckedAt: db.prefs?.tasksCheckedAt || 0, tasksProblem, tasksSyncing: !!syncing,
   });
   function runSync() {
+    if (closed) fail(409, 'Harness останавливается');
     if (syncing) return syncing;
     syncing = importTasks({ config, mcp, tasks })
       .then((r) => {
@@ -30,11 +39,12 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
   }
   function scheduleSync() {
     clearInterval(syncTimer);
+    if (closed) return;
     const cfg = config.integrations.tasks;
     const sec = Number(cfg?.refreshSec) || 0;
     if (!cfg?.enabled || sec <= 0) return;
     // only while a UI is connected; importTasks updates (and so broadcasts) changed tasks only
-    syncTimer = setInterval(() => { if (wss.clients.size > 0) runSync().catch(() => {}); }, Math.max(sec, 10) * 1000);
+    syncTimer = setInterval(() => { if (!closed && wss.clients.size > 0) runSync().catch(() => {}); }, Math.max(sec, 10) * 1000);
     syncTimer.unref?.();
   }
 
@@ -52,7 +62,7 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
 
   function syncMove(task, before, column = task.status) {
     if (config.board?.moveSyncsTracker && before !== task.status && tracksTracker(task)) {
-      trackerWrite(task, `синхронизация в «${column}»`, () => syncColumn({ config, mcp, tasks, task, status: task.status }));
+      trackUpdate(() => trackerWrite(task, `синхронизация в «${column}»`, () => syncColumn({ config, mcp, tasks, task, status: task.status }))).catch(() => {});
     }
   }
 
@@ -61,9 +71,9 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
     if (!tracksTracker(task)) return;
     const transition = config.integrations.tasks.onStartTransition;
     if (transition) {
-      return trackerWrite(task, `переход «${transition}»`, () => transitionTask({ config, mcp, tasks, task, transition, status: transition, comment: 'Взято в работу через harness' }));
+      return trackUpdate(() => trackerWrite(task, `переход «${transition}»`, () => transitionTask({ config, mcp, tasks, task, transition, status: transition, comment: 'Взято в работу через harness' })));
     }
-    if (config.board?.moveSyncsTracker) return trackerWrite(task, 'синхронизация в «in_progress»', () => syncColumn({ config, mcp, tasks, task, status: 'in_progress' }));
+    if (config.board?.moveSyncsTracker) return trackUpdate(() => trackerWrite(task, 'синхронизация в «in_progress»', () => syncColumn({ config, mcp, tasks, task, status: 'in_progress' })));
   }
   // tasks
   route('POST', '/api/tasks/sync', ({ query }) => {
@@ -72,7 +82,7 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
     }
     return runSync();
   });
-  route('POST', '/api/tasks/import', ({ body }) => importIssue({ config, mcp, tasks, ref: check(body, { ref: 'string' }).ref }));
+  route('POST', '/api/tasks/import', ({ body }) => trackUpdate(() => importIssue({ config, mcp, tasks, ref: check(body, { ref: 'string' }).ref })));
   route('POST', '/api/tasks', ({ body }) => {
     if (body.status === 'done' && managedDelivery(body)) fail(409, 'Сначала проверьте целевые ветки');
     return tasks.create(pick(body, ['title', 'description', 'status', 'priority', 'deps', 'labels', 'workspaceId', 'parentId', 'targets']));
@@ -133,13 +143,17 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
     check(body, { agent: 'string?', workspaceId: 'string?', cwd: 'string?', worktree: 'string?', sessionId: 'string?' });
     return orch.assign(params.id, body);
   });
-  route('GET', '/api/tasks/:id/external', ({ params }) => getExternal({ config, mcp, tasks, task: tasks.get(params.id) }));
-  route('GET', '/api/tasks/:id/transitions', ({ params }) => getTransitions({ config, mcp, tasks, task: tasks.get(params.id) }));
-  route('POST', '/api/tasks/:id/import-children', ({ params }) => importChildren({ config, mcp, tasks, task: tasks.get(params.id) }));
+  route('GET', '/api/tasks/:id/external', ({ params }) => trackUpdate(() => getExternal({ config, mcp, tasks, task: tasks.get(params.id) })));
+  route('GET', '/api/tasks/:id/transitions', ({ params }) => trackUpdate(() => getTransitions({ config, mcp, tasks, task: tasks.get(params.id) })));
+  route('POST', '/api/tasks/:id/import-children', ({ params }) => trackUpdate(() => importChildren({ config, mcp, tasks, task: tasks.get(params.id) })));
   route('POST', '/api/tasks/:id/tracker-status', ({ params, body }) => {
     check(body, { transition: 'string?', status: 'string?', comment: 'string?' });
-    return transitionTask({ config, mcp, tasks, task: tasks.get(params.id), transition: body.transition, status: body.status, comment: body.comment || '' });
+    return trackUpdate(() => transitionTask({ config, mcp, tasks, task: tasks.get(params.id), transition: body.transition, status: body.status, comment: body.comment || '' }));
   });
 
-  return { syncStatus, scheduleSync, trackerOnStart, syncMove, close: () => clearInterval(syncTimer) };
+  return {
+    syncStatus, scheduleSync, trackerOnStart, syncMove,
+    hasUpdateActivity: () => syncing !== null || activeUpdates > 0,
+    close() { closed = true; clearInterval(syncTimer); },
+  };
 }

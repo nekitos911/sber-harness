@@ -59,6 +59,31 @@ async function run(text) {
       return await teamRun({ text, sessionId, update, log, call });
     }
     log({ prompt: text });
+    if (process.env.MOCK_FLOW_AREA === 'assessment') {
+      if (turn < 3) {
+        if (turn === 2) {
+          const sourceId = text.match(/Оценка поручения\. source_message_id="([^"]+)"/)?.[1];
+          if (!sourceId) throw new Error('Missing source in assessment instruction');
+          const decision = await call('assess_work', { finding: 'local_edit', source_message_id: sourceId, delegation: 'solo' });
+          if (decision?.executionMode !== 'solo') throw new Error('The active request did not admit solo selection');
+        }
+        const progress = count => update({ sessionUpdate: 'plan', entries: Array.from({ length: 6 }, (_, index) => ({
+          content: 'Шаг ' + (index + 1), priority: 'medium', status: index < count ? 'completed' : 'pending',
+        })) });
+        progress(3);
+        const file = path.join(path.dirname(process.env.MOCK_FLOW_LOG), 'projects', 'example-' + turn + '.txt');
+        const rawInput = { file_path: file, content: 'fixture ' + turn };
+        update({ ...edit, rawInput });
+        const answer = await request('session/request_permission', { options: permission.options, toolCall: { ...permission.toolCall, rawInput } });
+        if (answer.result?.outcome?.optionId !== 'proceed_once') throw new Error('Fixture write was denied');
+        const write = await request('fs/write_text_file', { path: file, content: rawInput.content });
+        if (write.error) throw new Error(write.error.message);
+        update({ sessionUpdate: 'tool_call_update', toolCallId: edit.toolCallId, status: 'completed' });
+        progress(6);
+      }
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Пример проверен.' } });
+      return 'end_turn';
+    }
     const chooseTeam = async current => {
       const sourceId = current?.workAssessment?.sourceMessageId;
       if (!sourceId) throw new Error('No current user source for team assessment');
@@ -168,13 +193,16 @@ async function run(text) {
       const areas = await call('workspace_ops', { action: 'areas' });
       log({ fallback: !!result?.version, target: path.join(areas.temporary, 'report.txt') });
     }
-    const methods = (await call('inspect_context', { skill_query: 'local-suite' }))?.matchingSkills;
+    const discovery = await call('inspect_context', { include_work: true, skill_query: 'local-suite', mcp_query: 'offline-docs' });
+    const methods = discovery?.matchingSkills;
     const read = name => call('workflow_skill', { name, phase: 'requirements', reason: 'Локальная диагностика', delivery: 'inline' });
     const local = await read('local-suite:troubleshoot');
     const manual = await read('local-suite:manual');
     const work = (await call('inspect_context', { include_work: true }))?.workAssessment;
     const assessment = work && await call('assess_work', { source_message_id: work.sourceMessageId, finding: 'independent_parts', action: 'new' });
     log({ sourceId: work?.sourceMessageId, assessed: assessment?.executionMode === 'team',
+      discovered: !!(discovery?.workAssessment?.sourceMessageId === work?.sourceMessageId &&
+        discovery?.facilities && !JSON.stringify(discovery).includes('Local method troubleshoot')),
       method: !!(methods?.some(item => item.name === 'local-suite:troubleshoot') && local?.text?.includes('Local method troubleshoot')),
       manualBlocked: !!(methods?.some(item => item.name === 'local-suite:manual' && item.manualOnly) && !manual?.text) });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Результат сохранён.' } });

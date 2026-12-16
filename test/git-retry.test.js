@@ -16,7 +16,7 @@ const opened = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_cre
 const listed = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_list_pull_requests.json', import.meta.url), 'utf8'));
 const request = { project: 'PROJ', repository: 'demo-service', head: opened.head.name, base: opened.base.name, title: opened.title };
 
-async function attempt(t, transport, steps, fixtures) {
+async function attempt(t, transport, steps, fixtures, initRepo = makeRepo) {
   const cwd = tmpDir();
   const agent = { launcher: 'mock', transport, command: [process.execPath, provider], env: { TEST_TOOL_STEPS: JSON.stringify(steps) } };
   const h = await startTestServer({ agents: { fixture: agent }, recovery: { autoResume: true },
@@ -25,7 +25,7 @@ async function attempt(t, transport, steps, fixtures) {
   });
   t.after(async () => { await h.close(); rmrf(cwd); });
   if (fixtures) {
-    makeRepo(cwd);
+    initRepo(cwd);
     gitIn(cwd, 'remote', 'add', 'origin', 'ssh://git@code.example:7998/PROJ/demo-service.git');
     assert.equal((await h.api('POST', '/api/workspaces', { path: cwd })).status, 200);
   }
@@ -95,7 +95,68 @@ test('список PR не снимает неопределённый резу�
   }
 });
 
+test('свежий список сверяет оставшийся PR после подтверждённого повтора в другой ветке', async t => {
+  const fixtures = tmpDir();
+  t.after(() => rmrf(fixtures));
+  const another = { ...request, base: 'release' };
+  const released = { ...opened, index: opened.index + 1, base: { name: another.base },
+    html_url: opened.html_url.replace(/\d+$/, String(opened.index + 1)) };
+  writeFileSync(path.join(fixtures, 'sourcecontrol.git_list_pull_requests.json'), JSON.stringify({ pulls: [released] }));
+  const { session, state, api, messages } = await attempt(t, 'acp', [
+    [another, 1, prTool, { status: 409 }],
+    [request, 1, prTool, { status: 409 }],
+    [request, 0, prTool, opened],
+  ], fixtures, cwd => gitIn(cwd, 'init', '-q'));
+  assert.equal(messages.filter(m => m.tool).at(-1).tool.status, 'ok');
+  assert.equal(session.interrupted?.reason, 'unknown_result');
+  assert.match(session.interrupted.lastActivity, /release/);
+  const { body } = await api('GET', '/api/prs?scope=all&refresh=1');
+  assert.deepEqual(body.items.map(p => p.index), [released.index]);
+  assert.equal((await state()).status, 'idle');
+});
+
 for (const transport of ['acp', 'headless']) {
+  test('сверка двух веток PR оставляет блокировку для неопределённой попытки — ' + transport, async t => {
+    const another = { ...request, base: 'release' };
+    const { session, messages } = await attempt(t, transport, [
+      [another, 1, prTool, { status: 504 }],
+      [another, 0, prTool, { ...opened, base: { name: another.base } }],
+      [request, 0, prTool, opened],
+    ]);
+    assert.equal(messages.filter(m => m.tool).at(-1).tool.status, 'ok');
+    assert.equal(session.interrupted?.reason, 'unknown_result');
+    assert.match(session.interrupted.lastActivity, /release/);
+  });
+
+  test('успешная оболочка с ошибкой PR в теле требует сверки — ' + transport, async t => {
+    const { session } = await attempt(t, transport, [
+      [request, 0, prTool, { status: 200, error: 'synthetic failure' }],
+    ]);
+    assert.equal(session.interrupted?.reason, 'unknown_result');
+  });
+
+  test('повтор ID и другая целевая ветка оставляют исходный PR на сверке — ' + transport, async t => {
+    const another = { ...request, base: 'release' };
+    const { session } = await attempt(t, transport, [
+      [{ ...another, body: 'private-test-body' }, 1, prTool, { status: 409 }, 'reused'],
+      [request, 0, prTool, opened, 'reused'],
+    ]);
+    assert.equal(session.interrupted?.reason, 'unknown_result');
+    assert.match(session.interrupted.lastActivity, /release.*идентификатор вызова неоднозначен/);
+    assert.doesNotMatch(session.interrupted.lastActivity, /private-test-body/);
+  });
+
+  test('успех PR с другими параметрами не подтверждает исходный вызов — ' + transport, async t => {
+    const { session, messages } = await attempt(t, transport, [
+      [{ ...request, body: 'first version' }, 1, prTool, { status: 409 }],
+      [{ ...request, body: 'second version' }, 0, prTool, opened],
+    ]);
+    assert.equal(messages.filter(m => m.tool).at(-1).tool.status, 'ok');
+    assert.equal(session.interrupted?.reason, 'unknown_result');
+    assert.match(session.interrupted.lastActivity, /шаг 1/);
+    assert.doesNotMatch(session.interrupted.lastActivity, /first version|second version/);
+  });
+
   test('квитанция подтверждает повтор создания того же PR в одном ходе — ' + transport, async t => {
     const steps = [[request, 1, prTool, { status: 409 }], [request, 0, prTool, opened]];
     const { session, receipt, messages } = await attempt(t, transport, steps);

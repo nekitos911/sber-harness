@@ -1,12 +1,14 @@
 import { redactHistory } from './acp-recovery.js';
 import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch, transcriptSkillActivity } from './transcript-view.js';
+import { transcriptTurnEdits, transcriptTurnEditPreview, turnEditDiffReader } from './turn-edits.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
 import { exactTaskIntent, hasTaskLink } from './task-intent.js';
 import { fullTaskCommand } from './work-routing.js';
 import { targetRequest, releaseContextReply } from './releases.js';
 import { importIssue } from './integrations/tasks.js';
+import { turnPulls } from './integrations/pr.js';
 import { check, fail, pick, notGarbled } from './route-validation.js';
 
 const CLI_LIVE_TEXT = 'Владение внешней сессией CLI не подтверждено. Завершите работу в исходном терминале или создайте независимое ответвление.';
@@ -133,6 +135,17 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
   route('GET', '/api/sessions/:id/skill-activity', ({ params, query }) =>
     transcriptSkillActivity(sessions.messages(params.id), query.limit));
+  route('GET', '/api/sessions/:id/turn-edits', async ({ params, query }) => {
+    const session = sessions.get(params.id);
+    const reader = await turnEditDiffReader();
+    const list = sessions.messages(params.id);
+    if (query.message !== undefined) {
+      const m = list[sessions.messageIndex(params.id, query.message)] ?? fail(404, 'Сообщение не найдено');
+      return { lines: transcriptTurnEditPreview(m, query.file, session.cwd, reader) };
+    }
+    const runningTurn = session.status === 'running' && !session.turnClosing ? session.turnCount : null;
+    return transcriptTurnEdits(list, query, session.cwd, reader, runningTurn) ?? fail(400, 'Некорректный диапазон ходов');
+  });
   route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
     const list = sessions.messages(params.id);
     if (query.view === 'user-nav') return userNavigation(list, query);
@@ -336,6 +349,18 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     return (await routing.open(root, 'Продолжи текущую работу', { agent: session.agent, model: session.model }, { workRunId: session.routingId }, session)).session;
   });
   route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id));
+  route('GET', '/api/sessions/:id/turn-prs', async ({ params, query, req }) => {
+    if (decodeURIComponent(req.url.split('/')[3]) !== params.id) fail(409, 'Чат изменился.');
+    const session = sessions.get(params.id);
+    const turn = Number(query.turn);
+    const current = s => s.id === params.id && s.kind === 'chat' && s.turnCount === turn &&
+      s.status !== 'running' && !s.turnClosing;
+    if (!Number.isSafeInteger(turn) || turn < 1) fail(400, 'Укажите номер хода.');
+    if (!current(session)) fail(409, 'Ход изменился или ещё выполняется.');
+    const items = await turnPulls({ config, session, messages: sessions.messages(params.id) });
+    if (!current(sessions.get(params.id))) fail(409, 'Ход изменился.');
+    return { sessionId: params.id, turn, items };
+  });
   route('POST', '/api/sessions/:id/background/:messageId/stop', ({ params, req, body }) => {
     if (req.harnessActor || req.headers['x-harness-session'] !== undefined ||
         !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {

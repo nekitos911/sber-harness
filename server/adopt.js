@@ -46,6 +46,7 @@ export function isServiceChat(userTexts, answers = 0) {
 
 export function createAdopter({ config, store, sessions, history }) {
   const db = store.db;
+  let closed = false;
   let polling = null;
   const running = new Map(); // days (null = the default window) -> the pass in flight
 
@@ -120,7 +121,7 @@ export function createAdopter({ config, store, sessions, history }) {
 
   async function pass(days = config.history?.adoptDays ?? 14, poll = false) {
     const since = Number(days) === 0 ? 0 : Date.now() - Number(days) * 86400000;
-    if (config.history?.adopt === false) return { adopted: 0, refreshed: 0 };
+    if (closed || config.history?.adopt === false) return { adopted: 0, refreshed: 0 };
     const ignored = new Set(db.cliIgnored || []);
     const owned = new Map(db.sessions.filter((s) => s.externalSessionId).map((s) => [JSON.stringify([s.agent, s.externalSessionId]), s]));
     // Check the small file index before loading any transcripts or querying
@@ -174,8 +175,11 @@ export function createAdopter({ config, store, sessions, history }) {
   }
 
   return {
+    hasUpdateActivity: () => polling !== null || running.size > 0,
+    close() { closed = true; },
     /** One pass over the records touched within `adoptDays` (or over all of them) → { adopted, refreshed }. */
     adopt(days) {
+      if (closed) return Promise.resolve({ adopted: 0, refreshed: 0 });
       const key = days ?? null;
       const run = running.get(key) || (polling
         ? polling.catch(() => {}).then(() => pass(days ?? undefined))
@@ -185,6 +189,7 @@ export function createAdopter({ config, store, sessions, history }) {
       return run;
     },
     poll() {
+      if (closed) return Promise.resolve({ adopted: 0, refreshed: 0 });
       if (polling) return polling;
       if (running.size) return running.values().next().value;
       polling = pass(undefined, true).finally(() => { polling = null; });

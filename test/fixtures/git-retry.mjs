@@ -7,8 +7,7 @@ const emit = packet => process.stdout.write(JSON.stringify(packet) + '\n');
 const update = data => emit({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: data } });
 
 function run() {
-  for (const [i, [command, code, name = 'run_shell_command', receipt]] of JSON.parse(process.env.TEST_TOOL_STEPS).entries()) {
-    const id = 'step-' + i;
+  for (const [i, [command, code, name = 'run_shell_command', receipt, id = 'step-' + i]] of JSON.parse(process.env.TEST_TOOL_STEPS).entries()) {
     const input = typeof command === 'string' ? { command } : command;
     const output = 'Command: ' + input.command + '\nDirectory: (root)\nOutput: fixture\nError: (none)\nExit Code: ' +
       code + '\nSignal: (none)\nProcess Group PGID: (none)';

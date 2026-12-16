@@ -13,6 +13,38 @@ const command = 'node --test --test-concurrency=1 --test-reporter=spec "' + test
 const args = ['--test', '--test-concurrency=1', '--test-reporter=spec', testFile];
 const packageCommand = 'node --test --test-concurrency=6 --test-force-exit --test-timeout=180000 "test/*.test.js"';
 
+test('Windows requires batch approval even before any child starts', windows, async t => {
+  const cwd = tmpDir('local batch approval ');
+  const command = '.\\waiting.cmd';
+  fs.writeFileSync(path.join(cwd, 'waiting.cmd'), '@echo off\r\necho ready>ready\r\nset /p answer=\r\n');
+  const at = Date.now();
+  const parent = spawn(process.execPath, ['-e', [
+    "const child = require('node:child_process').spawn(process.env.ComSpec, ['/d','/s','/c',process.argv[1]],",
+    "{ windowsHide:true, windowsVerbatimArguments:true, stdio:['pipe','ignore','ignore'] });",
+    "process.stdin.once('data',()=>child.stdin.end('finish\\n'));",
+    "console.log(child.pid);child.once('exit',()=>process.exit(0));",
+  ].join('\n'), command], { cwd, windowsHide: true });
+  const ended = once(parent, 'exit');
+  parent.stdin.on('error', () => {});
+  t.after(async () => {
+    parent.stdin.end('finish\n');
+    await ended;
+    rmrf(cwd);
+  });
+  const [line] = await once(parent.stdout, 'data');
+  const shell = { pid: Number(line), command, id: 'bg_batch', startedAt: Date.now() };
+  await waitFor(() => fs.existsSync(path.join(cwd, 'ready')));
+  const run = { parent, shell, at, cwd };
+  let reason;
+  assert.equal(await proveShellChild({ ...run, rejected: value => { reason = value; } }), null);
+  assert.match(reason, /подтверждения запуска/);
+  assert.equal(await proveShellChild({ ...run, approvedBatch: 'true' }), null);
+  const proof = await proveShellChild({ ...run, approvedBatch: true });
+  assert.ok(proof);
+  assert.equal(await proof.stop(), true);
+  await waitPidGone(shell.pid);
+});
+
 for (const changed of [false, true]) test('Windows stops only a verified local batch, changed=' + changed, windows, async t => {
   const cwd = tmpDir('local batch ');
   const command = 'cd /d "' + cwd + '" && .\\build.cmd';
@@ -150,6 +182,8 @@ test('Windows refuses substituted args, parent, start window and compound comman
   const prove = change => proveShellChild({ ...run, shell: { ...run.shell, ...change } });
   assert.equal(await prove({ command: command.replace('=1', '=2') }), null);
   assert.equal(await prove({ command: command + ' && echo unexpected' }), null);
+  assert.equal(await proveShellChild({ ...run, approvedBatch: true,
+    shell: { ...run.shell, command: command + ' > local.log 2>&1' } }), null);
   assert.equal(await prove({ command: 'ssh host ' + command }), null);
   assert.equal(await proveShellChild({ ...run, parent: { pid: process.pid, exitCode: null, signalCode: null } }), null);
   assert.equal(await proveShellChild({ ...run, at: run.at - 5000, shell: { ...run.shell, startedAt: run.at - 3000 } }), null);

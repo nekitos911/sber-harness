@@ -189,10 +189,13 @@ const taskCatalogCache = new Map();
 const headerLimit = 4096;
 const catalogLimit = 128;
 const safeSkillDir = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
+const safeProfileName = name => typeof name === 'string' && name.split(':').length <= 2 &&
+  name.split(':').every(part => safeSkillDir.test(part));
 const skillFlags = new Set(['enabled', 'disabled', 'user-invocable', 'disable-model-invocation']);
 const skillFields = new Set(['name', 'description', 'stage', 'role', 'purpose', 'paths', ...skillFlags]);
+const materialIdentities = new WeakMap();
 
-function skillHeader(location, relative, selected) {
+function skillHeader(location, relative, selected, layout) {
   let fd;
   try {
     fd = fs.openSync(selected.file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
@@ -203,8 +206,11 @@ function skillHeader(location, relative, selected) {
         candidate(location, relative)?.stamp !== selected.stamp) return null;
     if (!/^\uFEFF?---(?=[ \t\r\n]|$)/.test(text)) return {};
     if (!/^\uFEFF?---[ \t]*\r?\n/.test(text)) return null;
-    const front = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(text)?.[1];
-    if (front === undefined) return null;
+    const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(text);
+    if (!header) return null;
+    const [fullHeader, front] = header;
+    if (fullHeader.length === text.length && !fullHeader.endsWith('\n') && selected.size > BigInt(headerLimit)) return null;
+    if (layout) layout.bodyOffset = Buffer.byteLength(fullHeader);
     const metadata = {};
     let indent;
     let folded = false;
@@ -239,6 +245,20 @@ function skillHeader(location, relative, selected) {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
+// Only explicitly selected user extensions contribute Markdown.
+function personalPackLocations({ agentCfg, homeDir }) {
+  const packs = Array.isArray(agentCfg?.localSkillPacks) ? agentCfg.localSkillPacks : [];
+  const home = packs.length && realDir(homeDir ?? os.homedir());
+  const locations = [];
+  if (home) for (const pack of new Set(packs)) {
+    if (typeof pack !== 'string' || !safeSkillDir.test(pack)) continue;
+    const dir = path.join(home, cliHome, 'extensions', pack, 'skills');
+    const location = source(dir, home);
+    if (location && !path.relative(dir, location.root)) locations.push(location);
+  }
+  return locations;
+}
+
 /** Reuse the OpenSpec resolver's roots, precedence and file identity checks. Read only bounded local metadata. */
 export function taskSkillCatalog(options, { refresh = false } = {}) {
   const disabledSkills = skillDisables(options);
@@ -250,15 +270,7 @@ export function taskSkillCatalog(options, { refresh = false } = {}) {
   const items = new Map();
   const ambiguous = new Set();
   const locations = resourceGroups(options).flatMap((group) => group.skills).filter(Boolean);
-  // Only explicitly selected user extensions contribute Markdown. Never
-  // load their commands, hooks, scripts or MCP definitions here.
-  const home = packs.length && realDir(options.homeDir ?? os.homedir());
-  if (home) for (const pack of new Set(packs)) {
-    if (typeof pack !== 'string' || !safeSkillDir.test(pack)) continue;
-    const dir = path.join(home, cliHome, 'extensions', pack, 'skills');
-    const location = source(dir, home);
-    if (location && !path.relative(dir, location.root)) locations.push(location);
-  }
+  locations.push(...personalPackLocations(options));
   for (const location of locations) {
     const roots = [''];
     let remaining = 1024;
@@ -342,67 +354,137 @@ export function userSkillAccess({ resource, metadata }, options) {
   return { ...access, procedure, inlineOnly: !!modelBlock };
 }
 
-// Read an exact profile choice from the user's directories only. A project
-// cannot shadow it, and its length need not fit the regular skill catalogue.
-export function startupSkillPage(agentCfg, { name, offset = 0, digest }, homeDir, budget = SKILL_PROMPT_BYTES, trace, scope) {
-  if (typeof name !== 'string' || !safeSkillDir.test(name) || isSddProcedureName(name) ||
-      !Array.isArray(agentCfg?.startupSkills) || !agentCfg.startupSkills.includes(name) ||
-      !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(budget) || budget < 0 || budget > MAX_BYTES) return null;
-  const relative = path.join(name, 'SKILL.md');
-  const locations = resourceGroups({ agentCfg: { launcher: agentCfg.launcher }, homeDir }).flatMap(group => group.skills);
-  for (const location of locations.filter(Boolean)) {
-    const selected = candidate(location, relative);
-    if (!selected) continue;
-    const metadata = skillHeader(location, relative, selected);
-    if (!metadata || metadata.name && metadata.name !== name) return null;
-    const skipped = skillInvocationBlock({ name }, metadata, {
-      disabledSkills: agentCfg.disabledSkills, role: scope?.role, phase: scope?.phase,
-    });
-    if (skipped) {
-      if (trace) trace.state = skipped === 'paths' ? 'unavailable' : skipped;
-      return null;
-    }
-    const revision = createHash('sha256').update(selected.file).update(selected.stamp).digest('hex');
-    const totalBytes = Number(selected.size);
-    if (!Number.isSafeInteger(totalBytes) || offset > totalBytes || (offset || digest) && digest !== revision) return null;
-    let fd;
-    try {
-      fd = fs.openSync(selected.file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
-      if (fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp) return null;
-      const bytes = Buffer.alloc(Math.min(budget + 1, totalBytes - offset));
-      if (fs.readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length ||
-          fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp ||
-          candidate(location, relative)?.stamp !== selected.stamp) return null;
-      let end = Math.min(bytes.length, budget);
-      while (end && end < bytes.length && (bytes[end] & 0xC0) === 0x80) end--;
-      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, end));
-      return { available: true, name, text, offset, totalBytes, digest: revision, nextOffset: offset + end < totalBytes ? offset + end : null };
-    } catch { return null; }
-    finally { if (fd !== undefined) fs.closeSync(fd); }
-  }
-  return null;
+function profileLocations(agentCfg, homeDir) {
+  return [...resourceGroups({ homeDir }).flatMap(group => group.skills).filter(Boolean),
+    ...personalPackLocations({ agentCfg, homeDir })];
 }
 
-export function startupSkillPrompt(agentCfg, homeDir, events, scope) {
-  if (!Array.isArray(agentCfg?.startupSkills)) return '';
-  const parts = [];
-  let room = SKILL_PROMPT_BYTES;
-  for (const name of new Set(agentCfg.startupSkills)) {
-    const trace = { name, source: 'profile', state: 'unavailable' };
-    const page = startupSkillPage(agentCfg, { name }, homeDir, room, trace, scope);
-    if (typeof name === 'string' && safeSkillDir.test(name) && events && events.length < 50) events.push(trace);
-    if (!page) continue;
-    const text = page.text.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?^---[ \t]*(?:\r?\n|$)/m, '').trim();
-    trace.state = !text ? 'reference' : page.nextOffset != null ? 'partial' : 'inline';
-    const entry = '[harness] Методика профиля ' + name + (text ? '\n' + text : '');
-    room = Math.max(0, room - Buffer.byteLength(entry) - 2);
-    parts.push(entry);
-    if (page.nextOffset != null) {
-      const cursor = { phase: 'profile', name, offset: page.nextOffset, digest: page.digest };
-      parts.push('Дочитай инструкцию через workflow_skill(' + JSON.stringify(cursor) + '), затем по nextOffset до конца.');
+function profileCandidate(location, parts) {
+  if (parts.length === 2 && candidate(location, path.join(parts[0], 'SKILL.md'))) return null;
+  const relative = path.join(...parts, 'SKILL.md');
+  const selected = candidate(location, relative);
+  return selected && path.join(location.root, relative) === selected.file ? { location, relative, selected } : null;
+}
+
+function profileEntry(agentCfg, locations, name, scope, trace) {
+  if (!safeProfileName(name) || isSddProcedureName(name)) return null;
+  const parts = name.split(':');
+  const matches = new Map();
+  for (const location of locations) {
+    const hit = profileCandidate(location, parts);
+    if (hit) matches.set(hit.selected.file, hit);
+  }
+  if (matches.size !== 1) return null;
+  const entry = matches.values().next().value;
+  const { location, relative, selected } = entry;
+  const layout = { bodyOffset: 0 };
+  const metadata = skillHeader(location, relative, selected, layout);
+  if (!metadata || metadata.name && metadata.name !== name) return null;
+  const skipped = skillInvocationBlock({ name }, metadata, {
+    disabledSkills: agentCfg?.disabledSkills, role: scope?.role, phase: scope?.phase,
+  });
+  if (skipped) {
+    if (trace) trace.state = skipped === 'paths' ? 'unavailable' : skipped;
+    return null;
+  }
+  const totalBytes = Number(selected.size);
+  if (!Number.isSafeInteger(totalBytes)) return null;
+  return { ...entry, ...layout, totalBytes, name,
+    digest: createHash('sha256').update(selected.file).update(selected.stamp).digest('hex') };
+}
+
+export function profileSkillChoices(agentCfg, homeDir) {
+  const locations = profileLocations(agentCfg, homeDir);
+  const names = new Set();
+  const list = dir => {
+    try { return fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+  };
+  for (const location of locations) {
+    for (const entry of list(location.root)) {
+      if (!entry.isDirectory() || !safeSkillDir.test(entry.name)) continue;
+      if (profileCandidate(location, [entry.name])) names.add(entry.name);
+      else for (const nested of list(path.join(location.root, entry.name))) {
+        if (nested.isDirectory() && safeSkillDir.test(nested.name)) names.add(entry.name + ':' + nested.name);
+      }
     }
   }
-  return parts.join('\n\n');
+  return [...names].sort().filter(name => profileEntry(agentCfg, locations, name));
+}
+
+export function startupSkillPage(agentCfg, { name, offset = 0, digest }, homeDir, budget = SKILL_PROMPT_BYTES, trace, scope) {
+  if (!Array.isArray(agentCfg?.startupSkills) || !agentCfg.startupSkills.includes(name) ||
+      !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(budget) || budget < 0 || budget > MAX_BYTES) return null;
+  const entry = profileEntry(agentCfg, profileLocations(agentCfg, homeDir), name, scope, trace);
+  if (!entry || offset > entry.totalBytes || (offset || digest !== undefined) && digest !== entry.digest) return null;
+  return readProfilePage(entry, offset, budget);
+}
+
+function readProfilePage({ name, location, relative, selected, totalBytes, digest }, offset, budget) {
+  let fd;
+  try {
+    fd = fs.openSync(selected.file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    if (fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp) return null;
+    const bytes = Buffer.alloc(Math.min(budget + 1, totalBytes - offset));
+    if (fs.readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length ||
+        fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp ||
+        source(location.dir, location.boundary)?.root !== location.root ||
+        candidate(location, relative)?.stamp !== selected.stamp) return null;
+    let end = Math.min(bytes.length, budget);
+    while (end && end < bytes.length && (bytes[end] & 0xC0) === 0x80) end--;
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, end));
+    return { available: true, name, text, offset, totalBytes, digest, nextOffset: offset + end < totalBytes ? offset + end : null };
+  } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+function profileContinuation({ name, digest }, offset) {
+  const cursor = { phase: 'profile', name, offset, digest };
+  return '\n\nДочитай инструкцию через workflow_skill(' + JSON.stringify(cursor) + '), затем по nextOffset до конца.';
+}
+
+export function startupSkillPrompt(agentCfg, homeDir, events, scope, selected = []) {
+  if (!Array.isArray(agentCfg?.startupSkills) || !agentCfg.startupSkills.length) return '';
+  const locations = profileLocations(agentCfg, homeDir);
+  const parts = [];
+  let room = SKILL_PROMPT_BYTES + 2;
+  for (const name of new Set(agentCfg.startupSkills)) {
+    const trace = { name, source: 'profile', state: 'unavailable' };
+    if (!safeProfileName(name)) continue;
+    if (events && events.length < 50) events.push(trace);
+    const entry = profileEntry(agentCfg, locations, name, scope, trace);
+    if (!entry) continue;
+    const manual = selected.find(choice => choice.name === name && choice.material?.file === entry.selected.file &&
+      materialIdentities.get(choice.material) === entry.selected.stamp);
+    if (manual) {
+      const delivery = events?.find(event => event.source === 'selection' && event.name === name);
+      if (delivery) trace.state = delivery.state;
+      continue;
+    }
+    const prefix = '[harness] Методика профиля ' + name;
+    const size = entry.totalBytes - entry.bodyOffset;
+    const cursorBytes = Buffer.byteLength(profileContinuation(entry, entry.totalBytes));
+    const overhead = Buffer.byteLength(prefix) + 3;
+    const reserve = overhead + Math.min(size, cursorBytes + 4);
+    if (reserve > room) continue;
+    room -= reserve;
+    parts.push({ entry, trace, prefix, size, cursorBytes, overhead, reserve });
+  }
+  // Give each long method room after reserving the short methods and all cursor text.
+  const partial = parts.filter(part => part.size + part.overhead > part.reserve);
+  for (const [index, part] of partial.entries()) {
+    const extra = Math.min(part.size + part.overhead - part.reserve, Math.floor(room / (partial.length - index)));
+    part.reserve += extra;
+    room -= extra;
+  }
+  return parts.flatMap(({ entry, trace, prefix, size, cursorBytes, overhead, reserve }) => {
+    const budget = reserve - overhead;
+    const page = readProfilePage(entry, entry.bodyOffset, size <= budget ? size : budget - cursorBytes);
+    if (!page) return [];
+    const next = page.nextOffset;
+    const text = next == null ? page.text.trim() : page.text;
+    trace.state = !text ? 'reference' : next != null ? 'partial' : 'inline';
+    return [prefix + (text ? '\n' + text : '') + (next == null ? '' : profileContinuation(entry, next))];
+  }).join('\n\n');
 }
 
 /** Explicit mentions are resolved in the sending chat. Quotes, replies and tool output supply no authority. */
@@ -413,14 +495,16 @@ export function selectedSkills(items, options) {
     const text = item.displayText ?? item.text;
     if (!text?.includes('$') || text.trimStart().startsWith('/')) continue;
     let fence;
+    const lines = [];
     for (const line of text.split(/\r?\n/)) {
       if (line === 'Вложения:') break;
       const marker = /^\s*(```|~~~)/.exec(line)?.[1];
       if (marker) { if (!fence || fence === marker) fence = fence ? null : marker; continue; }
-      if (fence || /^\s*>/.test(line)) continue;
-      for (const match of line.replace(/`[^`]*`/g, ' ').matchAll(/(?:^|\s)\$([a-z0-9][\w.-]{0,79}(?::[a-z0-9][\w.-]{0,79})?)(?=[\s,;!?)]|$)/gi)) {
-        names.add(match[1]);
-      }
+      if (!fence && !/^\s*>/.test(line)) lines.push(line);
+    }
+    const unquoted = lines.join('\n').replace(/`[^`]*`|«[^»]*»|“[^”]*”|„[^“]*“|"[^"]*"|(?:^|\s)'[^']*'/g, ' ');
+    for (const match of unquoted.matchAll(/(?:^|\s)\$([a-z0-9][\w.-]{0,79}(?::[a-z0-9][\w.-]{0,79})?)(?=[\s,;!?)]|$)/gi)) {
+      names.add(match[1]);
     }
   }
   if (!names.size) return [];
@@ -434,6 +518,7 @@ export function selectedSkills(items, options) {
     const { procedure, inlineOnly } = access;
     const material = !procedure && readSddWorkflow(row.resource, { ...access, invocation: 'user', strictUtf8: true });
     if (!material && !procedure) continue;
+    if (material) materialIdentities.set(material, snapshots.get(row.resource).selected.stamp);
     const bytes = material ? Buffer.byteLength(material.text) : 0;
     // Manual selections must fit without a model-tool call or a deferred file read.
     if (inlineOnly && bytes > inlineRoom) continue;

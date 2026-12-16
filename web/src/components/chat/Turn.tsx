@@ -1,6 +1,9 @@
 import { admissionLabel } from '../../lib/admission'
+import { api, qs } from '../../api'
+import type { TurnEditRow } from '../../../../server/turn-edits.js'
+import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
+import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { hasFeature, toast, useFeature, useStore } from '../../store'
@@ -17,9 +20,10 @@ import type { Message, Session } from '../../types'
 import { ChatDiff } from './ChatDiff'
 import { Disclosure, IconButton, MenuButton, PointMenu, type MenuItem } from '../ui'
 import { CopyTextButton } from './MessageActions'
+import { groupRecordedTurnFiles } from './turnItems'
 export { buildItems, type Item } from './turnItems'
 import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
-import { backgroundDifference, missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { backgroundDifference, missingToolResult, pathOf, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
 import { compressionActivity, isContextCompacting } from './contextCompaction'
 
 export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[]; diagnostic: boolean; reveal?: string }) {
@@ -68,7 +72,7 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const now = Date.now()
   const verified = connected ? pendingShells.filter((s) => !s.goneAt && backgroundActivityRunning({ verifiedAt: s.verifiedAt ?? null }, now)).length : 0
   useElapsed(now, verified > 0)
-  const liveCalls = connected ? foregroundLive.length : 0
+  const liveCalls = foregroundLive.length
   const doing = liveCalls ? toolRunSummary(foregroundLive, true, cwd) : verified ? 'Выполняется в фоне' : ''
   const active = verified + liveCalls
   const running = active > 0
@@ -122,17 +126,23 @@ interface TurnFile {
   file: string
   added: number
   removed: number
+  unknown: boolean
   edits: Message[]
+  recorded?: TurnEditRow[]
 }
 
 function collectEdit(map: Map<string, TurnFile>, message: Message, cwd: string) {
-  const edit = message.tool && chatEditSummary(message.tool)
-  if (!edit || SERVICE_FILE.test(edit.file)) return
-  const key = toolFileKey(edit.file, cwd)
-  const file: TurnFile = map.get(key) ?? { file: edit.file, added: 0, removed: 0, edits: [] }
+  const tool = message.tool
+  if (!tool || tool.status !== 'ok' || tool.exitCode || tool.stillRunning) return
+  const edit = chatEditSummary(tool)
+  const path = edit?.file ?? pathOf(tool.input)
+  if (!path || path.length > 2048 || /[\r\n\0]/.test(path) || SERVICE_FILE.test(path)) return
+  const key = toolFileKey(path, cwd)
+  const file: TurnFile = map.get(key) ?? { file: safeToolText(path), added: 0, removed: 0, unknown: false, edits: [] }
   file.edits.push(message)
-  file.added += edit.added
-  file.removed += edit.removed
+  file.added += edit?.added ?? 0
+  file.removed += edit?.removed ?? 0
+  file.unknown ||= !edit
   map.set(key, file)
 }
 
@@ -165,22 +175,36 @@ function useTurnFiles(msgs: Message[], cwd: string) {
   return ready?.cwd === cwd && ready.msgs.every((m, i) => m === msgs[i]) ? ready.files : []
 }
 
-function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
+function TurnFilesView({ msgs, cwd, partial }: { msgs: Message[]; cwd: string; partial?: boolean }) {
+  const files = useTurnFiles(msgs, cwd)
+  return <TurnFilesPanel files={files} cwd={cwd} linked={msgs[0].turn !== msgs.at(-1)?.turn} partial={partial} />
+}
+
+export const RecordedTurnFiles = memo(function RecordedTurnFiles({ rows, cwd, sessionId }: { rows: TurnEditRow[]; cwd: string; sessionId: string }) {
+  const files = useMemo(() => groupRecordedTurnFiles(rows, cwd).map((recorded): TurnFile => ({
+    file: recorded[0].file,
+    added: recorded.reduce((total, row) => total + (row.added ?? 0), 0),
+    removed: recorded.reduce((total, row) => total + (row.removed ?? 0), 0),
+    unknown: recorded.some(row => row.added === null || row.removed === null),
+    edits: [],
+    recorded,
+  })), [rows, cwd])
+  return <TurnFilesPanel files={files} cwd={cwd} linked={rows.some(row => row.sourceTurn !== rows[0].sourceTurn)} sessionId={sessionId} />
+})
+
+function TurnFilesPanel({ files, cwd, linked, partial, sessionId }: { files: TurnFile[]; cwd: string; linked: boolean; partial?: boolean; sessionId?: string }) {
   const [open, setOpen] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
-  const [page, setPage] = useState(0)
+  const [visibleCount, setVisibleCount] = useState(FILES_PER_PAGE)
   const [query, setQuery] = useState('')
-  const files = useTurnFiles(msgs, cwd)
   const paged = files.length > FILES_PER_PAGE
   const needle = paged ? query.trim().toLowerCase().replaceAll('\\', '/') : ''
   const filtered = useMemo(() => needle
     ? files.filter(row => row.file.toLowerCase().replaceAll('\\', '/').includes(needle)) : files, [files, needle])
   if (!files.length) return null
-  const last = Math.max(0, Math.ceil(filtered.length / FILES_PER_PAGE) - 1)
-  const current = Math.min(page, last)
-  const start = current * FILES_PER_PAGE
-  const end = Math.min(filtered.length, start + FILES_PER_PAGE)
-  const move = (next: number) => { setSelected(null); setPage(next) }
+  const end = Math.min(filtered.length, visibleCount)
+  const remaining = filtered.length - end
+  const reset = (input: string) => { setQuery(input); setSelected(null); setVisibleCount(FILES_PER_PAGE) }
   const rel = (f: string) => {
     const a = normPath(f)
     const root = normPath(cwd)
@@ -188,30 +212,33 @@ function TurnFilesView({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   }
   const added = files.reduce((a, file) => a + file.added, 0)
   const removed = files.reduce((a, file) => a + file.removed, 0)
+  const unknown = files.some(file => file.unknown)
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
-      <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <span>Изменения за {msgs[0].turn === msgs.at(-1)?.turn ? 'ход' : 'запрос'} · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
-        <span className="diff-stat num">{added > 0 && <span className="add">+{added}</span>} {removed > 0 && <span className="del">−{removed}</span>}</span>
+      <button type="button" className="turn-files-head" aria-expanded={open} onClick={() => { if (open) reset(''); setOpen(!open) }}>
+        <span>Изменения за {linked ? 'запрос' : 'ход'} · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}{partial ? ' · неполные данные' : ''}</span>
+        {unknown ? <span className="muted">Статистика неполная</span> : <span className="diff-stat num">{added > 0 && <span className="add">+{added}</span>} {removed > 0 && <span className="del">−{removed}</span>}</span>}
         <ChevronRight className="chev" aria-hidden />
       </button>
       {open && <>
+        <div className="muted">По журналу инструментов записи</div>
         {paged && <div className="turn-files-nav">
           <input type="search" className="input" value={query} aria-label="Найти изменённый файл" placeholder="Имя или путь"
-            onChange={event => { setQuery(event.target.value); move(0) }} />
-          <span className="num" role="status">{filtered.length ? `${start + 1}–${end} из ${filtered.length}` : 'Нет совпадений'}</span>
-          <IconButton size="sm" label="Предыдущие файлы" icon={<ChevronLeft />} disabled={!current} onClick={() => move(current - 1)} />
-          <IconButton size="sm" label="Следующие файлы" icon={<ChevronRight />} disabled={current >= last} onClick={() => move(current + 1)} />
+            onChange={event => reset(event.target.value)} />
+          <span className="num" role="status">{filtered.length ? `${end} из ${filtered.length}` : 'Нет совпадений'}</span>
         </div>}
-        {filtered.slice(start, end).map(file => <TurnFileRow key={file.file} path={rel(file.file)} file={file} cwd={cwd}
+        {filtered.slice(0, end).map(file => <TurnFileRow key={file.file} path={rel(file.file)} file={file} cwd={cwd} sessionId={sessionId}
           open={selected === file.file} onSelect={setSelected} />)}
+        {remaining > 0 && <button type="button" className="turn-files-more link-btn"
+          onClick={() => setVisibleCount(n => n + FILES_PER_PAGE)}>
+          Показать ещё {Math.min(remaining, FILES_PER_PAGE)} {plural(Math.min(remaining, FILES_PER_PAGE), 'файл', 'файла', 'файлов')}
+        </button>}
       </>}
     </section>
   )
 }
 
-/** The harness's and agents' own scratch files (a commit message draft, brainstorm notes): never shown as the work. */
-export const SERVICE_FILE = /(^|[\\/])(\.gigacode[\\/]tmp|\.superpowers)[\\/]/
+export { SERVICE_FILE }
 
 /** What a file of a chat offers (the «Изменено N файлов» rows, an edit step's card): open, reveal, copy, its diff. */
 export function fileMenuItems(cwd: string, f: string, canOpen: boolean): MenuItem[] {
@@ -229,8 +256,8 @@ export function fileMenuItems(cwd: string, f: string, canOpen: boolean): MenuIte
 }
 
 /** The whole file row toggles its diff. Opening the file is a separate action. */
-const TurnFileRow = memo(function TurnFileRow({ path, file: c, cwd, open, onSelect }: {
-  path: string; file: TurnFile; cwd: string; open: boolean; onSelect: (file: string | null) => void
+const TurnFileRow = memo(function TurnFileRow({ path, file: c, cwd, open, onSelect, sessionId }: {
+  path: string; file: TurnFile; cwd: string; open: boolean; onSelect: (file: string | null) => void; sessionId?: string
 }) {
   const f = c.file
   const [at, setAt] = useState<{ x: number; y: number } | null>(null)
@@ -244,24 +271,49 @@ const TurnFileRow = memo(function TurnFileRow({ path, file: c, cwd, open, onSele
       <PointMenu at={at} onClose={() => setAt(null)} items={items} label={`Действия с ${name}`} />
       <Disclosure
         open={open} onToggle={value => onSelect(value ? f : null)}
-        className="turn-file" chevron="end" label={`Изменения в ${path}, +${c.added} −${c.removed}`}
+        className="turn-file" chevron="end" label={`Изменения в ${path}, ${c.unknown ? 'статистика недоступна' : `+${c.added} −${c.removed}`}`}
         summary={<>
           <FileCode className="turn-file-icon" aria-hidden />
           <span className="turn-file-name ellipsis" data-tip={f}>{name}</span>
           {dir && <span className="muted ellipsis turn-file-dir" data-tip={dir}>{dir}</span>}
-          <span className="diff-stat num">{c.added > 0 && <span className="add">+{c.added}</span>} {c.removed > 0 && <span className="del">−{c.removed}</span>}</span>
+          {c.unknown ? <span className="muted">Статистика недоступна</span> : <span className="diff-stat num">{c.added > 0 && <span className="add">+{c.added}</span>} {c.removed > 0 && <span className="del">−{c.removed}</span>}</span>}
           {extension && <span className="turn-file-ext" aria-hidden>· {extension}</span>}
         </>}
       >
-        {open && <TurnFilePreview file={c} cwd={cwd} items={items} />}
+        {open && <TurnFilePreview file={c} cwd={cwd} items={items} sessionId={sessionId} />}
       </Disclosure>
     </div>
   )
 }, (a, b) => a.open === b.open && a.cwd === b.cwd && a.path === b.path && a.onSelect === b.onSelect &&
-  sameMsgs(a.file.edits, b.file.edits))
+  a.sessionId === b.sessionId && a.file.recorded === b.file.recorded && sameMsgs(a.file.edits, b.file.edits))
 
-function TurnFilePreview({ file, cwd, items }: { file: TurnFile; cwd: string; items: MenuItem[] }) {
-  const lines = useMemo(() => {
+function TurnFilePreview({ file, cwd, items, sessionId }: { file: TurnFile; cwd: string; items: MenuItem[]; sessionId?: string }) {
+  const [preview, setPreview] = useState<{ file: TurnFile; sessionId: string; lines: DiffLine[] } | null>(null)
+  useEffect(() => {
+    if (!sessionId || !file.recorded) return
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
+    const known = file.recorded.filter(row => row.added !== null)
+    void (async () => {
+      const lines: DiffLine[] = []
+      let missing = file.unknown
+      for (const row of known) {
+        if (lines.length >= 1500 || signal.aborted) { missing = true; break }
+        const result = await api<{ lines: DiffLine[] | null }>('GET',
+          `/sessions/${encodeURIComponent(sessionId)}/turn-edits${qs({ message: row.id, file: row.file })}`, undefined, { signal }).catch(() => null)
+        if (!result?.lines?.length) { missing = true; continue }
+        if (lines.length) lines.push({ kind: 'hunk', text: '…', old: null, new: null })
+        lines.push(...result.lines)
+      }
+      if (lines.length && (missing || lines.length > 1500)) {
+        lines.length = Math.min(lines.length, 1500)
+        lines.push({ kind: 'note', text: 'Показана часть изменений', old: null, new: null })
+      }
+      if (!controller.signal.aborted) setPreview({ file, sessionId, lines })
+    })()
+    return () => controller.abort()
+  }, [file, sessionId])
+  const localLines = useMemo(() => {
     const merged: DiffLine[] = []
     for (const msg of file.edits) {
       const edit = msg.tool && chatDiff(msg.tool)
@@ -272,16 +324,21 @@ function TurnFilePreview({ file, cwd, items }: { file: TurnFile; cwd: string; it
     }
     return merged
   }, [file])
-  const recorded = () => openRecordedFileDiff(cwd, file.file, file.edits.map(m => ({ sessionId: m.sessionId, messageId: m.id })))
+  const lines = sessionId ? preview?.file === file && preview.sessionId === sessionId ? preview.lines : null : localLines
+  const recorded = () => openRecordedFileDiff(cwd, file.file, file.recorded
+    ? file.recorded.map(row => ({ sessionId: row.sessionId, messageId: row.id, file: row.file }))
+    : file.edits.map(m => ({ sessionId: m.sessionId, messageId: m.id })))
   return <div className="turn-file-preview">
     <div className="turn-file-actions">
       <button type="button" className="link-btn ellipsis" data-tip={file.file} onClick={() => void openChatFile(cwd, file.file)}>Открыть {basename(file.file)}</button>
-      <IconButton size="sm" label="Дифф на момент правки" icon={<GitCompare />} onClick={() => void recorded()} />
-      <CopyTextButton label="Копировать дифф" what="дифф" text={() => lines.map(line =>
-        (line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : line.kind === 'ctx' ? ' ' : '') + line.text).join('\n')} />
+      {(!sessionId || file.recorded?.some(row => row.added !== null)) &&
+        <IconButton size="sm" label="Дифф на момент правки" icon={<GitCompare />} onClick={() => void recorded()} />}
+      {!!lines?.length && <CopyTextButton label="Копировать дифф" what="дифф" text={() => lines.map(line =>
+        (line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : line.kind === 'ctx' ? ' ' : '') + line.text).join('\n')} />}
       <MenuButton label="Действия с файлом" icon={<Ellipsis />} items={items} placement="bottom-end" className="icon-btn-sm" />
     </div>
-    <ChatDiff file={file.file} lines={lines} />
+    {lines === null ? <span role="status">Загрузка диффа…</span> :
+      lines.length ? <ChatDiff file={file.file} lines={lines} /> : <span className="muted">Дифф недоступен</span>}
   </div>
 }
 
@@ -314,7 +371,7 @@ export function activityOf(list: Message[], lastEventKind?: string | null, quiet
   return { text: 'Работает…' }
 }
 
-export function ActivityLine({ session, list, waitingTeam }: { session: Session; list: Message[]; waitingTeam?: string }) {
+export function ActivityLine({ session, list, runningTurn, waitingTeam }: { session: Session; list: Message[]; runningTurn: number | null; waitingTeam?: string }) {
   const connected = useStore((s) => s.conn === 'open')
   const refs = useStore(st => st.transcripts[session.id]?.refs)
   const watched = useMemo(() => session.bgShells?.length ? backgroundActivity(list, refs ?? [], session.bgShells, false) : [],
@@ -338,7 +395,8 @@ export function ActivityLine({ session, list, waitingTeam }: { session: Session;
   const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id])
   const queued = session.executionQueued || session.startWait
   const pastText = quiet > 3
-  const activity = useMemo(() => activityOf(list, session.lastEventKind, pastText ? 4000 : 0), [list, session.lastEventKind, pastText])
+  const activity = useMemo(() => activityOf(list.filter(m => m.sessionId === session.id && m.turn === runningTurn), session.lastEventKind, pastText ? 4000 : 0),
+    [list, session.id, runningTurn, session.lastEventKind, pastText])
   const text = passive && idleLabel ? idleLabel : session.stopping ? 'Останавливается'
     : session.executionQueued ? admissionLabel(reason, session.acpConnection?.waitReason)
       : queued ? 'Ждёт запуска'
@@ -382,4 +440,4 @@ export function StallBanner({ session }: { session: Session }) {
 const sameMsgs = (a: Message[], b: Message[]) => a === b || (a.length === b.length && a.every((m, i) => m === b[i]))
 export const TurnHead = memo(TurnHeadView)
 export const ToolRun = memo(ToolRunView, (p, n) => p.cwd === n.cwd && p.live === n.live && p.fresh === n.fresh && p.reveal === n.reveal && sameMsgs(p.msgs, n.msgs))
-export const TurnFiles = memo(TurnFilesView, (p, n) => p.cwd === n.cwd && sameMsgs(p.msgs, n.msgs))
+export const TurnFiles = memo(TurnFilesView, (p, n) => p.cwd === n.cwd && p.partial === n.partial && sameMsgs(p.msgs, n.msgs))

@@ -455,7 +455,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
         }}>
         {queueDraft.pendingId ? 'Открыть сохранённую копию' : 'Открыть другой черновик'}
       </button>}
-    <div className="composer"
+    <div className="composer" data-unsent-input={!!(uploads || sendingPasteFiles || pendingModel || reply || atts.length || queueDraft) || undefined}
       onDragOver={e => {
         if (e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes(PROJECT_FILE)) {
           e.preventDefault()

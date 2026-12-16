@@ -13,6 +13,7 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { deriveMcpToken, validMcpLease } from './mcp-lease.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { observeLocalUi } from './ui-build.js';
 import { ACP_POOL_DEFAULTS, validAcpLimit, loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion, effectiveTransport } from './config.js';
 import { createStore, writeAtomic } from './store.js';
 import { createRuntimeControl, localOrigin, monitorRuntimeExit, runtimeProof } from './runtime-control.js';
@@ -21,7 +22,7 @@ import { createBus } from './bus.js';
 import { attachLiveStreams } from './live-streams.js';
 import { createTasks, STATUSES } from './tasks.js';
 import { createSessions } from './sessions.js';
-import { discoverSddWorkflows } from './sdd-workflows.js';
+import { discoverSddWorkflows, profileSkillChoices } from './sdd-workflows.js';
 import { createWorkRouting } from './work-routing.js';
 import { createOrchestration } from './orchestration.js';
 import { smartEnabled, smartFeatureKeys } from './smart-features.js';
@@ -162,6 +163,7 @@ export async function startServer(opts = {}) {
 
 async function startWithStore({ opts, root, port, config, serverJson, crashed, store }) {
   const db = store.db;
+  const runtimeVersion = appVersion(root);
   const bus = createBus();
   store.onNotice = (n) => bus.send({ t: 'notify', n }); // e.g. a transcript restored from its .bak
   let url = '';
@@ -186,7 +188,12 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   let resumingAttempts = true;
   const sessions = createSessions({ config, store, bus, getUrl: () => url, catalog, crashed, issueAgentToken });
   let ready = false;
-  const runtimeControl = createRuntimeControl({ store, config, sessions, resourceOptions: opts.resourceOptions, getUrl: () => url, shutdown: async () => {
+  const updateActivityOwners = () => [sessions, orch, tracker, prs, closeFiles, closeHistory];
+  const updateProbesAvailable = () => updateActivityOwners().every(owner => typeof owner.hasUpdateActivity === 'function');
+  const hasUpdateActivity = () => resumingAttempts || tracker.syncStatus().tasksSyncing ||
+    Object.keys(config.agents).some(agent => catalog.info(agent).running) ||
+    updateActivityOwners().some(owner => owner.hasUpdateActivity() !== false);
+  const runtimeControl = createRuntimeControl({ store, config, sessions, hasUpdateActivity, updateProbesAvailable, resourceOptions: opts.resourceOptions, getUrl: () => url, shutdown: async () => {
     await service.close();
     opts.onRuntimeShutdown?.();
   } });
@@ -310,6 +317,9 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         enabled: a.enabled !== false,
         maxStarting: a.maxStarting ?? 4, // cold starts at once (0 = no limit), not agents at work
         userHooks: a.userHooks !== false,
+        ...(a.launcher === 'gigacode' && {
+          startupSkills: Array.isArray(a.startupSkills) ? a.startupSkills.filter(name => typeof name === 'string') : [],
+        }),
         launcher: a.launcher, // read-only: which CLI it is (GigaCode-only rows show for GigaCode)
         // paths, not secrets: null = auto per platform; `resolved` is what «Проверить» shows
         command: a.command ?? null,
@@ -395,6 +405,24 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if (!isObj(a)) fail(400, `agents.${id}: нужен объект`);
     const p = {};
     const where = (k) => `agents.${id}.${k}`;
+    if ('startupSkills' in a) {
+      const field = where('startupSkills');
+      const list = a.startupSkills;
+      if (cur.launcher !== 'gigacode' || cur.enabled === false || !smartEnabled(config, 'skills')) {
+        fail(400, `${field}: настройка недоступна для этого профиля`);
+      }
+      if (!isStrList(list) || list.length > 12 || new Set(list).size !== list.length ||
+          list.some(name => name.trim() !== name || !/^[a-z0-9][a-z0-9_.-]{0,79}(?::[a-z0-9][a-z0-9_.-]{0,79})?$/i.test(name))) {
+        fail(400, `${field}: выберите до 12 точных имён методик без повторов`);
+      }
+      const previous = new Set(Array.isArray(cur.startupSkills) ? cur.startupSkills : []);
+      const added = list.filter(name => !previous.has(name));
+      if (added.length) {
+        const choices = new Set(profileSkillChoices(cur));
+        if (added.some(name => !choices.has(name))) fail(400, `${field}: обновите каталог и выберите доступные методики`);
+      }
+      p.startupSkills = list;
+    }
     if ('mcpDisabled' in a) {
       if (!isStrList(a.mcpDisabled)) fail(400, `${where('mcpDisabled')}: нужен массив имён MCP-серверов`);
       pendingMcpDisabled = a.mcpDisabled.map((x) => x.trim()).filter(Boolean);
@@ -1182,7 +1210,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     features: FEATURES,
     recentFolders: db.prefs?.recentFolders || [],
     demo: !!opts.demo,
-    version: appVersion(),
+    version: runtimeVersion,
     integrations: { tasks: !!config.integrations.tasks?.enabled, pr: prEnabled(config, mcp), ...tracker.syncStatus() },
   }));
   route('GET', '/api/settings', () => settingsView());
@@ -1274,9 +1302,14 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     const hookAccess = activeSession || cwd
       ? sessions.chatAccess(activeSession ?? { kind: 'chat', cwd, workspaceId: catalogWorkspaceId })
       : undefined;
-    if (extensions) return { ...tools, scopeLabel, extensions: extensionCatalog({ config, mcp, agentId: params.id, agentCfg,
-      session: activeSession, cwd, projectDirs: projectDirs ?? [],
-      workspaceId: catalogWorkspaceId, tools, hookAccess }) };
+    if (extensions) {
+      const entries = extensionCatalog({ config, mcp, agentId: params.id, agentCfg,
+        session: activeSession, cwd, projectDirs: projectDirs ?? [],
+        workspaceId: catalogWorkspaceId, tools, hookAccess });
+      if (query.startupSkills === '1' && !cwd && agentCfg.launcher === 'gigacode' &&
+          agentCfg.enabled !== false && smartEnabled(config, 'skills')) entries.startupSkillChoices = profileSkillChoices(agentCfg);
+      return { ...tools, scopeLabel, extensions: entries };
+    }
     const facilities = query.catalog === '1' && activeSession
       ? launchers[agentCfg.launcher]?.facilities?.({ agentCfg, session: activeSession, hookAccess }) : null;
     return { ...tools, scopeLabel, ...(facilities ? { facilities } : {}) };
@@ -1402,6 +1435,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   // ---- http ----
   let vite = null;
   const distDir = path.join(root, 'web', 'dist');
+  const stopUiNotices = opts.dev ? null : observeLocalUi(distDir, wss, bus);
   const injectToken = (html) => html.replace('</head>', `<meta name="harness-token" content="${store.token}"></head>`);
 
   function sendHtml(res, html) {
@@ -1474,6 +1508,10 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
    */
   async function serveUpload(req, res, sid, u) {
     if (!tokenOk(req.headers['x-harness-token'])) return sendJson(res, 401, { error: 'нет x-harness-token или он неверный' });
+    return runtimeControl.run(u.pathname, req.method, req, undefined, () => receiveUpload(req, res, sid, u));
+  }
+
+  async function receiveUpload(req, res, sid, u) {
     const dir = sessions.attachmentsDir(sid); // 404 for an unknown chat
     // the name as given, minus what a file system refuses or uses to climb (a separator, «..» stays a plain name)
     const name = path.basename(String(u.searchParams.get('name') || 'file')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().slice(-120) || 'file';
@@ -1515,6 +1553,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     } catch {
       return sendJson(res, 400, { error: 'неверный адрес' });
     }
+    let finishJsonRequest;
     try {
       // liveness for the single-instance lock: no token (it proves nothing secret), still behind the Host guard
       if (u.pathname === '/api/health') {
@@ -1543,7 +1582,11 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         const hit = candidates.find((x) => x.r.method === req.method);
         if (!hit) return sendJson(res, 405, { error: 'метод не поддерживается' });
         const editorPut = req.method === 'PUT' && u.pathname === '/api/fs/file';
-        const body = req.method === 'GET' || req.method === 'HEAD' ? {} : await readBody(req, editorPut ? 6 * wfs.MAX_TEXT + MAX_BODY : MAX_BODY).catch(error => {
+        const readsBody = req.method !== 'GET' && req.method !== 'HEAD';
+        if (readsBody && !(req.method === 'POST' && u.pathname === '/api/runtime/shutdown')) {
+          finishJsonRequest = runtimeControl.beginJsonRequest();
+        }
+        const body = !readsBody ? {} : await readBody(req, editorPut ? 6 * wfs.MAX_TEXT + MAX_BODY : MAX_BODY).catch(error => {
           if (hit.m.groups?.tool && error.status === 400) error.details = { code: 'INVALID_ARGUMENTS', execution: 'not_executed',
             missing: [], invalid: [{ field: '$', expected: 'object' }], retry: 'after_correction', hint: 'Передайте аргументы одним JSON-объектом.' };
           throw error;
@@ -1576,10 +1619,13 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       }
       return await serveStatic(req, res, u.pathname);
     } catch (e) {
+      if (req.aborted && e.code === 'ECONNRESET') return;
       const status = Number.isInteger(e.status) ? e.status : 500;
       if (!Number.isInteger(e.status) && !accessError(e) && !isSharingViolation(e)) console.error(`[harness] ${req.method} ${u.pathname}:`, e);
       if (!res.headersSent) sendFailure(res, e, status);
       else res.end();
+    } finally {
+      finishJsonRequest?.();
     }
   });
 
@@ -1644,6 +1690,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     close: () => closing ??= closeService(),
   };
   async function closeService() {
+    stopUiNotices?.();
     runtimeControl.close();
     tracker.close();
     prs.close();

@@ -7,6 +7,7 @@ import { Button } from '../ui'
 import type { McpEntry } from './McpAccessTable'
 import { mcpCatalogRows, type McpCatalogScope } from '../../lib/mcpPresentation'
 import { opsxStages } from '../../lib/opsx'
+import { StartupSkillPicker } from './StartupSkillPicker'
 import './ExtensionCatalog.css'
 import './ExtensionSources.css'
 
@@ -22,6 +23,7 @@ type Item = { name?: string; file?: string; id?: string; description?: string; s
   transport?: string | null; reported?: string; reason?: string | null; roles?: ('tasks' | 'pr')[];
   verified?: { state: 'unknown' | 'ready' | 'unavailable'; checkedAt: number | null } | null }
 type Catalog = Record<Tab, Item[]> & {
+  startupSkillChoices?: string[]
   sddStorage: string | null
   openSpecCli: boolean
   system: { name: string; reported: string | null }
@@ -127,13 +129,14 @@ function Procedures({ response, query }: { response: Response; query: string }) 
   </details>
 }
 
-export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, hookControls, skillControls, category, query = '', policyRevision = '' }: {
+export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, hookControls, skillControls, startupSkills, category, query = '', policyRevision = '' }: {
   agentId: string
   scope?: Scope
   scopeControls?: ReactNode
   mcpControls?: (entries: McpEntry[], refresh: () => void, refreshing: boolean) => ReactNode
   hookControls?: ReactNode
   skillControls?: ReactNode
+  startupSkills?: { value: string[]; onSave: (value: string[]) => void }
   category?: Tab
   query?: string
   policyRevision?: string
@@ -146,6 +149,7 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null)
   const [generation, setGeneration] = useState(0)
   const params = new URLSearchParams({ catalog: '1', extensions: '1' })
+  if (tab === 'skills' && startupSkills && !scope) params.set('startupSkills', '1')
   for (const [field, value] of Object.entries(scope ?? {})) if (value) params.set(field, value)
   const requestQuery = params.toString()
   const requestKey = agentId + '?' + requestQuery
@@ -268,6 +272,9 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
           aria-disabled={refreshing} aria-label="Обновить список">Обновить</Button>
       </div>}
       {tab === 'hooks' && hookControls}
+      {tab === 'skills' && !scope && startupSkills && Array.isArray(catalog?.startupSkillChoices) &&
+        (catalog.startupSkillChoices.length > 0 || startupSkills.value.length > 0) &&
+        <StartupSkillPicker key={agentId} choices={catalog.startupSkillChoices} {...startupSkills} />}
       {(tab === 'skills' || tab === 'commands') && <div className="extension-procedures">
         {tab === 'skills' && (skillControls || (orchestration && <details className="extension-methods">
           <summary>Навык оркестрации Harness <small>{orchestrationUse?.status ?? itemSource(orchestration)}</small></summary>

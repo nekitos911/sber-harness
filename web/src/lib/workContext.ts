@@ -13,31 +13,63 @@ export function externalWorktree(tree: Worktree) {
   return !tree.main && !tree.orphan && (tree.meta?.createdBy ?? tree.createdBy ?? 'external') === 'external'
 }
 
-/** A checked-out branch can change. Only recorded creation metadata proves
- * where a worktree started. A Git comparison target is a separate hint. */
-export function worktreeBase(wt: Worktree) {
-  if (wt.main || wt.orphan || wt.available === false) return null
-  const ref = wt.meta?.createdFrom?.ref?.replace(/^refs\/(heads|remotes)\//, '')
-  if (ref && ref !== wt.branch && ref !== 'HEAD' && !/^[0-9a-f]{40,64}$/i.test(ref)) {
-    return { name: ref, created: true }
-  }
-  return wt.comparisonBase && wt.comparisonBase !== wt.branch ? { name: wt.comparisonBase, created: false } : null
+function objectId(value?: string) {
+  return value && /^[a-f0-9]{7,64}$/i.test(value) && !/^0+$/.test(value) ? value.toLowerCase() : ''
 }
 
-export function worktreeGroups<T extends { wt: Worktree }>(rows: T[]) {
-  const groups = new Map<string, { base: string; created: boolean; rows: T[] }>()
+/** Extend the prefix when another object in the loaded Git list shares it. */
+export function worktreeAbbreviations(trees: Worktree[]) {
+  const ids = new Set(trees.flatMap(wt => [objectId(wt.head), objectId(wt.meta?.createdFrom?.commit)]).filter(Boolean))
+  const ordered = [...ids].sort()
+  return new Map(ordered.map((id, i) => {
+    let length = 7
+    while (length < id.length && [ordered[i - 1], ordered[i + 1]].some(other => other?.startsWith(id.slice(0, length)))) length++
+    return [id, id.slice(0, length)]
+  }))
+}
+
+export function worktreeDetails(wt: Worktree, abbreviations: ReadonlyMap<string, string> = worktreeAbbreviations([wt])) {
+  if (wt.orphan || wt.available === false) {
+    return { base: 'unavailable', label: 'Недоступные деревья', summary: '', details: ['Недоступно'], head: '' }
+  }
+  const short = (id: string) => abbreviations.get(id) ?? id.slice(0, 7)
+  const origin = wt.main ? undefined : wt.meta?.createdFrom
+  const ref = /^refs\/(?:heads|remotes)\/(.+)$/.exec(origin?.ref ?? '')?.[1]
+  const branch = ref && ref !== wt.branch && ref !== 'HEAD' && !objectId(ref) ? ref : ''
+  const commit = objectId(origin?.commit)
+  const head = objectId(wt.head)
+  const comparison = wt.main ? '' : wt.comparisonBase
+  const external = !branch && !commit && externalWorktree(wt)
+  const { base, label } = branch ? { base: 'ref:' + origin?.ref, label: 'Деревья от ' + branch }
+    : commit ? { base: 'commit:' + commit, label: 'От коммита ' + short(commit) }
+    : comparison ? { base: 'comparison:' + comparison, label: 'Сравнение с ' + comparison }
+    : external ? { base: 'external', label: 'Внешние деревья' }
+    : { base: '', label: 'Происхождение неизвестно' }
+  return {
+    base, label,
+    summary: commit ? 'От ' + short(commit) : branch ? 'От ' + branch
+      : external ? wt.branch && head ? 'HEAD ' + short(head) : 'Внешнее' : '',
+    head: head && !wt.branch ? 'HEAD ' + short(head) : '',
+    details: [
+      wt.branch,
+      (wt.detached ?? (!wt.branch && !!head)) && 'HEAD отсоединён',
+      branch || commit ? 'Создано от ' + [branch, commit].filter(Boolean).join(' · ')
+        : external ? 'Внешнее дерево · исходный коммит не записан' : !wt.main && 'Происхождение неизвестно',
+      head ? 'Текущий HEAD · ' + head : 'Нет коммитов',
+      comparison && 'База сравнения · ' + comparison,
+    ].filter(Boolean),
+  }
+}
+
+export function worktreeGroups<T extends { wt: Worktree }>(rows: T[], abbreviations = worktreeAbbreviations(rows.map(row => row.wt))) {
+  const groups = new Map<string, { base: string; label: string; rows: T[] }>()
   for (const row of rows) {
-    const source = worktreeBase(row.wt)
-    const base = source?.name ?? ''
-    const group = groups.get(base) ?? { base, created: true, rows: [] }
-    group.created &&= !!source?.created
+    const { base, label } = worktreeDetails(row.wt, abbreviations)
+    const group = groups.get(base) ?? { base, label, rows: [] }
     group.rows.push(row)
     groups.set(base, group)
   }
-  return Array.from(groups.values(), group => ({
-    ...group,
-    label: !group.base ? 'База неизвестна' : group.created ? 'Деревья от ' + group.base : 'База · ' + group.base,
-  }))
+  return [...groups.values()]
 }
 
 export function worktreeCaption(wt: Worktree) {

@@ -292,6 +292,8 @@
 .turn-files-nav { display: flex; align-items: center; gap: 5px; padding: 4px 6px 6px; color: var(--ink-2); }
 .turn-files-nav input { min-width: 0; flex: 1; height: var(--h-ctl-sm); font-size: var(--fs-sm); }
 .turn-files-nav .num { font-size: var(--fs-xs); white-space: nowrap; margin-inline: 3px; }
+.turn-files-more { display: block; padding: 6px 8px; margin-block: 2px; min-height: 28px; font-size: var(--fs-md); }
+.turn-files > .muted { padding: 0 7px 4px; font-size: var(--fs-sm); }
 .turn-file > .disclosure-head { border-radius: var(--r-1); }
 .turn-file .disclosure-toggle {
   flex: 1; min-width: 0; min-height: 27px; gap: 8px; padding: 3px 7px; color: var(--ink); cursor: pointer;
@@ -347,6 +349,11 @@
 .chat-activity-pop { width: min(440px, calc(100vw - 16px)); padding: 4px; font-size: var(--fs-sm); overscroll-behavior: contain; }
 .chat-activity-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; max-height: min(268px, var(--list-room, 50vh)); overflow: auto; overscroll-behavior: contain; margin: 0; padding: 0; list-style: none; }
 .chat-activity-row { min-height: 52px; min-width: 0; display: flex; align-items: center; gap: 4px; }
+.chat-stop-reason { flex: 0 0 auto; max-width: 45%; font-size: var(--fs-sm); color: var(--ink-2); }
+.chat-stop-reason summary { padding: 5px 3px; cursor: pointer; border-radius: var(--r-2); }
+.chat-stop-reason small { display: block; padding: 1px 3px 6px; font-size: inherit; overflow-wrap: anywhere; }
+.chat-activity-row:has(.chat-stop-reason[open]) { flex-wrap: wrap; }
+.chat-stop-reason[open] { flex-basis: 100%; max-width: none; }
 .chat-activity-row .icon-btn[aria-disabled="true"] { color: var(--ink-4); cursor: not-allowed; background: none; }
 .chat-activity-row .icon-btn .lucide-square { width: 10px; height: 10px; fill: currentColor; }
 .chat-activity-depth-1 { padding-left: 10px; }
@@ -845,44 +852,77 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .warn-count { margin-left: 4px; color: var(--ink-3); }
 .mcp-chip[data-bad] { color: var(--lamp-fail); }
 .popover.mcp-pop {
-  padding: 14px 16px;
-  width: max-content;
-  min-width: min(396px, calc(100vw - 16px));
-  max-width: min(800px, calc(100vw - 16px));
-  overflow: auto;
+  width: min(440px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  padding: var(--sp-3);
   overflow-wrap: anywhere;
+  font-size: var(--fs-md);
 }
-.mcp-header, .mcp-bridge { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px; }
-.mcp-header .muted, .mcp-bridge, .mcp-session-policy { font-size: var(--fs-sm); }
-.mcp-bridge { margin: 0 0 10px; }
-.mcp-pop .mcp-session-policy { margin-block: 10px; padding-block: 6px; border-block: 1px solid var(--rule); overflow-wrap: anywhere; }
-.mcp-session-policy p { margin: 4px 0; color: var(--ink-3); }
-.mcp-session-policy details p { margin: 0 0 8px 18px; }
-.mcp-session-policy details details { margin-left: 14px; }
-.mcp-session-policy summary { display: flex; align-items: center; gap: 6px; min-height: 30px; cursor: pointer; color: var(--ink-2); list-style: none; }
-.mcp-session-policy summary:hover { color: var(--ink); }
-.mcp-session-policy summary > svg { width: 12px; height: 12px; flex: none; color: var(--ink-3); }
-.mcp-session-policy details[open] > summary > svg:is(:only-of-type, .mcp-arrow) { transform: rotate(90deg); }
-.mcp-session-policy summary .muted { margin-left: auto; flex: none; }
-.mcp-header { align-items: center; }
-.mcp-header strong { margin-right: auto; }
-.mcp-pop .mcp-kind { display: flex; align-items: center; justify-content: start; gap: 8px; flex-wrap: wrap; color: var(--ink-2); font-size: var(--fs-md); }
-.mcp-kind > svg:first-child { width: 15px; height: 15px; color: var(--ink-3); }
-.mcp-kind .muted, .mcp-pop .connection-state { margin-left: auto; font-size: var(--fs-sm); }
-.mcp-pop .mcp-kind .mcp-arrow { transform: rotate(0deg); }
-.mcp-pop .mcp-app[open] .mcp-arrow { transform: rotate(90deg); }
-.mcp-pop .mcp-none { color: var(--ink-3); margin: 4px 0 8px 23px; }
-.mcp-pop .mcp-app { border-top: 1px solid var(--rule); margin-top: 9px; padding-top: 5px; }
-.mcp-pop .mcp-session-policy { padding-block: 10px 6px; }
-.mcp-pop > .btn { width: 100%; margin-top: 4px; }
-.mcp-session-policy .mono { min-width: 0; }
-.mcp-session-policy .connection-state { flex-shrink: 0; }
-
-.mcp-pop .btn + .field-hint { margin: 6px 0 0; }
-.mcp-pop-list:empty { display: none; }
-.popover.mcp-pop > .field-hint { margin: 0 0 8px; }
-.mcp-pop-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 12.5px; }
-.mcp-pop-list li { display: flex; align-items: center; gap: 6px; }
+.mcp-pop p { margin: 0; color: var(--ink-3); font-size: var(--fs-sm); }
+.mcp-header { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); font-size: var(--fs-lg); }
+.mcp-pop strong { font-weight: 600; }
+.mcp-session-policy { margin-top: var(--sp-2); }
+.mcp-pop .mcp-subject { margin-bottom: var(--sp-3); }
+.mcp-kind, .mcp-collection > summary {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.mcp-kind > svg, .mcp-collection > summary > svg { width: 14px; height: 14px; color: var(--ink-3); }
+.mcp-agent { padding: var(--sp-2); background: var(--deck-2); border-radius: var(--r-2); }
+.mcp-agent .mcp-kind > span { color: var(--ink-2); }
+.mcp-agent .mcp-role-meta { margin: var(--sp-1) 0 0 22px; }
+.mcp-group { margin-top: var(--sp-3); }
+.mcp-group h3 {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-1);
+  padding-inline: var(--sp-2);
+  color: var(--ink-2);
+  font-size: var(--fs-md);
+  font-weight: 500;
+}
+.mcp-count { color: var(--ink-3); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; font-weight: 400; }
+.mcp-pop .mcp-none { margin: 0 var(--sp-2) var(--sp-1); }
+.mcp-agent + .mcp-none { padding-top: var(--sp-2); }
+.mcp-session-policy summary {
+  min-height: 26px;
+  padding: 2px var(--sp-2);
+  border-radius: var(--r-2);
+  cursor: pointer;
+  list-style: none;
+}
+.mcp-session-policy summary::-webkit-details-marker { display: none; }
+.mcp-session-policy summary:hover, .mcp-policy-row[open] > summary { background: var(--deck-2); }
+.mcp-session-policy summary:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.mcp-session-policy .mcp-arrow { width: 13px; height: 13px; color: var(--ink-3); }
+.mcp-session-policy details[open] > summary .mcp-arrow { transform: rotate(90deg); }
+.mcp-policy-row > summary {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) 108px;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.mcp-detail { display: grid; gap: var(--sp-1); padding: var(--sp-1) var(--sp-2) var(--sp-2) 30px; }
+.mcp-pop .mcp-full-name { color: var(--ink); font-size: var(--fs-md); }
+.mcp-pop .connection-state { font-size: var(--fs-md); }
+.mcp-collection, .mcp-footer { border-top: 1px solid var(--rule); }
+.mcp-collection { margin-top: var(--sp-2); padding-top: var(--sp-1); }
+.mcp-collection > summary { grid-template-columns: 14px minmax(0, 1fr) auto 14px; min-height: 32px; }
+.mcp-disabled > summary strong { color: var(--ink-2); font-weight: 400; }
+.mcp-policy-row > summary .connection-state { justify-self: start; white-space: nowrap; }
+.mcp-session-policy .mcp-policy-row > summary { min-height: 30px; }
+.mcp-session-policy .mcp-detail { padding-block-start: 6px; gap: 3px; }
+.mcp-session-policy .mcp-detail .mcp-full-name { word-break: normal; overflow-wrap: anywhere; }
+.mcp-collection-body { margin-top: var(--sp-1); }
+.mcp-footer { margin-top: var(--sp-2); padding: var(--sp-2) var(--sp-2) 0; }
+.mcp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); margin-top: var(--sp-2); }
+.mcp-pop-list { display: grid; gap: var(--sp-1); margin: var(--sp-2) 0 0; padding: 0 var(--sp-2); list-style: none; }
+.mcp-pop-list li { display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: center; column-gap: var(--sp-2); }
+.mcp-pop-list li .muted { grid-column: 2; font-size: var(--fs-sm); }
 .mcp-pop-list svg { width: 13px; height: 13px; color: var(--lamp-done); flex-shrink: 0; }
 .mcp-pop-list li[data-bad] svg { color: var(--lamp-fail); }
 .mcp-pop-list li[data-unknown] svg { width: 7px; height: 7px; margin: 0 3px; color: var(--ink-4); fill: currentColor; }

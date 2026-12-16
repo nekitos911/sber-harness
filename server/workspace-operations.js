@@ -727,8 +727,16 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
         store.commitDb();
         const before = await snapshot();
         if (!valid() || plain && before.rootId !== context.plainRootId) fail(409, 'Область проверки изменилась');
-        const result = await runCheck({ cwd: root, command, timeoutMs: context.timeoutMs, skipTests: sessions.skipTests?.(actor),
-          env: { TEMP: areas.runtime, TMP: areas.runtime, TMPDIR: areas.runtime } });
+        // A subprocess may still own temporary files when a check returns. Never reuse
+        // that directory for a new receipt or recursively delete a child's resources.
+        const scratch = fs.mkdtempSync(path.join(workspaceAreas(store.dataDir, actor).runtime, 'check-'));
+        let result;
+        try {
+          result = await runCheck({ cwd: root, command, timeoutMs: context.timeoutMs, skipTests: sessions.skipTests?.(actor),
+            env: { TEMP: scratch, TMP: scratch, TMPDIR: scratch } });
+        } finally {
+          try { if (fs.lstatSync(scratch).isDirectory()) fs.rmdirSync(scratch); } catch { /* retained or in use */ }
+        }
         const after = await snapshot();
         return { ...result, ...before, stale: !valid() || before.fingerprint !== after.fingerprint };
       }).then(({ ok, code, output, timedOut, stale, skipped, head, fingerprint }) => {

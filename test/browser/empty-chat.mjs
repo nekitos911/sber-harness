@@ -1681,9 +1681,20 @@ async function verifyUnknownPr(server, evaluate) {
     return row?.innerText.includes('git_create_pull_request') && row.innerText.includes('Сверить через агента');
   }, card));
   await evaluate(card => document.querySelector(card + ' [aria-expanded=true]').click(), card);
+  const inside = await evaluate(async card => {
+    const { getState } = await import('/src/store.ts');
+    const button = document.querySelector(card + ' .turn-pulls .chat-review-toggle');
+    if (!button?.textContent.includes('Список PR')) return false;
+    button.click();
+    return getState().view.screen !== 'prs';
+  }, card);
+  assert.ok(inside, 'expand the current turn inside the chat first');
+  await until('all PRs action inside expanded list', () => evaluate(card =>
+    [...document.querySelectorAll(card + ' .turn-pulls .chat-review-details:not([hidden]) button')]
+      .some(b => b.textContent === 'Открыть все PR'), card));
   const screen = await evaluate(async card => {
     const { getState } = await import('/src/store.ts');
-    Array.from(document.querySelectorAll(card + ' button')).find(b => b.textContent === 'Список PR').click();
+    Array.from(document.querySelectorAll(card + ' button')).find(b => b.textContent === 'Открыть все PR').click();
     return getState().view.screen;
   }, card);
   assert.equal(screen, 'prs');

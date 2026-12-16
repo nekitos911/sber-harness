@@ -1,0 +1,154 @@
+// Uses only local HTML, a synthetic store and a temporary Chromium profile.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { rolldown } from 'rolldown';
+
+const root = fileURLToPath(new URL('../..', import.meta.url));
+const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-ui-version-'));
+const entry = '\0ui-version-fixture';
+const fixture = `
+  import React from 'react'
+  import { createRoot } from 'react-dom/client'
+  import { flushSync } from 'react-dom'
+  import { StatusBar } from './web/src/components/StatusBar'
+  import { setState } from './web/src/store'
+  import { connect } from './web/src/ws'
+
+  window.fetch = async () => Response.json({
+    tasks: { server: null, found: false }, pr: { server: null, found: false },
+  })
+  const width = Number(document.querySelector('meta[name=fixture-width]').content)
+  const check = (condition, label) => { if (!condition) throw new Error(label) }
+  const button = text => Array.from(document.querySelectorAll('button')).find(b => b.textContent === text)
+  const report = result => parent.postMessage({ width, result }, '*')
+  const server = version => ({ build: null, builtAt: null, version })
+  const update = patch => flushSync(() => setState(patch))
+  // The srcdoc fixture has no host. Construct a valid URL for the fake socket only.
+  const NativeUrl = window.URL
+  window.URL = class extends NativeUrl {
+    constructor(url, base) {
+      super(typeof url === 'string' && url.startsWith('ws:///') ? url.replace('ws:///', 'ws://localhost/') : url, base)
+    }
+  }
+  let socket
+  window.WebSocket = class { constructor() { socket = this } }
+  const publish = version => flushSync(() => {
+    socket.onmessage({ data: JSON.stringify({ t: 'ui.available', version }) })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  const notice = () => document.querySelector('.sb-ui-versions')
+
+  function exercise() {
+    connect()
+    const root = createRoot(document.querySelector('.app'))
+    update({ loaded: true, conn: 'open', version: server('0.1.59') })
+    flushSync(() => root.render(React.createElement(StatusBar)))
+    check(!notice() && document.querySelector('.sb-version').textContent === 'v0.1.59', 'matching layout')
+    update({ version: server('0.1.58') })
+    check(notice()?.textContent.includes('Интерфейс 0.1.59 · Сервер 0.1.58'), 'version difference')
+    check(notice()?.textContent.includes('Активные задачи продолжаются'), 'active tasks')
+    publish('0.1.60')
+    const offer = button('Обновить до 0.1.60')
+    check(offer && offer.getBoundingClientRect().right <= width, 'offer fits')
+    check(notice().scrollWidth <= width, 'notice fits')
+    flushSync(() => offer.click())
+    check(document.querySelector('.sb-ui-update:popover-open') && button('Обновить это окно'), 'explicit confirmation')
+
+    update({ dirty: { file: true } })
+    flushSync(() => button('Обновить это окно').click())
+    check(!button('Обновить это окно') && document.body.textContent.includes('Можно открыть новое окно'), 'dirty after opening')
+    flushSync(() => button('Оставить текущее окно').click())
+    update({ dirty: {} })
+    document.querySelector('textarea').value = 'Черновик'
+    flushSync(() => offer.click())
+    check(!button('Обновить это окно') && document.body.textContent.includes('проверьте черновики'), 'visible draft')
+    flushSync(() => button('Оставить текущее окно').click())
+    document.querySelector('textarea').value = ''
+
+    document.querySelector('textarea').setAttribute('data-unsent-input', 'true')
+    flushSync(() => offer.click())
+    check(!button('Обновить это окно'), 'upload or unsaved reply prevents a reload')
+    flushSync(() => button('Оставить текущее окно').click())
+    document.querySelector('textarea').removeAttribute('data-unsent-input')
+
+    update({ conn: 'closed', connectionAttempt: 1 })
+    check(button('Обновить до 0.1.60') === offer, 'offer retained while disconnected')
+    flushSync(() => offer.click())
+    check(!button('Обновить это окно') && document.body.textContent.includes('восстановления связи'), 'offline')
+    update({ conn: 'open', connectionAttempt: 0, version: server('0.1.59') })
+    connect()
+    update({ conn: 'open' })
+    publish('0.1.59')
+    check(!notice() && !document.querySelector('.sb-ui-update:popover-open'), 'reconnect clears stale offer')
+    publish('0.1.60')
+    flushSync(() => button('Обновить до 0.1.60').click())
+    frameElement.dataset.confirmed = 'yes'
+    button('Обновить это окно').click()
+  }
+  try {
+    check(innerWidth === width, 'viewport ' + innerWidth)
+    if (frameElement.dataset.confirmed === 'yes') report('passed')
+    else exercise()
+  } catch (error) {
+    report(error.message)
+  }
+`;
+
+let bundle;
+try {
+  bundle = await rolldown({
+    cwd: root, input: entry,
+    checks: { moduleLevelDirective: false },
+    transform: { jsx: 'react-jsx', define: { 'process.env.NODE_ENV': JSON.stringify('production') } },
+    plugins: [{
+      name: 'local-fixture',
+      resolveId(source, importer) {
+        if (source === entry) return entry;
+        if (importer === entry) return this.resolve(source, path.join(root, 'fixture.ts'));
+      },
+      load(id) {
+        if (id === entry) return fixture;
+        if (id.endsWith('.css')) return { code: '', moduleType: 'js' };
+      },
+    }],
+  });
+  const { output } = await bundle.generate({ format: 'iife', codeSplitting: false });
+  const styles = await Promise.all(['tokens', 'base', 'layout', 'ui', 'design-review'].map(name =>
+    fs.readFile(path.join(root, 'web/src/styles', name + '.css'), 'utf8')));
+  styles.push(await fs.readFile(path.join(root, 'web/src/components/token-usage.css'), 'utf8'));
+  const frames = [390, 1280].map(width => {
+    const html = `<!doctype html><meta charset="utf-8"><meta name="fixture-width" content="${width}">
+      <meta name="harness-ui-version" content="0.1.59"><style>${styles.join('\n')}</style>
+      <textarea style="position:absolute"></textarea><main class="app"></main>
+      <script>${output.find(item => item.type === 'chunk').code.replace(/<\/script/gi, '<\\/script')}</script>`;
+    return `<iframe width="${width}" height="500" style="border:0" srcdoc="${html.replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"></iframe>`;
+  });
+  const page = path.join(temp, 'index.html');
+  await fs.writeFile(page, `<!doctype html><meta charset="utf-8"><body>
+    <script>addEventListener('message', ({ data }) => {
+      const result = document.createElement('output');
+      result.id = 'result-' + data.width;
+      result.textContent = data.result;
+      document.body.append(result);
+    })</script>${frames.join('')}`);
+  const chrome = process.env.HARNESS_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+  const { stdout } = await promisify(execFile)(chrome, [
+    '--headless=new', '--disable-background-networking', '--disable-sync', '--disable-extensions',
+    '--disable-component-update', '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
+    '--host-resolver-rules=MAP * ~NOTFOUND', '--window-size=1400,600', '--virtual-time-budget=3000',
+    `--user-data-dir=${path.join(temp, 'profile')}`, '--dump-dom', pathToFileURL(page).href,
+  ], { maxBuffer: 8 * 1024 * 1024, timeout: 25_000 });
+  for (const width of [390, 1280]) {
+    const result = new RegExp(`<output id="result-${width}">([^<]+)</output>`).exec(stdout)?.[1];
+    assert.equal(result, 'passed', `DOM fixture at ${width}px`);
+    console.log(`DOM fixture at ${width}px passed`);
+  }
+} finally {
+  await bundle?.close();
+  await fs.rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}

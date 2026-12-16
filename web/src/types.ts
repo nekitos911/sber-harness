@@ -217,7 +217,7 @@ export interface Session {
     externalSessionId: string | null; workspaceId: string | null; cwd: string; lastSyncAt: number | null }
   routingId?: string | null
   transport?: 'headless' | 'acp'
-  workRoute?: { strategy?: 'direct' | 'inspect' | 'delegate' | 'reuse'; workspaceIds?: string[]; state: string; targets?: PlanTarget[]; executionMode?: 'solo' | 'team' | 'plan'; preference?: 'adaptive' | 'solo' | 'team' | 'plan'; assessmentPending?: boolean; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
+  workRoute?: { strategy?: 'direct' | 'inspect' | 'delegate' | 'reuse'; workspaceIds?: string[]; state: string; targets?: PlanTarget[]; executionMode?: 'solo' | 'team' | 'plan'; preference?: 'adaptive' | 'solo' | 'team' | 'plan'; assessmentPending?: boolean; assessmentStatus?: 'pending' | 'working' | 'ended' | 'inactive' | 'selection_required' | 'unresolved'; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
     phase: 'preparing' | 'blocked' | 'implementing' | 'verifying' | 'verified' | 'reviewing' | 'done' | 'failed'
     profile: 'FAST' | 'STANDARD' | 'STRICT'
@@ -422,6 +422,7 @@ export interface BackgroundShell {
   endedAt?: number
   goneAt?: number | null // the watcher has not confirmed how the process ended
   canStop?: boolean
+  checkingStop?: boolean
   stopReason?: string
   verifiedAt?: number | null // watchdog saw a live PID and an explicit running status
   tail: string // the last lines of its output
@@ -735,6 +736,7 @@ export interface AgentSettings {
   firstEventTimeoutMs?: number
   maxStarting?: number // processes of this agent cold-starting at once (0 = no limit); not a limit on agents at work
   userHooks?: boolean // false: the harness runs go with disableAllHooks
+  startupSkills?: string[]
   launcher?: string // gigacode, mock…: rows that only one CLI understands show for it alone
   enabled?: boolean
   transport?: 'headless' | 'acp' // acp: one long-lived process with interactive permissions (feature acp)

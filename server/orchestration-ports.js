@@ -14,6 +14,12 @@ export function createTaskPorts({ config, store, tasks, sessions, gitCfg, isActi
   const db = store.db;
   const portSources = db.taskPortSources ||= {};
   const portLocks = new Map();
+  let activeUpdates = 0;
+  async function trackUpdate(run) {
+    activeUpdates++;
+    try { return await run(); }
+    finally { activeUpdates--; }
+  }
   const portSourceKey = (task, repoId) => JSON.stringify([task.id, repoId]);
   const sourceHelp = 'Сверьте патчи и укажите полные SHA в source {anchor, head, commits} через POST /api/tasks/:id/port.';
   const portError = (reason) => fail(409, `${reason} ${sourceHelp}`);
@@ -107,15 +113,17 @@ export function createTaskPorts({ config, store, tasks, sessions, gitCfg, isActi
     });
     if (matches.length !== 1) return;
     const task = matches[0];
-    const identity = await gitIdentity(cwd);
-    const parents = await git.commitParents(cwd, hash);
-    if (parents.length !== 1 || parents[0] !== before || await git.currentBranch(cwd) !== branch) return;
-    const key = portSourceKey(task, identity.repo);
-    const saved = portSources[key];
-    if (saved && (saved.branch !== branch || saved.primary !== task.targets[0] || !samePath(saved.cwd, identity.tree))) return;
-    portSources[key] = { ...saved, branch, primary: task.targets[0], cwd: identity.tree,
-      owned: { ...saved?.owned, [hash]: before } };
-    store.commitDb();
+    return trackUpdate(async () => {
+      const identity = await gitIdentity(cwd);
+      const parents = await git.commitParents(cwd, hash);
+      if (parents.length !== 1 || parents[0] !== before || await git.currentBranch(cwd) !== branch) return;
+      const key = portSourceKey(task, identity.repo);
+      const saved = portSources[key];
+      if (saved && (saved.branch !== branch || saved.primary !== task.targets[0] || !samePath(saved.cwd, identity.tree))) return;
+      portSources[key] = { ...saved, branch, primary: task.targets[0], cwd: identity.tree,
+        owned: { ...saved?.owned, [hash]: before } };
+      store.commitDb();
+    });
   }
 
   function capturePortManifest(task, options) {
@@ -438,27 +446,35 @@ export function createTaskPorts({ config, store, tasks, sessions, gitCfg, isActi
   }
 
   async function resumePorts() {
-    for (const task of db.tasks) {
-      for (const port of task.ports ?? []) {
-        if (port.status !== 'applying' || !port.pending?.expectedTree || !port.manifest || port.sourceStale || port.sessionId ||
-            sessions.find(port.owner)?.status === 'stopped') continue;
-        await portLocked(portTargetKey(task, port.repoId, port.target), async () => {
-          const current = tasks.get(task.id);
-          if (current.ports.filter((row) => row.repoId === port.repoId && row.target === port.target).at(-1) !== port) return;
-          await assertTarget(current, port);
-          await assertPortSource(current, port.manifest);
-          const head = await portCheckout(port);
-          if (head === port.head || await git.resolveCommit(port.cwd, 'CHERRY_PICK_HEAD')) {
-            savePort(current, { ...port, reason: 'Исход незавершённого переноса не подтверждён; сохранены журнал и рабочее дерево.' });
-            return;
-          }
-          await finishPortPick(port, head);
-          await continueTransfer(current, port, null);
-        }).catch(() => { /* Keep the uncertain port and its worktree for an addressed reconciliation. */ });
+    activeUpdates++;
+    try {
+      for (const task of db.tasks) {
+        for (const port of task.ports ?? []) {
+          if (port.status !== 'applying' || !port.pending?.expectedTree || !port.manifest || port.sourceStale || port.sessionId ||
+              sessions.find(port.owner)?.status === 'stopped') continue;
+          await portLocked(portTargetKey(task, port.repoId, port.target), async () => {
+            const current = tasks.get(task.id);
+            if (current.ports.filter((row) => row.repoId === port.repoId && row.target === port.target).at(-1) !== port) return;
+            await assertTarget(current, port);
+            await assertPortSource(current, port.manifest);
+            const head = await portCheckout(port);
+            if (head === port.head || await git.resolveCommit(port.cwd, 'CHERRY_PICK_HEAD')) {
+              savePort(current, { ...port, reason: 'Исход незавершённого переноса не подтверждён; сохранены журнал и рабочее дерево.' });
+              return;
+            }
+            await finishPortPick(port, head);
+            await continueTransfer(current, port, null);
+          }).catch(() => { /* Keep the uncertain port and its worktree for an addressed reconciliation. */ });
+        }
       }
-    }
+    } finally { activeUpdates--; }
   }
 
-  return { port, savePort, capturePortManifest, verifyPortResult, resumePorts, recordPortCommit,
-    portCheckout, assertTarget, portSource, savedPortSource, rememberPortSource };
+  return {
+    hasUpdateActivity: () => activeUpdates > 0 || portLocks.size > 0,
+    port: (...args) => trackUpdate(() => port(...args)),
+    portCheckout: (rec) => trackUpdate(() => portCheckout(rec)),
+    portSource: (task, options) => trackUpdate(() => portSource(task, options)),
+    savePort, capturePortManifest, verifyPortResult, resumePorts, recordPortCommit, assertTarget, savedPortSource, rememberPortSource,
+  };
 }

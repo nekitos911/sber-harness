@@ -1,4 +1,4 @@
-import { LockKeyhole, Square } from 'lucide-react'
+import { Square } from 'lucide-react'
 import { api } from '../../api'
 import { useStore } from '../../store'
 import { runAction, useActionJob } from '../../lib/jobs'
@@ -24,13 +24,20 @@ export function StopCommand({ owner, id, compact }: { owner: string; id: string;
     await api('POST', '/sessions/' + encodeURIComponent(owner) + '/background/' + encodeURIComponent(id) + '/stop')
   })
   const disabled = !connected || !shell.canStop || !!job
-  const label = !connected ? 'Нет связи с Harness.' : !shell.canStop
-    ? shell.stopReason || 'Нет подтверждения принадлежности процесса чату. После перезапуска Harness доступно только наблюдение.'
-    : 'Остановить фоновую команду'
-  if (!shell.canStop || !connected) return compact ? <IconButton size="sm" label="Остановка недоступна"
-    aria-disabled="true" aria-description={label} data-tip={label} icon={<LockKeyhole />} /> : <p className="chat-command-note">
-    {label}
-  </p>
+  if (!shell.canStop || !connected) {
+    const reason = !connected ? 'Нет связи с Harness.' : shell.stopReason || 'Нет подтверждения принадлежности процесса чату.'
+    const checking = connected && shell.checkingStop === true
+    const status = checking ? 'Проверяем' : 'Стоп недоступен'
+    const next = !connected ? 'Дождитесь восстановления связи.' : checking
+      ? 'Дождитесь результата проверки.' : 'Следите за итогом команды в карточке.'
+    return compact
+      ? <details className="chat-stop-reason">
+        <summary aria-description={reason + ' ' + next}>{status}</summary>
+        <small>{reason} {next}</small>
+      </details>
+      : <p className="chat-command-note" role="status" tabIndex={0}>{reason} {next}</p>
+  }
+  const label = 'Остановить фоновую команду'
   return compact
     ? <IconButton size="sm" label={label} disabled={disabled} icon={<Square />} onClick={stop} />
     : <Button size="sm" icon={<Square />} busy={!!job} disabled={disabled} tip={label} onClick={stop}>Остановить команду</Button>

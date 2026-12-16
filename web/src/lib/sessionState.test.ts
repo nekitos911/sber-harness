@@ -61,3 +61,88 @@ test('three stopped workers, retained output and a failed report accept zero pla
   assert.equal(progress.issue, 'Заблокировано узлов: 1 · Ошибки узлов: 1 · Исполнителей с ошибкой: 1')
   assert.equal(teamProgress([{ status: 'done' }]).summary, '')
 })
+
+test('an idle chat with a collapsed past plan does not pass a red team warning to its row', () => {
+  const owner = { kind: 'chat', status: 'idle' } as const
+  const members = [
+    { id: 'old', status: 'error', turnStartedAt: 1, finishedAt: 5, report: { status: 'failed', at: 5 } },
+  ] as const
+  const plan = { id: 'p', revision: 1, settledAt: 10, nodes: [
+    { id: 'n', state: 'failed' as const, sessionId: 'old', goal: 'check' },
+  ] }
+  const historical = teamProgress([...members], plan)
+  const row = teamProgress([...members], plan, { activeIssuesOnly: true })
+  assert.equal(sessionIndicatorState(owner), 'idle')
+  assert.equal(historical.issue, 'Ошибки узлов: 1 · Исполнителей с ошибкой: 1')
+  assert.equal(row.issue, '')
+  assert.equal(row.summary, historical.summary)
+  const acceptedPlan = { ...plan, nodes: [{ ...plan.nodes[0], state: 'accepted' as const }] }
+  assert.equal(teamProgress([...members], acceptedPlan).issue, 'Исполнителей с ошибкой: 1')
+  assert.equal(teamProgress([...members], acceptedPlan, { activeIssuesOnly: true }).issue, '')
+  assert.equal(sessionIndicatorState({ ...owner, status: 'error' }), 'error')
+  assert.equal(sessionIndicatorState({ ...owner, openQuestionCount: 1 }), 'waiting_answer')
+})
+
+test('a new plan counts current failures among the same children and retains earlier outcomes in its summary', () => {
+  const members = [
+    { id: 'old', status: 'failed', plan: { planId: 'old-plan', nodeId: 'n', attemptId: 'old', revision: 1, access: 'read' as const } },
+    { id: 'retry', status: 'failed', plan: { planId: 'new-plan', nodeId: 'n', attemptId: 'retry', revision: 1, access: 'read' as const } },
+    { id: 'current', status: 'error', plan: { planId: 'new-plan', nodeId: 'n', attemptId: 'current', revision: 2, access: 'read' as const } },
+  ]
+  const plan = { id: 'new-plan', revision: 3, nodes: [
+    { id: 'n', goal: 'check', state: 'running' as const, sessionId: 'current', attemptRevision: 2 },
+  ] }
+  const row = teamProgress(members, plan, { activeIssuesOnly: true })
+  assert.equal(row.issue, 'Исполнителей с ошибкой: 1')
+  assert.equal(row.summary, teamProgress(members, plan).summary)
+})
+
+test('a retained settlement timestamp does not clear warnings while the plan still needs action', () => {
+  const failed = { id: 'failed', state: 'failed' as const, goal: 'check' }
+  const step = { id: 'step', state: 'accepted' as const, goal: 'review' }
+  for (const unresolved of [
+    { ...step, unknown: true },
+    { ...step, waitReason: 'clarification' as const },
+    { ...step, integrationOutcome: { kind: 'unknown' as const } },
+    { ...step, state: 'pending' as const, waitReason: 'required_mcp' as const },
+  ]) {
+    const plan = { id: 'p', revision: 1, settledAt: 10, nodes: [failed, unresolved] }
+    assert.equal(teamProgress([], plan, { activeIssuesOnly: true }).issue, 'Ошибки узлов: 1')
+  }
+})
+
+test('question reports and failures from earlier turns do not count as current errors', () => {
+  const question = { kind: 'chat', status: 'idle', report: { status: 'asked', at: 21 }, openQuestionCount: 1 } as const
+  const previousFailure = { status: 'idle', turnStartedAt: 20, report: { status: 'timeout', at: 10 } }
+  assert.equal(teamProgress([question, previousFailure], undefined, { activeIssuesOnly: true }).issue, '')
+  assert.equal(sessionIndicatorState(question), 'waiting_answer')
+  assert.equal(teamProgress([{ ...previousFailure, status: 'failed' }], undefined, { activeIssuesOnly: true }).issue,
+    'Исполнителей с ошибкой: 1')
+})
+
+test('a past plan does not swallow failures in later worker turns', () => {
+  const plan = { id: 'p', revision: 1, settledAt: 10, nodes: [
+    { id: 'n', state: 'accepted' as const, sessionId: 'worker', goal: 'check' },
+  ] }
+  const members = [
+    { id: 'worker', status: 'error', turnStartedAt: 12, finishedAt: 13 },
+    { id: 'legacy', status: 'error', finishedAt: 9 },
+  ]
+  assert.equal(teamProgress(members, plan, { activeIssuesOnly: true }).issue, 'Исполнителей с ошибкой: 1')
+  assert.equal(teamProgress([{ ...members[0], turnStartedAt: 8 }], plan, { activeIssuesOnly: true }).issue, '')
+})
+
+test('a current nested plan can contribute a worker error to its ancestor row', () => {
+  const nestedPlan = { id: 'nested', revision: 1, nodes: [
+    { id: 'n', state: 'running' as const, sessionId: 'helper', goal: 'check' },
+  ] }
+  const plan = { id: 'outer', revision: 1, nodes: [
+    { id: 'n', state: 'running' as const, sessionId: 'parent', goal: 'review' },
+  ] }
+  const members = [
+    { id: 'parent', status: 'idle', orchestrationPlan: nestedPlan },
+    { id: 'helper', parentId: 'parent', status: 'error',
+      plan: { planId: 'nested', nodeId: 'n', attemptId: 'helper', revision: 1, access: 'read' as const } },
+  ]
+  assert.equal(teamProgress(members, plan, { activeIssuesOnly: true }).issue, 'Исполнителей с ошибкой: 1')
+})

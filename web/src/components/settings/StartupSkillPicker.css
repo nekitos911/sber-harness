@@ -1,0 +1,31 @@
+.startup-skill-setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  margin-block-end: var(--sp-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-2);
+}
+
+.startup-skill-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.startup-skill-dialog {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+.startup-skill-dialog p { margin: 0; }
+
+.startup-skill-choice {
+  display: flex;
+  align-items: start;
+  gap: var(--sp-2);
+  padding: var(--sp-1);
+  overflow-wrap: anywhere;
+}

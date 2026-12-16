@@ -299,7 +299,7 @@ button.ov-next:hover { background: var(--deck-2); }
 .plan-goal { padding: 10px 4px; font-size: var(--fs-base); line-height: 1.45; }
 .plan-goal > span { display: block; margin-bottom: 2px; font-size: var(--fs-sm); color: var(--ink-3); }
 .plan-goal summary { display: flex; align-items: baseline; gap: 4px; cursor: pointer; }
-.plan-goal details:not([open]) summary span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.plan-goal details:not([open]) summary > span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .plan-goal details[open] .chev { transform: rotate(90deg); }
 .plan-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-block: 6px; }
 .plan-filters .select-trigger { flex: 1 1 120px; min-width: 0; }
@@ -319,6 +319,76 @@ button.ov-next:hover { background: var(--deck-2); }
 .plan-node:hover { background: var(--deck-2); border-radius: var(--r-1); }
 .plan-secondary { color: var(--ink-2); font-size: var(--fs-sm); }
 .plan-steps .ov-search { margin: 2px 0 6px; }
+
+.popover.plan-team-pop {
+  --plan-number-col: 22px;
+  --plan-chevron-col: 22px;
+  --plan-column-gap: 8px;
+  --plan-text-inset: calc(var(--plan-number-col) + var(--plan-column-gap));
+  padding: 0 6px 6px;
+  font: 400 var(--fs-base)/1.4 var(--font-ui);
+}
+.plan-team-pop .plan-pop-head {
+  padding: 10px 6px 10px 10px;
+  border-bottom: 1px solid var(--rule-strong);
+}
+.plan-team-pop .plan-pop-head strong { font-size: var(--fs-lg); }
+@media (max-width: 350px) {
+  .plan-team-pop .plan-pop-head { display: grid; grid-template-columns: minmax(0, 1fr) 24px; gap: 1px 6px; }
+  .plan-team-pop .plan-pop-head .icon-btn { grid-column: 2; grid-row: 1 / 3; }
+}
+.plan-team-pop .plan-node-list { min-height: 0; max-height: min(420px, calc(var(--list-room, 50vh) - 42px)); }
+.plan-pop .plan-goal { padding: 10px; color: var(--ink-2); font-size: var(--fs-md); }
+.plan-pop .plan-goal > span { color: var(--ink); font-size: var(--fs-md); font-weight: 600; }
+.plan-pop .plan-goal summary {
+  display: grid; grid-template-columns: minmax(0, 1fr) var(--plan-chevron-col); align-items: start; gap: var(--plan-column-gap);
+}
+.plan-pop .plan-goal summary .chev { justify-self: center; margin-block-start: 2px; color: var(--ink-2); }
+.plan-pop .plan-goal summary > span { min-width: 0; overflow-wrap: anywhere; }
+.plan-pop .plan-goal details:has(.plan-goal-original) summary > span {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.plan-pop .plan-goal-original, .plan-pop .plan-full-text p {
+  margin: 4px 0 0; font-size: var(--fs-sm); color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.plan-pop .plan-full-text summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-sm); }
+.plan-pop .plan-node-head {
+  display: grid; grid-template-columns: var(--plan-number-col) minmax(0, 1fr) var(--plan-chevron-col);
+  gap: var(--plan-column-gap);
+}
+.plan-pop .plan-node-title {
+  display: grid; grid-template-columns: subgrid; grid-column: span 2; gap: var(--plan-column-gap);
+  font: 400 var(--fs-base)/1.4 var(--font-ui);
+}
+.plan-pop :is(.plan-node-title, .plan-goal summary, .plan-full-text summary) { border-radius: var(--r-2); }
+.plan-pop :is(.plan-node-title, .plan-goal summary, .plan-full-text summary):focus-visible {
+  outline: 1px solid var(--focus); outline-offset: -1px;
+}
+.plan-pop .plan-node-title:has(> .chev) { grid-column: 1 / -1; }
+.plan-pop .plan-node-head > .icon-btn { width: var(--plan-chevron-col); height: 24px; }
+.plan-pop .plan-node-head .chev { width: 14px; height: 14px; }
+.plan-pop .plan-node-title > .chev { justify-self: center; margin-block-start: 1px; color: var(--ink-2); }
+.plan-pop .plan-node-marker { display: flex; color: inherit; }
+.plan-pop .plan-node-marker svg { width: 14px; height: 14px; animation: none; }
+.plan-pop .plan-node { padding: 6px 10px; border-top: 1px solid var(--rule); }
+.plan-pop .plan-step-copy { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+.plan-pop .plan-step-name { white-space: pre-line; text-wrap: pretty; }
+.plan-pop .plan-step-name:has(.plan-file-name) { text-wrap: balance; }
+.plan-pop .plan-file-name {
+  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
+}
+.plan-pop .plan-number {
+  display: grid; place-items: center; min-width: 0; min-height: var(--plan-number-col);
+  background: var(--deck-3); color: var(--ink-2); font-size: var(--fs-md); border-radius: 50%;
+}
+.plan-pop .plan-step-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; font-size: var(--fs-sm); }
+.plan-pop .plan-state { gap: 4px; font-size: var(--fs-md); font-weight: 400; }
+.plan-pop .plan-role { padding-inline-start: 7px; border-inline-start: 1px solid var(--rule-strong); color: var(--ink-2); }
+.plan-pop .plan-secondary { font-size: var(--fs-md); line-height: 1.4; color: var(--ink-2); overflow-wrap: anywhere; }
+.plan-pop .plan-dependencies { padding: 8px 10px; border-top: 1px solid var(--rule); }
+.plan-pop .plan-dependencies summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-md); }
+.plan-pop .plan-node-details { padding-inline-start: var(--plan-text-inset); }
+.plan-pop .plan-node[data-state="blocked"] .plan-secondary { color: var(--ink-2); }
 
 .ov-list[data-scroll] { overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; align-content: start; }
 /* The work panel scrolls as a whole. Nested file lists keep their own limit. */

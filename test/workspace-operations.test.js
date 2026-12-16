@@ -367,7 +367,12 @@ test('a configured writer check uses its existing admission and exact receipt', 
   const h = await startTestServer({ orchestration: { maxActiveWorkers: 1 } });
   t.after(async () => { await h.close(); rmrf(dir); });
   const { body: ws } = await h.api('POST', '/api/workspaces', { path: repo });
-  assert.equal((await h.api('PUT', '/api/settings', { checks: { byWorkspace: { [ws.id]: 'node -e "console.log(42)"' } } })).status, 200);
+  // Model a test helper that keeps its lock until the last child exits. A retry
+  // owns a fresh directory, even when it runs in the very same writer attempt.
+  const command = 'node -e "const fs=require(\'node:fs\'),path=require(\'node:path\'); const p=process.env.TEMP;' +
+    'if(p!==process.env.TMP||p!==process.env.TMPDIR)process.exit(3);' +
+    'fs.writeFileSync(path.join(p,\'child.lock\'),\'owned\',{flag:\'wx\'});console.log(42)"';
+  assert.equal((await h.api('PUT', '/api/settings', { checks: { byWorkspace: { [ws.id]: command } } })).status, 200);
   const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
   const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
   const plan = await call(lead.id, 'submit_plan', { nodes: [

@@ -56,14 +56,15 @@ test('each configured startup method gets a truthful trace without copying its b
   const events = [];
   const prompt = startupSkillPrompt(options, home, events);
   assert.match(prompt, /personal note/);
-  assert.doesNotMatch(prompt, /manual instructions|disabled instructions|later method/);
+  assert.doesNotMatch(prompt, /manual instructions|disabled instructions/);
+  assert.match(prompt, /later method/);
   assert.deepEqual(events, [
     { name: 'regular', source: 'profile', state: 'inline' },
     { name: 'manual', source: 'profile', state: 'manual' },
     { name: 'disabled', source: 'profile', state: 'disabled' },
     { name: 'absent', source: 'profile', state: 'unavailable' },
     { name: 'big', source: 'profile', state: 'partial' },
-    { name: 'extra', source: 'profile', state: 'reference' },
+    { name: 'extra', source: 'profile', state: 'inline' },
   ]);
   assert.equal(prompt, startupSkillPrompt(options, home));
   assert.doesNotMatch(JSON.stringify(events), /personal note|\.gigacode|content /);
@@ -192,11 +193,11 @@ async function exercise(t, area, finish = 'cancelled') {
     assert.equal(records.filter(r => r.prompt).length, 3);
     return;
   }
-  const text = area === 'live'
+  const text = area === 'assessment' ? 'Обнови пример.' : area === 'live'
     ? 'Собери отчёты по сервисам. Распредели работу между агентами. Код менять не надо.'
     : 'Собери отчёты по двум проектам. Сначала уточни, какие части независимы.';
   const frames = [];
-  if (area === 'live') {
+  if (area === 'live' || area === 'assessment') {
     const ws = new WebSocket(h.srv.url.replace('http', 'ws') + '/ws?token=' + h.srv.token);
     t.after(() => ws.close());
     ws.on('message', raw => {
@@ -208,6 +209,56 @@ async function exercise(t, area, finish = 'cancelled') {
   const clientMessageId = 'initial-flow';
   const sent = await h.api('POST', route + '/messages', { text, clientMessageId, manualSend: true });
   assert.equal(sent.status, 200);
+  if (area === 'assessment') {
+    const prompts = [text, 'Уточни пример для следующего случая. Работай один.', 'Что уже сделано?'];
+    const settled = turn => waitFor(async () => {
+      const session = (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
+      return session.turnCount === turn && !session.turnClosing && session.status === 'idle' && session;
+    }, { what: 'assessment ACP turn ' + turn });
+    for (const [index, input] of prompts.entries()) {
+      const turn = index + 1;
+      if (index) {
+        const response = await h.api('POST', route + '/messages', { text: input, clientMessageId: 'assessment-' + turn, manualSend: true });
+        assert.equal(response.status, 200, response.body.error);
+      }
+      const session = await settled(turn);
+      const messages = (await h.api('GET', route + '/messages')).body.filter(message => message.turn === turn);
+      const source = messages.find(message => message.kind === 'user');
+      const capture = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(row => row.prompt);
+      assert.equal(capture.length, turn);
+      assert.equal(capture.at(-1).pid, capture[0].pid);
+      assert.equal(capture.at(-1).sessionId, capture[0].sessionId);
+      const prompt = capture.at(-1).prompt;
+      assert.equal(prompt.split(input).length, 2);
+      assert.equal(messages.some(message => message.kind === 'question'), false);
+      const tools = messages.flatMap(message => message.tool ? [message.tool.name] : []);
+      if (turn < 3) {
+        assert.equal(prompt.split('Оценка поручения.').length, 2);
+        const instruction = 'Оценка поручения. source_message_id="' + source.id + '"';
+        assert.ok(prompt.includes(instruction) && prompt.indexOf(instruction) < prompt.indexOf(input));
+        assert.equal(fs.readFileSync(path.join(root, 'example-' + turn + '.txt'), 'utf8'), 'fixture ' + turn);
+        assert.ok(messages.some(message => message.tool?.name === 'write_file' && message.tool.autoApproved));
+        assert.equal(session.workRoute.executionMode, 'solo');
+        assert.equal(session.workRoute.assessmentPending, false);
+        assert.equal(session.orchestrationPlan, undefined);
+      }
+      if (turn === 1) {
+        assert.ok(frames.some(frame => frame.turnCount === 1 && frame.status === 'running' &&
+          frame.planProgress?.steps.filter(step => step.status === 'completed').length === 3 &&
+          frame.workRoute.assessmentStatus === 'working'));
+        assert.equal(session.workRoute.assessmentStatus, 'ended');
+        assert.match(session.workRoute.reason, /Подтверждённая оценка.*не получена/);
+        assert.deepEqual(tools, ['write_file']);
+      } else if (turn === 2) {
+        assert.equal(session.workRoute.assessmentStatus, undefined);
+        assert.match(session.workRoute.reason, /подтвердил одну связанную правку/);
+        assert.deepEqual(tools, ['mcp__harness__assess_work', 'write_file']);
+      } else {
+        assert.deepEqual(tools, []);
+      }
+    }
+    return;
+  }
   if (area === 'delegation') {
     const settled = turn => waitFor(async () => {
       const s = (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
@@ -328,6 +379,7 @@ async function exercise(t, area, finish = 'cancelled') {
   }
   assert.equal(records.at(-1).sourceId, users[0].id, 'assessment must still refer to the original request');
   assert.equal(records.at(-1).assessed, true);
+  assert.equal(records.at(-1).discovered, true, 'the same active turn gets its work source, skill metadata and permitted MCP facts');
   assert.equal(records.at(-1).method, true, 'the chat can load a selected local plugin method without a separate workflow');
   assert.equal(records.at(-1).manualBlocked, true);
   assert.equal(messages.filter(m => m.tool?.id === 'git').length, 1);
@@ -338,6 +390,7 @@ test('a full-access coordinator can edit outside its project with no folder prom
 test('after denial, a coordinator continues via MCP and can assess the original work', t => exercise(t, 'excluded'));
 test('a provider turn limit after a rejected edit must not look like a completed task', t => exercise(t, 'excluded', 'max_turn_requests'));
 test('a progress message followed by tools alone does not close an unfinished assessment', t => exercise(t, 'silent'));
+test('root ACP shows unassessed local progress and gives each cold or warm request its exact assessment source', t => exercise(t, 'assessment'));
 test('a shared-folder coordinator streams provisional spend until a single final receipt replaces it', t => exercise(t, 'live'));
 test('a held ACP question continues the original work assessment with a fresh prompt', t => exercise(t, 'answered'));
 test('an existing ACP coordinator receives team instructions on explicit delegation', t => exercise(t, 'delegation'));

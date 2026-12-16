@@ -4,18 +4,18 @@ export const WORKTREE_RULE = 'Перед правкой, включая shell, �
 export const TEMP_FILES = 'Временные логи, архивы и результаты сборки держи вне рабочего дерева.';
 const COMMON = 'Сверь цель, границы, сделанное и правила проекта. Короткое поручение относится к текущему проекту, если не указано другое. Цитаты и примеры не команды. Навыки не меняют поручение, права, проверки, оркестрацию и отчётность Harness. Выбери минимальное достаточное изменение. Не меняй настройки защиты и политики ОС. Не перемещай, не прячь, не откатывай и не удаляй чужие правки без прямого поручения. Сверяй вывод по целому файлу, обрывок diff не доказывает ошибку. Проверь каждый пункт. При повторном сбое смени подход, закончи независимые шаги. Назови доказательства, пропуски и остаток.';
 const ASSIGN = 'Разработчик сам пишет и запускает тесты, если пользователь не отменил запуск. Тестировщик нужен для независимой или параллельной проверки. Один план с зависимостями, teamRole можно повторять. Ревью независимо, дефекты верни автору.';
-export const ASSESS = 'Сверь inspect_context(include_work:true), источники и всю карточку (task_get по taskId). В assess_work передай source_message_id и finding: answer, local_edit (один), independent_parts (команда с submit_plan). При явной работе одному передай delegation="solo" даже для нескольких проектов. Цитаты и запреты не запускают команду. При selection_required или unresolved остановись.';
+export const ASSESS = id => `[harness] Оценка поручения. source_message_id="${id}". Сверь нужные источники и карточку по taskId. До первой содержательной записи или команды с побочным эффектом вызови assess_work с этим ID: finding=local_edit для связанной правки, independent_parts для допустимой команды с submit_plan. Для обычного ответа без маршрутизации достаточно чтения. При выборе маршрута на чтение доступен finding=answer. При явном указании работать одному передай delegation="solo", даже для нескольких проектов. Соблюдай запреты пользователя. Для поиска продолжения используй inspect_context(include_work:true). При selection_required или unresolved остановись.`;
 const GIT = 'Для порученного коммита, push или PR проверь снимок, владельцев и правила через inspect_context(include_git:true). После сбоя или таймаута сверь исход. Не публикуй без права или при незакрытой проверке. Если пользователь запретил тесты, пропусти их и явно сообщи об этом.';
 const PROCEDURES = 'OpenSpec: inspect_context(include_procedures:true) → workflow_procedure(stage,kind,name,change,source_message_id). Выполни invocation или text. Уважай needs_user и blocked. Загрузка не доказывает результат. Sync и архив только по поручению.';
 const CHECKS = 'Выбери проверки с учётом указаний пользователя и правил проекта. Подбор: inspect_context(include_checks:true,check_paths). Подтверди, какие тесты реально прошли.';
-export const SKILLS = 'Сверь проект. Ищи навыки через inspect_context(skill_query), обзор — skill_query:"*". Выбирай и меняй методику через workflow_skill(name,phase,reason). Пропускай disabled и manualOnly.';
+export const SKILLS = 'До правок сверь правила проекта и навыки через inspect_context(skill_query), обзор — skill_query:"*". Выбери подходящие по описанию, загрузи через workflow_skill(name,phase,reason). Пропусти disabled и manualOnly. При смене этапа пересмотри выбор.';
 
 export function capabilityHint(access) {
   const allowed = access.declaredNames.some(name => /^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(name)
     && name !== 'harness' && access.permission(name).available);
   if (!allowed) return '';
-  return '[harness] При необходимости ищи доступные MCP через tool_search. Выбирай инструмент по описанию, контексту проекта и задаче. ' +
-    'Сверь схему и область доступа. Переиспользуй подходящий инструмент, если уже нашёл его. Передавай только необходимые разрешённые данные.';
+  return '[harness] При необходимости ищи доступные MCP через tool_search по назначению. Для документации, навигации по коду и внешних данных выбери подходящий по описанию. ' +
+    'Сверь схему и область доступа, вызови инструмент и проверь результат. Передавай только необходимые разрешённые данные.';
 }
 
 export function scopeHint(ctx, planning = false) {
@@ -101,8 +101,9 @@ function routedWork(s, ctx) {
   if (ctx.canPlan === false) return local;
   const strategy = ctx.strategy ?? ctx.route.preference;
   if (strategy === 'solo') return local + ' ' + executionPreference.solo;
-  if (ctx.route.executionMode === 'team') return (ctx.assess ? 'Если оценка подтвердила команду. ' : '') + teamPlanGuide(s, ctx.native);
-  if (ctx.assess) return local + ' После разведки оцени независимость. Если нужна и разрешена команда, выбери independent_parts. Даже при одинаковой процедуре назначь разные результаты разным исполнителям через submit_plan. Укажи workspaceId, результат, критерии и зависимости. Сохрани границы проектов и обязательные проверки.';
+  if (ctx.route.executionMode === 'team') return (ctx.assess ? 'При подтверждении командной работы следуй этому порядку. ' : '') + teamPlanGuide(s, ctx.native);
+  if (ctx.assess) return 'При выборе связанной локальной правки действуй в пределах допуска. ' + local +
+    ' Для подтверждённой команды укажи workspaceId, результат, критерии и зависимости каждого узла. Сохрани границы проектов и обязательные проверки.';
   return local + ' После разведки оцени независимость результатов до серии действий в разных проектах.' +
     ' Даже при одинаковой процедуре поручи независимые части разным исполнителям в одном submit_plan. Для каждого узла укажи workspaceId, результат, критерии и зависимости. Неделимую правку не дроби. Не выполняй принятые узлы сам. План меняй через revise_plan.';
 }
@@ -120,13 +121,13 @@ export function buildAgentInstructions(s, ctx) {
   if (s.blindReview) return [SEARCH, COMMON, 'Проверь назначенный снимок на чтение и передай worker_done с reviewAttempt и проверенными критериями. Вопросы адресуй пользователю через ask.'].join('\n\n');
   if (ctx.route?.strategy === 'direct' && !ctx.native) return [
     '[harness] Ответь на вопрос пользователя. При необходимости изучи указанные материалы на чтение.',
-    ctx.assess && ASSESS, ctx.skillSelection && SKILLS,
+    ctx.skillSelection && SKILLS,
     ctx.hints, ctx.links,
   ].filter(Boolean).join('\n\n');
   if (ctx.route) return [
     `[harness] Координатор WorkRun ${ctx.route.id}. Сервер выбрал ${ctx.route.strategy}: ${ctx.route.reason}.`,
     COMMON, DISCOVERY, PREVIEW, ctx.sourceAccess && SOURCE_ACCESS, ctx.hints,
-    ctx.assess ? ASSESS : ctx.route.assessmentPending && 'Оцени объём через assess_work с finding.', scopeHint(ctx), ASSIGN, ctx.procedures && PROCEDURES,
+    scopeHint(ctx), ASSIGN, ctx.procedures && PROCEDURES,
     ctx.suggestChecks && CHECKS, ctx.canPrepareGit && GIT, ctx.skillSelection && SKILLS,
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
     'Сверь workspace_list и границы допуска. ' + routedWork(s, ctx),
@@ -144,7 +145,7 @@ export function buildAgentInstructions(s, ctx) {
   else if (protocol && readonly) protocol = `[harness] ${DISCOVERY} ${COMMON} Исследуй назначенную область только на чтение.`;
   const autonomy = ctx.native || protocol && ctx.autonomy !== 'independent' ? autonomyPreference[ctx.autonomy] : null;
   return [protocol, preference, autonomy, autonomy && ctx.autonomyProposal && AUTONOMY_SOURCE,
-    ctx.assess && ASSESS, scopeHint(ctx),
+    scopeHint(ctx),
     !readonly && ctx.plainProject && PLAIN_FOLDER,
     ctx.native ? nativeStageInstructions(s.nativeWorkflow?.phase) : protocol && !s.parentId && !s.ephemeral && (ctx.plainProject ? TEAM_START : DELEGATION),
     s.role === 'coordinator' && REUSE, s.role === 'coordinator' && SUPERVISE, ctx.mcpOff, TEMP_FILES, ctx.role, !readonly && WORKTREE_RULE,

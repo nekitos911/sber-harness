@@ -3,7 +3,8 @@ import { QuoteSelection } from '../components/chat/QuoteSelection'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MessageReply } from '../types'
 import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
-import { api, ApiError, errorText, tryApi } from '../api'
+import { api, ApiError, errorText, qs, tryApi } from '../api'
+import type { TurnEditRow, TurnEditsPage } from '../../../server/turn-edits.js'
 import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, WINDOW_SIZE, pageCapacity, PAGE_SIZE, pendingMessage, withLiveTail, type MessagePage } from '../lib/transcriptPages'
@@ -29,13 +30,16 @@ import { ChatAppearanceButton } from '../components/chat/ChatAppearanceButton'
 import { RequestStarters } from '../components/RequestStarters'
 import { McpChip } from '../components/chat/ChatMcpPolicy'
 import { ChatFailure } from '../components/chat/ChatFailure'
+import { needsPullReview, TurnPulls } from '../components/chat/TurnPulls'
 import { ChatManagement } from '../components/chat/ChatManagement'
 import { OutputRequest, OutputSettings } from '../components/chat/OutputFolder'
 import { groupLauncherErrors } from '../lib/errorDiagnostic'
-import { CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
+import { ActiveToolTurnContext, CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
+import { transcriptRunningTurn } from '../components/chat/turnItems'
 import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
-import { ActivityLine, buildItems, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
+import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
+import { turnFilesKey } from '../components/chat/turnItems'
 import { sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
@@ -74,6 +78,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const listen = active || outbox.length > 0
   const session = useStore((s) => s.sessions.find((x) => x.id === id), listen)
   const conn = useStore((s) => s.conn)
+  const serverBuild = useStore((s) => s.version?.build ?? s.version?.version)
   const compressCommand = useStore((s) => s.agents.find((agent) => agent.id === session?.agent)?.compressCommand) ?? '/compress'
   const messages = useStore((s) => s.messages[id], listen)
   const hasDraft = useStore(s => !!s.drafts[id])
@@ -277,7 +282,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const compacting = isContextCompacting(session)
   const lastText = list.length ? list[list.length - 1].text.length : 0
   const lastAt = tail.at(-1)?.at ?? 0
-  const runningTurn = compacting ? session?.compression?.turn ?? tail.at(-1)?.turn ?? null : running ? tail.at(-1)?.turn ?? null : null
+  const runningTurn = transcriptRunningTurn(session)
+  const activeToolTurn = useMemo(() => runningTurn === null ? null : { sessionId: id, turn: runningTurn }, [id, runningTurn])
   const quietTurns = useMemo(() => {
     const turns = quietCompactionTurns(list, compressCommand)
     // У границы страницы может быть видна только часть хода.
@@ -295,7 +301,61 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   })
   const revealError = !!jumpTarget && list.some(m => m.id === jumpTarget.id && m.kind === 'error')
   const displayList = useMemo(() => mode === 'normal' && !revealError ? groupLauncherErrors(list) : list, [list, mode, revealError])
-  const items = useMemo(() => buildItems(displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode), [displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode])
+  const [firstEditTurn, lastEditTurn] = useMemo(() => {
+    let first = Infinity, last = -Infinity
+    for (const m of list) {
+      if (!Number.isSafeInteger(m.turn) || m.turn < 0) continue
+      first = Math.min(first, m.turn)
+      last = Math.max(last, m.turn)
+    }
+    return [first, last]
+  }, [list])
+  const diagnosticEdits = mode === 'diagnostic'
+  const editScope = JSON.stringify([id, firstEditTurn, lastEditTurn, diagnosticEdits])
+  const [turnEdits, setTurnEdits] = useState<{ scope: string; rows: Map<string, TurnEditRow[]> | null } | null>(null)
+  const unavailableEdits = useRef<{ id: string; build: string | undefined } | null>(null)
+  const editAnchor = useRef<ScrollAnchor | null>(null)
+  const captureEditAnchor = useRef<() => ScrollAnchor | null>(() => null)
+  useEffect(() => {
+    if (conn !== 'open') { unavailableEdits.current = null; return }
+    if (!active || !Number.isFinite(firstEditTurn)) return
+    const publish = (rows: Map<string, TurnEditRow[]> | null) => {
+      editAnchor.current = captureEditAnchor.current()
+      setTurnEdits({ scope: editScope, rows })
+    }
+    if (unavailableEdits.current?.id === id && unavailableEdits.current.build === serverBuild) { publish(null); return }
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
+    const rows = new Map<string, TurnEditRow[]>()
+    void (async () => {
+      let offset = 0
+      do {
+        const page = await api<TurnEditsPage>('GET', `/sessions/${encodeURIComponent(id)}/turn-edits${qs({
+          from: firstEditTurn, to: lastEditTurn, diagnostic: diagnosticEdits ? 1 : undefined, offset,
+        })}`, undefined, { signal })
+        if (!Array.isArray(page?.items) || (page.next !== null && (!Number.isSafeInteger(page.next) || page.next <= offset))) {
+          throw new ApiError('Сводка правок недоступна', 501)
+        }
+        for (const row of page.items) {
+          const key = turnFilesKey(row.sessionId, row.turn)
+          const group = rows.get(key) ?? []
+          group.push(row)
+          rows.set(key, group)
+        }
+        offset = page.next ?? 0
+      } while (offset)
+      if (!controller.signal.aborted) publish(rows)
+    })().catch(error => {
+      if (controller.signal.aborted) return
+      if (error instanceof ApiError && [404, 405, 501].includes(error.status)) unavailableEdits.current = { id, build: serverBuild }
+      publish(null)
+    })
+    return () => controller.abort()
+  }, [active, conn, id, firstEditTurn, lastEditTurn, diagnosticEdits, editScope, runningTurn, session?.turnCount, session?.status, serverBuild])
+  const projectedEdits = turnEdits?.scope === editScope ? turnEdits.rows ?? undefined : undefined
+  const incompleteEdits = Number.isFinite(firstEditTurn) && !projectedEdits && (conn !== 'open' || turnEdits?.scope === editScope)
+  const items = useMemo(() => buildItems(displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits),
+    [displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits])
   const latestTurn = tail.at(-1)?.turn
   const waitingTeam = coordinatorPlanStatus(session ?? undefined)
   const cliLive = useCliLive(session ?? PLACEHOLDER) && !!session
@@ -377,6 +437,20 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     }
     return null
   }
+  captureEditAnchor.current = () => {
+    const el = scroller.current
+    return el && !stick.current && restored.current && !initialScroll.current ? readAnchor(el) : null
+  }
+  useLayoutEffect(() => {
+    const el = scroller.current
+    const saved = editAnchor.current
+    editAnchor.current = null
+    if (!el || !active || !restored.current || initialScroll.current) return
+    if (saved) {
+      const element = transcript.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(saved.id)}"]`)
+      if (element) placeScroll(el, el.scrollTop + element.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offset)
+    } else if (stick.current && !after && expansion.current === null) placeScroll(el, el.scrollHeight)
+  }, [turnEdits, active, after, placeScroll])
   const pendingGoto = useRef<{ id: string; offset?: number } | null>(null)
   const showMsg = (mid: string, offset?: number) => {
     viewportAnchor.current = null
@@ -696,7 +770,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     !session.parentId && !session.virtual && !session.archived && !cliLive && !session.continuedTo && !session.taskId &&
     !session.userInputRestriction && !session.orchestrationPlan && !session.interrupted && !session.waitingFor && !session.workRoute
   return (
-    <ChatModeContext.Provider value={mode}><div className="chat" ref={chatRoot} data-new={fresh || undefined} data-find={find > 0 || undefined}>
+    <ChatModeContext.Provider value={mode}><ActiveToolTurnContext.Provider value={activeToolTurn}><div className="chat" ref={chatRoot} data-new={fresh || undefined} data-find={find > 0 || undefined}>
       <ChatHeader active={active} mode={mode} onMode={(value) => { setMode(value); saveDraft(`events:${id}`, value) }} session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || cliLive}
         onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
       <SddStrip cwd={session.cwd} sessionId={session.id} />
@@ -817,14 +891,18 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
                 <ThoughtBlock m={it.msgs[0]} continuation={it.msgs.length > 1 ? it.msgs.slice(1) : undefined} until={it.until}
                   reveal={it.msgs.some((message) => message.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
               </div>
-              case 'tools': return <ToolRun key={`${it.key}:${mode}`} msgs={it.msgs} cwd={session.cwd} live={it.msgs[0].turn === runningTurn} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
+              case 'tools': return <ToolRun key={`${it.key}:${mode}`} msgs={it.msgs} cwd={session.cwd} live={it.msgs[0].sessionId === session.id && it.msgs[0].turn === runningTurn} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
-              case 'files': return <div key={it.key} className={!after && it.msgs.at(-1)?.turn === latestTurn ? 'latest-turn-files' : undefined}>
-                <TurnFiles msgs={it.msgs} cwd={session.cwd} /></div>
+              case 'files': return <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
+                <TurnFiles msgs={it.msgs} cwd={session.cwd} partial /></div>
+              case 'recorded-files': return <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
+                <RecordedTurnFiles rows={it.rows} cwd={session.cwd} sessionId={id} /></div>
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
               case 'compacted': return <ContextCommandStatus key={it.key} id={it.id} result={it.result} />
             }
           })}
+          {renderTranscript && incompleteEdits &&
+            <small className="muted">Изменения за ход · неполные данные, доступна только загруженная история</small>}
           {after && <div className="chat-older">
             <button type="button" className="btn btn-ghost btn-sm" disabled={paging}
               data-tip={pageError?.direction === 'after' ? pageError.reason : undefined}
@@ -867,11 +945,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             (session.interrupted && (!session.interrupted.dismissedAt || session.interrupted.reason === 'unknown_result') && !running) ||
             (session.status === 'error' && !session.interrupted && !compactError)) ? (
             <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
-              session={session} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
+              session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
               reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
           ) : active && (!compacting || session.stopping || session.waitingFor || after) && !(session.executionQueued && session.queue?.some(q => queueLocation(session, q, paused) === 'queue')) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
             session.stopping || !!session.bgShells?.length || waitingTeam)
-            ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} waitingTeam={waitingTeam} /></div> : null}
+            ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} runningTurn={runningTurn} waitingTeam={waitingTeam} /></div> : null}
+          {!needsPullReview(session) && <TurnPulls session={session} active={active} />}
           {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}
           {session.chatManagement?.state === 'pending' && !session.archived &&
             <ChatManagement key={session.chatManagement.id} sessionId={id} proposal={session.chatManagement} />}
@@ -907,7 +986,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           <ChatLocation session={session} />
         </div>
       </div>
-    </div></ChatModeContext.Provider>
+    </div></ActiveToolTurnContext.Provider></ChatModeContext.Provider>
   )
 }
 

@@ -250,6 +250,7 @@ print(stamp, int(born), sep=',')
 `;
 
 const reasons = {
+  approval: 'Нет подтверждения запуска этой пакетной команды в текущем чате.',
   identity: 'Не подтверждены владелец, время запуска или связь процесса с этим чатом.',
   children: 'У команды есть дочерние процессы, которые нельзя безопасно остановить.',
   command: 'Не удалось точно сопоставить программу и её аргументы с командой чата.',
@@ -269,8 +270,8 @@ async function inspect(input, rejected) {
       env: { ...process.env, HARNESS_BG_CHECK: JSON.stringify(input) } });
     const value = stdout.trim();
     if (/^\d+,\d+(?:,\d+,\d+)*$/.test(value)) return value;
-    rejected?.(reasons[value] ?? reasons.identity);
-  } catch { rejected?.('Операционная система не подтвердила принадлежность процесса.'); }
+    rejected?.(reasons[value] ?? reasons.identity, { unavailable: false });
+  } catch { rejected?.('Операционная система не подтвердила принадлежность процесса.', { unavailable: true }); }
   return null;
 }
 
@@ -288,8 +289,14 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, approvedBa
   } else if (process.platform === 'win32') {
     const test = nodeTest(command, cwd);
     if (test) Object.assign(input, { test, node: process.execPath });
-    else if (approvedBatch && batchLaunch(command)) Object.assign(input, { batch: true, node: process.execPath });
-    else if (/(?:^|\s)--test(?:\s|$)|[&|;<>]|(?:^|\s)(?:ssh|wsl|winrs|Invoke-Command|Enter-PSSession)(?:\.exe)?(?:\s|$)/i.test(command)) {
+    else if (batchLaunch(command)) {
+      // An empty batch tree still requires the same approval as a populated one.
+      if (approvedBatch !== true) {
+        rejected?.(reasons.approval);
+        return null;
+      }
+      Object.assign(input, { batch: true, node: process.execPath });
+    } else if (/(?:^|\s)--test(?:\s|$)|[&|;<>]|(?:^|\s)(?:ssh|wsl|winrs|Invoke-Command|Enter-PSSession)(?:\.exe)?(?:\s|$)/i.test(command)) {
       rejected?.(reasons.command);
       return null;
     }

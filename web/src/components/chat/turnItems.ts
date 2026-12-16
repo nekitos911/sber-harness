@@ -1,8 +1,15 @@
 import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
+import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { isChatTechnicalNote, isSubagentTool, toolKind } from '../../lib/toolRun.ts'
-import { compactionView, compactionModelNote, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
+import { isChatTechnicalNote, isSubagentTool, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
+import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
+
+export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
+  if (!session || session.turnClosing) return null
+  if (isContextCompacting(session)) return session.compression?.turn ?? session.turnCount ?? null
+  return session.status === 'running' ? session.turnCount ?? null : null
+}
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
@@ -11,7 +18,8 @@ export type Item =
   | { kind: 'thoughts'; key: string; msgs: Message[]; until: number | null }
   | { kind: 'tools'; key: string; msgs: Message[] }
   | { kind: 'head'; key: string; start: number; end: number | null }
-  | { kind: 'files'; key: string; msgs: Message[] }
+  | { kind: 'files'; key: string; turn: number; msgs: Message[] }
+  | { kind: 'recorded-files'; key: string; turn: number; rows: TurnEditRow[] }
   | { kind: 'new'; key: string }
   | { kind: 'compacted'; key: string; id: string; result: ContextCommandResult }
 
@@ -26,7 +34,20 @@ const routineNote = (m: Message) => !m.outgoingMessage && isChatTechnicalNote(m)
  * Turns a page of the transcript into items. `runningTurn` is the turn still in progress (or null);
  * `newSince` puts «НОВОЕ» before the first agent message newer than the last time the chat was read.
  */
-export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet = quietCompactionTurns(messages), compression?: Session['compression'], mode: ChatMode = 'normal'): Item[] {
+export const turnFilesKey = (sessionId: string, turn: number) => JSON.stringify([sessionId, turn])
+
+export function groupRecordedTurnFiles(rows: readonly TurnEditRow[], cwd: string): TurnEditRow[][] {
+  const files = new Map<string, TurnEditRow[]>()
+  for (const row of rows) {
+    const key = toolFileKey(row.file, cwd)
+    const edits = files.get(key) ?? []
+    edits.push(row)
+    files.set(key, edits)
+  }
+  return [...files.values()]
+}
+
+export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet = quietCompactionTurns(messages), compression?: Session['compression'], mode: ChatMode = 'normal', recorded?: ReadonlyMap<string, TurnEditRow[]>): Item[] {
   // ACP can announce permission before or after a call. Older transcripts only recorded its name.
   const approvals = new Set<string>()
   for (const m of messages) if (m.tool?.autoApproved && isGroupable(m)) {
@@ -56,30 +77,57 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action)) list.push(m)
   }
   const out: Item[] = []
-  const edits = new Map<number, Message[]>()
+  const edits = new Map<string, Message[]>()
   const questionTurns = new Map<string, number>()
-  const continuations = new Set<number>()
+  const continuations = new Set<string>()
+  // The socket may be ahead of the saved summary. Keep its edits for turns that
+  // have no projection yet. A continuation can already own the preceding turn.
+  const represented = new Set<string>()
+  if (recorded) for (const rows of recorded.values()) {
+    for (const row of rows) represented.add(turnFilesKey(row.sessionId, row.sourceTurn))
+  }
   for (const message of list) {
+    const turn = turnFilesKey(message.sessionId, message.turn)
+    const questionKey = (id: string) => JSON.stringify([message.sessionId, id])
     // A native question can resume the same request as a new CLI turn.
     // Move the existing edit list only once the continuation has edits.
-    if (mode !== 'diagnostic' && message.kind === 'question') questionTurns.set(message.id, message.turn)
+    if (mode !== 'diagnostic' && message.kind === 'question') questionTurns.set(questionKey(message.id), message.turn)
     if (message.kind === 'user' && message.from === 'user' && !message.imported) {
-      if (message.answerTo && questionTurns.get(message.answerTo) === message.turn - 1) continuations.add(message.turn)
-      else if (!message.answerTo) continuations.delete(message.turn)
+      if (message.answerTo && questionTurns.get(questionKey(message.answerTo)) === message.turn - 1) continuations.add(turn)
+      else if (!message.answerTo) continuations.delete(turn)
     }
-    if (message.kind !== 'tool' || message.tool?.status !== 'ok' || toolKind(message.tool.name) !== 'edit') continue
-    let rows = edits.get(message.turn)
-    if (!rows && continuations.has(message.turn)) {
-      rows = edits.get(message.turn - 1)
-      edits.delete(message.turn - 1)
+    if (message.kind !== 'tool' || !message.tool || represented.has(turn) ||
+        toolKind(message.tool.name) !== 'edit' || toolStatus(message.tool) !== 'ok') continue
+    let rows = edits.get(turn)
+    if (!rows && continuations.has(turn)) {
+      const previous = turnFilesKey(message.sessionId, message.turn - 1)
+      rows = edits.get(previous)
+      edits.delete(previous)
     }
     if (!rows) rows = []
     rows.push(message)
-    edits.set(message.turn, rows)
+    edits.set(turn, rows)
+  }
+  const footers = new Map<string, number>()
+  if (recorded) list.forEach((m, i) => footers.set(turnFilesKey(m.sessionId, m.turn), i))
+  const addFooter = (i: number) => {
+    const m = list[i]
+    if (!m) return
+    const turn = turnFilesKey(m.sessionId, m.turn)
+    const next = list[i + 1]
+    if (recorded && footers.get(turn) !== i) return
+    const rows = recorded?.get(turn)
+    if (rows?.length) {
+      out.push({ kind: 'recorded-files', key: `files-${turn}`, turn: m.turn, rows })
+    } else if (next?.turn !== m.turn || next?.sessionId !== m.sessionId) {
+      const msgs = edits.get(turn)
+      if (msgs) out.push({ kind: 'files', key: `files-${turn}`, turn: m.turn, msgs })
+    }
   }
   let newDone = newSince === null
   const warnings = new Map<string, Extract<Item, { kind: 'msg' }>>() // the same ⚠ again: one line with ×N
   for (let i = 0; i < list.length; i++) {
+    addFooter(i - 1)
     const m = list[i]
     const compact = mode === 'diagnostic' ? undefined : quiet.get(m.turn)
     if (compact && mode === 'normal' && m.turn !== runningTurn) {
@@ -110,18 +158,18 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       out.push({ kind: 'compacted', key: `compacted-${m.id}`, id: m.id, result: notice })
     } else if (routineNote(m)) {
       const first = i
-      while (i + 1 < list.length && list[i + 1].turn === m.turn && !notices.has(list[i + 1]) && routineNote(list[i + 1])) i++
+      while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn && !notices.has(list[i + 1]) && routineNote(list[i + 1])) i++
       out.push({ kind: 'technical', key: m.id, msgs: list.slice(first, i + 1) })
     } else if (isGroupable(m)) {
       // Only consecutive tool calls share a row. Provider thought events keep their place in the transcript.
       const start = i
-      while (i + 1 < list.length && list[i + 1].turn === m.turn && isGroupable(list[i + 1])) i++
+      while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn && isGroupable(list[i + 1])) i++
       const run = list.slice(start, i + 1)
       out.push(run.length > 1 || toolKind(m.tool!.name) !== 'edit'
         ? { kind: 'tools', key: `tools-${m.id}`, msgs: run } : { kind: 'msg', key: m.id, m })
     } else if (m.kind === 'thought') {
       const first = i
-      while (list[i + 1]?.kind === 'thought' && list[i + 1].turn === m.turn) i++
+      while (list[i + 1]?.kind === 'thought' && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn) i++
       out.push({ kind: 'thoughts', key: m.id, msgs: list.slice(first, i + 1),
         until: list[i + 1]?.at ?? (m.turn === runningTurn ? null : list[i].at) })
     } else {
@@ -129,13 +177,8 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
       out.push(item)
     }
-    const after = list[i + 1]
-    const turnEnds = !after || after.turn !== list[i].turn
-    if (turnEnds) {
-      const turn = edits.get(list[i].turn)
-      if (turn) out.push({ kind: 'files', key: `files-${turn[0].turn}`, msgs: turn })
-    }
   }
+  addFooter(list.length - 1)
   return out
 }
 

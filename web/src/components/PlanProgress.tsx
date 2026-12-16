@@ -5,9 +5,10 @@ import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes, isSettledTeamPlan, type nodeFacts } from '../lib/planProgress'
 import { findingNotice, nativePlan, planAlert, planSummary, safePlanText } from '../lib/planSummary'
 import { planCaption } from '../lib/planCaption'
+import { basename } from '../lib/format'
 import { planRole, workerName } from '../lib/workerName'
 import { safeToolText, toolRunSummary } from '../lib/toolRun'
-import { firstTask, taskHead, taskText } from '../lib/overview'
+import { firstLine, firstTask, plainInline, taskText } from '../lib/overview'
 import { splitAttachments } from '../lib/attachments'
 import { showPastes } from '../lib/pastedText'
 import { openSession, openWorktreeOverview, showPanel, useStore } from '../store'
@@ -22,8 +23,21 @@ const integrationLabel = {
   verified: 'Объединённый результат проверен', unknown: 'Исход интеграции требует сверки',
 } as const
 
-const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number }: ReturnType<typeof nodeFacts> & {
-  node: PlanNode; plan: SessionPlan; number: number
+function displayPlanText(text: string) {
+  const plain = plainInline(text) || text
+  const parts = plain.split(/((?<![^\s([<"'\x60])(?:[a-z]:[\\/]|\.{0,2}[\\/])?(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]*[\p{L}\p{N}_-])/giu)
+  let shortened = plain !== text
+  const content = parts.map((part, index) => {
+    if (index % 2 === 0 || part.length <= 36) return part
+    shortened = true
+    const file = basename(part)
+    return <span key={index} className="plan-file-name" title={file}>{file}</span>
+  })
+  return { content, shortened }
+}
+
+const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number, popover }: ReturnType<typeof nodeFacts> & {
+  node: PlanNode; plan: SessionPlan; number: number; popover: boolean
 }) {
   const session = useStore(st => node.sessionId ? st.sessions.find(s => s.id === node.sessionId) : undefined)
   const activity = useStore(st => {
@@ -35,18 +49,23 @@ const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number }
   const detail = node.evidence?.summary
   const [expanded, setExpanded] = useState(false)
   const title = safeToolText(node.goal).trim() || session?.title || `Шаг ${number}`
+  const displayTitle = popover ? displayPlanText(title) : { content: title, shortened: false }
   const role = node.sessionId && !session ? 'Чат удалён' : session?.archived ? 'Чат в архиве' : planRole(plan, node)
   const worker = expanded && session ? workerName(session, plan, node).primary : ''
   const note = node.reason || planCaption(activity, title, node.workspace)
+  const marker = <StateIcon state={icon} label={label} />
   return <div className="plan-node" data-state={group} data-node-id={node.id}>
     <div className="plan-node-head">
       <button type="button" className="plan-node-title" onClick={() => session ? openSession(session.id) : setExpanded(!expanded)}
         aria-expanded={session ? undefined : expanded} aria-description={session ? 'Открыть чат исполнителя' : undefined}>
-        <span className="plan-number num">{number}.</span>
+        <span className="plan-number num">{number}{!popover && '.'}</span>
         <span className="plan-step-copy">
-          <span className="plan-step-name">{title}</span>
-          <span className="plan-state"><span aria-hidden><StateIcon state={icon} label={label} /></span>{label}
-            {role && role !== title && <span className="plan-role">· {role}</span>}
+          <span className="plan-step-name">{displayTitle.content}</span>
+          <span className="plan-step-meta">
+            <span className="plan-state"><span className="plan-node-marker" aria-hidden>{popover && group === 'cancelled' ? <CircleMinus /> : marker}</span>{label}
+              {!popover && role && role !== title && <span className="plan-role">· {role}</span>}
+            </span>
+            {popover && role && role !== title && <span className="plan-role">{role}</span>}
           </span>
           {note && <span className="plan-secondary">{note}</span>}
         </span>
@@ -56,6 +75,10 @@ const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number }
         data-tip="Подробности шага" onClick={() => setExpanded(!expanded)}><ChevronRight className="chev" aria-hidden /></button>}
     </div>
     {expanded && <div className="plan-node-details">
+      {displayTitle.shortened && <details className="plan-full-text">
+        <summary>Полное название шага</summary>
+        <p>{title}</p>
+      </details>}
       {session && worker !== title && worker !== node.workspace && <p>Исполнитель · {worker}</p>}
       {(node.workspace || session?.branch) && <p>{[node.workspace, session?.branch].filter(Boolean).join(' · ')}</p>}
       {node.attemptRevision && <p>Попытка по редакции плана {node.attemptRevision}</p>}
@@ -143,7 +166,8 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const label = primaryTeam ? teamLabel : 'План GigaCode'
   const pastCaption = groups.some(group => group.key === 'failed') || findings ? 'Прошлый план с ошибками' : 'Прошлый план'
   const preview = [status, current].filter(Boolean).join(' · ')
-  const goal = team && live && open ? safeToolText(task || (request && taskHead(request.displayText || request.text)) || owner?.title || '') : ''
+  const goal = team && live && open ? safeToolText(task || (request && firstLine(taskText(request.displayText || request.text))) || owner?.title || '') : ''
+  const displayGoal = displayPlanText(goal)
   const heading = <strong>{label}{!primaryTeam && native?.revision && <span className="plan-revision">Версия {native.revision}</span>}</strong>
   const count = <span className="plan-count num" aria-live={live ? 'polite' : undefined}>{progress}</span>
   const meter = plan && groups.length > 0 && <progress className="plan-meter" aria-label="Принято шагов"
@@ -152,12 +176,15 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
     {native && !primaryTeam && <NativeSteps data={native} mixed={false} />}
     {team && !primaryTeam && <p className="plan-totals"><strong>{teamLabel}</strong> · {summary.progress}</p>}
     {goal && <div className="plan-goal"><span>Цель</span>
-      {goal.length > 80 ? <details><summary><ChevronRight className="chev" aria-hidden /><span>{goal}</span></summary></details> : goal}
+      {displayGoal.shortened || goal.length > 80 ? <details>
+        <summary><span>{displayGoal.content}</span><ChevronRight className="chev" aria-hidden /></summary>
+        {displayGoal.shortened && <p className="plan-goal-original">{goal}</p>}
+      </details> : displayGoal.content}
     </div>}
     {plan && groups.length > 0 && <>
       {!connected && !plan.settledAt && summary.remaining > 0 && <p className="plan-totals">Нет связи</p>}
       {findings && <p className="plan-totals plan-findings"><TriangleAlert size={14} aria-hidden />{findings}</p>}
-      <PlanSteps groups={groups} plan={plan} />
+      <PlanSteps groups={groups} plan={plan} popover={live} />
       <PlanDependencies plan={plan} />
     </>}
     {native && primaryTeam && <NativeSteps data={native} mixed />}
@@ -183,12 +210,12 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
       <ChevronUp aria-hidden className="chat-activity-chevron" />
     </Button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="top-center" preferAbove
-      className={team ? 'chat-activity-pop plan-pop' : 'chat-activity-pop plan-pop plan-native-pop'} label={label}>
+      className={team ? 'chat-activity-pop plan-pop plan-team-pop' : 'chat-activity-pop plan-pop plan-native-pop'} label={label}>
       <div className="plan-pop-head">
         {heading}{count}
         <IconButton size="sm" label="Свернуть план" icon={<X />} onClick={() => { setOpen(false); anchor.current?.focus() }} />
       </div>
-      {primaryTeam && meter}
+      {primaryTeam && (!settled || accepted > 0) && meter}
       {content}
       {open && plan && owner?.canManagePlan && plan.owner === owner.id &&
         <PlanActionBar owner={owner} plan={plan} choose={item => { setOpen(false); setChoice(item) }} />}
@@ -210,7 +237,7 @@ function PlanDependencies({ plan }: { plan: SessionPlan }) {
   </details>
 }
 
-function PlanSteps({ groups, plan }: { groups: ReturnType<typeof groupPlanNodes>; plan: SessionPlan }) {
+function PlanSteps({ groups, plan, popover }: { groups: ReturnType<typeof groupPlanNodes>; plan: SessionPlan; popover: boolean }) {
   const [filter, setFilter] = useState('all')
   const alerts = groups.filter(group => planAlert(group.key))
   const issues = filter === 'issues' && alerts.length > 0
@@ -230,6 +257,6 @@ function PlanSteps({ groups, plan }: { groups: ReturnType<typeof groupPlanNodes>
     </div>}
     <ScrollList size={8} items={rows}
       search={plan.nodes.length > 12 ? { label: 'Поиск по шагам', text: ({ node, status }) => [node.goal, node.workspace, node.reason, status.label].join(' ') } : undefined}
-      render={({ node, status, number }) => <NodeRow key={node.id} node={node} {...status} number={number} plan={plan} />} />
+      render={({ node, status, number }) => <NodeRow key={node.id} node={node} {...status} number={number} plan={plan} popover={popover} />} />
   </section>
 }

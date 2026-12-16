@@ -16,7 +16,10 @@ export function registerHistoryRoutes({ route, config, store, sessions, wss }) {
     const days = body?.adoptDays;
     return adopter.adopt(days == null ? undefined : Number(days));
   });
-  setImmediate(() => adopter.adopt().catch((e) => console.error('[adopt]', e.message)));
+  let startupAdoption = setImmediate(() => {
+    startupAdoption = null;
+    adopter.adopt().catch((e) => console.error('[adopt]', e.message));
+  });
   const adoptTimer = setInterval(() => { if (wss.clients.size > 0) adopter.poll().catch(() => {}); }, 60000);
   adoptTimer.unref?.();
   const linkedFor = (agent, id) => db.sessions.find((s) => s.kind === 'chat' && !s.virtual && s.agent === agent && s.externalSessionId === id)?.id ?? null;
@@ -42,5 +45,12 @@ export function registerHistoryRoutes({ route, config, store, sessions, wss }) {
     return rec && history.matches(rec, session.cwd) ? rec : null;
   }));
 
-  return () => clearInterval(adoptTimer);
+  function closeHistory() {
+    clearImmediate(startupAdoption);
+    startupAdoption = null;
+    clearInterval(adoptTimer);
+    adopter.close();
+  }
+  closeHistory.hasUpdateActivity = () => (startupAdoption !== null && config.history?.adopt !== false) || adopter.hasUpdateActivity();
+  return closeHistory;
 }

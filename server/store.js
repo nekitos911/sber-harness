@@ -340,6 +340,7 @@ function openStore(dataDir, release) {
     db,
     token,
     dataDir,
+    hasPendingWrites: () => closed || dirty.size > 0,
     save: () => mark('db'),
     commitDb() {
       if (closed) return;

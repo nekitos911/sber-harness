@@ -1,5 +1,7 @@
 import type { ExecutionBudget, Session, SessionPlan } from '../types'
-import { PLAN_STATE, type IndicatorState } from './sessionState.ts'
+import { isSettledTeamPlan, PLAN_STATE, type IndicatorState } from './sessionState.ts'
+
+export { isSettledTeamPlan }
 
 type Node = SessionPlan['nodes'][number]
 const GROUPS = {
@@ -103,13 +105,6 @@ export function planCounts(plan: SessionPlan) {
 
 export function planLiveCount(sessions: Session[], runningIds: Set<string | undefined>) {
   return sessions.filter(s => runningIds.has(s.id) && confirmedRunning(s)).length
-}
-
-export function isSettledTeamPlan(plan: SessionPlan) {
-  // A retained settlement timestamp alone cannot resolve an unfinished step.
-  return !!plan.settledAt && plan.nodes.length > 0 && plan.nodes.every(node =>
-    !node.unknown && !node.waitReason && node.integrationOutcome?.kind !== 'unknown' &&
-    (node.state === 'accepted' || node.state === 'blocked' || node.state === 'failed' || node.state === 'cancelled'))
 }
 
 export function coordinatorPlanStatus(session?: Pick<Session, 'status' | 'waitingFor' | 'interrupted' | 'orchestrationPlan' | 'openQuestionCount'>) {

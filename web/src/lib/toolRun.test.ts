@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary, webQuery } from './toolRun.ts'
+import { mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary, toolStatus, webQuery } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
@@ -170,7 +170,18 @@ test('a missing provider result stays unknown after the turn', () => {
   assert.equal(missingToolResult(started, true), false)
   assert.equal(missingToolResult(started, false), true)
   assert.equal(missingToolResult({ ...started, status: 'error', output: 'Ход закончился без результата этого вызова.' }, false), true)
+  assert.equal(missingToolResult({ ...started, status: 'error', output: 'Ход закончился без результата этого вызова.' }, true), true)
   assert.equal(missingToolResult({ ...started, status: 'error', output: 'permission denied' }, false), false)
+  assert.equal(missingToolResult({ ...started, status: 'error', output: 'permission denied' }, true), false)
+})
+
+test('edit status preserves a pending call, a refusal, and a skipped call', () => {
+  const edit = { id: 'edit', name: 'write_file', input: {}, output: null, status: 'ok' as const }
+  assert.equal(toolStatus({ ...edit, exitCode: 0 }), 'ok')
+  assert.equal(toolStatus({ ...edit, exitCode: 1 }), 'error')
+  assert.equal(toolStatus({ ...edit, status: 'running' }), 'running')
+  assert.equal(toolStatus({ ...edit, status: 'error', output: 'Synthetic refusal' }), 'error')
+  assert.equal(toolStatus({ ...edit, status: 'skipped' }), 'skipped')
 })
 
 test('an unconfirmed editor exposes its one target but never the file contents or an ambiguous path', () => {

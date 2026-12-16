@@ -37,34 +37,72 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   // sessions working in the worktree `root`, also from a subfolder of it (a known worktreePath is exact)
   const sessionsIn = (root) => db.sessions.filter((s) => !s.virtual && (s.worktreePath ? samePath(s.worktreePath, root) : insidePath(root, s.cwd)));
 
-  function taskOf(ws, wt) {
+  function taskOf(ws, wt, placed) {
     return db.tasks.find(t => t.worktrees?.some(row => row.workspaceId === ws.id && samePath(row.path, wt.path)))
-      || sessionsIn(wt.path).map((s) => s.taskId && tasks.find(s.taskId)).find(Boolean)
+      || (placed ?? sessionsIn(wt.path)).map((s) => s.taskId && tasks.find(s.taskId)).find(Boolean)
       || db.tasks.find(t => wt.branch && t.workspaceId === ws.id && t.branch === wt.branch &&
         !t.unconfirmedWorktrees?.some(row => samePath(row.path, wt.path))) || null;
   }
 
-  /** git-heavy fields of one worktree (status + ahead of its base), cached 30 s, at most 4 computations at a time. */
-  function worktreeGit(ws, wt, { enrich = true, fresh = false }) {
-    const hit = wtCache.get(wt.path);
-    if (hit && wt.available !== false && !fresh && hit.head === wt.head && hit.branch === wt.branch &&
-        Date.now() - hit.at < WT_CACHE_MS) return hit.data;
-    if (hit) wtCache.delete(wt.path);
-    if (!enrich || wt.available === false) return null;
-    const data = gitSlots(async () => {
-      const base = wt.head ? taskOf(ws, wt)?.targets?.[0] || projectSettings.baseFor(ws.id) : null;
-      const [st, baseRef, ct] = await Promise.all([
-        git.status(wt.path).catch(() => null),
-        wt.head ? git.startPoint(ws.path, base).catch(() => null) : null,
-        wt.head ? git.git(wt.path, ['log', '-1', '--format=%ct', 'HEAD']).then((r) => Number(r.stdout.trim()) * 1000 || 0, () => 0) : 0,
+  function treeSessions(list) {
+    const groups = new Map(list.map(wt => [metaKey(wt.path), []]));
+    for (const s of db.sessions) {
+      if (s.virtual) continue;
+      let dir = metaKey(s.worktreePath || s.cwd);
+      for (;;) {
+        groups.get(dir)?.push(s);
+        const parent = path.dirname(dir);
+        if (s.worktreePath || parent === dir) break;
+        dir = parent;
+      }
+    }
+    return groups;
+  }
+
+  function worktreeProbes(ws) {
+    // Share repository-scoped Git reads within this response, even when worktrees queue for a slot.
+    let defaultBase;
+    const refs = new Map();
+    const commits = new Map();
+    const counts = new Map();
+    return async (wt, target) => {
+      const base = wt.head ? target || await (defaultBase ??= projectSettings.baseForAsync(ws.id)) : null;
+      if (base && !refs.has(base)) refs.set(base, git.startPoint(ws.path, base, true).catch(() => null));
+      if (wt.head && !commits.has(wt.head)) {
+        commits.set(wt.head, git.git(ws.path, ['log', '-1', '--format=%ct', wt.head, '--'])
+          .then(r => Number(r.stdout.trim()) * 1000 || null, () => null));
+      }
+      const [st, baseRef, committedAt] = await Promise.all([
+        git.status(wt.path),
+        refs.get(base),
+        commits.get(wt.head),
       ]);
-      if (!st) throw new Error('Состояние Git в рабочем дереве недоступно');
-      const ahead = baseRef && wt.head ? (await git.revList(wt.path, `${baseRef}..HEAD`).catch(() => null))?.length ?? null : null;
-      return { dirty: st.files.length, ahead, base, committedAt: ct || null };
+      const range = baseRef && `${baseRef}..${wt.head}`;
+      if (range && !counts.has(range)) {
+        counts.set(range, git.git(ws.path, ['rev-list', '--count', range, '--'])
+          .then(r => Number(r.stdout.trim()), () => null));
+      }
+      return { dirty: st.files.length, ahead: await counts.get(range) ?? null, base, committedAt: committedAt ?? null };
+    };
+  }
+
+  function worktreeGit(ws, wt, target, probe) {
+    const key = metaKey(wt.path);
+    const hit = wtCache.get(key);
+    const baseChoice = target || (db.prefs?.baseByWorkspace?.[ws.id] ?? undefined);
+    const matches = hit && wt.available !== false && hit.head === wt.head && hit.branch === wt.branch &&
+      hit.workspaceId === ws.id && hit.baseChoice === baseChoice && Date.now() - hit.at < WT_CACHE_MS;
+    if (hit && !matches) wtCache.delete(key);
+    if (!probe || wt.available === false) return matches ? hit.data : null;
+    const entry = { at: Date.now(), head: wt.head, branch: wt.branch, workspaceId: ws.id, baseChoice, data: null };
+    wtCache.set(key, entry);
+    return gitSlots(() => probe(wt, baseChoice)).then(data => {
+      entry.data = data;
+      return data;
+    }, () => {
+      if (wtCache.get(key) === entry) wtCache.delete(key);
+      return null;
     });
-    wtCache.set(wt.path, { at: Date.now(), head: wt.head, branch: wt.branch, data });
-    data.catch(() => { if (wtCache.get(wt.path)?.data === data) wtCache.delete(wt.path); });
-    return data;
   }
 
   /**
@@ -87,7 +125,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
 
   /**
    * One `git worktree list` + meta + sessions + stats by default; dirty/ahead (git per worktree) only with `enrich`
-   * (or from a fresh cache entry), so a repository with 20 worktrees lists instantly.
+   * (or from a completed cache entry). Fast lists never join the enrichment queue.
    */
   async function listWorktrees(ws, enrich = false) {
     const list = await git.worktrees(ws.path);
@@ -102,7 +140,9 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       }
     }
     if (tagged) store.save();
-    return [...(await Promise.all(list.map((wt) => worktreeView(ws, wt, enrich)))), ...orphanWorktrees(list)];
+    const placed = treeSessions(list);
+    const probe = enrich ? worktreeProbes(ws) : null;
+    return [...(await Promise.all(list.map(wt => worktreeView(ws, wt, probe, placed.get(metaKey(wt.path)))))), ...orphanWorktrees(list)];
   }
 
   /**
@@ -118,26 +158,23 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     try {
       dirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory() && !/\.stale-\d+$/.test(d.name)).map((d) => path.join(root, d.name));
     } catch {}
-    return dirs.filter((p) => {
+    const listed = new Set(list.map(w => metaKey(w.path)));
+    return dirs.flatMap((p) => {
+      if (listed.has(metaKey(p))) return [];
       const meta = orch.worktreeMeta(p);
-      if (!meta?.createdBy || list.some((w) => samePath(w.path, p))) return false;
-      return meta.repo ? samePath(meta.repo, main) : !config.worktreeRoot; // the default <repo>-worktrees is this repo's
-    }).map((p) => {
-      const meta = orch.worktreeMeta(p);
-      return {
+      if (!meta?.createdBy || (meta.repo ? !samePath(meta.repo, main) : config.worktreeRoot)) return [];
+      return [{
         path: p, branch: null, head: null, main: false, orphan: true, detached: false, enriched: true, dirty: null, ahead: null,
         taskId: null, taskStatus: null, pr: null, sessions: 0, running: 0, lastActivityAt: meta.lastError?.at ?? null,
         meta, createdBy: meta.createdBy || 'external',
-      };
+      }];
     });
   }
 
-  async function worktreeView(ws, wt, enrich) {
-    const probe = worktreeGit(ws, wt, { enrich });
-    const info = probe ? await probe.catch(() => null) : null;
+  async function worktreeView(ws, wt, probe, placed = sessionsIn(wt.path)) {
+    const task = taskOf(ws, wt, placed);
+    const info = await worktreeGit(ws, wt, task?.targets?.[0], probe);
     const unavailable = wt.available === false || (probe && !info);
-    const task = taskOf(ws, wt);
-    const placed = sessionsIn(wt.path);
     const here = placed.filter(s => !s.archived);
     const meta = orch.worktreeMeta(wt.path) || {};
     const generatedLabel = meta.label && placed.some(s => s.plan && s.worktreeName === meta.label &&
@@ -164,12 +201,18 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     };
   }
   /** A registered workspace or one of its worktrees (the only folders /api/open and worktree meta accept). */
-  async function registeredFolder(p, { includeUnavailable = false } = {}) {
+  async function registeredFolder(p) {
     const direct = db.workspaces.find(ws => samePath(ws.path, p));
     if (direct) return direct;
+    return (await registeredTree(p, false))?.ws ?? null;
+  }
+
+  async function registeredTree(p, includeUnavailable) {
     for (const ws of db.workspaces) {
-      if (ws.isGit && (await git.worktrees(ws.path).catch(() => [])).some((w) =>
-        (includeUnavailable || w.available !== false) && samePath(w.path, p))) return ws;
+      if (!ws.isGit) continue;
+      const wt = (await git.worktrees(ws.path).catch(() => [])).find(w =>
+        (includeUnavailable || w.available !== false) && samePath(w.path, p));
+      if (wt) return { ws, wt };
     }
     return null;
   }
@@ -293,9 +336,13 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   route('GET', '/api/workspaces/:id/worktrees', ({ params, query }) => listWorktrees(getWs(params.id), query.enrich === '1'));
   route('GET', '/api/worktrees/info', async ({ query }) => {
     const p = check(query, { path: 'string' }).path;
-    const ws = (await registeredFolder(p, { includeUnavailable: true })) || fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${p}`);
-    const wt = ws.isGit && (await git.worktrees(ws.path)).find((w) => samePath(w.path, p)) || fail(404, `не рабочее дерево ${ws.name}: ${p}`);
-    return worktreeView(ws, wt, true);
+    const direct = db.workspaces.find(ws => samePath(ws.path, p));
+    const found = direct ? { ws: direct, wt: direct.isGit && (await git.worktrees(direct.path)).find(w => samePath(w.path, p)) }
+      : await registeredTree(p, true);
+    if (!found) fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${p}`);
+    const { ws, wt } = found;
+    if (!wt) fail(404, `не рабочее дерево ${ws.name}: ${p}`);
+    return worktreeView(ws, wt, worktreeProbes(ws));
   });
   route('POST', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
     const ws = getWs(params.id);
@@ -312,6 +359,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       });
       if (wt.main || wt.locked || cleanup.reservedPath(wt.path)) fail(409, 'Ветка занята основным, заблокированным или удаляемым деревом');
       verifyWorktreeOwner(ws, wt);
+      wtCache.delete(metaKey(wt.path));
       const meta = createdFrom ? orch.markWorktree(wt.path, { createdBy: 'user', createdFrom }) : orch.worktreeMeta(wt.path);
       orch.markWorktree(ws.path, { lastError: undefined });
       return { ...wt, ...(meta ? { meta } : {}) };
@@ -409,7 +457,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     },
     removed: (p, { preserveChats }) => {
       if (!preserveChats) for (const s of sessionsIn(p)) if (!s.archived) sessions.archive(s.id, true);
-      wtCache.delete(p);
+      wtCache.delete(metaKey(p));
       orch.markWorktree(p, { lastError: undefined });
     },
     sleep: (p) => orch.markWorktree(p, { sleeping: true }),
@@ -417,6 +465,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   const retention = createWorktreeRetention({ store, cleanup });
   sessions.hooks.worktreeReserved = cleanup.reservedPath;
   sessions.hooks.worktreeRetention = retention.runDue;
+  sessions.hooks.worktreeRetentionBusy = () => retention.view().running;
   route('GET', '/api/worktrees/cleanup/policy', () => retention.view());
   route('PUT', '/api/worktrees/cleanup/policy', ({ body }) => retention.update(body));
   route('POST', '/api/worktrees/cleanup/candidates', ({ body }) => retention.candidates(body));
@@ -466,7 +515,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     const facts = await gitFacts(ws, wt, base);
     const unsynced = !facts.pushed && facts.hasRemote;
     if (!body.force && (facts.status || !facts.integrated || unsynced)) {
-      const info = await worktreeGit(ws, wt, { fresh: true })?.catch(() => null);
+      const info = await worktreeGit(ws, wt, base, worktreeProbes(ws));
       const dirty = info?.dirty || Number(!!facts.status);
       const ahead = info?.ahead ?? null;
       reportCleanup(wt.path, [
@@ -507,7 +556,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       const r = await git.git(ws.path, ['branch', body.deleteBranch === 'force' ? '-D' : '-d', '--', wt.branch], { ok: [0, 1] });
       branchDeleted = r.code === 0; // -d refuses an unmerged branch: kept
     }
-    wtCache.delete(wt.path);
+    wtCache.delete(metaKey(wt.path));
     return { removed: true, branchDeleted, archivedSessions: here.length };
   }
   route('PATCH', '/api/worktrees/meta', async ({ body }) => {

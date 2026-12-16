@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { Bot, ChevronDown, Workflow, X } from 'lucide-react'
 import { showPanel } from '../../store'
 import type { Session } from '../../types'
+import { statusText } from '../bits'
 import { IconButton, Popover } from '../ui'
 
 const grades: Record<string, string> = {
@@ -17,7 +18,13 @@ export function ExecutionDetails({ session }: { session: Session }) {
   const selected = session.modelSelection
   if (!route && !plan && !selected?.grade) return null
   const team = route?.executionMode === 'team' || (plan?.nodes.length ?? 0) > 1
-  const label = route?.state === 'selection_required' ? 'Нужен выбор' : route?.assessmentPending ? 'Оценка задачи'
+  const assessment = plan ? undefined : route?.assessmentStatus
+  const label = route?.state === 'selection_required' || assessment === 'selection_required' ? 'Нужен выбор'
+    : assessment === 'unresolved' ? 'Объём не определён'
+    : assessment === 'ended' ? 'Ход завершён'
+    : assessment === 'working' ? 'Выполняется в этом чате'
+    : assessment === 'inactive' ? statusText(session)
+    : assessment === 'pending' || route?.assessmentPending && !plan ? 'Оценка задачи'
     : route?.executionMode === 'plan' ? 'Только план' : team ? 'Команда'
     : session.parentId ? 'Исполнитель' : route?.strategy === 'direct' ? 'Ответ в чате' : 'Один агент'
   const Icon = team ? Workflow : Bot

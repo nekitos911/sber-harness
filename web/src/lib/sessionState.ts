@@ -1,4 +1,4 @@
-import type { Session } from '../types'
+import type { Session, SessionPlan } from '../types'
 
 /** What a session is doing, as the UI shows it: every state has its own icon, colour and words. */
 export type VisualState =
@@ -55,26 +55,79 @@ export function workflowStage(workflow: Workflow) {
   return workflow.phase === 'implementing' && workflow.openIssues ? 'Исправление замечаний' : WORKFLOW_PHASE[workflow.phase]
 }
 
-export const PLAN_STATE: Record<NonNullable<Session['orchestrationPlan']>['nodes'][number]['state'], string> = {
+export const PLAN_STATE: Record<SessionPlan['nodes'][number]['state'], string> = {
   pending: 'ожидает запуска', dispatching: 'запускается', running: 'в работе', verifying: 'проверяется',
   accepted: 'результат принят', blocked: 'заблокировано', failed: 'ошибка', cancelled: 'отменено', recovering: 'восстанавливается',
 }
 
+export function isSettledTeamPlan(plan: SessionPlan) {
+  // A retained settlement timestamp alone cannot resolve an unfinished step.
+  return !!plan.settledAt && plan.nodes.length > 0 && plan.nodes.every(node =>
+    !node.unknown && !node.waitReason && node.integrationOutcome?.kind !== 'unknown' &&
+    (node.state === 'accepted' || node.state === 'blocked' || node.state === 'failed' || node.state === 'cancelled'))
+}
+
+type TeamMember = Pick<Session, 'status' | 'report'> &
+  Partial<Pick<Session, 'plan' | 'id' | 'parentId' | 'orchestrationPlan' | 'turnStartedAt' | 'finishedAt'>>
+
+const failedStatus = (w: TeamMember) => w.status === 'failed' || w.status === 'error'
+const failedReport = (w: TeamMember) => w.report?.status === 'failed' || w.report?.status === 'timeout'
+
+function planSettlement(plan?: SessionPlan) {
+  return plan && isSettledTeamPlan(plan) ? plan.settledAt ?? undefined : undefined
+}
+
+function activeWorkerIssue(worker: TeamMember, plan: SessionPlan | undefined, settledAt: number | undefined) {
+  const assignment = worker.plan
+  const node = worker.id == null ? undefined : plan?.nodes.find(n => n.sessionId === worker.id &&
+    (!assignment || n.id === assignment.nodeId))
+  if (plan && assignment && (assignment.planId !== plan.id || !node ||
+    (node.attemptRevision != null && node.attemptRevision !== assignment.revision))) return false
+
+  const started = worker.turnStartedAt
+  const report = worker.report
+  const freshReport = report && failedReport(worker) && (started == null || report.at >= started)
+  if (settledAt != null) {
+    // The turn of a bound attempt can finish after the scheduler archives its result.
+    const statusAt = started ?? worker.finishedAt ?? report?.at
+    const reportAt = started ?? report?.at
+    return (failedStatus(worker) && (statusAt != null ? statusAt > settledAt : !node)) ||
+      (freshReport && reportAt != null && reportAt > settledAt)
+  }
+  if (node?.state === 'accepted' && !node.unknown && !node.waitReason && node.integrationOutcome?.kind !== 'unknown') {
+    // Acceptance resolves the report. The current chat status can still show a failure.
+    return failedStatus(worker)
+  }
+  return failedStatus(worker) || !!freshReport
+}
+
 /** Process termination, worker reports and scheduler acceptance are independent facts. */
-export function teamProgress(members: (Pick<Session, 'status' | 'report'> & Partial<Pick<Session, 'plan' | 'id'>>)[], plan?: Session['orchestrationPlan']) {
+export function teamProgress(members: TeamMember[], plan?: SessionPlan, { activeIssuesOnly = false } = {}) {
   // An old attempt stays in history. Its report is not a failure of the replacement.
   const workers = plan ? members.filter(w => w.plan?.planId !== plan.id ||
     plan.nodes.some(n => n.id === w.plan?.nodeId && n.sessionId === w.id)) : members
   const stopped = workers.filter(w => w.status === 'stopped' || w.report?.status === 'stopped').length
   const reported = workers.filter(w => w.report?.status === 'done').length
-  const failed = workers.filter(w => ['failed', 'error'].includes(w.status) || ['failed', 'timeout'].includes(w.report?.status ?? '')).length
+  const failed = workers.filter(w => failedStatus(w) || failedReport(w)).length
   const nodes = plan?.nodes ?? []
   const accepted = nodes.filter(n => n.state === 'accepted' && !n.unknown && n.waitReason !== 'clarification').length
   const verifying = nodes.filter(n => n.state === 'verifying').length
   const blocked = nodes.filter(n => n.state === 'blocked').length
   const failedNodes = nodes.filter(n => n.state === 'failed').length
-  const issue = [blocked && `Заблокировано узлов: ${blocked}`, failedNodes && `Ошибки узлов: ${failedNodes}`,
-    failed && `Исполнителей с ошибкой: ${failed}`].filter(Boolean).join(' · ')
+  const settledAt = activeIssuesOnly ? planSettlement(plan) : undefined
+  let issueWorkers = failed
+  if (activeIssuesOnly) {
+    const parents = new Map(members.map(w => [w.id, w.orchestrationPlan]))
+    issueWorkers = workers.filter(w => {
+      const nested = w.parentId ? parents.get(w.parentId) : undefined
+      return nested && w.plan?.planId === nested.id
+        ? activeWorkerIssue(w, nested, planSettlement(nested))
+        : activeWorkerIssue(w, plan, settledAt)
+    }).length
+  }
+  const issue = [settledAt == null && blocked && `Заблокировано узлов: ${blocked}`,
+    settledAt == null && failedNodes && `Ошибки узлов: ${failedNodes}`,
+    issueWorkers && `Исполнителей с ошибкой: ${issueWorkers}`].filter(Boolean).join(' · ')
   const summary = [
     plan && `Принято ${accepted} из ${nodes.length}`, stopped && `Остановлено ${stopped}`,
     failed && `С ошибкой ${failed}`, verifying && `На проверке ${verifying}`,

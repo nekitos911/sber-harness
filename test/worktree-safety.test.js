@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { git, worktrees } from '../server/git.js';
 import { createWorktreeCleanup, cleanupStatus, unchangedOrphan, verifyWorktreeOwner } from '../server/worktree-cleanup.js';
 import { registerWorkspaceRoutes } from '../server/workspace-routes.js';
@@ -93,4 +95,77 @@ test('active includeDirs observer blocks force and batch even when its chat look
   const result = await preview({ body: { operation: 'sleep', rows: [{ workspaceId: ws.id, path: wt.path }] } });
   assert.match(result.rows[0].reasons[0], /фоновый процесс/);
   assert.ok(fs.existsSync(wt.path));
+});
+
+test('fast list returns placement while enrichment is blocked and explicit refresh reads new changes', async t => {
+  const { ws, wt } = await fixture(t);
+  const routes = new Map();
+  const task = { id: 'task', status: 'in_progress' };
+  const db = { workspaces: [ws], tasks: [task], sessions: [
+    { cwd: path.join(wt.path, 'src'), status: 'running' },
+    { cwd: ws.path, worktreePath: wt.path, status: 'idle' },
+    { cwd: wt.path, worktreePath: ws.path, status: 'idle' },
+    { cwd: wt.path, archived: true },
+    { cwd: wt.path, virtual: true },
+  ] };
+  await registerWorkspaceRoutes({
+    config: {}, store: { db }, getWs: () => ws,
+    route: (method, url, fn) => routes.set(method + ' ' + url, fn),
+    sessions: { hooks: {}, reresolveWorkspaces() {}, autoArchive() {}, purge() {} },
+    projectSettings: { baseForAsync: async () => 'main' },
+    orch: {
+      worktreeMeta: () => ({}),
+      async linkAgentWorktrees([[workspace, list]]) {
+        task.worktrees = list.filter(row => !row.main).map(row => ({ workspaceId: workspace.id, path: row.path }));
+      },
+    },
+  });
+  const get = routes.get('GET /api/workspaces/:id/worktrees');
+  const read = async enrich => (await get({ params: ws, query: enrich ? { enrich: '1' } : {} })).find(row => !row.main);
+  const blocked = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const execFile = childProcess.execFile;
+  childProcess.execFile = function (file, args, opts, callback) {
+    if (file !== 'git' || args[0] !== 'status' || opts.cwd !== wt.path) return execFile(file, args, opts, callback);
+    blocked.resolve();
+    return execFile(file, args, opts, (...result) => release.promise.then(() => callback(...result)));
+  };
+  syncBuiltinESMExports();
+  const rich = read(true);
+  const timeout = AbortSignal.timeout(3000);
+  const timedOut = new Promise((_, reject) => timeout.addEventListener('abort', () => reject(timeout.reason), { once: true }));
+  try {
+    await Promise.race([blocked.promise, rich, timedOut]);
+    const row = await Promise.race([read(false), timedOut]);
+    assert.deepEqual([row.enriched, row.dirty, row.ahead, row.available], [false, null, null, undefined]);
+    assert.deepEqual([row.taskId, row.sessions, row.running], [task.id, 2, 1]);
+  } finally {
+    release.resolve();
+    childProcess.execFile = execFile;
+    syncBuiltinESMExports();
+    await rich;
+  }
+  assert.equal((await read(false)).dirty, 0);
+  fs.writeFileSync(path.join(wt.path, 'change.txt'), 'new change');
+  assert.equal((await read(true)).dirty, 1);
+  assert.equal((await read(false)).dirty, 1);
+
+  const tree = (await git(ws.path, ['write-tree'])).stdout.trim();
+  const commit = async (message, parents = []) =>
+    (await git(ws.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit-tree', tree, '-m', message, ...parents])).stdout.trim();
+  const base = await commit('base');
+  const head = await commit('change', ['-p', base]);
+  await git(ws.path, ['update-ref', 'refs/heads/main', base]);
+  await git(ws.path, ['update-ref', 'refs/heads/feature', head]);
+  assert.deepEqual([(await read(false)).head, (await read(false)).dirty], [head, null]);
+  assert.equal((await read(true)).ahead, 1);
+  await git(ws.path, ['update-ref', 'refs/heads/main', head, base]);
+  const info = routes.get('GET /api/worktrees/info');
+  assert.equal((await info({ query: { path: wt.path } })).ahead, 0);
+
+  fs.renameSync(path.join(wt.path, '.git'), path.join(wt.path, 'old-gitfile'));
+  await git(wt.path, ['init', '-q', '-b', 'feature']);
+  const unavailable = await read(false);
+  assert.deepEqual([unavailable.available, unavailable.head, unavailable.dirty, unavailable.ahead], [false, '', null, null]);
 });

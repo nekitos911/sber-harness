@@ -22,17 +22,22 @@ export function registerFileRoutes({ route, config, store, sessions, tasks, bus,
     return { key: task ? tasks.key(task) : null, since: s.createdAt || 0 };
   };
   const sddSeen = new Map(); // session id -> last JSON
+  let closed = false;
   let sddBusy = false;
+  let runningChecks = 0;
   const sddTimer = setInterval(async () => {
-    if (!wss.clients.size || sddBusy) return;
+    if (closed || !wss.clients.size || sddBusy) return;
     sddBusy = true;
     try {
       for (const s of db.sessions.filter((x) => x.status === 'running' && !x.virtual && x.cwd)) {
+        if (closed) break;
         const data = await readSdd(s.cwd, sddScope(s));
         const json = JSON.stringify(data);
         if ((sddSeen.get(s.id) ?? '{"plans":[]}') !== json) bus.send({ t: 'sdd', cwd: s.cwd, sessionId: s.id, ...data });
         sddSeen.set(s.id, json);
       }
+    } catch (error) {
+      console.error('[sdd]', error.message);
     } finally {
       sddBusy = false;
     }
@@ -78,6 +83,12 @@ export function registerFileRoutes({ route, config, store, sessions, tasks, bus,
   registerProjectHooks({ route, store, sessions });
   route('GET', '/api/projects/settings', async ({ query }) => ({ projects: await projectSettings.summary(query.workspaceId) }));
   route('POST', '/api/checks/run', async ({ body }) => {
+    if (closed) fail(409, 'Harness останавливается');
+    runningChecks++;
+    try { return await runProjectCheck(body); }
+    finally { runningChecks--; }
+  });
+  async function runProjectCheck(body) {
     check(body, { workspaceId: 'string', command: 'string?' });
     const ws = db.workspaces.find((w) => w.id === body.workspaceId && !w.kind) || fail(404, `проект ${body.workspaceId} не найден`);
     const configured = projectSettings.configuredCheck(ws.id);
@@ -100,7 +111,12 @@ export function registerFileRoutes({ route, config, store, sessions, tasks, bus,
       command, cwd: ws.path, scope: 'repository', at: Date.now(), head: before?.head ?? null, output: r.output.slice(-6000) };
     projectSettings.recordCheck(ws.id, { ...result, fingerprint: before?.fingerprint, output: undefined }, finish);
     return result;
-  });
+  }
 
-  return () => clearInterval(sddTimer);
+  function closeFiles() {
+    closed = true;
+    clearInterval(sddTimer);
+  }
+  closeFiles.hasUpdateActivity = () => sddBusy || runningChecks > 0;
+  return closeFiles;
 }

@@ -6,7 +6,7 @@ import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
-import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, webQuery } from '../../lib/toolRun'
+import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, toolStatus, webQuery } from '../../lib/toolRun'
 import { emptyInput, summarizeInput } from '../../lib/toolcall'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
@@ -67,7 +67,7 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
     case 'edit': {
       const e = chatEditSummary(t)
       const path = e?.file ?? file
-      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'error' ? 'Правка' : 'Изменено'} <span className="mono">{path ? safeToolText(basename(path)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
+      return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'ok' && path ? 'Изменено' : 'Правка'} <span className="mono">{path ? safeToolText(basename(path)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
     case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input) || 'Команда'}</span> }
     case 'search': {
@@ -221,13 +221,17 @@ const StepDetails = memo(function StepDetails({ message, status }: { message: Me
   )
 })
 
-export const ToolStep = memo(function ToolStep({ m, standalone = false, live = false, open, onToggle, defaultOpen }: { m: Message; standalone?: boolean; live?: boolean; open?: boolean; onToggle?: (value: boolean) => void; defaultOpen?: boolean }) {
+export const ActiveToolTurnContext = createContext<{ sessionId: string; turn: number } | null>(null)
+
+export const ToolStep = memo(function ToolStep({ m, standalone = false, live: runLive, open, onToggle, defaultOpen }: { m: Message; standalone?: boolean; live?: boolean; open?: boolean; onToggle?: (value: boolean) => void; defaultOpen?: boolean }) {
   const t = m.tool!
+  const activeTurn = useContext(ActiveToolTurnContext)
+  const live = runLive ?? (activeTurn?.sessionId === m.sessionId && activeTurn.turn === m.turn)
   const [localOpen, setLocalOpen] = useState(!!defaultOpen)
   const expanded = open ?? localOpen
   const shell = toolKind(t.name) === 'shell'
   const shellResult = shell ? shellDetails(t, 'summary') : undefined
-  const detail = shellResult ?? { status: t.status, exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
+  const detail = shellResult ?? { status: toolStatus(t), exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
   const { status, exitCode, durationMs } = detail
   const { icon, text } = stepLine(t.status === status ? t : { ...t, status })
   const mode = useContext(ChatModeContext)

@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ConnectionState } from './ConnectionState'
 import { Coffee, ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api'
-import { openScreen, setState, useFeature, useStore, type KeepAwakeState } from '../store'
+import { getState, openScreen, setState, useFeature, useStore, type AppVersion, type KeepAwakeState } from '../store'
 import { runAction } from '../lib/jobs'
 import { Button, Popover } from './ui'
 import { WorkflowTools } from './WorkflowTools'
 import { ResourceMonitor } from './ResourceMonitor'
 import { TokenUsage } from './TokenUsage'
 import { healthMaxAge, integrationHealth, overallHealth, type Health } from '../lib/statusHealth'
+import { getOutbox } from '../lib/outbox'
+import { useSettingsEdits } from '../lib/settingsAutosave'
+import { availableUiVersion, hasUiInput, loadedUiVersion, nextUiVersion, reloadBlock, subscribeUiVersion } from '../lib/uiVersion'
 
 type Role = 'tasks' | 'pr'
 interface ServiceCheck { server: string | null; ok: boolean; missing: string[]; error?: string; checkedAt?: number }
@@ -70,6 +73,63 @@ function KeepAwake() {
         </label>)}
       </div>
     </Popover>
+  </>
+}
+
+function VersionNotice({ loaded, offered, server }: { loaded: string | null; offered: string | null; server?: string }) {
+  const [dialogVersion, setDialogVersion] = useState<string | null>(null)
+  const [reason, setReason] = useState<string | null>(null)
+  const anchor = useRef<HTMLButtonElement>(null)
+  const cancel = useRef<HTMLButtonElement>(null)
+  const composing = useRef(false)
+  const settings = useSettingsEdits()
+  useEffect(() => {
+    const start = () => { composing.current = true }
+    const end = () => { composing.current = false }
+    document.addEventListener('compositionstart', start)
+    document.addEventListener('compositionend', end)
+    return () => {
+      document.removeEventListener('compositionstart', start)
+      document.removeEventListener('compositionend', end)
+    }
+  }, [])
+  const check = () => reloadBlock(getState(), navigator.onLine, getOutbox().length > 0 ||
+    settings.saving || settings.edits.length > 0, composing.current || hasUiInput(document))
+  const close = () => setDialogVersion(null)
+  const open = !!offered && offered === dialogVersion
+  const mismatch = loaded && server && loaded !== server
+
+  return <div className="sb-ui-versions">
+    {mismatch && <span role="status">Интерфейс {loaded} · Сервер {server}<small>Активные задачи продолжаются</small></span>}
+    {offered && <button ref={anchor} type="button" className="sb-mcp" aria-haspopup="dialog" aria-expanded={open}
+      onClick={() => { if (open) close(); else { setReason(check()); setDialogVersion(offered) } }}>
+      Обновить до {offered}
+    </button>}
+    <Popover anchor={anchor} open={open} onClose={close} initialFocus={cancel}
+      placement="top-end" label="Обновление окна" className="sb-ui-update">
+      {reason ? <p role="status">{reason} Можно открыть новое окно и продолжить работу в текущем.</p>
+        : <p>Окно загрузит интерфейс {offered}. Активные задачи продолжаются.</p>}
+      {!reason && <Button size="sm" onClick={() => {
+        if (nextUiVersion(loaded, availableUiVersion()) !== offered) { close(); return }
+        const blocked = check()
+        if (blocked) setReason(blocked)
+        else window.location.reload()
+      }}>Обновить это окно</Button>}
+      <Button ref={cancel} size="sm" variant="ghost" onClick={() => { close(); anchor.current?.focus() }}>
+        Оставить текущее окно
+      </Button>
+    </Popover>
+  </div>
+}
+
+function VersionStatus({ version }: { version: AppVersion | null }) {
+  const [loaded] = useState(() => loadedUiVersion(document))
+  const available = useSyncExternalStore(subscribeUiVersion, availableUiVersion)
+  const offered = nextUiVersion(loaded, available)
+  const mismatch = loaded && version && loaded !== version.version
+  return <>
+    {!mismatch && version && <span className="sb-version mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия Harness'}>v{version.version}</span>}
+    {(mismatch || offered) && <VersionNotice key={offered} loaded={loaded} offered={offered} server={version?.version} />}
   </>
 }
 
@@ -187,7 +247,7 @@ export function StatusBar() {
 
   return (
     <footer className="statusbar">
-      {version && <span className="sb-version mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия Harness'}>v{version.version}</span>}
+      <VersionStatus version={version} />
       <button type="button" className="sb-mcp sb-setup" data-tip="Мастер настройки" aria-label="Мастер настройки" onClick={() => openScreen('setup')}>
         <SlidersHorizontal size={13} aria-hidden /><span>Мастер настройки</span>
       </button>

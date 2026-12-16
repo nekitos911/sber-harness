@@ -43,7 +43,7 @@ export function runtimeProof(token, challenge, { pid, instanceId, dataDir, url }
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const local = req => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && !req.harnessActor;
 
-export function createRuntimeControl({ store, config, sessions, getUrl, shutdown, resourceOptions }) {
+export function createRuntimeControl({ store, config, sessions, getUrl, shutdown, resourceOptions, hasUpdateActivity, updateProbesAvailable }) {
   const { db } = store;
   const instanceId = randomUUID();
   const currentPlans = () => Object.values(db.orchestrationPlans ?? {}).filter(plan => !plan.settledAt);
@@ -82,9 +82,14 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
   }
   let timer;
   let requests = 0;
+  let reads = 0;
+  let jsonRequests = 0;
   let stopping = false;
+  let updating = false;
   let storageError = null;
   const identity = () => ({ pid: process.pid, instanceId, dataDir: config.dataDir, url: getUrl() });
+  const supportsUpdateHandoff = () => typeof hasUpdateActivity === 'function' &&
+    typeof store.hasPendingWrites === 'function' && (updateProbesAvailable?.() ?? true);
 
   function status(withNotifications = false) {
     const receipts = pendingMutations(config);
@@ -121,15 +126,83 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
         ({ id, kind, text, sessionId, taskId, read })) }) };
   }
 
-  function finish() {
+  function updateBlocker() {
+    if (closed || mode === 'draining') return 'Harness уже завершает работу';
+    const state = status();
+    if (state.active || reads || jsonRequests || measuringUntil !== null || state.activeWorkers || state.executionQueued ||
+        state.waitingForMemory || state.waitingForBuild) return 'Есть активные операции или работа ожидает допуска';
+    const autoResume = config.recovery?.autoResume;
+    const chatById = new Map(db.sessions.map(s => [s.id, s]));
+    const canResume = s => s && !s.archived && !s.stopping && s.status !== 'stopped';
+    const reconciliation = s => s.startBlocked === 'reconciliation' || s.interrupted?.reason === 'unknown_result' ||
+      s.interrupted?.reason === 'unknown_delivery' || s.acpRecovery?.reason === 'unknown_delivery';
+    const planWork = currentPlans().some(plan => {
+      const owner = chatById.get(plan.owner);
+      return plan.nodes.some(node => {
+        if (['dispatching', 'running', 'verifying'].includes(node.state)) return true;
+        if (node.state === 'recovering') {
+          const worker = chatById.get(node.sessionId);
+          if (!autoResume || !canResume(owner) || !canResume(worker) || worker.workerLiveness?.state === 'unverifiable') return false;
+          // A confirmed native verification can permit recovery even after an unknown result.
+          return !reconciliation(worker) || (worker.interrupted?.reason === 'unknown_result' && !worker.acpRecovery &&
+            db.nativeWorkflows?.[worker.id]?.verification?.passed === true);
+        }
+        return node.state === 'pending' && !node.clarification && node.waitReason !== 'required_mcp' &&
+          config.orchestration?.strategy !== 'plan' && canResume(owner) &&
+          !(node.access === 'write' && reconciliation(owner)) &&
+          (node.dependencies ?? []).every(id => plan.nodes.some(dep => dep.id === id && dep.state === 'accepted'));
+      });
+    });
+    const sddReplay = Object.entries(db.sddCycles ?? {}).some(([id, cycle]) => {
+      const owner = chatById.get(id);
+      if (!owner || owner.archived) return false;
+      if (['author', 'repair'].includes(cycle.phase) && cycle.notice && canResume(owner) && !reconciliation(owner)) {
+        return !sessions.readDelivery?.(id, `sdd-${cycle.cycle}-${cycle.notice.stage}-${cycle.round ?? 1}`);
+      }
+      const implementation = chatById.get(cycle.implementationId);
+      return cycle.phase === 'done' && cycle.implementationText && canResume(implementation) &&
+        !reconciliation(implementation) && !sessions.readDelivery?.(implementation.id, `sdd-${cycle.cycle}-implementation`);
+    });
+    if (planWork || sddReplay || db.tasks?.some(task => task.checks?.state === 'running' ||
+        (task.review?.state === 'reviewing' && canResume(chatById.get(task.review.reviewerSessionId)) &&
+          !reconciliation(chatById.get(task.review.reviewerSessionId))))) {
+      return 'Ожидается завершение принятого плана или проверки';
+    }
+    if (db.sessions.some(s => !s.archived && (
+      s.status === 'running' || s.stopping || s.turnClosing || s.waitingFor || s.pendingQuestion || s.openQuestionCount ||
+      s.bgShells?.length || (canResume(s) && !reconciliation(s) && (s.queue?.length || s.revive?.due || s.startRetryAt ||
+        s.startRetryNotBefore > Date.now() || (s.interrupted && !s.interrupted.dismissedAt))) ||
+      (s.acpRecovery && !s.acpRecovery.cancelled && (s.acpRecovery.state === 'running' || s.acpRecovery.resumePreparing ||
+        (autoResume && s.status !== 'stopped' && s.acpRecovery.state === 'required' &&
+          s.acpRecovery.reason === 'session_terminated' && !s.acpRecovery.attemptId)))
+    ))) return 'Ожидается завершение работы, ответа или восстановления';
+    if ([db.acpInFlight, db.headlessInFlight, db.steerInFlight].some(records => Object.keys(records ?? {}).length)) {
+      return 'Ожидается сверка незавершённой операции';
+    }
+    // Both probes are synchronous and read-only. An unavailable probe cannot certify quiescence.
+    if (!supportsUpdateHandoff() || hasUpdateActivity() !== false) return 'Фоновая работа не подтверждена как завершённая';
+    if (store.hasPendingWrites() !== false) return 'Ожидается сохранение данных';
+    return null;
+  }
+
+  function finish(forUpdate = false) {
     if (stopping) return;
     // Surface write failures before dismissing the operator's last connection.
-    store.checkpoint();
+    try { store.checkpoint(); }
+    catch (error) {
+      if (forUpdate) fail(409, 'Не удалось сохранить данные перед обновлением');
+      throw error;
+    }
+    storageError = null;
     stopping = true;
+    updating = forUpdate;
     mode = 'shutting_down';
     sessions.pauseExecution(true);
     clearInterval(timer);
-    setImmediate(() => shutdown().catch(error => console.error('[runtime] shutdown', error)));
+    const closeRuntime = () => shutdown().catch(error => console.error('[runtime] shutdown', error));
+    // Close background timers before the event loop can start a new poll after the idle check.
+    if (forUpdate) queueMicrotask(closeRuntime);
+    else setImmediate(closeRuntime);
   }
   function tick() {
     try {
@@ -157,6 +230,18 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
   function control(action, body) {
     if (body?.instanceId !== instanceId) fail(409, 'Экземпляр Harness изменился. Обновите статус.');
     if (mode === 'shutting_down' || stopping) fail(409, 'Harness останавливается');
+    if (Object.hasOwn(body, 'forUpdate')) {
+      if (action !== 'shutdown' || typeof body.forUpdate !== 'boolean') fail(400, 'Некорректный параметр forUpdate');
+      if (body.forUpdate) {
+        if (Object.hasOwn(body, 'stopActive') || Object.hasOwn(body, 'confirmed')) {
+          fail(400, 'Обновление допускает только штатную остановку');
+        }
+        const blocked = updateBlocker();
+        if (blocked) fail(409, blocked);
+        finish(true);
+        return status();
+      }
+    }
     storageError = null;
     if (action === 'shutdown') {
       if (body.stopActive === true && body.confirmed !== true) fail(400, 'Требуется подтверждение остановки активной работы');
@@ -190,6 +275,11 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
   return {
     identity,
     close() { closed = true; clearInterval(timer); },
+    beginJsonRequest() {
+      if (updating) fail(409, 'Harness останавливается');
+      jsonRequests++;
+      return () => { jsonRequests--; };
+    },
     register(route) {
       route('GET', '/api/runtime/resources', ({ req }) => {
         if (!local(req)) fail(403, 'Ресурсы доступны только локальному владельцу');
@@ -211,7 +301,7 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
       });
       route('GET', '/api/runtime/status', ({ req, query }) => {
         if (!local(req)) fail(403, 'Управление доступно только локальному владельцу');
-        return status(query.notifications === '1');
+        return { ...status(query.notifications === '1'), updateHandoff: supportsUpdateHandoff() };
       });
       for (const action of ['pause', 'resume', 'drain', 'cancel-drain', 'shutdown']) {
         route('POST', '/api/runtime/' + action, ({ req, body }) => {
@@ -228,7 +318,14 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
         const sid = chat ? decodeURIComponent(chat[1]) : pathname === '/api/agent/worker_done' && req.headers['x-harness-session'];
         if (sid && sessions.executionQueued(sid)) await awaitMeasurement();
       }
-      if (pathname.startsWith('/api/runtime/') || method === 'GET') return call();
+      const runtimeRoute = pathname.startsWith('/api/runtime/');
+      if (updating && (!runtimeRoute || pathname === '/api/runtime/resources')) fail(409, 'Harness останавливается');
+      if (runtimeRoute && pathname !== '/api/runtime/resources') return call();
+      if (method === 'GET') {
+        reads++;
+        try { return await call(); }
+        finally { reads--; }
+      }
       if (mode === 'shutting_down') fail(409, 'Harness останавливается');
       if (body?.manualSend === true && !local(req)) fail(403, 'Ручная отправка доступна только локальному владельцу');
       if (mode === 'draining' && !req.harnessActor && !/\/(answer|permission|resolve|stop|cancel)$/.test(pathname) &&

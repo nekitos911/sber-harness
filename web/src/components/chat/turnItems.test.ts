@@ -3,11 +3,45 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { historyMessages, parseHistoryFile } from '../../../../server/history.js'
-import { buildItems } from './turnItems.ts'
+import { buildItems, groupRecordedTurnFiles, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
 import type { Message } from '../../types'
 
 const file = fileURLToPath(new URL('../../../../test/fixtures/history/HASH/chats/session-2026-11-17T09-12-3f2a.json', import.meta.url))
 const history = historyMessages(parseHistoryFile(file, readFileSync(file, 'utf8')), 'mock')
+
+test('recorded edit footer can attach to a page with no tool calls', () => {
+  const owner = 'sample'
+  const a = { sessionId: owner, turn: 8, sourceTurn: 7, id: 'early-edit', file: 'src/a.js', added: 1, removed: 1 }
+  const b = { ...a, id: 'later-edit', sourceTurn: 8, file: 'c:\\sample\\repo\\SRC\\a.js', added: null, removed: null }
+  const rows = new Map([[turnFilesKey(owner, 8), [a, b]]])
+  const messages = [
+    { id: 'same-turn-other-chat', sessionId: 'other', kind: 'assistant', text: 'synthetic', at: 1, turn: 8 },
+    { id: 'late-answer', sessionId: owner, kind: 'assistant', text: 'synthetic', at: 2, turn: 8 },
+  ] as Message[]
+  const items = buildItems(messages, null, null, 0, undefined, undefined, 'normal', rows)
+  assert.deepEqual(items.map(item => item.kind), ['msg', 'msg', 'recorded-files'])
+  const footer = items.at(-1)
+  assert.equal(footer?.kind, 'recorded-files')
+  if (footer?.kind === 'recorded-files') {
+    assert.deepEqual(groupRecordedTurnFiles(footer.rows, 'C:/sample/repo'), [[a, b]])
+  }
+  assert.deepEqual(messages.map(message => message.id), ['same-turn-other-chat', 'late-answer'])
+})
+
+test('a late empty HTTP page does not hide a successful live edit or duplicate a linked step', () => {
+  const live = { sessionId: 'owner', kind: 'tool', id: 'm1', turn: 1, at: 1, text: '',
+    tool: { id: 'tool1', name: 'edit', status: 'ok', input: { file_path: 'one.txt', old_string: 'a', new_string: 'b' } } } as Message
+  for (const turn of [1, null]) {
+    const items = buildItems([live], turn, null, 0, undefined, undefined, 'normal', new Map())
+    assert.deepEqual(items.map(i => i.kind), ['msg', 'files'])
+  }
+  const reply = { ...live, id: 'm2', turn: 2, kind: 'assistant', tool: undefined, text: 'result' } as Message
+  const rows = new Map([[turnFilesKey('owner', 2), [
+    { sessionId: 'owner', turn: 2, sourceTurn: 1, id: 'm1', file: 'one.txt', added: 1, removed: 1 },
+  ]]])
+  const grouped = buildItems([live, reply], null, null, 0, undefined, undefined, 'normal', rows)
+  assert.deepEqual(grouped.map(item => item.kind), ['msg', 'msg', 'recorded-files'])
+})
 
 test('CLI history without turn ends at the recorded ReadFile call', () => {
   const last = history.at(-1)
@@ -52,6 +86,30 @@ test('auto permissions do not split adjacent calls, hide errors or repeat their 
 })
 
 const request: Message = { id: 'cmd', kind: 'user', from: 'user', text: '/compress', at: 1, turn: 3, sessionId: 'demo', tool: null }
+
+test('active turn comes from the session even when queued or late rows end the page', () => {
+  const session = { status: 'running' as const, turnCount: 2 }
+  const pending: Message = { ...request, kind: 'tool', id: 'new-edit', turn: 2,
+    tool: { id: 'edit', name: 'write_file', input: {}, output: null, status: 'running' } }
+  const old = { ...pending, id: 'old-edit', turn: 1 }
+  const other = { ...pending, id: 'foreign-edit', sessionId: 'other' }
+  const grouped = { ...pending, id: 'read', tool: { ...pending.tool!, id: 'read', name: 'read_file' } }
+  const runningTurn = transcriptRunningTurn(session)
+  assert.equal(runningTurn, 2)
+  const rows = buildItems([old, other, pending, grouped, { ...request, turn: 1 }], runningTurn, null)
+  assert.deepEqual(rows.map(row => row.kind), ['msg', 'msg', 'tools', 'msg'])
+  assert.deepEqual(rows[2].msgs.map(m => m.id), ['new-edit', 'read'])
+  assert.equal(transcriptRunningTurn({ ...session, turnClosing: true }), null)
+  assert.equal(transcriptRunningTurn({ status: 'running' }), null)
+  assert.equal(transcriptRunningTurn({ status: 'idle', turnCount: 2 }), null)
+  assert.equal(transcriptRunningTurn({ ...session, compression: { state: 'running', turn: 3 } }), 3)
+})
+
+test('failed edits with empty arguments do not enter the changed files summary', () => {
+  const message: Message = { ...request, kind: 'tool', id: 'edit',
+    tool: { id: 'edit', name: 'write_file', input: {}, output: 'Synthetic refusal', status: 'ok', exitCode: 1 } }
+  assert.deepEqual(buildItems([message], null, null).map(row => row.kind), ['msg'])
+})
 
 test('a linked clarification continues the same file summary, a new request starts a new one', () => {
   const change = (turn: number) => ({ ...request, kind: 'tool' as const, turn, id: 't' + turn, from: null,
