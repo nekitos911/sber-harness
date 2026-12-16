@@ -202,6 +202,7 @@ export function historyFolder(rec) {
 }
 
 const IO_LIMIT = 12;
+const POLL_LIMIT = 256;
 
 // Both cardinality and payload matter: one CLI file may contain an entire long-running chat.
 function historyCache(limit, byteLimit = Infinity) {
@@ -238,6 +239,7 @@ export function createHistory(config) {
   const loading = new Map();
   const waiting = [];
   let active = 0;
+  let pollCursor = null;
 
   async function limited(fn) {
     if (active < IO_LIMIT) active++;
@@ -272,7 +274,7 @@ export function createHistory(config) {
     return { summary: detached, rec, bytes: Buffer.byteLength(text) };
   }
 
-  async function read(file, needsBody) {
+  async function read(file, needsBody, cacheBody = true) {
     let st;
     try { st = await fs.promises.stat(file); } catch (e) { return missing(e); }
     const stamp = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
@@ -291,7 +293,7 @@ export function createHistory(config) {
     }
     const loaded = await pending;
     if (!loaded || !needsBody?.(loaded.summary, stamp)) return loaded && { summary: loaded.summary };
-    bodies.set(file, { stamp, rec: loaded.rec }, loaded.bytes);
+    if (cacheBody) bodies.set(file, { stamp, rec: loaded.rec }, loaded.bytes);
     return { summary: loaded.summary, rec: loaded.rec };
   }
 
@@ -299,15 +301,23 @@ export function createHistory(config) {
     try { return await limited(() => fs.promises.stat(dir)); } catch (e) { return missing(e); }
   }
 
+  async function historyFiles(dir) {
+    try {
+      const files = await limited(() => fs.promises.readdir(dir));
+      return files.filter(f => /\.(jsonl?|ndjson)$/i.test(f));
+    } catch (e) { return missing(e); }
+  }
+
+  const readBatch = (dir, names, needsBody, cacheBody) =>
+    Promise.all(names.map(name => limited(() => read(path.join(dir, name), needsBody, cacheBody))));
+
   async function* batches(dir, needsBody, folder) {
-    let files;
-    try { files = await limited(() => fs.promises.readdir(dir)); }
-    catch (e) { missing(e); dirIndex.set(dir, { cwds: null }, 0); return; }
-    files = files.filter(f => /\.(jsonl?|ndjson)$/i.test(f));
+    const files = await historyFiles(dir);
+    if (!files) { dirIndex.set(dir, { cwds: null }, 0); return; }
     const cwds = new Set();
     let complete = true, cwdBytes = 0;
     for (let i = 0; i < files.length; i += IO_LIMIT) {
-      const batch = await Promise.all(files.slice(i, i + IO_LIMIT).map(name => limited(() => read(path.join(dir, name), needsBody))));
+      const batch = await readBatch(dir, files.slice(i, i + IO_LIMIT), needsBody);
       if (folder) for (const row of batch) {
         if (!row) { complete = false; continue; }
         const cwd = row.summary.cwd;
@@ -374,7 +384,36 @@ export function createHistory(config) {
     }
   }
 
+  // A filename boundary survives deletion and insertion. Each sweep lists current
+  // names and stats visited files again to notice replacements and in-place edits.
+  async function* pollRecords(sinceMs, include = () => true) {
+    let remaining = POLL_LIMIT;
+    const start = pollCursor;
+    for (const agent of agentsWithHistory().sort()) {
+      if (start && agent < start.agent) continue;
+      const needsBody = (row, stamp) => row.updatedAt >= sinceMs && include(agent, row.id, stamp);
+      for (const dir of [...new Set(agentDirs(agent))].sort()) {
+        if (start && agent === start.agent && dir < start.dir) continue;
+        const after = agent === start?.agent && dir === start.dir ? start.name : '';
+        const files = (await historyFiles(dir) ?? []).filter(name => name > after).sort();
+        for (let i = 0; i < files.length;) {
+          if (!remaining) return;
+          const names = files.slice(i, i + Math.min(IO_LIMIT, remaining));
+          const batch = await readBatch(dir, names, needsBody, false);
+          for (const [index, row] of batch.entries()) {
+            if (row?.rec) yield { agent, rec: await resolveFolder(row.rec) };
+            pollCursor = { agent, dir, name: names[index] };
+          }
+          i += names.length;
+          remaining -= names.length;
+        }
+      }
+    }
+    pollCursor = null;
+  }
+
   return {
+    pollRecords,
     matches(rec, cwd) {
       const recorded = rec.cwd || historyFolder(rec);
       if (!recorded) return hashesFor([cwd]).has(rec.projectHash);

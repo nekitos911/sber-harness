@@ -31,7 +31,7 @@ const configOverrides = { history: { adopt: true }, agents: {
 let h;
 let restarted;
 let ws;
-let homeBefore;
+const homeBefore = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
 
 const at = (min) => new Date(Date.now() - min * 60000).toISOString();
 const record = (file, sessionId, messages, extra = {}) => {
@@ -49,6 +49,18 @@ before(async () => {
   fs.mkdirSync(other, { recursive: true });
   fs.mkdirSync(chats, { recursive: true });
   fs.mkdirSync(acpChats, { recursive: true });
+  // the home folder is emptied for this run: the real CLI records of this machine are not part of the test
+  process.env.MOCK_AGENT_ARGV_FILE = argvFile;
+  const home = path.join(root, 'дом ');
+  fs.mkdirSync(home);
+  for (const key of Object.keys(homeBefore)) process.env[key] = home;
+  h = await startTestServer(configOverrides);
+  const registered = await h.api('POST', '/api/workspaces', { path: repo });
+  assert.equal(registered.status, 200);
+  ws = registered.body;
+  assert.ok(ws.id);
+  // The default request joins any startup pass. Keep the fixture records hidden until it finishes.
+  assert.deepEqual(await h.api('POST', '/api/history/adopt'), { status: 200, body: { adopted: 0, refreshed: 0 } });
   record('session-cli.json', 'cli-chat-1', [gigacode('Сделай отчёт по лимитам\nподробности'), answer('Готово')]);
   record('session-rt.runtime.json', 'rt-1', [gigacode('состояние')]);
   record('session-owned.json', 'owned-1', [gigacode('чат из harness'), answer('ок')]);
@@ -60,19 +72,15 @@ before(async () => {
   fs.mkdirSync(path.join(store, 'foreign', 'chats'), { recursive: true });
   fs.writeFileSync(path.join(store, 'foreign', 'chats', 'session-elsewhere.json'),
     JSON.stringify({ sessionId: 'elsewhere-1', startTime: at(60), lastUpdated: at(4), messages: [gigacode('чужой проект', 20)] }));
-  // the home folder is emptied for this run: the real CLI records of this machine are not part of the test
-  process.env.MOCK_AGENT_ARGV_FILE = argvFile;
-  const home = tmpDir('дом ');
-  homeBefore = process.env.USERPROFILE;
-  for (const key of ['USERPROFILE', 'HOME']) if (homeBefore && process.env[key]) process.env[key] = home;
-  h = await startTestServer(configOverrides);
-  ws = (await h.api('POST', '/api/workspaces', { path: repo })).body;
 });
 after(async () => {
   delete process.env.MOCK_AGENT_ARGV_FILE;
-  if (homeBefore) { process.env.USERPROFILE = homeBefore; process.env.HOME = homeBefore; }
   await restarted?.close();
-  await h.close();
+  await h?.close();
+  for (const [key, value] of Object.entries(homeBefore)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   rmrf(root);
 });
 
@@ -92,11 +100,12 @@ test('title and service filters', () => {
 
 test('only the real CLI chat is adopted: titled, grouped, transcript from the record (refreshed before a harness turn)', async () => {
   // a harness chat owns it: the record it continues is the chat's own, never adopted as a second one
-  assert.equal((await h.api('POST', '/api/history/mock/owned-1/continue', { cwd: repo })).body.externalSessionId, 'owned-1');
-  // every record ever written (`adoptDays: 0`): the server's own pass only looks at the configured window
-  const r = (await h.api('POST', '/api/history/adopt')).body;
-  // the adoption pass at server start (default window) may have taken records already: their timestamps still tell
-  assert.ok(r.adopted <= 1, JSON.stringify(await sessions()));
+  const continued = await h.api('POST', '/api/history/mock/owned-1/continue', { cwd: repo });
+  assert.equal(continued.status, 200);
+  assert.equal(continued.body.externalSessionId, 'owned-1');
+  const { status, body: r } = await h.api('POST', '/api/history/adopt');
+  assert.equal(status, 200);
+  assert.ok(r.adopted <= 1, JSON.stringify(r));
   // the helper runs and the one-command probes wait for `refreshed`; the one real CLI chat and the continued one are here
   const cli = (await sessions()).filter((s) => s.origin === 'cli');
   // the records really written under the home folder (the agent's own configured folders) are not part of the test
@@ -105,7 +114,10 @@ test('only the real CLI chat is adopted: titled, grouped, transcript from the re
   // the folder came from the record; the title is the first meaningful line, the folder line left out
   assert.deepEqual([s.externalSessionId, s.title, path.resolve(s.cwd), s.status, s.agent], ['cli-chat-1', 'Сделай отчёт по лимитам', path.resolve(repo), 'idle', 'mock']);
   // grouped by the repository, like the chat opened from a record (see `continuing in the UI` for the place itself)
-  assert.equal(s.workspaceId, (await sessions()).find((x) => x.externalSessionId === 'owned-1').workspaceId);
+  assert.equal(s.workspaceId, ws.id);
+  const owned = cli.find((x) => x.externalSessionId === 'owned-1');
+  assert.equal(owned.workspaceId, ws.id);
+  assert.equal(owned.id, continued.body.id);
   assert.deepEqual((await messages(s.id)).map((m) => m.kind), ['user', 'assistant']);
   assert.ok(Math.abs(s.createdAt - (Date.now() - 60 * 60000)) < 30000, 'created when the CLI chat started (sidebar order), not when adopted');
   assert.equal((await h.api('POST', '/api/history/adopt')).body.adopted, 0, 'once');

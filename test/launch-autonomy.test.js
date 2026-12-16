@@ -208,3 +208,101 @@ test('omitting autonomy on Home snapshots the configured default, including on a
   assert.notEqual(next.body.session.id, started.body.session.id);
   assert.equal(next.body.session.autonomy, 'no_questions');
 });
+
+
+test('direct task prompt and draft launch preserve the selected model and autonomy', async t => {
+  const h = await setup(t);
+  const model = 'GLM-5.3-Flash';
+  const settings = await h.api('PUT', '/api/settings', { agents: { mock: { models: [model, 'Qwen-Demo-4'] } } });
+  assert.equal(settings.status, 200, settings.body.error);
+  const launch = { agent: 'mock', cwd: h.root, model, approvalMode: 'default', autonomy: 'no_questions' };
+  const makeTask = async title => (await h.post('tasks', { title })).body;
+  const first = await makeTask('Первая проверка');
+  const second = await makeTask('Вторая проверка');
+  const direct = await h.post('sessions', { ...launch, prompt: 'Сделай задачу ' + first.id });
+  assert.equal(direct.status, 200, direct.body.error);
+  const draft = (await h.post('sessions', launch)).body;
+  const sent = await h.post('sessions/' + draft.id + '/messages', {
+    text: 'Сделай задачу ' + second.id, clientMessageId: 'draft-settings-42',
+  });
+  assert.equal(sent.status, 200, sent.body.error);
+  assert.ok(sent.body.receipt);
+  for (const id of [direct.body.id, sent.body.sessionId]) {
+    const owner = await h.chat(id);
+    assert.deepEqual([owner.model, owner.autonomy, owner.approvalMode], [model, 'no_questions', 'default']);
+    assert.match(await h.firstPrompt(id), /Текущая самостоятельность: no_questions/);
+  }
+});
+
+test('an idle conversation in the projects folder or a repository can address a new task', async t => {
+  const h = await setup(t, 'independent', true);
+  const workspace = (await h.state()).workspaces.find(w => w.isGit && !w.kind);
+  for (const cwd of [h.root, h.folder]) {
+    const card = (await h.post('tasks', { title: 'Проверка правок', workspaceId: workspace.id })).body;
+    const chat = (await h.post('sessions', { kind: 'chat', agent: 'mock', cwd, prompt: 'Что такое кэш?' })).body;
+    await h.firstPrompt(chat.id);
+    const idle = async () => {
+      const current = await h.chat(chat.id);
+      return ['idle', 'done'].includes(current.status) && !current.turnClosing;
+    };
+    await waitFor(idle);
+    const route = 'sessions/' + chat.id + '/messages';
+    const command = 'Возьми в работу задачу ' + card.id;
+    const assistant = (await h.messages(chat.id)).find(m => m.kind === 'assistant');
+    const reply = await h.post(route, { text: command, replyTo: assistant.id, clientMessageId: 'reply-' + card.id });
+    assert.equal(reply.status, 200, reply.body.error);
+    assert.ok(reply.body.receipt);
+    await waitFor(idle);
+    assert.equal((await h.state()).tasks.find(task => task.id === card.id).assigneeSessionId, null);
+    const send = { text: command, clientMessageId: 'late-command-' + card.id };
+    const accepted = await h.post(route, send);
+    assert.equal(accepted.status, 200, accepted.body.error);
+    assert.ok(accepted.body.sessionId, JSON.stringify(accepted.body));
+    assert.notEqual(accepted.body.sessionId, chat.id);
+    assert.equal((await h.chat(accepted.body.sessionId)).taskId, card.id);
+    assert.equal((await h.post(route, send)).body.receipt.id, accepted.body.receipt.id);
+  }
+});
+
+test('Home and chat distinguish exact task commands, task lists, alternatives and refusals', async t => {
+  const h = await setup(t, 'independent', true);
+  const workspace = (await h.state()).workspaces.find(w => w.isGit && !w.kind);
+  const cards = [];
+  for (let n = 0; n < 7; n++) cards.push((await h.post('tasks', { title: 'Карточка ' + n, workspaceId: workspace.id })).body);
+  const [a, b, c, d, e, f, g] = cards.map(card => card.id);
+  const direct = await h.post('handoff', { input: `Возьми в работу задачу ${a}.`, agent: 'mock' });
+  assert.equal(direct.body.task?.id, a, JSON.stringify(direct.body));
+  const open = async () => (await h.post('sessions', { kind: 'chat', cwd: h.root, agent: 'mock' })).body.id;
+  const draft = await open();
+  const body = { text: `Возьми задачу ${b} в работу`, clientMessageId: 'exact-command-02' };
+  const send = () => h.post('sessions/' + draft + '/messages', body);
+  const first = await send();
+  assert.ok(first.body.receipt, JSON.stringify(first.body));
+  assert.equal((await h.chat(first.body.sessionId)).taskId, b);
+  assert.equal((await send()).body.receipt.id, first.body.receipt.id);
+  for (const input of [`Сделай задачу ${c} или ${d}?`, `Возьми в работу задачу ${e} не выполняй.`,
+    `Сделай задачу ${c}?`, `Например, «возьми в работу задачу ${d}»`, `Возьми в работу задачу ${d}. Это пример.`,
+    `Проверь, зависит ли ${c} от ${d}.`]) {
+    await h.post('handoff', { input, agent: 'mock' });
+    await h.post('sessions/' + await open() + '/messages', { text: input, clientMessageId: 'no-task-command' });
+  }
+  const batch = await h.post('handoff', { input: `Возьми задачи: ${f}, ${g}.`, agent: 'mock' });
+  assert.deepEqual(batch.body.routing?.targets?.map(item => item.taskId), [f, g]);
+  const list = await h.post('sessions/' + await open() + '/messages', {
+    text: `Возьми задачи: ${g}, ${f}.`, clientMessageId: 'exact-batch-42',
+  });
+  assert.deepEqual(list.body.routing?.targets?.map(item => item.taskId), [g, f]);
+  assert.ok((await h.state()).tasks.filter(card => [c, d, e].includes(card.id)).every(card => card.assigneeSessionId === null));
+
+  const linked = (await h.post('tasks', { title: 'Проверка ссылки', workspaceId: workspace.id })).body;
+  const url = 'https://tracker.example.invalid/issue/X-7';
+  const saveLink = await h.api('PATCH', '/api/tasks/' + linked.id, { externalUrl: url });
+  assert.equal(saveLink.status, 200, saveLink.body.error);
+  const linkInput = 'Возьми в работу задачу по ссылке [карточка](' + url + ').';
+  const byLink = await h.post('sessions/' + await open() + '/messages', { text: linkInput, clientMessageId: 'known-link-42' });
+  assert.equal(byLink.status, 200, byLink.body.error);
+  assert.equal((await h.chat(byLink.body.sessionId)).taskId, linked.id);
+  const same = await h.post('handoff', { input: linkInput, agent: 'mock' });
+  assert.equal(same.body.session?.id, byLink.body.sessionId);
+  assert.equal(same.body.session.jumped, true);
+});

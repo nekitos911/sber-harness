@@ -4,7 +4,8 @@ import { checkArgs } from './tool-arguments.js';
 import { executionLimits, limiter } from './execution-admission.js';
 import { insidePath, samePath } from './workspace-paths.js';
 import { verificationInstructions, buildAgentInstructions, nativeStageInstructions, PREPARE_TEAM, teamPlanGuide, scopeHint, NO_SUBAGENTS, WORKTREE_RULE } from './agent-instructions.js';
-import { skillDisabledReason, taskSkillCatalog } from './sdd-workflows.js';
+import { hiddenSkill, isSddProcedureName, skillInvocationBlock, taskSkillCatalog } from './sdd-workflows.js';
+import { workflowSkillPhase } from './workflow-skills.js';
 import { pageChatHistory, redactHistory } from './acp-recovery.js';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -150,7 +151,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   /** «Ссылки из полей задачи»: for the agent's preamble — each link, and its local copy when it is cloned here. */
   function linksLine(task) {
     const list = task?.externalLinks || [];
-    if (!list.length) return null;
+    const incomplete = task?.sourceSnapshot?.linksStatus === 'unavailable'
+      ? 'OneWork не подтвердил список связанных задач. Повтори проверку источников перед правками.' : null;
+    if (!list.length) return incomplete;
     const shown = list.slice(0, 10).map((link) => {
       const local = localCopy(link.url);
       const required = task.documentSources?.find((source) => source.path === link.url);
@@ -159,8 +162,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       return `«${link.name}» — ${link.url}${context ? ` (${context})` : ''}${local ? ` (возможная локальная копия: ${local})` : ''}`;
     });
     const more = list.length > shown.length ? ` Всего ссылок ${list.length}. Полный список в task_get(id="${task.id}").externalLinks.` : '';
-    return `Ссылки из полей задачи:\n${shown.join('\n')}${more}\nДо правок прочитай относящиеся к задаче материалы СА и SDD. Для исследования одной ссылки используй workflow_read_source с kind=document и её точным address. Справку оставляй необязательной. Для локальной копии сверь ревизию со ссылкой.`;
+    return [`Ссылки из полей задачи:\n${shown.join('\n')}${more}\nДо правок прочитай относящиеся к задаче материалы СА и SDD. Для исследования одной ссылки используй workflow_read_source с kind=document и её точным address. Справку оставляй необязательной. Для локальной копии сверь ревизию со ссылкой.`, incomplete].filter(Boolean).join('\n');
   }
+  const reworkWithSources = (task, s, notes) =>
+    [reworkPrompt(task, s, notes), linksLine(task)].filter(Boolean).join('\n\n');
 
   /** Git repositories right inside the projects folder (names): what an agent there can pass as `workspace`. */
   function rootRepos() {
@@ -923,6 +928,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       return !sameRepo.length || independentWriters(node, sameRepo);
     },
     onSettled: deliverPlanOutcome,
+    onTerminal: wakeTechnicalQuestions,
   });
 
   function freshMcpAttempt(worker) {
@@ -960,21 +966,43 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   // A fixed role restriction cannot be solved by waiting for an MCP server
   // to reconnect. Reject it before freezing a new scope. Disabled connections
   // can still become available after a settings change.
+  const readerMcpBlock = (node, facts) => node.access === 'read' &&
+    facts.find(r => !r.artifactPath && r.state === 'denied' && r.permissionReason === 'session_restricted');
+
   function assertReaderMcp(node, facts) {
-    if (node.access !== 'read') return;
-    const blocked = facts.find(r => !r.artifactPath && r.state === 'denied' && r.permissionReason === 'session_restricted');
+    const blocked = readerMcpBlock(node, facts);
     if (blocked) rejectPlan(409, 'Шаг ' + node.id + ' не сможет вызвать ' + mcpRequirementLabel(blocked) + ' в режиме чтения.',
       'Для requiredMcp укажите точные server и tool. Нужен общий доступ к этому подключению у ведущего и исполнителя. Проверьте профиль и режим ведущего. Можно поручить проверку координатору отдельно. Право записи в исходники для проверки не требуется.');
   }
 
   function checkReaderConnections(owner, nodes, previous) {
+    const rejected = new Set();
     for (const node of nodes) {
       if (node.access !== 'read' || !node.requiredMcp?.some(req => !req.artifactPath)) continue;
       if (previous?.nodes.some(n => n.id === node.id && n.sessionId && n.state === 'accepted')) continue;
       const ws = findWs(node.workspaceId);
       const actor = assignmentActor(owner, node, ws.path, node.agent ?? owner.agent);
-      assertReaderMcp(node, readMcpFacts(node, actor, false));
+      const facts = readMcpFacts(node, actor, false);
+      if (previous || nodes.length === 1) assertReaderMcp(node, facts);
+      else if (readerMcpBlock(node, facts)) rejected.add(node.id);
     }
+    if (!rejected.size) return;
+
+    // The full DAG has already been validated. Propagate the known refusal
+    // through its dependents without classifying access for the remaining nodes.
+    const dependents = new Map(nodes.map(node => [node.id, []]));
+    for (const node of nodes) for (const dependency of node.dependencies) dependents.get(dependency).push(node.id);
+    const affected = new Set(rejected);
+    for (const id of affected) for (const dependent of dependents.get(id)) affected.add(dependent);
+    const ids = nodes.map(node => node.id);
+    const planAdmission = {
+      rejectedNodeIds: ids.filter(id => rejected.has(id)),
+      dependentNodeIds: ids.filter(id => affected.has(id) && !rejected.has(id)),
+      recheckCandidateNodeIds: ids.filter(id => !affected.has(id)),
+    };
+    rejectPlan(409, 'План не принят: обязательный MCP недоступен для роли исполнителя.',
+      'Если есть recheckCandidateNodeIds, в этом же ходе подай через submit_plan отдельный план независимой части для повторной проверки допуска. Сохрани её критерии, зависимости и requiredMcp. ' +
+      'Отклонённые узлы и их зависимые шаги остаются невыполненными. Не повторяй запрещённый вызов MCP и не запрашивай расширения прав.', planAdmission);
   }
 
   function recordMcpFacts(node, actor, observed = false) {
@@ -1243,6 +1271,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   const sdd = createSddCycle({ store, sessions, config });
   const procedures = createSddProcedures({ sessions, config, db, native, assertWorkUnblocked });
+  sessions.hooks.nativeSteerDelivered = (s, items) => native.noteSteer(s, items);
+  if (db.steerInFlight) sessions.restoreSteerReceipts();
   sessions.hooks.nativeBeginTurn = async (s, items) => {
     if (s.plainRootId && (await plainFolderIdentity(findWs(s.workspaceId), s.cwd)).rootId !== s.plainRootId) {
       fail(409, 'Папка исполнителя заменена во время ожидания');
@@ -1261,7 +1291,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const reason = await sdd.checkLaunch(s);
     if (reason) fail(409, reason);
   };
-  sessions.hooks.nativeMethodPrompt = (s) => native.methodPrompt(s);
+  sessions.hooks.manualSkillContext = (s) => native.manualSkillContext(s);
+  sessions.hooks.nativeMethodPrompt = s => native.methodPrompt(s);
   sessions.hooks.nativeMethodObserved = (s, tool) => native.methodObserved(s, tool);
 
   async function launchPlanNode(ownerId, node, plan) {
@@ -1435,7 +1466,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     };
   }
 
-  async function scopedCandidate(worker, node, candidate, seal = false) {
+  const integrationChoiceSchema = obj({
+    head: str('exact integration HEAD'), paths: strArr('markerless conflict paths whose materialized versions to keep'),
+  }, ['head', 'paths']);
+
+  async function scopedCandidate(worker, node, candidate, seal = false, integrationChoice) {
     if (node?.plainBaseline) {
       const current = await plainFolderEvidence(findWs(node.workspaceId), worker.cwd, config.git?.excludeFromCommit, { files: true });
       const paths = plainChangedPaths(node.plainBaseline, current);
@@ -1472,9 +1507,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const head = await sealIntegration(worker.cwd, integration.outcome, candidate, captured.changes, exclude, checkCfg().maxRounds, (pending) => {
           integration.pendingHead = pending;
           store.commitDb();
-        });
-        if (head !== candidate.head) {
-          Object.assign(integration.outcome, { head, kind: 'merged', repairs: (integration.outcome.repairs ?? 0) + 1 });
+        }, integrationChoice);
+        if (head !== candidate.head || integration.outcome.kind === 'text_conflict') {
+          Object.assign(integration.outcome, { head, kind: 'merged',
+            repairs: (integration.outcome.repairs ?? 0) + Number(head !== candidate.head) });
           delete integration.pendingHead;
           store.commitDb();
         }
@@ -1561,6 +1597,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             outcome.contributors.map((row) => `${row.nodeId}: HEAD ${row.head}, точный снимок ${row.snapshot}`).join('\n'),
           'Проверь совместное поведение по всем критериям. При конфликте сравни каждую правку с базой и сохрани намерения авторов. Не выбирай ours/theirs целиком. Исправляй только в этом дереве. Не переключай ветки, не делай push, PR или merge в пользовательскую ветку. Коммит для проверок создаёт harness. При несовместимых требованиях используй ask.',
           `Пути записи: ${outcome.paths.join(', ')}. Конфликты: ${outcome.conflicts.join(', ')}.`,
+          outcome.conflicts.length && 'Если конфликт без маркеров и нужно осознанно сохранить материализованную версию файла, передай integrationChoice: { head: общий HEAD, paths: [пути таких файлов] } в worker_done или в workflow_begin_verify для нативной проверки. Для конфликтов с маркерами подготовь итоговые файлы.',
           failedOutput && 'Ошибка проверки общего снимка:\n' + failedOutput,
           `В worker_done передай attemptId: "${node.attemptId}" и criteria: массив выполненных критериев дословно.`].filter(Boolean).join('\n\n');
         const worker = await startWorker(task, { spec, scopedTree: true, cwd, worktree: 'current', workspaceId: ws.id,
@@ -1622,19 +1659,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       }
     }
     const node = scheduler.settle({ ...session.plan, sessionId: session.id, outcome, evidence, reason });
-    if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) {
-      sessions.closePlanReplies(session);
-      const entry = scheduler.get(session.plan.planId, node.id);
-      if (entry) {
-        for (const worker of entry.plan.nodes) {
-          const chat = worker.sessionId && sessions.find(worker.sessionId);
-          if (!chat?.openQuestionCount || chat.archived) continue;
-          for (const msg of store.messages(chat.id)) {
-            if (msg.question?.authority?.sourceNodes?.includes(node.id)) wakeTechnicalQuestion(chat, msg, entry.plan);
-          }
-        }
-      }
-    }
+    if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) sessions.closePlanReplies(session);
     return node;
   }
 
@@ -1892,11 +1917,26 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     })) };
   }
 
+  function wakeTechnicalQuestions(plan, source) {
+    for (const worker of plan.nodes) {
+      const chat = worker.sessionId && sessions.find(worker.sessionId);
+      if (!chat?.openQuestionCount || chat.archived) continue;
+      for (const msg of store.messages(chat.id)) {
+        const authority = msg.question?.authority;
+        if (authority?.kind === 'technical' && authority.sourceNodes?.includes(source.id)) wakeTechnicalQuestion(chat, msg, plan);
+      }
+    }
+  }
+
   function wakeTechnicalQuestion(session, msg, plan) {
-    if (msg.question.answered || msg.question.originSessionId) return;
+    if (msg.question.answered || msg.question.originSessionId || msg.question.attemptId !== session.plan?.attemptId) return;
+    const entry = scheduler.get(session.plan?.planId, session.plan?.nodeId);
+    if (entry?.plan !== plan || !['running', 'verifying', 'recovering'].includes(entry.node.state) ||
+        !sessions.hooks.delegationOwner(session)) return;
     const evidence = technicalEvidence(plan, msg.question.authority);
     const parent = sessions.find(plan.owner);
-    if (!parent || parent.archived || evidence.state === 'waiting' || evidence.state === 'stale') return;
+    if (!parent || parent.archived || evidence.state === 'waiting' || evidence.state === 'stale' ||
+        sessions.readDelivery(parent.id, mailId('question', msg.id, parent.id))) return;
     try {
       deliverQuestion(parent, session, msg, { planRevision: plan.revision,
         subtype: evidence.state === 'ready' ? 'technical_evidence_ready' : 'technical_evidence_unresolved' });
@@ -1932,7 +1972,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   });
 
   const related = createRelatedChats({ store, sessions, findWs, mailId, mailMetadata, queueAgentMail, countMail,
-    enabled: () => smartEnabled(config, 'context') });
+    enabled: () => smartEnabled(config, 'context'), followThrough: () => smartEnabled(config, 'followThrough') });
+  sessions.hooks.peerChoice = related.choose;
   const management = createChatManagement({ sessions, store, allowed: actor => toolAllowed('manage_chats', actor) });
   const planActions = createPlanActions({ store, sessions, routing, tasks, scheduler, bus, config, repeatableNode,
     toolAllowed, claimMayStillWrite, checkPlanTasks, routeBaselines, assertWorkUnblocked, planAdmissionView });
@@ -2583,7 +2624,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (!worker || openWorkConflict(worker)) return false;
       if (run.completion.nativeId) {
         const workflow = native.state(worker);
-        return ['verified', 'reviewing', 'done'].includes(workflow.phase) && workflow.verification?.passed &&
+        return native.liveInputClear(worker) && ['verified', 'reviewing', 'done'].includes(workflow.phase) && workflow.verification?.passed &&
           workflow.verification.id === run.completion.nativeId;
       }
       if (run.completion.reviewAttempt || worker?.plan?.access === 'write' || config.orchestration?.reviewMode === 'harness') {
@@ -2876,6 +2917,24 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     tasks.addLog(task.id, 'harness', `Ревью прервано: ${why}`, 'review_stopped', {});
   }
 
+  function endReviewRound(task, review, reason, reviewer) {
+    if (review?.state !== 'reviewing' || tasks.find(task.id)?.review !== review ||
+        reviewer && (review.reviewerSessionId !== reviewer.id || reviewer.taskId !== task.id ||
+          (reviewer.parentId != null || review.attempt) && reviewer.parentId !== review.workerSessionId)) return;
+    const worker = sessions.find(review.workerSessionId);
+    stopReview(task, reason);
+    if (!worker || worker.taskId !== task.id || task.assigneeSessionId && task.assigneeSessionId !== worker.id) return;
+    if (worker.plan && !sessions.hooks.delegationOwner(worker)) return;
+    if (nativeWork(worker)) {
+      if (native.state(worker).phase === 'reviewing' && native.state(worker).review?.policy === review.nativePolicy) holdNativeReview(worker, reason);
+      return;
+    }
+    const node = worker.plan && scheduler.get(worker.plan.planId, worker.plan.nodeId)?.node;
+    if (node?.state === 'verifying' || node?.state === 'recovering' && node.recovery?.previous === 'verifying') {
+      settlePlan(worker, 'blocked', null, reason);
+    }
+  }
+
   function startReview(task, worker, report) {
     if (reviewStarts.has(task.id)) fail(409, 'ревью уже запускается');
     const start = launchReview(task, worker, report).finally(() => {
@@ -2929,15 +2988,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       cwd: worker.cwd, round, previous: !cross && prev?.findings ? `\nПредыдущие замечания (раунд ${round - 1}):\n${prev.findings}\n` : '',
     });
     const attempt = newId('review');
-    setReview(task, { attempt, candidates, round, workerSessionId: worker.id, reviewerSessionId: cross ? null : prev?.reviewerSessionId ?? null, state: 'reviewing', report, findings: cross ? null : prev?.findings ?? null, startedAt: Date.now(), maxRounds: rc.maxRounds || 2,
+    let reviewer = !cross && prev?.reviewerSessionId && sessions.find(prev.reviewerSessionId);
+    if (reviewer && (reviewer.agent !== agent || (reviewer.model ?? null) !== model || reviewer.status === 'stopped' ||
+        reviewer.stopping || reviewer.archived || workflow && prev.state === 'review_stopped')) reviewer = null;
+    setReview(task, { attempt, candidates, round, workerSessionId: worker.id, reviewerSessionId: reviewer?.id ?? null,
+      reviewerTurn: null, state: 'reviewing', report, findings: cross ? null : prev?.findings ?? null, startedAt: Date.now(), maxRounds: rc.maxRounds || 2,
       nativePolicy: workflow?.review?.policy, cross, strict, requestedModel: model, writerFamily: strict ? reviewModelFamily(writer) : null });
     const trees = candidates.map(({ cwd, head, kind, fingerprint }) => kind === 'plain' ? `- ${cwd} (снимок ${fingerprint})` : `- ${cwd} (HEAD ${head})`).join('\n');
     const criteria = nativeWork(worker) ? native.detail(worker).requirements.map((item) => `${item.id}: ${item.text}`)
       : worker.plan && scheduler.get(worker.plan.planId, worker.plan.nodeId)?.node.acceptance;
     const request = [profile?.body, `${text}\n\nДеревья для проверки:\n${trees}${criteria?.length ? '\nКритерии результата:\n' + criteria.map((item) => '- ' + item).join('\n') : ''}\n\n[harness] Для worker_done передай reviewAttempt: "${attempt}". ${nativeWork(worker) ? ' Для APPROVED передай criteria: ID пунктов, чьё поведение подтверждено на этом снимке. Технической доступности инструмента недостаточно.' : ''} Если проверку завершить нельзя, передай status: "failed". Можно передать verdict и массив findings (severity, message) отдельными полями.`].filter(Boolean).join('\n\n');
-    let reviewer = !cross && prev?.reviewerSessionId && sessions.find(prev.reviewerSessionId);
-    if (reviewer && (reviewer.agent !== agent || (reviewer.model ?? null) !== model || reviewer.status === 'stopped' ||
-        reviewer.stopping || reviewer.archived || workflow && prev.state === 'review_stopped')) reviewer = null;
     if (reviewer) {
       sessions.update(reviewer.id, { readOnly: true, approvalMode: mode, profile: profile ? rc.profile : null });
       setReview(tasks.get(task.id), { reviewerTurn: (reviewer.turnCount ?? 0) + 1 });
@@ -3030,6 +3090,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     const liveReview = tasks.find(task.id)?.review;
     if (liveReview !== rv || liveReview.state !== 'reviewing') fail(409, 'раунд ревью уже завершён');
+    if (nativeWork(worker) && native.state(worker).review?.policy !== rv.nativePolicy) fail(409, 'Ревью для прежних требований');
     sessions.update(reviewer.id, { report: { ...report, at: Date.now() } });
     sessions.setStatus(reviewer.id, verdict === 'INCONCLUSIVE' ? 'failed' : 'done');
     if (verdict === 'INCONCLUSIVE') {
@@ -3065,6 +3126,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const requested = tasks.find(task.id)?.review;
       const actual = await reviewCandidates(task, worker).catch(() => null);
       if (tasks.find(task.id)?.review !== requested) fail(409, 'Раунд ревью изменился');
+      if (nativeWork(worker) && native.state(worker).review?.policy !== rv.nativePolicy) fail(409, 'Ревью для прежних требований');
       const current = sessions.find(worker.id);
       const parent = current?.parentId && sessions.find(current.parentId);
       const eligible = current === worker && !worker.stopping && worker.status !== 'stopped' && !worker.continuityRootId &&
@@ -3072,7 +3134,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         (!task.assigneeSessionId || task.assigneeSessionId === worker.id) && !sessions.isRunning(worker.id) && !openWorkConflict(worker);
       if (eligible && actual && rv.candidates && JSON.stringify(actual) === JSON.stringify(rv.candidates)) {
         if (nativeWork(worker)) {
-          if (report.findings?.some(finding => finding.severity === 'CRITICAL') || /(?:^|\n)\s*CRITICAL\b/i.test(summary)) native.criticalReview(worker);
+          if (report.findings?.some(finding => finding?.severity === 'CRITICAL' &&
+              typeof finding.message === 'string' && finding.message.trim())) native.criticalReview(worker);
           native.mark(worker, 'implementing', 'Нужно устранить замечания независимого ревью');
         }
         sessions.deliver(worker.id, { from: 'harness', internalDeliveryId: rv.attempt || `review-${reviewer.id}-${rv.round}`,
@@ -3104,7 +3167,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       // a review whose reviewer is gone (deleted, archived, never created) cannot finish: said so, not «ревью…» forever
       if (rv?.state === 'reviewing') {
         const r = rv.reviewerSessionId && sessions.find(rv.reviewerSessionId);
-        if (!r || r.archived) { stopReview(task, r ? 'чат ревьюера в архиве' : 'ревьюер не запущен или удалён'); continue; }
+        if (!r || r.archived) {
+          endReviewRound(task, rv, r ? 'чат ревьюера в архиве' : 'ревьюер не запущен или удалён', r);
+          continue;
+        }
       }
       const reviewer = rv?.state === 'reviewing' && rv.reviewerSessionId && sessions.find(rv.reviewerSessionId);
       if (!reviewer || reviewer.status === 'running' || sessions.isRunning(reviewer.id) || reviewer.queue?.length ||
@@ -3113,7 +3179,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (rv.attempt && reviewer.report?.reviewAttempt === rv.attempt && reviewer.report.at >= since) {
         reviewerDone(reviewer.report, reviewer).catch(() => {});
       } else {
-        stopReview(task, 'нет отчёта, подтверждённого для текущего раунда');
+        endReviewRound(task, rv, 'нет отчёта, подтверждённого для текущего раунда', reviewer);
       }
     }
   }
@@ -3341,7 +3407,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       workAreas: native.workAreaFor(s),
       canPrepareGit: !plainProject && assigned && !s.readOnly && !s.atRoot && !s.parentId && s.role !== 'reviewer' && !!s.workspaceId,
       procedures: assigned && !s.parentId && !!s.workspaceId && smartEnabled(config, 'skills') && toolAllowed('workflow_procedure', s),
-      skillSelection: smartEnabled(config, 'skills') && toolAllowed('workflow_skill', s),
+      skillSelection: smartEnabled(config, 'skills') && toolAllowed('workflow_skill', s) && toolAllowed('inspect_context', s),
       suggestChecks: assigned && smartEnabled(config, 'advice') && !s.atRoot && !!s.workspaceId && !s.readOnly && s.approvalMode !== 'plan',
       managed: config.orchestration?.subagents !== 'builtin' && CONTEXT_LAUNCHERS.has(s.launcherId),
       depthLimited: atDepthLimit(s), mcpOff,
@@ -3541,11 +3607,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       }
       if (s.role === 'reviewer') {
         const task = s.taskId && tasks.find(s.taskId);
-        if (task?.review?.state === 'reviewing' && task.review.reviewerSessionId === s.id) {
-          stopReview(task, 'ревьюер остановлен');
-          if (nativeWork(reviewWorker)) holdNativeReview(reviewWorker, 'Ревьюер остановлен');
-          else settlePlan(sessions.find(task.review.workerSessionId), 'blocked', null, 'Ревью остановлено');
-        }
+        if (task) endReviewRound(task, task.review, 'ревьюер остановлен', s);
       }
       // its call that waited for helpers is cut: each still-working helper brings its result as a message instead
       for (const k of db.sessions.filter((x) => x.awaitedBy === s.id && !x.report)) sessions.update(k.id, { awaitedBy: null, askedParent: true });
@@ -3558,10 +3620,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     if (s.role === 'reviewer' && !reported && queueEmpty && !s.waitingFor) {
       const task = s.taskId && tasks.find(s.taskId);
-      if (task?.review?.state === 'reviewing' && task.review.reviewerSessionId === s.id) {
-        stopReview(task, 'ревьюер завершил ход без принятого worker_done');
-        if (nativeWork(reviewWorker)) holdNativeReview(reviewWorker, 'Нет принятого отчёта ревьюера');
-        else settlePlan(sessions.find(task.review.workerSessionId), 'blocked', null, 'Нет принятого отчёта ревьюера');
+      if (task?.review && (s.turnCount ?? 0) >= (task.review.reviewerTurn ?? 0)) {
+        endReviewRound(task, task.review, 'ревьюер завершил ход без принятого worker_done', s);
       }
       return;
     }
@@ -3640,8 +3700,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (s.status !== 'running' && !sessions.isRunning(s.id)) releaseFiles(s);
     // Historical chats do not own the active replacement's plan lease.
     if (!s.plan || sessions.hooks.delegationOwner(s)) settlePlan(s, 'blocked', null, 'Чат исполнителя закрыт');
-    // its reviewer went away: the card must not spin «ревью…» forever
-    for (const t of db.tasks.filter((x) => x.review?.state === 'reviewing' && x.review.reviewerSessionId === s.id)) stopReview(t, how === 'removed' ? 'чат ревьюера удалён' : 'чат ревьюера в архиве');
+    if (s.role === 'reviewer' && s.taskId) {
+      const task = tasks.find(s.taskId);
+      if (task) endReviewRound(task, task.review, how === 'removed' ? 'чат ревьюера удалён' : 'чат ревьюера в архиве', s);
+    }
     for (const t of db.tasks.filter((x) => x.assigneeSessionId === s.id)) {
       tasks.update(t.id, { assigneeSessionId: null, agentState: null }, 'harness'); // the column stays
       tasks.addLog(t.id, 'harness', how === 'removed' ? 'Сессия агента удалена' : 'Сессия агента перенесена в архив', 'agent_gone', { sessionId: s.id, how });
@@ -3697,7 +3759,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     dropAsk(s.id, questionId);
   };
 
-  function askWait(sid, timeoutMs = 25000, questionId, stillAuthorized = null) {
+  function rememberAsk(session, message, deadlineAt) {
+    asking.set(message.id, { sid: session.id, turn: message.turn, lease: sessions.mcpAttempt?.(session.id)?.id,
+      until: deadlineAt, answer: null, waiters: new Set() });
+  }
+
+  async function askWait(sid, timeoutMs = 25000, questionId, stillAuthorized = null) {
     if (stillAuthorized && !stillAuthorized()) fail(401, 'Попытка MCP уже завершилась');
     const id = questionId || [...asking].find(([, ask]) => ask.sid === sid)?.[0];
     const record = store.messages(sid).find((m) => m.id === id && m.question?.source === 'harness');
@@ -3711,21 +3778,29 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const ask = asking.get(id);
     if (!ask || ask.sid !== sid) return { done: true, answer: null };
     if (ask.waiters.size >= 8) fail(429, 'Слишком много ожиданий ответа');
-    return sessions.withWorkerWait(sid, () => new Promise((resolve, reject) => {
-      const finish = () => {
-        clearTimeout(timer);
-        ask.waiters.delete(finish);
-        if (stillAuthorized && !stillAuthorized()) {
-          reject(Object.assign(new Error('Попытка MCP уже завершилась'), { status: 401 }));
-          return;
-        }
-        const answer = ask.answer;
-        resolve({ done: answer !== null || !asking.has(id), answer,
-          ...(ask.agentMessage ? { agentMessage: ask.agentMessage } : {}), ...(ask.resolution ? { resolution: ask.resolution } : {}) });
-      };
-      const timer = setTimeout(finish, Math.min(Math.max(Number(timeoutMs) || 0, 0), 60000));
-      ask.waiters.add(finish);
-    }));
+    const remaining = Math.max(0, ask.until - Date.now());
+    const wait = Math.min(Math.max(Number(timeoutMs) || 0, 0), 60000, remaining);
+    const resume = stillAuthorized && record && record.turn === ask.turn && wait > 0
+      ? sessions.pauseAcpPromptForQuestion?.(sid, ask.turn, ask.lease) : undefined;
+    try {
+      return await sessions.withWorkerWait(sid, () => new Promise((resolve, reject) => {
+        const finish = () => {
+          clearTimeout(timer);
+          ask.waiters.delete(finish);
+          if (stillAuthorized && !stillAuthorized()) {
+            reject(Object.assign(new Error('Попытка MCP уже завершилась'), { status: 401 }));
+            return;
+          }
+          const answer = ask.answer;
+          resolve({ done: answer !== null || !asking.has(id), answer,
+            ...(ask.agentMessage ? { agentMessage: ask.agentMessage } : {}), ...(ask.resolution ? { resolution: ask.resolution } : {}) });
+        };
+        const timer = setTimeout(finish, wait);
+        ask.waiters.add(finish);
+      }));
+    } finally {
+      resume?.();
+    }
   }
 
   sessions.hooks.takeAnswer = (s, { questionId, text, agentMessage }) => {
@@ -3884,9 +3959,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (event.forwarded) return;
     const owner = sessions.find(plan.owner);
     const worker = sessions.find(event.workerId);
-    if (!owner || !worker || worker.continuedTo || worker.continuityRootId || owner.continuedTo || owner.continuityRootId ||
-        !plan.nodes.some((node) => node.id === event.nodeId && node.sessionId === worker.id &&
-          node.attemptId === event.attemptId)) return;
+    if (!owner || !worker || worker.continuedTo || worker.continuityRootId || owner.continuedTo || owner.continuityRootId) return;
     const receipt = sessions.readDelivery(worker.id, event.clientMessageId, event.routeKey)?.receipt;
     if (!receipt || receipt.state === 'cancelled') return;
     const text = `[harness] Уточнение пользователя в чате ${worker.id}, узел ${event.nodeId}, сообщение ${receipt.id}, ревизия плана ${event.revision}.\n` +
@@ -3909,38 +3982,45 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   function userPlanMessage(worker, input) {
-    const { plan, node } = scheduler.assert({ ...worker.plan, sessionId: worker.id });
+    const meta = { ...worker.plan, sessionId: worker.id };
     const intent = input.intent ?? 'info';
     const clientMessageId = input.clientMessageId ?? newId('u', 8);
     const deliveryMode = input.deliveryMode ?? 'steer';
     if (!['queue', 'steer'].includes(deliveryMode)) fail(400, 'deliveryMode: нужно queue или steer');
-    const routeKey = mailId('plan-user-input', plan.id, worker.plan.attemptId, intent);
+    const routeKey = mailId('plan-user-input', meta.planId, meta.attemptId, intent);
     const args = { ...input, clientMessageId, deliveryMode, routeKey };
     const prior = sessions.readDelivery(worker.id, clientMessageId);
-    const eventId = mailId('user-clarification', worker.id, clientMessageId, worker.plan.attemptId);
+    const eventId = mailId('user-clarification', worker.id, clientMessageId, meta.attemptId);
     if (prior) {
-      const result = sessions.recordUserRequest(worker.id, args);
-      const event = intent === 'clarification' && plan.clarifications?.[eventId];
+      sessions.recordUserRequest(worker.id, { ...args, replayOnly: true });
+      const plan = db.orchestrationPlans[meta.planId];
+      const event = intent === 'clarification' && plan?.clarifications?.[eventId];
       if (event) forwardPlanClarification(plan, event);
-      return result;
+      return sessions.finishPlanNote(worker.id, clientMessageId);
     }
+    const { plan, node } = scheduler.assert(meta);
     const inProgress = ['running', 'verifying'].includes(node.state);
     const active = inProgress && !worker.report;
     if (!active && input.cut) fail(409, 'У завершённого узла нет хода для прерывания');
-    let event;
+    let event = plan.clarifications?.[eventId];
+    if (event && (event.text !== input.text || event.routeKey !== routeKey)) fail(409, 'Уточнение уже принято с другим содержимым');
+    let commitPlanInput;
+    const planReceiptFields = { coordinatorSessionId: plan.owner };
     if (intent === 'clarification') {
-      event = plan.clarifications?.[eventId];
-      if (event && event.text !== input.text) fail(409, 'Уточнение уже принято с другим содержимым');
       if (!event && !inProgress && node.state !== 'accepted') fail(409, 'Попытка узла уже завершена. Обратитесь к координатору');
-      if (!event) event = scheduler.clarify({ ...worker.plan, sessionId: worker.id }, {
-        id: eventId, workerId: worker.id, nodeId: node.id, attemptId: worker.plan.attemptId, clientMessageId, routeKey, text: input.text,
-      });
+      planReceiptFields.coordinatorAccepted = true;
+      if (!event) commitPlanInput = () => {
+        event = scheduler.clarify(meta, {
+          id: eventId, workerId: worker.id, nodeId: node.id, attemptId: meta.attemptId, clientMessageId, routeKey, text: input.text,
+        });
+      };
     }
+    Object.assign(args, { planReceiptFields, commitPlanInput });
     const result = !active
-      ? sessions.recordUserRequest(worker.id, args)
+      ? sessions.recordUserRequest(worker.id, { ...args, stagePlanNote: true })
       : sessions.deliver(worker.id, { ...args, from: 'user', humanSteer: true, planUserInput: intent });
-    if (event) forwardPlanClarification(plan, event);
-    return result;
+    if (intent === 'clarification' && event) forwardPlanClarification(plan, event);
+    return active ? result : sessions.finishPlanNote(worker.id, clientMessageId);
   }
   sessions.hooks.forwardQuestion = forwardQuestion;
 
@@ -4200,6 +4280,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     });
   }
 
+  function assertSoloPlan(caller, nodes) {
+    const assessment = caller.workAssessment;
+    if (!assessment?.solo || assessment.result.state !== 'ready') return;
+    const source = sessions.messages(caller.id).findLast(m => m.kind === 'user' && m.from === 'user' && !m.answerTo);
+    if (source?.id === assessment.sourceMessageId &&
+        nodes.some(node => node.access !== 'read' || !['reviewer', 'auditor', 'tester'].includes(node.teamRole))) {
+      fail(409, 'Пользователь просит работать одному. План допускает только независимые проверки и ревью на чтение.');
+    }
+  }
+
   function planScope(caller, nodes, input, previous) {
     const ids = [...new Set(nodes.map(node => node.workspaceId))];
     if (nativeLead(caller) && input !== undefined) fail(409, 'Укажите workScope при подготовке workflow_prepare');
@@ -4282,7 +4372,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     management.actionTool,
     {
       name: 'workspace_ops',
-      description: 'With full access use absolute paths without folder prompts. areas shows roots. write creates parents. For one exact edit use replace in output with find, text and destination version from stat. read and search are paged by default. Continue only when needed at nextOffset. For large MCP replies use list_results then save_result with message_id and path. For a terminal worker of this plan provide source_node and source_attempt to both calls. To recover a declared untracked report from its worktree, use export with these fields and path. Recovery never certifies a new call. For an attached ZIP use zip_list (text filters names), zip_read (entry), zip_extract (new temp directory). No shell needed. Use copy within output, export from temp, artifact_copy from accepted source_node. verify_files checks a folder. Use write and keep in temp for handoff. Project files need no keep. Remove only own temp files.',
+      description: 'With full access use absolute paths without folder prompts. areas shows roots and scoped Git write guidance. For an existing assigned file use stat or read for version, then write with that version and the same workspace-relative path. write creates parents. For one exact edit use replace in output with find, text and destination version from stat. read and search are paged by default. Continue only when needed at nextOffset. For large MCP replies use list_results then save_result with message_id and path. For a terminal worker of this plan provide source_node and source_attempt to both calls. To recover a declared untracked report from its worktree, use export with these fields and path. Recovery never certifies a new call. For an attached ZIP use zip_list (text filters names), zip_read (entry), zip_extract (new temp directory). No shell needed. Use copy within output, export from temp, artifact_copy from accepted source_node. verify_files checks a folder. Use write and keep in temp for handoff. Project files need no keep. Remove only own temp files.',
       inputSchema: obj({ action: str('operation', { enum: ['areas', 'list', 'stat', 'read', 'search', 'git_status', 'write', 'copy', 'replace', 'mkdir', 'keep', 'artifact_read', 'artifact_list', 'artifact_copy', 'remove', 'check_start', 'check_status', 'check_wait', 'request_output', 'export', 'verify_files', 'list_results', 'save_result', 'zip_list', 'zip_read', 'zip_extract'] }),
         entry: str('zip_read: exact entry name returned by zip_list'),
         find: str('replace: exact unique text fragment', { minLength: 1 }),
@@ -4333,9 +4423,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     {
       name: 'workflow_begin_verify',
       description: 'Arrange independent review if required and verify the current snapshot. reviewOnly requests the same certified Harness review without opening final verification.',
-      inputSchema: obj({ reviewOnly: { type: 'boolean' } }),
+      inputSchema: obj({ reviewOnly: { type: 'boolean' }, integrationChoice: integrationChoiceSchema }),
       run: async (args, caller) => {
-        const result = args.reviewOnly ? await startNativeReview(caller, { requested: true }) : await startNativeVerification(caller);
+        const options = { integrationChoice: args.integrationChoice };
+        const result = args.reviewOnly ? await startNativeReview(caller, { ...options, requested: true }) : await startNativeVerification(caller, options);
         const { phase } = native.state(caller);
         const methodContext = phase === 'verifying' && !result.verifierSessionId ? native.methodResponse(caller, 'completion') : undefined;
         return { ...result, methodContext, nextAction: nativeStageInstructions(phase, result) };
@@ -4358,13 +4449,24 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workflow_verify',
-      description: 'Evaluate observed results from this native verification attempt. Installed procedures report from their own readonly verification session.',
-      inputSchema: obj({ id: str('verification attempt ID'), outcome: str('reported outcome', { enum: ['passed', 'failed'] }),
+      description: 'Evaluate observed results from this native verification attempt. If the user sends a message during work, call with liveInput: [] for delivered message IDs. Refer to your received message or read_chat_history and classify its intent before preparing or accepting work. Installed procedures report from their own readonly verification session.',
+      inputSchema: { ...obj({ id: str('verification attempt ID'), outcome: str('reported outcome', { enum: ['passed', 'failed'] }),
         items: verificationItems,
+        liveInput: { type: 'array', maxItems: 48, items: obj({
+          messageId: str('ID from delivered live input'),
+          kind: str('requirement changes acceptance; context leaves it unchanged, including ordinary questions', { enum: ['requirement', 'context'] }),
+          criteria: { type: 'array', maxItems: 48, items: str('Testable criterion from the user message', { maxLength: 360 }) },
+          replaces: { ...strArr('Prior live requirement message IDs explicitly superseded by this message'), maxItems: 48 },
+        }, ['messageId', 'kind']) },
         resolutions: { type: 'array', items: { type: 'object' }, description: 'Resolved text findings: {issueId,observation,quote} from a fresh matching tool result.' },
-        findings: { type: 'array', items: { type: 'object' }, description: 'For a significant text finding use severity, message, requirementId, probeId, observation and an exact short quote.' } }, ['id', 'outcome', 'items']),
+        findings: { type: 'array', items: { type: 'object' }, description: 'For a significant text finding use severity, message, requirementId, probeId, observation and an exact short quote.' } }),
+        anyOf: [{ required: ['liveInput'] }, { required: ['id', 'outcome', 'items'] }] },
       run: async (args, caller) => {
         assertVerificationScope(caller);
+        if (args.liveInput) {
+          if (Object.keys(args).length !== 1) fail(400, 'Передайте liveInput отдельным вызовом');
+          return native.classifyLiveInput(caller, args.liveInput);
+        }
         const prior = native.repair(caller);
         const result = await native.verify(caller, args);
         deliveryAfterVerification(caller, prior, result);
@@ -4471,7 +4573,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         known_fact: str('previous facilities.factId; unchanged facts are returned compactly'),
         full_facilities: { type: 'boolean', description: 'Repeat the same query with true to show unchanged facilities in full, even with known_fact.' },
         mcp_query: str('Filter by server, CLI-advertised tool name or authorized operation ID. A search miss does not establish that a server is unavailable.'),
-        skill_query: str('Search installed skill names and descriptions without loading or running them.', { maxLength: 160 }) }),
+        skill_query: str('Search skill names, declared purposes and descriptions. Use * for a page of allowed metadata. No skill is loaded.', { maxLength: 160 }),
+        skill_offset: { type: 'integer', minimum: 0, description: 'Continue the same skill_query from nextSkillOffset.' } }),
       run: async (a, c, scoped, stillAuthorized) => {
         // The MCP bridge only forwards safe, structured admission errors for denied requests.
         const reject = (status, message, hint) => {
@@ -4567,28 +4670,63 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             agents: Object.keys(config.agents).filter(id => id !== agent && permittedAlternative(c, node, cwd, id)).slice(0, 8) } };
         }
         // A facilities fact says nothing about changes to the task, plan or reports.
-        const context = await inspectContext(c, a.task_id, a.team_offset);
+        const cataloguePage = a.skill_query?.trim() === '*' && config.agents[c?.agent]?.launcher === 'gigacode' &&
+          Object.keys(a).every(key => key === 'skill_query' || key === 'skill_offset');
+        const context = cataloguePage ? {} : await inspectContext(c, a.task_id, a.team_offset);
         if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
         if (c && (a.include_facilities || a.full_facilities ||
           ['workspace_id', 'agent', 'role', 'profile', 'read_only', 'mcp_query', 'requiredMcp', 'known_fact'].some(k => a[k] !== undefined))) {
           context.facilities = inspectFacilities(c, a, true, { scoped, reject });
         }
         if (typeof a.skill_query === 'string' && a.skill_query.trim() && config.agents[c?.agent]?.launcher === 'gigacode') {
-          const words = a.skill_query.toLowerCase().trim().slice(0, 160).split(/\s+/u);
-          const agentCfg = config.agents[c.agent];
-          const membership = teamMembership(c);
-          const visibleIds = membership && !membership.node ? membership.plan.nodes.map(n => n.workspaceId)
-            : [c.workspaceId, ...(!c.parentId && routedCoordinator(c) ? c.workRoute?.workspaceIds ?? [] : [])];
-          const projectDirs = [...new Set(visibleIds.map(id => findWs(id)?.path).filter(Boolean))];
-          context.matchingSkills = taskSkillCatalog({ cwd: c.cwd, agentCfg, projectDirs })
-            .filter(({ resource, metadata }) => words.every(word => (resource.name + ' ' + (metadata?.description || '')).toLowerCase().includes(word)))
-            .slice(0, 12).map(({ resource, metadata }) => ({
-              name: resource.name, description: (metadata?.description ?? '').slice(0, 240), source: resource.file,
-              ...(metadata?.stage ? { stage: metadata.stage } : {}), ...(metadata?.role ? { role: metadata.role } : {}),
-              disabled: !!skillDisabledReason(resource, metadata, agentCfg.disabledSkills),
-              ...(metadata?.['disable-model-invocation']?.toLowerCase() === 'true' && { manualOnly: true }),
-            }));
+          context.matchingSkills = [];
+          if (smartEnabled(config, 'skills') && toolAllowed('workflow_skill', c)) {
+            const query = a.skill_query.trim().toLowerCase().slice(0, 160);
+            const browse = query === '*';
+            const words = browse ? [] : query.split(/\s+/u);
+            const offset = Number.isSafeInteger(a.skill_offset) && a.skill_offset > 0 ? a.skill_offset : 0;
+            let matched = 0;
+            const agentCfg = config.agents[c.agent];
+            const membership = teamMembership(c);
+            const visibleIds = membership && !membership.node ? membership.plan.nodes.map(n => n.workspaceId)
+              : [c.workspaceId, ...(!c.parentId && routedCoordinator(c) ? c.workRoute?.workspaceIds ?? [] : [])];
+            const projectDirs = [...new Set(visibleIds.map(id => findWs(id)?.path).filter(Boolean))];
+            const role = c.sddParticipant?.stage === 'research' || c.workflow?.documentAction === 'analyse' ? 'analyst'
+              : c.workflowVerifier ? 'verifier' : c.role === 'reviewer' ? 'reviewer'
+                : c.workflow?.intent === 'draft-sdd' ? 'author' : nativeLead(c) || c.role === 'coordinator' ? 'coordinator' : 'implementer';
+            const ownerId = c.workflowVerifier?.owner ?? (c.role === 'reviewer' ? c.parentId : null);
+            const owner = ownerId ? sessions.find(ownerId) : c;
+            const record = owner && db.nativeWorkflows?.[owner.id];
+            const workflowPhase = record && workflowSkillPhase(record, c, owner !== c);
+            const cycle = db.sddCycles?.[c.id];
+            const phases = !c.workflow && !ownerId ? ['requirements', 'implementation', 'review', 'completion']
+              : documentCycle(c) ? (cycle?.phase === 'author' && !cycle.researched ? ['requirements'] : [])
+                : workflowPhase ? [workflowPhase === 'review-feedback' ? 'review' : workflowPhase] : [];
+            for (const { resource, metadata } of taskSkillCatalog({ cwd: c.cwd, agentCfg, projectDirs }, { refresh: true })) {
+              if (!metadata || hiddenSkill(metadata) || isSddProcedureName(resource.name) || isSddProcedureName(metadata.name)) continue;
+              const { name, file: source } = resource;
+              const { description = '', stage } = metadata;
+              const access = { role, disabledSkills: agentCfg.disabledSkills };
+              const canLoad = phases.some(phase => !skillInvocationBlock(resource, metadata, { ...access, phase }));
+              // Preserve the manual-selection hint without providing a path or description to the model.
+              const manualOnly = !canLoad && !Object.hasOwn(metadata, 'paths') && phases.some(phase =>
+                skillInvocationBlock(resource, metadata, { ...access, phase }) === 'manual' &&
+                !skillInvocationBlock(resource, metadata, { ...access, phase, invocation: 'user' }));
+              if (!canLoad && (!manualOnly || browse)) continue;
+              const purpose = metadata.purpose?.slice(0, 160);
+              const label = (manualOnly ? name : [name, description, purpose].join(' ')).toLowerCase();
+              if (!words.every(word => label.includes(word)) || matched++ < offset) continue;
+              if (context.matchingSkills.length >= 12) {
+                context.nextSkillOffset = offset + context.matchingSkills.length;
+                break;
+              }
+              context.matchingSkills.push(manualOnly ? { name, disabled: false, manualOnly: true } :
+                { name, description: description.slice(0, 240), ...(!browse && { source }), ...(purpose && { purpose }),
+                  ...(stage && { stage }), ...(metadata.role && { role: metadata.role }), disabled: false });
+            }
+          }
         }
+        if (cataloguePage) return context;
         const sources = c && inspectBrief(c, sessions.messages(c.id));
         if (c?.atRoot && context.workRun?.assessmentPending && context.workRun.preference === 'adaptive' &&
             context.workRun.strategy === 'inspect' && !c.orchestrationPlan && !Object.keys(a).length &&
@@ -4608,7 +4746,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       description: 'Assess the latest request by intent, facts and prior work. Use inspect_context(include_work:true) for the exact source and candidate IDs. A different target requires user selection. No worker starts here. Stop after a proposal or unresolved ambiguity.',
       inputSchema: { ...obj({ finding: str('scope found after inspection', { enum: ['answer', 'local_edit', 'independent_parts'] }),
         source_message_id: str('exact current user message ID'), action: str('relationship to prior work', { enum: ['new', 'continue', 'rework', 'clarify'] }),
-        target_session_id: str('exact current or candidate session ID for continue or rework') }, ['finding']), additionalProperties: false },
+        target_session_id: str('exact current or candidate session ID for continue or rework'),
+        delegation: str('Set solo only when the current request explicitly rules out delegating the work', { enum: ['solo'] }) }, ['finding']), additionalProperties: false },
       run: (args, caller, scoped, stillAuthorized) => routing.assess(caller, args.finding, args, stillAuthorized),
     },
     {
@@ -4634,6 +4773,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           'Выбери один способ описания границ. Сохрани workScope подготовленного процесса.');
         const scope = planScope(c, verified, a.scopeFromNodes ? scopeFromNodes(verified) : a.workScope, scheduler.ownerPlan(c.id));
         if (!scheduler.ownerPlan(c.id)) checkReaderConnections(c, verified);
+        assertSoloPlan(c, verified);
         const plan = scheduler.submit(c.id, verified, baselines, targets, conditions, scope);
         routing?.reflectPlan(c, plan);
         return planAdmissionView(plan);
@@ -4667,6 +4807,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (retry?.state === 'accepted' && retry.requiredMcp?.some(req => req.artifactPath)) retry.mcpEvidenceMissing = !boundMcpCurrent(retry);
         const scope = planScope(c, verified, a.workScope, previous);
         checkReaderConnections(c, verified, previous);
+        assertSoloPlan(c, verified);
         const plan = scheduler.revise(c.id, a.revision, verified, baselines, a.retryMcp, conditions.length || previous.goalConditions ? conditions : undefined, outstanding, scope);
         routing?.reflectPlan(c, plan);
         return planAdmissionView(plan);
@@ -5193,7 +5334,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           // releases the wait if the coordinator cannot decide in two minutes.
           const deadlineAt = Math.min(msg.at + 120000, sessions.questionDeadline(msg));
           const waitMs = sent && askWaitMs() && sessions.isRunning(c.id) ? Math.max(0, deadlineAt - Date.now()) : 0;
-          if (waitMs && !asking.has(msg.id)) asking.set(msg.id, { sid: c.id, until: deadlineAt, answer: null, waiters: new Set() });
+          if (waitMs && !asking.has(msg.id)) rememberAsk(c, msg, deadlineAt);
           return { state: sent ? 'coordinator' : 'needs_user', delivered: sent ? c.parentId : 'user',
             questionId: msg.id, expectedTurn: msg.turn, waitMs, ...(waitMs && { deadlineAt }),
             note: 'Решение придёт адресно. Продолжай независимые шаги. Если их нет, закончи ход без worker_done и без опроса check_in или question_list.' };
@@ -5248,7 +5389,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const pendingSource = authority?.kind === 'technical' && authority.sourceNodes.some((id) =>
           scheduler.get(c.plan.planId, id)?.node.state === 'pending');
         const waitMs = optional || pendingSource || !askWaitMs() ? 0 : Math.max(0, deadlineAt - Date.now());
-        if (waitMs) asking.set(msg.id, { sid: c.id, until: deadlineAt, answer: null, waiters: new Set() });
+        if (waitMs) rememberAsk(c, msg, deadlineAt);
         const delivered = forwardQuestion(c, msg) ? c.parentId : 'user';
         return { delivered, note, waitMs, ...(deadlineAt ? { deadlineAt } : {}), questionId: msg.id, expectedTurn: msg.turn,
           ...(optional ? { blocking: false } : {}) };
@@ -5259,6 +5400,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       name: 'worker_done',
       description: 'Finish your task: summary (what changed, evidence, blockers) and status done | failed.',
       inputSchema: obj({ summary: str('what changed, evidence, open blockers'), warningReview: str('impact of warnings from required MCP calls', { maxLength: 1200 }), status: str('done | failed', { enum: ['done', 'failed'] }), attemptId: str('assigned plan attempt'), criteria: strArr('completed acceptance criteria'), reviewAttempt: str('assigned review round'), verdict: str('review verdict'), findings: { type: 'array', items: { type: 'object' } },
+        integrationChoice: integrationChoiceSchema,
         repairId: str('assigned target repair'), repairScope: str('target compatibility, common source defect, or infrastructure failure', { enum: ['target', 'source', 'infrastructure'] }) }, ['summary', 'status']),
       run: async (a, c, _scoped, stillAuthorized) => {
         if (!c) fail(400, 'worker_done вызывается только из сессии harness (заголовок x-harness-session)');
@@ -5414,7 +5556,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             }
             if (node.writePaths || node.plainBaseline) {
               try {
-                await scopedCandidate(c, node, { cwd: c.cwd, ...await projectEvidence(findWs(node.workspaceId), c.cwd) }, true);
+                await scopedCandidate(c, node, { cwd: c.cwd, ...await projectEvidence(findWs(node.workspaceId), c.cwd) }, true, a.integrationChoice);
               } catch (error) {
                 assertTaskOwner();
                 sessions.flag(c.id, 'reported');
@@ -5535,7 +5677,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     assertVerificationScope(worker);
     if (worker.plan && (worker.plainRootId || scheduler.get(worker.plan.planId, worker.plan.nodeId)?.node.writePaths)) {
       const { node } = scheduler.assert({ ...worker.plan, sessionId: worker.id });
-      await scopedCandidate(worker, node, { cwd: worker.cwd, ...await projectEvidence(findWs(node.workspaceId), worker.cwd) }, true);
+      await scopedCandidate(worker, node, { cwd: worker.cwd, ...await projectEvidence(findWs(node.workspaceId), worker.cwd) }, true, options.integrationChoice);
     }
     const review = await native.beginReview(worker, options);
     if (review?.pending) return { phase: 'reviewing' };
@@ -5557,8 +5699,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return options.requested ? { phase: native.state(worker).phase, reviewReused: true } : null;
   }
 
-  async function startNativeVerification(worker) {
-    const review = await startNativeReview(worker);
+  async function startNativeVerification(worker, options) {
+    const review = await startNativeReview(worker, options);
     if (review) return review;
     const prepared = await native.beginVerify(worker);
     const contract = prepared.compatibility?.comparisons ? prepared.compatibility : null;
@@ -5606,6 +5748,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   async function finishNative(args, worker) {
     const record = native.state(worker);
     const turn = worker.turnCount;
+    if (args.status === 'done') native.assertLiveInput(worker);
     if (record.phase === 'done') return { ok: true, duplicate: true, state: 'done' };
     assertVerificationScope(worker);
     if (worker.plan && args.attemptId !== worker.plan.attemptId) fail(409, 'Отчёт другой попытки плана');
@@ -5630,7 +5773,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (task && managedDelivery(task)) {
       const proof = confirmed.verification;
       const originals = proof.candidate ? [proof.candidate] : proof.trees ?? [];
-      const committed = await commitDeliveryCandidates(task, worker, originals, () => native.state(worker) === confirmed);
+      const committed = await commitDeliveryCandidates(task, worker, originals, () =>
+        native.state(worker) === confirmed && native.liveInputClear(worker));
+      native.assertLiveInput(worker);
+      if (native.state(worker) !== confirmed) fail(409, 'Попытка изменилась во время приёмки');
       if (committed.some((item, index) => item.head !== originals[index].head)) {
         native.committed(worker, confirmed);
         return { ok: true, state: 'implementation_committed', nextAction: 'Повтори workflow_begin_verify и проверку на зафиксированном HEAD, затем worker_done.' };
@@ -5645,6 +5791,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   function commitNativeFinish(args, worker, task, confirmed) {
+    native.assertLiveInput(worker);
+    if (native.state(worker) !== confirmed) fail(409, 'Попытка изменилась во время приёмки');
     const node = worker.plan ? scheduler.assert({ ...worker.plan, sessionId: worker.id }).node : worker;
     requireMcpEvidence(worker, node);
     sessions.flag(worker.id, 'reported');
@@ -5666,7 +5814,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (!actor || actor.archived || actor.virtual) return false;
     if (sessions.peerTurn?.(actor.id)) return name === 'read_chat_history' || name === 'whoami';
     if (name === 'manage_chats' && !sessions.chatTrusted(actor)) return false;
-    if ((name === 'search_chats' || name === 'ask_chat') && !related.allowed(actor)) return false;
+    if (['search_chats', 'ask_chat', 'share_chat'].includes(name) && !related.allowed(actor)) return false;
     if (name === 'workflow_procedure' && !smartEnabled(config, 'skills')) return false;
     if (name === 'workflow_skill' && !actor.workflow && !actor.workflowVerifier && !actor.blindReview && !actor.sddParticipant &&
         !smartEnabled(config, 'skills')) return false;
@@ -5788,7 +5936,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const caller = callerId ? sessions.find(callerId) : null;
       const noAgent = config.orchestration?.subagents === 'builtin' || atDepthLimit(caller);
       const tools = TOOLS.filter((t) => !(noAgent && t.name === 'agent') && (!caller?.acpRecovery || ACP_RECOVERY_TOOLS.has(t.name)) &&
-        (scoped || sessions.peerTurn?.(callerId) || ['search_chats', 'ask_chat', 'assess_work', 'workspace_ops', 'workflow_procedure'].includes(t.name) || isScopedGateway(t.name)
+        (scoped || sessions.peerTurn?.(callerId) || ['search_chats', 'ask_chat', 'share_chat', 'assess_work', 'workspace_ops', 'workflow_procedure'].includes(t.name) || isScopedGateway(t.name)
           ? toolAllowed(t.name, caller) : canCallTool(t.name, caller, { owner: true, planning: config.orchestration?.strategy === 'plan' }))).map(({ name, description, inputSchema }) => ({
         name, description, inputSchema,
         // MCP hint: these touch no file (a report, a question, a message, a look) — a CLI plan mode may let them through
@@ -5928,7 +6076,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const worker = prev && prev.kind === 'chat' && prev.role === 'worker' && !prev.archived && !prev.ephemeral ? prev : null;
       const ws = findWs(task.workspaceId);
       const target = worker || { agent: agent || config.defaultAgent, workspaceId: ws?.id, branch: task.branch, cwd: ws?.path || config.root, id: '' };
-      return { text: reworkPrompt(task, target, String(notes)), agent: target.agent, sessionId: worker?.id ?? null };
+      const text = worker ? reworkWithSources(task, target, String(notes)) : reworkPrompt(task, target, String(notes));
+      return { text, agent: target.agent, sessionId: worker?.id ?? null };
     },
 
     async rework(taskId, { notes, agent } = {}) {
@@ -5940,13 +6089,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (worker?.plan) fail(409, 'доработка узла требует новой ревизии плана');
       const logNotes = truncateBytes(redactAgentText(notes.trim()), 4000);
       if (worker) {
+        await refreshTask?.(task);
         const assignmentTargetTip = await assignmentTarget(task);
         if (task.assigneeSessionId !== worker.id) fail(409, 'Исполнитель изменился во время подготовки доработки');
         sessions.update(worker.id, { ...freshMcpAttempt(worker), assignmentScope: assignmentScope(task), assignmentTarget: assignmentTargetTip, assignmentInput: assignmentInput({ notes }), acceptedAssignment: null });
         if (task.status !== 'in_progress') tasks.move(task.id, 'in_progress', null);
         tasks.addLog(task.id, 'user', `Доработка: ${logNotes}`, 'rework', { notes: logNotes });
         jobStep('Отправка агенту');
-        sessions.deliver(worker.id, { from: 'user', text: reworkPrompt(task, worker, notes) });
+        sessions.deliver(worker.id, { from: 'user', text: reworkWithSources(task, worker, notes) });
         return sessions.get(worker.id);
       }
       const ws = findWs(task.workspaceId) || fail(400, `у задачи ${task.id} не выбран репозиторий — сначала выберите его`);
@@ -5955,6 +6105,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (interrupted && (!existing || !(interrupted.tree ? samePath(interrupted.tree, existing.path) :
           task.worktrees?.some(tree => tree.confirmedByUser && tree.branch === existing.branch && samePath(tree.path, existing.path))))) fail(409, 'Укажите прежнее дерево прерванного запуска');
         if (existing?.main) fail(409, 'ветка доработки открыта в основной копии; выбери её явно');
+        await refreshTask?.(task);
         const session = await launchWorker(task, { agent: agent || config.defaultAgent, workspaceId: ws.id,
           ...(existing ? { cwd: existing.path, worktree: 'current' } : { worktree: ws.isGit ? 'new' : 'current' }), reworkNotes: notes, nativeStart: config.agents[agent || config.defaultAgent]?.launcher === 'gigacode' }, null);
         tasks.addLog(task.id, 'user', `Доработка: ${logNotes}`, 'rework', { notes: logNotes });
@@ -5968,14 +6119,51 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
      * no projects folder the only repository. A parent of subtasks is coordinated as before.
      */
     async start(taskId, { agent, notes, workspaceId, location, approvalMode, autonomy, model, initial, nativeStart = true } = {}) {
-      const task = tasks.get(taskId);
+      let task = tasks.get(taskId);
       nativeStart = nativeStart && config.agents[agent || config.defaultAgent]?.launcher === 'gigacode';
+      const redirect = async (owner) => {
+        const current = () => {
+          const s = sessions.find(owner.id);
+          if (!s || s.archived || s.continuedTo || s.kind !== 'chat' || s.taskId !== task.id ||
+              tasks.get(task.id).assigneeSessionId !== s.id) fail(409, 'Владелец задачи изменился. Откройте карточку снова.');
+          return s;
+        };
+        let s = current();
+        if (initial && initial.existingClarification !== false) {
+          const ws = findWs(tasks.get(task.id).workspaceId);
+          if (ws && !s.atRoot && s.role === 'worker') {
+            const [registered, actual] = await Promise.all([projectIdentity(ws), projectIdentity(ws, s.cwd)]).catch(() => []);
+            if (!registered || registered.repo !== actual?.repo || s.workspaceId !== ws.id) fail(409, 'Рабочее дерево владельца не соответствует проекту задачи');
+          }
+          s = current();
+          assertPlanClaim(task);
+          if (s.plan || s.status === 'stopped' || s.stopping || s.interrupted || s.startBlocked || s.acpRecovery || sessions.cliLive(s.id)) {
+            fail(409, 'Уточнение не отправлено. Проверьте владельца плана или состояние попытки.');
+          }
+          const restricted = sessions.userInputRestriction(s);
+          if (restricted) fail(409, restricted);
+          if (initial.existingClarification) initial.send({ ...s, jumped: true });
+        }
+        return { ...s, jumped: true };
+      };
       const existing = task.assigneeSessionId && sessions.find(task.assigneeSessionId);
-      if (existing && !existing.archived) return { ...existing, jumped: true };
-      return claimStart(task, async () => {
-        if (config.orchestration?.strategy === 'plan' || approvalMode === 'plan' || db.tasks.some((t) => t.parentId === task.id && !t.hidden)) return startCoordinator(task, { agent, notes, approvalMode, autonomy, model, initial, nativeStart });
+      if (existing && !existing.archived) return redirect(existing);
+      const project = () => {
         if (workspaceId && !findWs(workspaceId)) fail(404, `рабочая папка ${workspaceId} не найдена`);
-        const explicit = findWs(workspaceId) || findWs(task.workspaceId);
+        if (task.workspaceId && !findWs(task.workspaceId)) fail(409, 'Закреплённый за задачей проект недоступен');
+        if (workspaceId && task.workspaceId && workspaceId !== task.workspaceId) fail(409, 'Задача закреплена за другим проектом. Укажите проект карточки.');
+        return findWs(workspaceId ?? task.workspaceId);
+      };
+      const started = await claimStart(task, async () => {
+        project();
+        assertPlanClaim(task);
+        await refreshTask?.(task);
+        task = tasks.get(taskId);
+        const owner = task.assigneeSessionId && sessions.find(task.assigneeSessionId);
+        if (owner && !owner.archived) return { ...owner, jumped: true };
+        const explicit = project();
+        if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
+        if (config.orchestration?.strategy === 'plan' || approvalMode === 'plan' || db.tasks.some((t) => t.parentId === task.id && !t.hidden)) return startCoordinator(task, { agent, notes, approvalMode, autonomy, model, initial, nativeStart });
         const sure = task.suggestedWorkspace?.confidence === 'high' ? findWs(task.suggestedWorkspace.id) : null;
         const ws = location === 'root' ? null : explicit || sure;
         const a = agent || config.defaultAgent;
@@ -5994,6 +6182,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (repoHints.length && started?.id) sessions.note(started.id, hintsLine(repoHints)); // the person sees the same hint
         return started;
       }, true);
+      return started.jumped ? redirect(started) : started;
     },
 
     /** Attach a confirmed checkout to its assigned task. Listing Git worktrees never establishes a creator. */

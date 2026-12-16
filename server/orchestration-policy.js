@@ -86,7 +86,7 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
     !caller.continuedTo && !caller.continuityRootId && !caller.investigationOnly && !caller.blindReview &&
     !caller.workflowVerifier && !caller.sddParticipant && !caller.targetRepair && !caller.acpRecovery &&
     caller.role !== 'reviewer' && !documentationOnly(caller) && (!caller.readOnly || routedCoordinator(caller));
-  if (name === 'search_chats' || name === 'ask_chat') {
+  if (name === 'search_chats' || name === 'ask_chat' || name === 'share_chat') {
     return ordinaryChat(caller) && !caller.stopping && !caller.startBlocked && !caller.interrupted &&
       (name === 'search_chats' || !planning && !caller.investigationOnly && caller.approvalMode !== 'plan' &&
         caller.delegatedApprovalMode !== 'plan' && !caller.orchestrationPlan && !caller.workRoute?.planId);
@@ -99,14 +99,18 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
   if (isScopedGateway(name)) name = 'workflow_read_source';
   if (planning && caller && !PLANNING_TOOLS.has(name)) return false;
   const proposal = caller?.workAssessment;
+  if (proposal?.solo && proposal.turn === caller.turnCount && proposal.result.state === 'ready' &&
+      ['worker_start', 'worker_run', 'agent'].includes(name)) return false;
   if (proposal && proposal.turn === caller.turnCount && proposal.result.state !== 'ready' &&
       ['submit_plan', 'worker_start', 'worker_run', 'agent', 'worktree_claim'].includes(name)) return false;
   if (name === 'assess_work') return !!caller && caller.kind === 'chat' && !caller.parentId && !caller.plan &&
     !caller.archived && !caller.virtual && !caller.continuedTo && !caller.continuityRootId && !caller.investigationOnly &&
     !caller.acpRecovery && !caller.blindReview && !caller.workflowVerifier && !caller.sddParticipant && !caller.targetRepair &&
     !documentationOnly(caller) && !caller.sddImplementationOwner && (routedCoordinator(caller) ||
-      (caller.role === 'solo' || caller.role === 'coordinator' && caller.workRoute?.executionMode === 'team') &&
-      !caller.readOnly && !caller.routingId && !caller.taskId && !caller.atRoot && !caller.origin &&
+      (caller.role === 'solo' || caller.role === 'coordinator' && caller.workRoute?.executionMode === 'team' ||
+        caller.role === 'worker' && !!caller.taskId && caller.workRoute?.taskId === caller.taskId) &&
+      !caller.readOnly && !caller.routingId && !caller.atRoot && !caller.origin &&
+      (!caller.taskId || caller.workRoute?.taskId === caller.taskId) &&
       !!caller.workspaceId && caller.approvalMode !== 'plan' && !caller.orchestrationPlan);
   if (name === 'autonomy_propose') return !!caller && caller.kind === 'chat' && !caller.parentId && !caller.plan &&
     !caller.archived && !caller.virtual && !caller.continuityRootId && !caller.acpRecovery && !caller.investigationOnly &&

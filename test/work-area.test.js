@@ -185,7 +185,7 @@ test('a shared-folder coordinator admits eight independent services without chan
     assert.equal(created.status, 200);
     spaces.push(created.body);
   }
-  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Server' } });
+  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Server', strategy: 'team' } });
   const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
   await h.api('POST', '/api/runtime/pause', { instanceId });
   const owner = await open(root, 'Собери отчёты по сервисам. Лучше раскидать работу на своих агентов, чтобы они параллельно делали. Код править не надо.');
@@ -213,7 +213,7 @@ test('a shared-folder coordinator admits eight independent services without chan
 
 test('a team with context assistance off can submit exact output paths once and inspect the real plan state', async t => {
   const { h, a, b, root, call, open, state } = await setup(t);
-  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Reports', smartFeatures: { context: false } } });
+  await h.api('PUT', '/api/settings', { orchestration: { workAreaDefault: 'Reports', strategy: 'team', smartFeatures: { context: false } } });
   const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
   await h.api('POST', '/api/runtime/pause', { instanceId });
   const owner = await open(root, 'Распредели отчёты между исполнителями. Не выполняй работу за агентов.');

@@ -22,7 +22,7 @@ test('isolated user and project GigaCode compatibility', { timeout: 175000 }, ()
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(path|systemroot|windir|comspec|pathext|temp|tmp|lang|localappdata|appdata)$/i.test(name)));
   Object.assign(env, { HOME: home, USERPROFILE: home, HARNESS_USER_SETTINGS: path.join(user, 'settings.json'),
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(tmp, 'gitconfig') });
+    HARNESS_TEST_NO_REAL_CLI: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(tmp, 'gitconfig') });
   try {
     put(path.join(tmp, 'config.json'), { history: { adopt: false }, orchestration: { subagentRetention: 'keep' } });
     put(path.join(tmp, 'fixture.cmd'), '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
@@ -80,8 +80,11 @@ test('isolated user and project GigaCode compatibility', { timeout: 175000 }, ()
     for (const [file, original] of originalSettings) assert.deepEqual(fs.readFileSync(file), original);
     const legacy = before && JSON.parse(fs.readFileSync(path.join(before, 'package.json'), 'utf8')).version === '0.1.4';
     const currentContracts = legacy ? [results.integration] : Object.values(results);
+    // The current launcher leaves this user handler enabled. Older baselines
+    // retain the behavior being compared, including their legacy suppression.
+    assert.deepEqual(results.integration.native.hooks, ['user-security', 'native-hint', 'project-security']);
+    if (results.baseline && !legacy) assert.deepEqual(results.baseline.native.hooks, ['user-security', 'project-security']);
     for (const result of currentContracts) {
-      assert.deepEqual(result.native.hooks, ['user-security', 'project-security']);
       assert.deepEqual(result.native.mcpResponded, ['user-service', 'project-service']);
       assert.deepEqual(result.facilities.commands.names, ['fixture-action']);
       assert.deepEqual(result.facilities.hooks.map(hook => hook.source), ['user', 'project']);

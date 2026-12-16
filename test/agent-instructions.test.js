@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildAgentInstructions, capabilityHint, nativeStageInstructions } from '../server/agent-instructions.js';
 
-test('tool selection is scoped to the current role and independent of installed provider names', () => {
+test('the capability hint depends only on access and publishes no connection names', () => {
   const allowed = new Set(['docs-local', 'code_index', 'unsafe\ntext']);
   const access = { declaredNames: ['docs-local', 'disabled', 'code_index', 'unsafe\ntext'],
     permission: name => ({ available: allowed.has(name) }) };
   const hint = capabilityHint(access);
-  assert.match(hint, /docs-local.*code_index/);
-  assert.doesNotMatch(hint, /disabled|unsafe/);
-  assert.match(hint, /стандарта.*документации.*фильтр.*валидатор/);
+  assert.match(hint, /tool_search.*описани.*област/);
+  assert.doesNotMatch(hint, /docs-local|code_index|disabled|unsafe/);
+  allowed.delete('docs-local');
+  assert.equal(capabilityHint(access), hint);
   allowed.clear();
   assert.equal(capabilityHint(access), '');
 });

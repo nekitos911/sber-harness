@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createWorkflowSkillDelivery, SKILL_CONTEXT_LIMIT } from '../server/workflow-skills.js';
+import { createWorkflowSkillDelivery, SKILL_CONTEXT_LIMIT, workflowSkillSelection } from '../server/workflow-skills.js';
+import { taskMethod } from '../server/task-method.js';
 
 function install(dir, name, text = '', front = '') {
   const skill = path.join(dir, name, 'SKILL.md');
@@ -11,6 +12,24 @@ function install(dir, name, text = '', front = '') {
   fs.writeFileSync(skill, `---\nname: ${name}\n${front}---\n# ${name}\n${text}\n`);
   return skill;
 }
+
+test('neither a project manifest nor keywords in the request select skills for the agent', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'task-skill-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const skillsDir = path.join(cwd, 'skills');
+  fs.writeFileSync(path.join(cwd, 'pom.xml'), '<project><artifactId>spring-boot</artifactId></project>');
+  install(skillsDir, 'a', 'Upgrade', 'description: Migrate Spring Boot applications\n');
+  install(skillsDir, 'b', 'Develop', 'description: Develop Spring Boot services\n');
+  for (const request of ['Поправь код', 'Обнови версию Spring Boot', '🧩']) {
+    const names = taskMethod({ cwd, request, paths: ['src/main/java/DataService.java'] }).skillsByPhase.implementation;
+    assert.deepEqual(names, []);
+    const result = workflowSkillSelection({ names, phase: 'implementation', options: {
+      cwd, homeDir: cwd, role: 'implementer', agentCfg: { skillsDir },
+    } });
+    assert.deepEqual(result.rows, []);
+    assert.equal(result.materials.size, 0);
+  }
+});
 
 test('выбор по задаче допускает точное имя из каталога, с проверкой роли и ограничением повтора', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-skill-'));
@@ -97,7 +116,7 @@ test('complementary skills start automatically and a late rule arrives through t
   install(dir, 'failure-map', `## Harness\n\n${'Record the observable contradiction first. '.repeat(185)}\n\n${marker}`,
     'purpose: systematic-debugging\nrole: implementer\n');
   install(dir, 'container-beacon', 'Check the Spring configuration and map failing tests to the profile.',
-    'description: Diagnose a Spring Boot configuration with a failing service.\nrole: implementer\n');
+    'purpose: java-springboot\ndescription: Diagnose a Spring Boot configuration with a failing service.\nrole: implementer\n');
   const owner = { id: 'owner' };
   let record = { method: { skillsByPhase: { implementation: ['systematic-debugging', 'java-springboot', 'java-junit'] } } };
   const offer = createWorkflowSkillDelivery({ options: () => ({ cwd: dir, role: 'implementer',
@@ -174,7 +193,7 @@ test('development receives complete stage material without granting orchestratio
     }) + '\\n');
     console.log(JSON.stringify({type:'system',subtype:'init',session_id:process.env.HARNESS_SESSION_ID,model}));
     console.log(JSON.stringify({type:'assistant',message:{role:'assistant',content:[{type:'text',text:'Исходные требования получены.'}]}}));
-    if (process.argv.some((arg) => arg.includes('evidence-compass'))) await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (process.argv.some((arg) => arg.includes('исследован'))) await new Promise((resolve) => setTimeout(resolve, 1500));
     console.log(JSON.stringify({type:'result',status:'success'}));
   `);
   const h = await startTestServer({ defaultAgent: 'fixture', agents: { fixture: {
@@ -192,70 +211,79 @@ test('development receives complete stage material without granting orchestratio
   assert.equal(task.status, 200);
   const { id } = task.body;
   const first = await waitFor(() => frames(id)[0]);
-  assert.equal(first.fullTask, '1');
+  assert.equal(first.fullTask, undefined);
   const prepare = { sources: [], criteria: ['TTL сохранён'], paths: ['README.md'] };
   const result = await method(id, 'workflow_prepare', prepare);
   assert.equal(result.status, 200, JSON.stringify(result.body));
-  assert.equal(result.body.methodContext.name, 'signal-map');
-  assert(result.body.methodContext.text.includes(projectRule));
-  assert(result.body.methodContext.text.includes('signal-map'));
-  assert.match(result.body.methodContext.text, /second DAG/);
-  assert.match(result.body.methodContext.text, /разрешённые для текущей роли инструменты Harness/);
-  assert.doesNotMatch(result.body.methodContext.text, /WRONG-PROFILE-77/);
-  assert(Buffer.byteLength(result.body.methodContext.text) <= SKILL_CONTEXT_LIMIT);
+  assert.equal(result.body.methodContext, undefined);
+  const choose = (name, more) => method(id, 'workflow_skill', { name, phase: 'implementation', reason: 'Проверить правило', ...more });
+  const selected = await choose('signal-map');
+  assert.equal(selected.status, 200, JSON.stringify(selected.body));
+  assert.equal(selected.body.name, 'signal-map');
+  assert(selected.body.text.includes(projectRule));
+  assert.match(selected.body.text, /second DAG/);
+  assert.match(selected.body.instruction, /разрешённые для текущей роли инструменты Harness/);
+  assert.doesNotMatch(selected.body.text, /WRONG-PROFILE-77/);
+  assert(Buffer.byteLength(selected.body.text) <= SKILL_CONTEXT_LIMIT);
   assert.equal(frames(id).length, 1, 'method delivery must not start another CLI process');
-  const continuation = await method(id, 'inspect_context', {});
+  const continuation = await choose('signal-map', { offset: selected.body.nextOffset, digest: selected.body.digest });
   assert.equal(continuation.status, 200);
-  assert.match(continuation.body.methodContext.text, new RegExp(lateRule));
-  assert.ok(!continuation.body.methodContext.text.includes(projectRule));
-  assert.equal(continuation.body.methodContext.deliveries[0].offset, result.body.methodContext.deliveries[0].nextOffset);
+  assert.match(continuation.body.text, new RegExp(lateRule));
+  assert.ok(!continuation.body.text.includes(projectRule));
+  assert.equal(continuation.body.offset, selected.body.nextOffset);
   assert.equal((await method(id, 'inspect_context', {})).body.methodContext, undefined);
-  const repeat = await method(id, 'workflow_skill', { name: 'signal-map', phase: 'implementation' });
+  const repeat = await choose('signal-map');
   assert.equal(repeat.body.alreadyDelivered, true);
   assert.equal(repeat.body.state, 'full');
   assert.equal(repeat.body.text, undefined);
   const rows = (await details(id)).skills;
-  const loaded = rows.find((row) => row.name === 'signal-map');
+  const loaded = rows.find(row => row.name === 'signal-map');
   assert.equal(loaded.state, 'full');
-  assert.equal(loaded.channel, 'tool-response');
+  assert.equal(loaded.channel, 'workflow-skill');
   assert.equal(loaded.source, path.join(projectSkills, 'signal-map', 'SKILL.md'));
-  assert.match(rows.find((row) => row.name === 'disabled-map').reason, /отключён/);
-  assert.equal(rows.find((row) => row.name === 'z-orchestration-map').state, 'recommended');
-  const extra = await method(id, 'workflow_skill', { name: 'z-orchestration-map', phase: 'implementation' });
+  assert.match((await choose('disabled-map')).body.reason, /отключён/);
+  assert.ok(!rows.some(row => row.name === 'z-orchestration-map'));
+  const extra = await choose('z-orchestration-map');
   assert.equal(extra.body.state, 'full');
   assert.match(extra.body.text, /subagent strategy.*Git worktree/);
-  assert.match(rows.find((row) => row.name === 'wrong-role-map').reason, /другой этап или роль/);
+  assert.match((await choose('wrong-role-map')).body.reason, /другой этап или роль/);
   assert.deepEqual(profileFiles.map((file) => fs.readFileSync(file, 'utf8')), initialProfile);
 
-  fs.renameSync(path.join(projectSkills, 'signal-map'), path.join(temp, 'removed'));
+  fs.renameSync(path.join(projectSkills, 'signal-map'), path.join(temp, 'removed-project-skill'));
+  fs.renameSync(path.join(skillsDir, 'signal-map'), path.join(temp, 'removed-profile-skill'));
   const missing = await start('Исправь другой дефект, сохрани таймаут.');
   assert.equal(missing.status, 200);
   const missingId = missing.body.id;
   await waitFor(() => frames(missingId)[0]);
   const fallback = await method(missingId, 'workflow_prepare', prepare);
   assert.equal(fallback.status, 200, JSON.stringify(fallback.body));
-  assert.notEqual(fallback.body.methodContext?.name, 'signal-map');
-  assert.equal((await details(missingId)).skills.find((row) => row.name === 'signal-map').state, 'unavailable');
+  assert.equal(fallback.body.methodContext, undefined);
+  const other = await method(missingId, 'workflow_skill', { name: 'z-orchestration-map', phase: 'implementation',
+    reason: 'Check the applicable method.' });
+  assert.equal(other.body.name, 'z-orchestration-map');
+  assert.doesNotMatch(other.body.text, /CACHE-SIGNAL-729|WRONG-PROFILE-77/);
+  assert.ok((await details(missingId)).skills.every(row => row.name !== 'signal-map'));
 
   const analyst = await start('Подготовь SDD без реализации. Сначала проведи независимое исследование требований к кешу.');
   assert.equal(analyst.status, 200);
   const analystId = analyst.body.id;
   const researcher = await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((s) => s.parentId === analystId), { what: 'independent SDD researcher' });
   const actual = await waitFor(() => frames(researcher.id)[0], { what: 'actual researcher CLI prompt' });
-  assert.equal(actual.fullTask, '1');
+  assert.equal(actual.fullTask, undefined);
   assert(actual.excludes.includes('agent'));
   assert(actual.excludes.includes('write_file'));
-  assert.equal(actual.prompt.match(/\[Методика Harness: evidence-compass\]/g)?.length, 1);
-  assert.equal(actual.prompt.split(analystRule).length - 1, 1);
+  assert.ok(!actual.prompt.includes(analystRule));
   assert.equal((await method(researcher.id, 'submit_plan', { nodes: [] })).status, 403);
-  const delivered = await waitFor(async () => (await details(analystId)).skills?.find((row) => row.state === 'full'));
-  assert.equal(delivered.channel, 'prompt');
   assert.equal((await details(analystId)).mode, 'documentation-only');
   assert.equal((await method(researcher.id, 'workflow_skill', { name: 'task-requirements-audit', phase: 'implementation' })).status, 403);
-  const full = await method(researcher.id, 'workflow_skill', { name: 'evidence-compass', phase: 'requirements' });
+  const load = () => method(researcher.id, 'workflow_skill', { name: 'evidence-compass', phase: 'requirements', reason: 'Check evidence.' });
+  const full = await load();
   assert.equal(full.status, 200, JSON.stringify(full.body));
   assert.equal(full.body.state, 'full');
-  assert.equal(full.body.alreadyDelivered, true);
+  assert.ok(full.body.text.includes(analystRule));
+  assert.equal((await load()).body.alreadyDelivered, true);
+  const delivered = await waitFor(async () => (await details(analystId)).skills?.find(row => row.state === 'full'));
+  assert.equal(delivered.channel, 'workflow-skill');
 
   const taskSource = 'openspec/changes/cache/tasks.md';
   fs.mkdirSync(path.dirname(path.join(repo, taskSource)), { recursive: true });
@@ -342,4 +370,124 @@ test('a project without optional skills has no additional prompt or required met
     lookup: () => record, publish: () => {}, isLead: () => false });
   assert.equal(offer(owner, owner, 'implementation', 'prompt'), null);
   assert.deepEqual(record.methodStages['implementation:plain'].map(({ state }) => state), ['unavailable', 'unavailable']);
+});
+
+test('a stored purpose matches explicit bindings only, never incidental prose or directory words', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-intent-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const skillsDir = path.join(cwd, 'skills');
+  install(skillsDir, 'blue-map', 'Bound', 'purpose: diagnose-failure\nrole: implementer\n');
+  install(skillsDir, 'paper-lantern', 'Not bound', 'description: Reproduce a failure and isolate its root cause.\n');
+  install(skillsDir, 'root-cause-notes', 'Also not bound');
+  install(skillsDir, 'wrong-role', 'Reviewer instructions.', 'purpose: diagnose-failure\nrole: reviewer\n');
+  const options = { cwd, role: 'implementer', homeDir: path.join(cwd, 'absent'), agentCfg: { skillsDir } };
+  const names = ['intent/diagnose-failure', 'intent/arbitrary-bound-method'];
+  const { rows, materials } = workflowSkillSelection({ names, phase: 'implementation', options });
+  assert.deepEqual(rows.filter(row => row.state === 'recommended').map(row => row.name), ['blue-map']);
+  assert.equal(materials.size, 1);
+  assert.equal(rows.find(row => row.name === 'wrong-role').state, 'skipped');
+  const unavailable = rows.find(row => row.name === 'arbitrary-bound-method');
+  assert.equal(unavailable.state, 'unavailable');
+  assert.equal(unavailable.source, undefined);
+});
+
+test('saved review selections keep reviewer and author methods in separate phases', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-review-intent-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  install(cwd, 'envelope', 'Send the diff and evidence.', 'description: Request an independent code review.\n');
+  install(cwd, 'reply-card', 'Resolve each comment with evidence.', 'description: Triage feedback from an independent code review.\n');
+  const owner = { id: 'dev' }, reviewer = { id: 'rev', role: 'reviewer' };
+  const record = { method: { skillsByPhase: { review: ['envelope', 'reply-card'] } } };
+  const offer = createWorkflowSkillDelivery({
+    options: recipient => ({ cwd, homeDir: path.join(cwd, 'absent'), agentCfg: { skillsDir: cwd },
+      role: recipient === reviewer ? 'reviewer' : 'implementer' }), lookup: () => record, publish() {},
+  });
+  assert.deepEqual(offer(owner, reviewer, 'review', 'prompt').recommendations.map(r => r.name), ['envelope']);
+  assert.deepEqual(offer(owner, owner, 'review-feedback', 'prompt').recommendations.map(r => r.name), ['reply-card']);
+});
+
+test('an exact skill chosen on a saved task remains accessible after stage intents are recomputed', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-intent-save-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  install(cwd, 'desk-note', 'Check the number of entries.');
+  const owner = { id: 'dev' };
+  let record = { method: { skillsByPhase: { implementation: [] } } };
+  const offer = createWorkflowSkillDelivery({
+    options: () => ({ cwd, homeDir: path.join(cwd, 'absent'), agentCfg: { skillsDir: cwd }, role: 'implementer' }),
+    lookup: () => record, publish() {},
+  });
+  const read = reason => offer(owner, owner, 'implementation', 'workflow-skill', { name: 'desk-note', phase: 'implementation', reason });
+  const initial = read('Check the entries');
+  assert.match(initial.text, /Check the number of entries/);
+  initial.confirm();
+  record = JSON.parse(JSON.stringify(record));
+  record.method = taskMethod({ cwd, request: { defect: true } });
+  assert.equal(read().alreadyDelivered, true);
+  assert.equal(read().digest, initial.digest);
+});
+
+test('intent matching and exact selection both honor merged profile disables and SKILL.md invocation gates', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-intent-gates-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const intent = 'intent/diagnose-failure';
+  const purpose = 'purpose: diagnose-failure\n';
+  install(cwd, 'almanac', 'Automatic advice.', purpose);
+  install(cwd, 'pinboard', 'Explicitly selected advice.', purpose);
+  install(cwd, 'archived', 'Blocked profile body.', purpose);
+  install(cwd, 'paused', 'Blocked session body.', purpose);
+  install(cwd, 'local-off', 'Disabled metadata body.', purpose + 'disabled: true\n');
+  install(cwd, 'hand-start', 'Manual body.', purpose + 'disable-model-invocation: true\n');
+  install(cwd, 'touch-first', 'Gated body.', purpose + 'paths:\n  - src/**/*.js\n');
+  install(cwd, 'excluded', 'Hidden body.', purpose + 'user-invocable: false\ndisable-model-invocation: true\n');
+  const owner = { id: 'dev' };
+  const record = { method: { skillsByPhase: { implementation: [intent, 'pinboard'] } } };
+  const offer = createWorkflowSkillDelivery({
+    options: () => ({ cwd, homeDir: path.join(cwd, 'absent'), role: 'implementer', disabledSkills: ['paused'],
+      agentCfg: { skillsDir: cwd, disabledSkills: ['archived'] } }), lookup: () => record, publish() {},
+  });
+  const result = offer(owner, owner, 'implementation', 'prompt');
+  assert.deepEqual(result.recommendations.map(row => row.name), ['pinboard', 'almanac']);
+  assert.equal(result.deliveries[0].name, 'pinboard');
+  assert.doesNotMatch(result.text, /Blocked|Disabled|Manual|Gated|Hidden/);
+  const rows = record.methodStages['implementation:dev'];
+  assert.ok(rows.every(row => row.name !== 'excluded'));
+  const read = name => offer(owner, owner, 'implementation', 'workflow-skill', { name, phase: 'implementation', reason: 'Confirm exact choice' });
+  assert.equal(read('excluded'), null);
+  for (const [name, reason] of [
+    ['archived', /отключён/], ['paused', /отключён/], ['local-off', /отключён/],
+    ['hand-start', /явному выбору/], ['touch-first', /по пути/],
+  ]) {
+    assert.equal(rows.find(row => row.name === name).state, 'skipped');
+    const denied = read(name);
+    assert.equal(denied.available, false);
+    assert.match(denied.reason, reason);
+    assert.equal(denied.text, undefined);
+  }
+  assert.equal(read('pinboard').inPrompt, true);
+});
+
+test('declared intent matches outrank descriptions and blocked matches cannot exhaust the recommendation or history budget', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-intent-priority-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const description = 'description: Reproduce a failure and isolate its root cause.\n';
+  for (let i = 0; i < 25; i++) install(cwd, 'blocked-' + String(i).padStart(2, '0'), 'Blocked body.', description + 'purpose: diagnose-failure\ndisabled: true\n');
+  install(cwd, 'hidden-note', 'Hidden body.', description + 'user-invocable: false\ndisable-model-invocation: true\n');
+  install(cwd, 'inferred-note', 'Inferred body.', description);
+  install(cwd, 'pinned-note', 'Declared diagnostic method.', 'purpose: diagnose-failure\n');
+  install(cwd, 'test-plan', 'Declared test method.', 'purpose: verify-behavior-with-tests\n');
+  const owner = { id: 'dev' };
+  const record = { method: { skillsByPhase: { implementation: ['hidden-note', 'intent/diagnose-failure', 'intent/verify-behavior-with-tests'] } } };
+  const offer = createWorkflowSkillDelivery({
+    options: () => ({ cwd, homeDir: path.join(cwd, 'absent'), role: 'implementer', agentCfg: { skillsDir: cwd } }),
+    lookup: () => record, publish() {},
+  });
+  const result = offer(owner, owner, 'implementation', 'prompt');
+  assert.deepEqual(result?.deliveries.map(row => row.name), ['pinned-note', 'test-plan']);
+  assert.deepEqual(result.recommendations.map(row => row.name), ['pinned-note', 'test-plan']);
+  assert.doesNotMatch(result.text, /Blocked body|Hidden body|Inferred body/);
+  assert.ok(Buffer.byteLength(result.text) <= SKILL_CONTEXT_LIMIT);
+  const rows = record.methodStages['implementation:dev'];
+  assert.equal(rows.length, 24);
+  assert.ok(rows.some(row => row.state === 'skipped'));
+  assert.ok(rows.every(row => row.name !== 'hidden-note'));
 });

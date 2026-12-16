@@ -46,7 +46,8 @@ export function isServiceChat(userTexts, answers = 0) {
 
 export function createAdopter({ config, store, sessions, history }) {
   const db = store.db;
-  let running = new Map(); // days (null = the default window) -> the pass in flight
+  let polling = null;
+  const running = new Map(); // days (null = the default window) -> the pass in flight
 
   /** sha256 of every folder a CLI chat may belong to (projects, their worktrees, the projects root's folders, chats). */
   async function knownFolders() {
@@ -117,7 +118,7 @@ export function createAdopter({ config, store, sessions, history }) {
     return !!changed;
   }
 
-  async function pass(days = config.history?.adoptDays ?? 14) {
+  async function pass(days = config.history?.adoptDays ?? 14, poll = false) {
     const since = Number(days) === 0 ? 0 : Date.now() - Number(days) * 86400000;
     if (config.history?.adopt === false) return { adopted: 0, refreshed: 0 };
     const ignored = new Set(db.cliIgnored || []);
@@ -134,7 +135,8 @@ export function createAdopter({ config, store, sessions, history }) {
     let refreshed = 0;
     // the chats a record belongs to: what a later pass must not adopt again while the record is still there
     const touched = new Map(); // chat id -> the record's id
-    for await (const { agent, rec } of history.recentRecords(since, needsRecord)) {
+    const recordsToAdopt = poll ? history.pollRecords(since, needsRecord) : history.recentRecords(since, needsRecord);
+    for await (const { agent, rec } of recordsToAdopt) {
       if (rec.raw || /\.runtime\.json$/i.test(rec.file) || ignored.has(rec.id)) continue;
       const msgs = historyMessages(rec, agent);
       const hasActivity = msgs.some(m => m.kind === 'assistant' && m.text.trim() || recordedAgent(m.tool));
@@ -175,10 +177,18 @@ export function createAdopter({ config, store, sessions, history }) {
     /** One pass over the records touched within `adoptDays` (or over all of them) → { adopted, refreshed }. */
     adopt(days) {
       const key = days ?? null;
-      const run = running.get(key) || pass(days ?? undefined);
+      const run = running.get(key) || (polling
+        ? polling.catch(() => {}).then(() => pass(days ?? undefined))
+        : pass(days ?? undefined));
       running.set(key, run);
       run.finally(() => { if (running.get(key) === run) running.delete(key); }).catch(() => {});
       return run;
+    },
+    poll() {
+      if (polling) return polling;
+      if (running.size) return running.values().next().value;
+      polling = pass(undefined, true).finally(() => { polling = null; });
+      return polling;
     },
   };
 }

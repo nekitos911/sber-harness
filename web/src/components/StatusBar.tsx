@@ -8,10 +8,11 @@ import { Button, Popover } from './ui'
 import { WorkflowTools } from './WorkflowTools'
 import { ResourceMonitor } from './ResourceMonitor'
 import { TokenUsage } from './TokenUsage'
+import { healthMaxAge, integrationHealth, overallHealth, type Health } from '../lib/statusHealth'
 
 type Role = 'tasks' | 'pr'
-interface McpServer { name: string; enabled: boolean; ok: boolean | null; checked?: boolean; roles?: Role[] }
-interface ServiceCheck { server: string | null; ok: boolean; missing: string[]; error?: string }
+interface ServiceCheck { server: string | null; ok: boolean; missing: string[]; error?: string; checkedAt?: number }
+interface PassiveCheck { server: string | null; found: boolean; health?: { state: 'unknown' | 'ready' | 'unavailable'; checkedAt: number | null } }
 
 const PURPOSE = { tasks: 'Трекер задач', pr: 'Пулл-реквесты' }
 const ROLES = ['tasks', 'pr'] as const
@@ -75,13 +76,25 @@ function KeepAwake() {
 export function StatusBar() {
   const conn = useStore((s) => s.conn)
   const version = useStore((s) => s.version)
-  const [mcp, setMcp] = useState<McpServer[] | null>(null)
+  const [mcp, setMcp] = useState<Record<Role, PassiveCheck> | null>(null)
   const [open, setOpen] = useState(false)
   const mcpBtn = useRef<HTMLButtonElement>(null)
   const configRevision = useRef(0)
 
   const [results, setResults] = useState<Partial<Record<Role, ServiceCheck>>>({})
-  const [errors, setErrors] = useState<Partial<Record<Role, string>>>({})
+  const [errors, setErrors] = useState<Partial<Record<Role, { text: string; at: number }>>>({})
+  const [now, setNow] = useState(Date.now)
+  const tracker = useStore(s => s.integrations)
+  const integrationSettings = useStore(s => s.settings?.integrations)
+  const nextExpiry = conn === 'open' && mcp ? Math.min(...[
+    mcp.tasks.health?.checkedAt, mcp.pr.health?.checkedAt,
+    results.tasks?.checkedAt, results.pr?.checkedAt, errors.tasks?.at, errors.pr?.at, tracker.tasksProblem?.at,
+  ].flatMap(at => at && at + healthMaxAge > now ? [at + healthMaxAge] : [])) : Infinity
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, nextExpiry - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [nextExpiry])
   const canCheck = useFeature('integrations-check')
   const canReconnect = useFeature('mcp-connections')
   const checkingTasks = useStore((s) => s.jobs.some((j) => j.actionKey === 'probe:tasks'))
@@ -91,13 +104,14 @@ export function StatusBar() {
     let version = 0
     const refresh = () => {
       const ticket = ++version
-      api<McpServer[]>('GET', '/mcp/servers?passive=1').then(
+      api<Record<Role, PassiveCheck>>('GET', '/integrations/check?passive=1').then(
         (rows) => { if (ticket === version) setMcp(rows) },
         () => { if (ticket === version) setMcp(null) },
       )
     }
     const invalidate = () => {
       ++configRevision.current
+      setMcp(null)
       setResults({})
       setErrors({})
       refresh()
@@ -129,26 +143,38 @@ export function StatusBar() {
         if (revision === configRevision.current) window.dispatchEvent(new Event('mcp-status-changed'))
       }
     }, { inline: true, onError: (reason) => {
-      if (revision === configRevision.current) setErrors((previous) => ({ ...previous, [role]: reason }))
+      if (revision === configRevision.current) setErrors((previous) => ({ ...previous, [role]: { text: reason, at: Date.now() } }))
     } })
   }
 
-  const services = conn === 'open' && mcp ? ROLES.flatMap((role) => {
-    const server = mcp.find((row) => row.roles?.includes(role))
-    if (!server) return []
-    const result = results[role]?.server === server.name ? results[role] : undefined
-    const error = errors[role] || result?.error || (result?.missing.length ? 'Недоступны инструменты: ' + result.missing.join(', ') : undefined)
-    const bad = server.enabled && (!!error || server.checked && !server.ok)
-    const ready = server.enabled && !bad && !!result?.ok
-    const state = !server.enabled ? 'Выключено'
-      : error ? 'Проверка не прошла'
-      : bad ? 'Нет связи'
-      : ready ? 'Подключено'
-      : server.ok ? 'Инструменты не проверены'
-      : 'Не проверено'
-    return [{ role, server, error, bad, ready, state }]
+  const services = conn === 'open' && mcp ? ROLES.flatMap(role => {
+    const passive = mcp[role]
+    const enabledBySettings = role === 'tasks' ? integrationSettings?.tasks?.enabled ?? tracker.tasks
+      : integrationSettings?.pr?.enabled ?? tracker.pr
+    const name = passive.server
+    if (!name && enabledBySettings !== true) return []
+    const enabled = enabledBySettings !== false && (!passive.found || !!passive.health)
+    const result = results[role]?.server === name ? results[role] : undefined
+    const error = result?.error || (result?.missing.length ? 'Недоступны инструменты: ' + result.missing.join(', ') : undefined)
+    const actionError = errors[role]
+    const syncing = role === 'tasks' && tracker.tasksSyncing
+    const manualCheck = role === 'tasks' ? checkingTasks : checkingPr
+    const checkedAt = passive.health?.checkedAt
+    const health = integrationHealth({ enabled, found: passive.found, checking: !!(manualCheck || syncing),
+      now: Math.max(now, Date.now()), observations: [
+        actionError && { at: actionError.at, kind: 'failure', text: actionError.text },
+        result?.checkedAt ? { at: result.checkedAt, kind: result.ok ? 'verified' : 'failure', text: error } : null,
+        role === 'tasks' && tracker.tasksProblem ? { at: tracker.tasksProblem.at, kind: 'failure', text: tracker.tasksProblem.error } : null,
+        checkedAt && passive.health?.state !== 'unknown'
+          ? { at: checkedAt, kind: passive.health?.state === 'ready' ? 'transport' : 'failure' } : null,
+      ],
+    })
+    return [{ role, name, enabled, found: passive.found, manualCheck, health }]
   }) : []
-  const needsCheck = services.some((service) => service.bad)
+  const integrationStatus: Health = conn !== 'open' || !mcp
+    ? { tone: 'warning', text: 'Сводка подключений пока недоступна' }
+    : overallHealth(services.map(({ role, health }) => ({ ...health, text: PURPOSE[role] + ' — ' + health.text })),
+      { tone: 'off', text: 'Подключения не настроены' })
   const attempt = useStore(s => s.connectionAttempt ?? 0)
   const reconnecting = conn !== 'open' && attempt > 0 && attempt < 5
   const connection = conn === 'open' ? 'Harness подключён' : reconnecting ? `Восстанавливаем связь · попытка ${attempt}`
@@ -169,10 +195,11 @@ export function StatusBar() {
       <KeepAwake />
       <ResourceMonitor />
       <TokenUsage />
-      <button ref={mcpBtn} type="button" className="sb-mcp" data-bad={needsCheck || undefined}
-        aria-expanded={open} aria-haspopup="dialog" data-tip="Подключения приложения для задач и PR" onClick={() => setOpen(!open)}>
-        {needsCheck ? <TriangleAlert className="sb-service-warning" aria-hidden /> : <Unplug size={13} aria-hidden />}
-        <span className="sb-service-text">{needsCheck ? 'Сбой интеграции' : 'Интеграции'}</span>
+      <button ref={mcpBtn} type="button" className="sb-mcp" data-health={integrationStatus.tone}
+        aria-expanded={open} aria-haspopup="dialog" aria-description={integrationStatus.text}
+        data-tip={integrationStatus.text} onClick={() => setOpen(!open)}>
+        <Unplug size={13} aria-hidden />
+        <span className="sb-service-text">Интеграции</span>
       </button>
       <span className="conn" data-state={reconnecting ? 'connecting' : conn} title={connection} role="status"><span>{connection}</span></span>
       <Popover anchor={mcpBtn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Интеграции приложения" role="dialog" className="sb-mcp-pop">
@@ -182,20 +209,22 @@ export function StatusBar() {
         </div>
         {mcp && conn === 'open' ? <>
           {services.length === 0 && <p className="muted">Подключения для задач и PR не настроены.</p>}
-          {services.map(({ role, server, error, bad, ready, state }) => {
+          {services.map(({ role, name, enabled, found, manualCheck: busy, health }) => {
             const Icon = role === 'tasks' ? ListChecks : GitPullRequest
-            const busy = role === 'tasks' ? checkingTasks : checkingPr
-            const reconnect = canReconnect && server.checked && !server.ok
+            const bad = health.tone === 'error'
+            const ready = health.tone === 'ready'
+            const error = bad ? health.text : undefined
+            const reconnect = canReconnect && found && bad && mcp[role].health?.state === 'unavailable'
             const action = reconnect ? 'Переподключить' : 'Проверить'
             return <div key={role} className="sb-mcp-row" data-state={bad ? 'error' : ready ? 'ready' : 'unknown'}>
               <Icon aria-hidden />
               <div className="sb-mcp-name">
-                <div><strong>{PURPOSE[role]}</strong> <span className="mono">{server.name}</span></div>
-                <div role="status"><ConnectionState label={busy ? 'Проверяем…' : state} state={busy ? 'pending' : bad ? 'error' : ready ? 'ready' : !server.enabled ? 'off' : 'unknown'} /></div>
+                <div><strong>{PURPOSE[role]}</strong> <span className="mono">{name}</span></div>
+                <div role="status"><ConnectionState label={health.text} state={bad ? 'error' : ready ? 'ready' : health.tone === 'off' ? 'off' : 'pending'} /></div>
               </div>
-              {canCheck && server.enabled ? <Button size="sm" busy={busy} icon={<RefreshCw />}
+              {canCheck && enabled && found ? <Button size="sm" busy={busy} icon={<RefreshCw />}
                 disabled={checkingTasks || checkingPr} aria-label={action + ' подключение: ' + PURPOSE[role]}
-                onClick={() => void probe(role, reconnect ? server.name : undefined)}>{action}</Button> : <Button size="sm" onClick={() => openSettings(role)}>Настроить</Button>}
+                onClick={() => void probe(role, reconnect && name ? name : undefined)}>{action}</Button> : <Button size="sm" onClick={() => openSettings(role)}>Настроить</Button>}
               {bad && <div className="sb-mcp-err">
                 {error && <p>{error}</p>}
                 {error && /UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT|CERT_UNTRUSTED/i.test(error) &&

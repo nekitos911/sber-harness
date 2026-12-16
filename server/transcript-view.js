@@ -92,3 +92,112 @@ export function transcriptContext(list) {
     return ['user', 'error', 'question', 'permission'].includes(m.kind) || m.options?.length ? [m] : [];
   });
 }
+
+const skillDeliveryStates = new Set([
+  'inline', 'partial', 'native', 'reference', 'procedure', 'disabled', 'manual', 'scoped', 'unavailable',
+]);
+const skillCallStates = new Set(['running', 'ok', 'error', 'skipped']);
+const skillSources = new Set(['profile', 'selection', 'automatic', 'workflow']);
+const skillName = (value) => typeof value === 'string' && /^[a-z0-9][\w.-]{0,79}(?::[a-z0-9][\w.-]{0,79})?$/i.test(value);
+const workflowSkillTool = /^(?:mcp__harness__|harness\.)?workflow_skill$/;
+export const SKILL_ACTIVITY_LIMIT = 100;
+const skillCallKey = (msg, toolId) => JSON.stringify([msg.sessionId, msg.turn, toolId]);
+
+/** Project the local API response, never the provider's recorded output. */
+export function workflowSkillActivity(result, requestedName) {
+  const { available, invocation, nextOffset } = result ?? {};
+  const name = result?.name ?? (available === false ? requestedName : undefined);
+  if (!skillName(name)) return null;
+  if (available === false) return { name, source: 'workflow', state: 'unavailable' };
+  if (available !== true) return null;
+  if (typeof result.text === 'string' && result.text.length) {
+    return { name, source: 'workflow', state: Number.isSafeInteger(nextOffset) && nextOffset > 0 ? 'partial' : 'inline' };
+  }
+  return invocation?.tool === 'skill' ? { name, source: 'workflow', state: 'native' } : null;
+}
+
+export function promptSkillActivity(context) {
+  if (!context?.text || !Array.isArray(context.deliveries)) return [];
+  return context.deliveries.flatMap(delivery => {
+    if (!skillName(delivery?.name)) return [];
+    const state = delivery.invocation?.tool === 'skill' ? 'native'
+      : delivery.state === 'full' ? 'inline' : delivery.state === 'partial' ? 'partial' : null;
+    return state ? [{ name: delivery.name, source: 'automatic', state }] : [];
+  });
+}
+
+export function skillRefusals(list) {
+  const refusals = new Set();
+  for (const msg of list) {
+    const p = !msg.imported && msg.kind === 'permission' ? msg.permission : null;
+    if (!p?.toolId || Object.hasOwn(p, 'fromSubSessionId')) continue;
+    const choice = p.resolved ?? p.choice;
+    const kind = p.options?.find(option => option.id === choice)?.kind;
+    const rejected = kind ? kind.startsWith('reject_') : choice === 'reject';
+    // Headless cards record a CLI refusal. Any later approval applies to a retry.
+    if (p.transport === 'headless' || rejected) refusals.add(skillCallKey(msg, p.toolId));
+  }
+  return refusals;
+}
+
+export function workflowReceiptTurns(list) {
+  const turns = new Set();
+  for (const msg of list) {
+    if (msg.imported || msg.kind !== 'user') continue;
+    const info = msg.runInfo;
+    const mark = turn => {
+      if (Number.isSafeInteger(turn) && turn >= msg.turn) turns.add(turn);
+    };
+    for (const turn of Array.isArray(info?.workflowReceiptTurns) ? info.workflowReceiptTurns : []) mark(turn);
+    // Transcripts from the first version of receipts did not carry a turn marker.
+    for (const event of Array.isArray(info?.skillEvents) ? info.skillEvents : []) {
+      if (event?.source === 'workflow' && skillName(event.name) && skillDeliveryStates.has(event.state)) mark(event.turn ?? msg.turn);
+    }
+  }
+  return turns;
+}
+
+// Project only structured records. This also runs on the browser's live message window.
+export function messageSkillActivity(msg, position, refusals, receiptTurns) {
+  if (msg.imported) return [];
+  const rows = [];
+  const seen = new Set();
+  const turn = Number.isSafeInteger(msg.turn) && msg.turn >= 0 ? msg.turn : 0;
+  const events = msg.kind === 'user' ? msg.runInfo?.skillEvents : null;
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!skillName(event?.name) || !skillDeliveryStates.has(event.state) || !skillSources.has(event.source)) continue;
+    const eventTurn = Number.isSafeInteger(event.turn) && event.turn >= turn ? event.turn : turn;
+    const key = JSON.stringify([eventTurn, event.source, event.name, event.state]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push({ position, turn: eventTurn, name: event.name, kind: 'delivery', source: event.source, state: event.state });
+  }
+  const tool = msg.kind === 'tool' ? msg.tool : null;
+  if (!tool?.input || typeof tool.input !== 'object' || Array.isArray(tool.input) || !skillCallStates.has(tool.status)) return rows;
+  const native = tool.name === 'skill' && !tool.mcpCall;
+  if (!native && (!workflowSkillTool.test(tool.name) || (tool.mcpCall && !workflowSkillTool.test(tool.mcpCall)))) return rows;
+  // On tracked turns use receipts in place of pending and successful raw records.
+  if (!native && (tool.status === 'ok' || tool.status === 'running') && receiptTurns?.has(turn)) return rows;
+  const name = native ? tool.input.skill ?? tool.input.name : tool.input.name;
+  if (skillName(name)) {
+    const failed = tool.status === 'error' || tool.status === 'skipped';
+    const state = failed && !tool.autoApproved && refusals.has(skillCallKey(msg, tool.id)) ? 'denied' : tool.status;
+    rows.push({ position, turn, name, kind: native ? 'skill' : 'workflow_skill', state });
+  }
+  return rows;
+}
+
+export function transcriptSkillActivity(list, limit) {
+  const requested = Number(limit);
+  const size = Number.isSafeInteger(requested) && requested > 0 ? Math.min(SKILL_ACTIVITY_LIMIT, requested) : SKILL_ACTIVITY_LIMIT;
+  const items = [];
+  let total = 0;
+  const refusals = skillRefusals(list);
+  const turns = workflowReceiptTurns(list);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const rows = messageSkillActivity(list[i], i, refusals, turns);
+    total += rows.length;
+    for (let j = rows.length - 1; j >= 0 && items.length < size; j--) items.push(rows[j]);
+  }
+  return { items: items.reverse(), total, ...(turns.size && { workflowReceiptTurns: [...turns] }) };
+}

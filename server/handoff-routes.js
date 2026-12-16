@@ -1,5 +1,6 @@
 import { samePath } from './workspace-paths.js';
 import fs from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { checkLaunchAutonomy, titleFrom } from './sessions.js';
 import { investigationRequest, investigationTaskContext, prepareTextWorkflow, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { configuredTaskKey, exactTaskIntent, nativeTemplate } from './task-intent.js';
@@ -14,7 +15,7 @@ import { fillTemplate } from './integrations/pr.js';
 import { check, fail, pick, notGarbled } from './route-validation.js';
 import { registerReleaseRoutes } from './release-routes.js';
 
-export function registerHandoffRoutes({ route, config, store, tasks, sessions, routing, orch, projectSettings, getWs, mcp, tracker, usesOneWork, refreshTaskSources }) {
+export function registerHandoffRoutes({ route, config, store, tasks, sessions, routing, orch, projectSettings, getWs, mcp, tracker }) {
   const { db } = store;
   const { trackerOnStart } = tracker;
   const {
@@ -33,7 +34,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
    * «Передать агенту»: one input. A tracker key/link (and a working tracker) → that task, started at the projects root
    * (jumped when its worker already runs); anything else → a chat at the projects root with freePromptTemplate.
    */
-  async function handoff({ body, initial, confirmed }) {
+  async function handoff({ body, initial, confirmed, directSubmission }) {
     const { manualSend } = check(body, { input: 'string', notes: 'string?', agent: 'string?', approvalMode: 'string?', model: 'string?', targets: 'array?', dryRun: 'boolean?', workspaceId: 'string?', manualSend: 'boolean?' });
     notGarbled(body.input, body.notes);
     checkLaunchAutonomy(body.autonomy);
@@ -72,19 +73,28 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     const original = [body.input, body.notes].filter((value) => value?.trim()).join('\n\n');
     const prepared = initial ? null : prepareTextWorkflow({ config, opts: body, text: input, cwd: root.path,
       root: atRoot ? root : null, workspaces: db.workspaces });
-    const taskRequest = initial?.target || (prepared?.workflow.intent !== 'draft-sdd' && exactTaskIntent(input, config.integrations.tasks?.urlTemplate, existingTask, true));
+    const extraNotes = body.notes?.trim() || '';
+    const address = extraNotes ? input + '\n\n' + extraNotes : input;
+    const taskRequest = initial?.target || (prepared?.workflow.intent !== 'draft-sdd' && exactTaskIntent(address, config.integrations.tasks?.urlTemplate, existingTask, true));
     const ref = taskRequest?.ref;
     const preserveOriginal = !ref && (workControlIntent(input) === 'status' || turnBriefIntent(input) === 'remaining');
-    const known = ref && (existingTask(ref) || existingTask(ref.match(/[A-Z][A-Z0-9_]*-\d+/)?.[0]));
+    const known = ref && (existingTask(ref) || existingTask(taskRequest.key));
+    const owner = known?.assigneeSessionId && sessions.find(known.assigneeSessionId);
+    if (!atRoot && known?.workspaceId && known.workspaceId !== root.id && (!owner || owner.archived) && !confirmed) {
+      fail(409, 'Задача закреплена за другим проектом. Укажите проект карточки.');
+    }
     const readLink = !ref && /https?:\/\//i.test(input);
-    const notes = [taskRequest?.notes, body.notes?.trim()].filter(Boolean).join(' ');
+    const taskNotes = taskRequest?.notes ?? extraNotes;
+    const separateNotes = '\n\n' + extraNotes;
+    const notes = !initial && extraNotes && taskNotes.endsWith(separateNotes)
+      ? taskNotes.slice(0, -separateNotes.length).trimEnd() + ' ' + extraNotes : taskNotes;
     const relText = `${input} ${body.notes || ''}`;
     const releaseScope = workScope(body);
     const scope = atRoot ? releaseScope : {};
     const scopedTask = releaseScopeTask(relText, releaseScope);
     const preliminary = prepared?.workflow.intent === 'draft-sdd' ? null : confirmed ?? await planReleases(
       fullTaskCommand(input) ? notes : relText, ref ? notes : body.notes?.trim() || '', known ?? scopedTask, explicit,
-      atRoot ? known?.workspaceId ?? scopedTask?.workspaceId ?? (scope.workspaceIds?.length === 1 ? scope.workspaceIds[0] : null) : root.id,
+      known?.workspaceId ?? (atRoot ? scopedTask?.workspaceId ?? (scope.workspaceIds?.length === 1 ? scope.workspaceIds[0] : null) : root.id),
       { directive: !!ref || !!body.notes?.trim() });
     const releaseRequested = preliminary?.targets || preliminary?.releaseWarning;
     const freePrompt = (relNotes) => render((readLink ? null : nativeTemplate(agentCfg.freePromptTemplate ?? launchers[agentCfg.launcher]?.defaults.freePromptTemplate)) ?? '{text}{notes}', { text: input, notes: relNotes ? ` ${relNotes}` : '' });
@@ -96,7 +106,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         return { ...(await routing.open(root, original, { ...prepared, requestId: body.requestId, model: body.model, autonomy: body.autonomy, userRequest: true }, workScope(body), null, { manualSend })), task: null };
       }
       const withIssue = await attachDraftIssue(prepared, original);
-      const session = await sessions.create({ ...withIssue, kind: 'chat', cwd: root.path, userModelOverride: body.model, autonomy: body.autonomy,
+      const session = await sessions.create({ ...withIssue, directSubmission, kind: 'chat', cwd: root.path, userModelOverride: body.model, autonomy: body.autonomy,
         ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model, manualSend,
         ...(!atRoot && prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: original } : {}),
         includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
@@ -104,7 +114,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     }
     if (body.dryRun) {
       // the preview: the same templates, notes and release lines as below, nothing imported or created
-      const key = known?.externalId ?? known?.id ?? ref?.match(/[A-Z][A-Z0-9_]*-\d+/)?.[0];
+      const key = known?.externalId ?? known?.id ?? taskRequest?.key;
       if (ref && key) {
         const tc = config.integrations.tasks;
         const stand = known || { id: key, externalId: key, title: '', description: '', parentId: null, branch: null,
@@ -120,7 +130,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
       const { taskId } = workScope(body);
       const task = existingTask(taskId) || fail(404, 'Сохранённая задача не найдена');
       if (task.workspaceId && task.workspaceId !== root.id) fail(409, 'Задача относится к другому проекту');
-      const session = await sessions.create({ ...launch, kind: 'chat', agent, cwd: root.path, workspaceId: root.id, userModelOverride: body.model });
+      const session = await sessions.create({ ...launch, directSubmission, kind: 'chat', agent, cwd: root.path, workspaceId: root.id, userModelOverride: body.model });
       sessions.deliver(session.id, { from: 'user', text: original, requestText: original, executionText: `${original}\n\n${investigationTaskContext(task)}` });
       return { session, task: null };
     }
@@ -132,15 +142,11 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     if (!task && ref && config.integrations.tasks?.enabled) {
       jobStep('Ищу задачу в трекере');
       // not in the tracker / tracker down: the agent still gets the text as is (it can read the link itself)
-      task = await importIssue({ config, mcp, tasks, ref }).catch((e) => { trackerError = e.message; return null; });
-    }
-    if (task && ref && !fullTaskCommand(input) && usesOneWork(task)) {
-      jobStep('Сверяю источники задачи в OneWork');
-      task = await refreshTaskSources(task).catch((error) => { trackerError = error.message; return tasks.get(task.id); });
+      task = await importIssue({ config, mcp, tasks, ref: taskRequest.key ?? ref }).catch((e) => { trackerError = e.message; return null; });
     }
     // the tracker did not answer (or is off): the task already on the board by that key is this task; with the tracker on,
     // a local one keeps the key. Without a task the chat had a link for a title, no report, no notification — it got lost.
-    const key = ref?.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0] || null;
+    const key = taskRequest?.key;
     if (!task && key) {
       task = db.tasks.find((t) => t.externalId === key)
         || (taskRequest ? tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user') : null);
@@ -148,14 +154,24 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     jobStep('Запускаю агента');
     const linked = task ?? scopedTask;
     const plan = confirmed ?? (linked && linked !== (known ?? scopedTask) ? await planReleases(fullTaskCommand(input) ? notes : relText, notes,
-      linked, explicit, atRoot ? linked.workspaceId : root.id, { directive: !!ref || !!body.notes?.trim() }) : preliminary);
+      linked, explicit, linked.workspaceId ?? (atRoot ? null : root.id), { directive: !!ref || !!body.notes?.trim() }) : preliminary);
     if (plan?.releaseWarning) return { ...await askRelease(root, { kind: 'handoff', text: relText, body, taskId: linked?.id }, plan, initial?.current), task: linked || null };
     if (plan?.targets) return startReleaseTask(plan, input, notes, body, { task: linked, initial });
     if (task) {
       if (initial?.cancelled()) fail(409, 'Передача задачи отменена');
-      const s = await orch.start(task.id, { ...launch, agent, notes, ...(atRoot ? { location: 'root' } : { workspaceId: root.id }), initial, nativeStart: !fullTaskCommand(input) });
-      if (!s.jumped) await trackerOnStart(tasks.get(task.id));
-      return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}) };
+      const start = async (binding) => {
+        const s = await orch.start(task.id, { ...launch, agent, notes, workspaceId: atRoot ? undefined : root.id,
+          location: atRoot && !task.workspaceId ? 'root' : undefined,
+          initial: binding && { ...binding, existingClarification: !!notes || binding.hasAttachments }, nativeStart: !fullTaskCommand(input) });
+        if (!s.jumped) await trackerOnStart(tasks.get(task.id));
+        return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}) };
+      };
+      if (!initial && notes) {
+        const result = await routing.open(root, original, { ...launch, requestId: body.requestId, userRequest: true,
+          receiptId: body.requestId ?? randomUUID(), startTask: binding => start(binding) }, {}, null, { manualSend });
+        return { ...result, task: tasks.get(task.id), ...(result.delivery?.receipt && { receipt: result.delivery.receipt }) };
+      }
+      return start(initial);
     }
     const prompt = preserveOriginal ? original : freePrompt(body.notes?.trim() || '');
     // the API paths it names, looked up in every repository: the agent (and the person) see where to start
@@ -166,23 +182,57 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         task: null, ...(trackerError ? { trackerError } : {}) };
     }
     const s = await sessions.create({
-      kind: 'chat', agent, cwd: root.path, promptUserText: original, ...(atRoot ? {} : { workspaceId: root.id }),
+      kind: 'chat', directSubmission, agent, cwd: root.path, promptUserText: original, ...(atRoot ? {} : { workspaceId: root.id }),
       title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints, autonomy: body.autonomy, manualSend,
       ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model, userModelOverride: body.model } : {}),
     });
     if (repoHints.length) sessions.note(s.id, hintsLine(repoHints));
     return { session: s, task: null, ...(trackerError ? { trackerError } : {}) };
   }
-  route('POST', '/api/handoff', handoff);
+  // WorkRuns have their own replay rules. Direct chats must also remember a
+  // Home submission before the first prompt can be dispatched.
+  const starting = new Map();
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  route('POST', '/api/handoff', async input => {
+    const body = input.body;
+    if (body.dryRun || body.requestId == null) return handoff(input);
+    if (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(body.requestId)) fail(400, 'Некорректный идентификатор запроса');
+    const key = digest(body.requestId);
+    const hash = digest(JSON.stringify(Object.keys(body).sort().map(k => [k, body[k]])));
+    const pending = starting.get(key);
+    const accepted = db.directSubmissions?.[key];
+    if ((pending || accepted) && (pending ?? accepted).hash !== hash) fail(409, 'С тем же ID уже отправлено другое поручение');
+    if (pending) return pending.result;
+    if (accepted) {
+      const session = sessions.find(accepted.sessionId);
+      if (!session) fail(409, 'Чат этой отправки удалён. Повторный запуск требует нового запроса');
+      return { session, task: null };
+    }
+    const result = handoff({ ...input, directSubmission: { key, hash } });
+    starting.set(key, { hash, result });
+    try { return await result; }
+    finally { starting.delete(key); }
+  });
   function existingTask(key) {
-    return key ? db.tasks.find((task) => task.id === key || task.externalId === key || task.externalUrl === key) || null : null;
+    if (!key) return null;
+    const local = db.tasks.find(task => task.id === key && !task.hidden);
+    if (local) return local;
+    const matches = db.tasks.filter(task => !task.hidden && (task.externalId === key || task.externalUrl === key));
+    if (matches.length > 1) fail(409, 'Несколько карточек с этим ключом. Укажите локальный ID задачи.');
+    return matches[0] ?? null;
   }
-  function openTaskInput(where, text, opts, target, initialSession, delivery) {
-    const startOptions = pick(opts, initialSession ? ['agent', 'approvalMode'] : ['agent', 'approvalMode', 'model', 'autonomy']);
+  function openTaskInput(where, text, opts, target, initialSession, delivery = {}) {
+    const startOptions = pick(opts, ['agent', 'approvalMode', 'autonomy']);
+    if (initialSession?.workRoute?.strategy === 'direct' && initialSession.delegatedApprovalMode) {
+      startOptions.approvalMode = initialSession.delegatedApprovalMode;
+    }
+    const model = initialSession ? initialSession.userModelOverride : opts.model;
+    if (model) startOptions.model = model;
     return routing.open(where, text, {
       ...startOptions,
-      originalText: text,
+      originalText: delivery.displayText ?? text,
       userRequest: true,
+      receiptId: delivery.clientMessageId ?? randomUUID(),
       startTask: ({ cancelled, send }) => handoff({
         body: { input: text, ...(where.kind !== 'root' ? { workspaceId: where.id } : {}), ...startOptions },
         initial: { target, current: initialSession, exactRef: /^https?:/.test(target.ref) ? target.ref : undefined, cancelled, send, includeDirs: [...(initialSession?.includeDirs || opts.includeDirs || []),
@@ -199,6 +249,9 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     const task = tasks.get(params.id);
     const notes = body.notes?.trim() || '';
     const where = taskEntryWorkspace(null, body.workspaceId ?? task.workspaceId);
+    if (body.workspaceId && task.workspaceId && body.workspaceId !== task.workspaceId && !confirmed) {
+      fail(409, 'Задача закреплена за другим проектом. Укажите проект карточки.');
+    }
     const plan = confirmed ?? await planReleases(notes, notes, task, targetsOf(body.targets), body.workspaceId ?? task.workspaceId, { directive: true });
     if (plan.releaseWarning && where) {
       const { session, releaseWarning } = await askRelease(where, { kind: 'start', body, text: notes, taskId: task.id }, plan);

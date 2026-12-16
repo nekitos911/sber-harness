@@ -217,6 +217,101 @@ test('complete CLI status cannot substitute for explicit validation when validat
   assert.ok(!current.some((item) => item.sddImplementationOwner === s.id || item.parentId === s.id));
 });
 
+async function repeatOpenSpecCycle(t, { validate = true, after = 'then implement it' } = {}) {
+  const { h, repo, start, tool, sessions, cli } = await setup(t, { validate });
+  const s = await start('Create OpenSpec change retention. #hang 5000');
+  const current = async () => (await sessions()).find((item) => item.id === s.id);
+  const implementations = async () => (await sessions()).filter((item) => item.sddImplementationOwner === s.id);
+  const finish = () => tool(s.id, 'sdd_finish', {});
+  const approve = async (result) => {
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(result.body.phase, 'review');
+    const { attempt } = result.body;
+    const reviewer = await waitFor(async () => (await sessions()).find((item) => item.sddParticipant?.attempt === attempt));
+    for (const file of artifacts.keys()) {
+      assert.equal((await tool(reviewer.id, 'sdd_read', { attempt, path: file })).status, 200);
+    }
+    const report = () => tool(reviewer.id, 'sdd_report', {
+      attempt, summary: 'Documents verified. Proceed with implementation.', verdict: 'APPROVED', findings: [],
+    });
+    const approved = await report();
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    return report;
+  };
+
+  assert.equal((await tool(s.id, 'sdd_scope', {})).status, 200);
+  const prefix = 'openspec/changes/retention/';
+  for (const [file, content] of artifacts) {
+    const saved = await tool(s.id, 'write_sdd_document', { path: prefix + file, content });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  }
+  await approve(await finish());
+  assert.equal((await current()).nativeWorkflow.phase, 'done');
+  assert.equal((await implementations()).length, 0);
+  await waitFor(async () => {
+    const owner = await current();
+    return owner.status === 'idle' && !owner.turnClosing;
+  });
+
+  // The new request refers to the current change without repeating its ID.
+  const sent = await h.api('POST', '/api/sessions/' + s.id + '/messages', {
+    text: 'Revise the existing OpenSpec, require openspec validate, ' + after + '. #hang 5000',
+    clientMessageId: 'sdd-update-retention',
+  });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const owner = await waitFor(async () => {
+    const session = await current();
+    return session.workflow.documentAction === 'update' && session;
+  });
+  assert.equal(owner.workflow.change, 'retention');
+  assert.equal(owner.workflow.changeDirectory, repo);
+  const saved = await tool(s.id, 'write_sdd_document', {
+    path: prefix + 'design.md', previous: artifacts.get('design.md'), content: '# Design\nRetain entries until expiry.',
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  const validations = () => fs.readFileSync(cli.calls, 'utf8').trim().split('\n').map(JSON.parse).filter(([cmd]) => cmd === 'validate');
+  return { h, s, current, implementations, approve, finish, validations };
+}
+
+test('repeated OpenSpec cycle blocks handoff when required validation fails', async (t) => {
+  const { current, implementations, finish, validations } = await repeatOpenSpecCycle(t, { validate: false });
+  const result = await finish();
+  assert.equal(result.status, 409, JSON.stringify(result.body));
+  assert.deepEqual(validations(), [['validate', 'retention', '--type', 'change', '--strict', '--json']]);
+  assert.equal((await current()).nativeWorkflow.phase, 'blocked');
+  assert.equal((await implementations()).length, 0);
+});
+
+test('repeated OpenSpec cycle validates and hands off exactly once after review', async (t) => {
+  const { current, implementations, approve, finish, validations } = await repeatOpenSpecCycle(t);
+  const result = await finish();
+  assert.equal(validations().length, 1);
+  assert.equal((await implementations()).length, 0);
+  const report = await approve(result);
+  assert.equal((await report()).body.duplicate, true);
+  assert.equal((await implementations()).length, 1);
+  assert.equal((await current()).nativeWorkflow.phase, 'done');
+});
+
+test('repeated OpenSpec cycle waits for explicit implementation approval', async (t) => {
+  const { h, s, current, implementations, approve, finish, validations } = await repeatOpenSpecCycle(t, {
+    after: 'after my approval, implement it',
+  });
+  await approve(await finish());
+  assert.equal((await current()).nativeWorkflow.phase, 'verified');
+  assert.equal((await implementations()).length, 0);
+  assert.equal(validations().length, 1);
+  const messages = (await h.api('GET', '/api/sessions/' + s.id + '/messages')).body;
+  const question = messages.find((m) => m.kind === 'question' && m.question.text.includes('Разрешить реализацию'));
+  assert.ok(question);
+  const decision = { questionId: question.id, expectedTurn: question.turn, answer: 'Разрешаю реализацию по проверенному SDD' };
+  const answer = () => h.api('POST', '/api/sessions/' + s.id + '/answer', decision);
+  assert.equal((await answer()).status, 200);
+  await waitFor(async () => (await current()).nativeWorkflow.phase === 'done');
+  assert.equal((await answer()).status, 200);
+  assert.equal((await implementations()).length, 1);
+});
+
 test('unavailable OpenSpec offers an explicit switch to Markdown in the same chat', async (t) => {
   const { h, repo, tool, start, sessions } = await setup(t, { openSpec: false });
   const draft = await start('Сгенерируй SDD для change cache, затем реализуй его.');

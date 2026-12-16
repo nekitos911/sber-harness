@@ -291,32 +291,129 @@ function workspaceSettings(cwd) {
   return {};
 }
 
-/** Describe optional facilities without starting a provider or disclosing hook commands, MCP URLs or credentials. */
-export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd, projectDirs, extensions = false }) {
-  const project = projectSettingRoots(cwd).filter(dir => !extensions || !projectDirs ||
-    projectDirs.some(scope => insidePath(scope, dir)));
-  const layers = [
+function gigacodeSettingsLayers(agentCfg, roots) {
+  return [
     ['user', readSettings(agentCfg.userSettingsPath || userSettingsFile())],
-    ...[...project].reverse().map(dir => ['project', workspaceSettings(dir), dir]),
+    ...[...roots].reverse().map(dir => ['project', workspaceSettings(dir), dir]),
     ['agent', agentCfg.settings ?? {}],
   ];
+}
+
+export function hookPolicyOverride(agentCfg, access) {
+  if (agentCfg.userHooks === false) return { source: 'agent' };
+  if (access && (!access.trusted || access.hooks === 'off')) return { source: 'project' };
+  return null;
+}
+
+function disabledHooksLayer(agentCfg, access, layers) {
+  const enforced = hookPolicyOverride(agentCfg, access);
+  if (enforced) return enforced;
+  for (const [source, settings, scope] of [...layers].reverse()) {
+    if (typeof settings.disableAllHooks === 'boolean') return settings.disableAllHooks ? { source, scope } : null;
+  }
+  return null;
+}
+
+function gigacodeHookSnapshot(agentCfg, cwd, access, withRevision) {
+  const layers = gigacodeSettingsLayers(agentCfg, projectSettingRoots(cwd));
+  const disabledBy = disabledHooksLayer(agentCfg, access, layers);
+  const revision = withRevision ? createHash('sha256').update(JSON.stringify([
+    disabledBy, layers.map(([, settings]) => [settings.disableAllHooks, settings.hooks]),
+  ])).digest('hex') : undefined;
+  return { disabled: !!disabledBy, revision };
+}
+
+const hookEventName = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const extensionFolderName = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
+const extensionHookBytes = 64 * 1024;
+
+function unlinkedExtensionFile(home, parts) {
+  let file = home;
+  for (const [index, part] of parts.entries()) {
+    file = path.join(file, part);
+    const stat = fs.lstatSync(file, { bigint: true });
+    const last = index === parts.length - 1;
+    if (last ? !stat.isFile() || stat.nlink !== 1n : !stat.isDirectory()) return null;
+    if (!samePath(file, fs.realpathSync.native(file))) return null;
+    if (last) return { file, stat };
+  }
+  return null;
+}
+
+function extensionHookEvents(home, root) {
+  const parts = [...root, 'hooks', 'hooks.json'];
+  const selected = unlinkedExtensionFile(home, parts);
+  if (!selected || selected.stat.size > BigInt(extensionHookBytes)) return [];
+  const { file, stat } = selected;
+  const matches = (current) => current?.isFile() && current.nlink === 1n && current.dev === stat.dev &&
+    current.ino === stat.ino && current.size === stat.size && current.ctimeNs === stat.ctimeNs && current.mtimeNs === stat.mtimeNs;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    if (!matches(fs.fstatSync(fd, { bigint: true })) || !matches(unlinkedExtensionFile(home, parts)?.stat)) return [];
+    const bytes = Buffer.alloc(Number(stat.size) + 1);
+    const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (length !== Number(stat.size) || !matches(fs.fstatSync(fd, { bigint: true })) ||
+        !matches(unlinkedExtensionFile(home, parts)?.stat)) return [];
+    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)));
+    const hooks = parsed?.hooks;
+    if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return [];
+    return Object.entries(hooks).filter(([event, groups]) =>
+      hookEventName.test(event) && Array.isArray(groups) && groups.some(group =>
+        typeof group?.matcher === 'string' && Array.isArray(group.hooks) && group.hooks.some(handler =>
+          typeof handler?.type === 'string' && !!handler.type.trim() &&
+          typeof handler.command === 'string' && !!handler.command.trim())))
+      .slice(0, 64).map(([event]) => event);
+  } finally { fs.closeSync(fd); }
+}
+
+function declaredExtensionHooks(agentCfg, skills, disabled) {
+  const allowed = Array.isArray(agentCfg.localSkillPacks) ? new Set(agentCfg.localSkillPacks) : null;
+  if (!allowed?.size || !skills.length) return [];
+  const home = os.homedir();
+  const personal = path.join(home, '.gigacode', 'extensions');
+  const seen = new Set();
+  const declarations = [];
+  for (const skill of skills) {
+    const [pack, folder, name, filename, ...extra] = path.relative(personal, skill.file).split(path.sep);
+    if (!allowed.has(pack) || seen.has(pack) || !extensionFolderName.test(pack) || folder !== 'skills' ||
+        !name || !extensionFolderName.test(name) || filename !== 'SKILL.md' || extra.length) continue;
+    const root = ['.gigacode', 'extensions', pack];
+    try {
+      if (!samePath(home, fs.realpathSync.native(home))) return [];
+      if (!unlinkedExtensionFile(home, [...root, 'skills', name, 'SKILL.md']) ||
+          !unlinkedExtensionFile(home, [...root, 'gigacode-extension.json'])) continue;
+      seen.add(pack);
+      for (const event of extensionHookEvents(home, root)) {
+        declarations.push({ extension: pack, event, state: disabled ? 'disabled' : 'declared' });
+      }
+    } catch { /* Missing, malformed or replaced optional declaration. */ }
+  }
+  return declarations;
+}
+
+/** Describe optional facilities without starting a provider or disclosing hook commands, MCP URLs or credentials. */
+export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd, projectDirs, extensions = false, hookAccess, extensionSkills = [] }) {
+  const roots = projectSettingRoots(cwd);
+  const project = roots.filter(dir => !extensions || !projectDirs || projectDirs.some(scope => insidePath(scope, dir)));
+  const allLayers = gigacodeSettingsLayers(agentCfg, roots);
+  const layers = allLayers.filter(([source, , scope]) => source !== 'project' || project.includes(scope));
   const hooks = new Map();
-  let disabledBy = null;
+  const disabledBy = disabledHooksLayer(agentCfg, hookAccess, allLayers);
   for (const [source, settings, scope] of layers) {
-    if (typeof settings.disableAllHooks === 'boolean') disabledBy = settings.disableAllHooks ? { source, scope } : null;
     for (const [event, handlers] of Object.entries(settings.hooks ?? {})) {
-      if (/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(event) && Array.isArray(handlers) && handlers.length) {
+      if (hookEventName.test(event) && Array.isArray(handlers) && handlers.length) {
         const id = (extensions && scope ? scope : source) + '/' + event;
         hooks.set(id, extensions ? { id, source, scope: scope ?? null, event } : { source, event });
       }
     }
   }
-  if (agentCfg.userHooks === false) disabledBy = { source: 'agent' };
   const observedCommands = session?.providerCommands;
   const commandNames = (observedCommands?.names ?? []).filter(name => typeof name === 'string' && /^\/?[\w.:-]{1,96}$/.test(name));
+  const hookRows = [...hooks.values()].map(hook => ({ ...hook, identity: 'unknown', state: disabledBy ? 'disabled' : 'configured',
+    ...(extensions && disabledBy && { disabledBy }) }));
+  if (extensions) hookRows.push(...declaredExtensionHooks(agentCfg, extensionSkills, !!disabledBy));
   return {
-    hooks: [...hooks.values()].map(hook => ({ ...hook, identity: 'unknown', state: disabledBy ? 'disabled' : 'configured',
-      ...(extensions && disabledBy && { disabledBy }) })),
+    hooks: hookRows,
     commands: observedCommands ? { turn: observedCommands.turn, names: commandNames } : null,
     localCommands: facilityNames(facilityDirs(agentCfg, cwd, 'commands', extensions ? project : undefined),
       { nested: true, observed: commandNames.map(name => name.replace(/^\//, '')), includeObservedOnly: false, includePath: extensions }),
@@ -1440,8 +1537,6 @@ function gigacodeFollowup(method, params) {
   return { sessionId, promptId, text: suggestion };
 }
 
-// full-task-auto.cjs returns before reading UserPromptSubmit when this is exactly "1".
-const FULL_TASK_HINT = 'GIGACODE_FULL_TASK_HINT';
 const GIGA_SETTINGS_ENV = 'GIGACODE_SYSTEM_SETTINGS_PATH';
 
 // Only the provider's specific "404 Model not found" reply, not arbitrary
@@ -1471,10 +1566,8 @@ const gigacodeLauncher = () => {
       // The launcher alias is available to wrappers. GigaCode itself always reads this key.
       [GIGA_SETTINGS_ENV]: ctx.settingsPath,
       ...(ctx.agentCfg.isolatedHome === true ? { QWEN_HOME: path.join(path.dirname(ctx.settingsPath), 'home') } : {}),
-      ...(ctx.nativeHookScope ? { [FULL_TASK_HINT]: '1' } : {}),
     }),
-    envKeys: (ctx) => [GIGA_SETTINGS_ENV, ...(ctx?.agentCfg?.isolatedHome === true ? ['QWEN_HOME'] : []),
-      ...(ctx?.nativeHookScope ? [FULL_TASK_HINT] : [])],
+    envKeys: (ctx) => [GIGA_SETTINGS_ENV, ...(ctx?.agentCfg?.isolatedHome === true ? ['QWEN_HOME'] : [])],
     // an outside env may carry the agent's store of the harness itself (a test run, an agent terminal): the launcher's
     // own choice has to win over that leftover
     // its MCP tools are deferred: a call by a guessed name («harness_worker_done») is refused until tool_search registers them
@@ -1485,9 +1578,7 @@ const gigacodeLauncher = () => {
   const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup, acpCompression: gigaCompression,
     acpModelNotFound: gigaModelNotFound,
     acpFollowupPromptId: (result) => typeof result?.promptId === 'string' && result.promptId.trim() ? result.promptId : null };
-  const mcpRevision = base.mcpRevision;
-  own.mcpRevision = (ctx) => JSON.stringify([mcpRevision(ctx), !!ctx.nativeHookScope]);
-  return Object.assign(base, own, { facilities: gigacodeFacilities });
+  return Object.assign(base, own, { facilities: gigacodeFacilities, hookSnapshot: gigacodeHookSnapshot });
 };
 
 export const launchers = {

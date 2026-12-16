@@ -63,6 +63,11 @@ test('parser: ledger items, PASS verdict with models, FAIL verdict in bold/arrow
   assert.equal(v2.openQuestions, 'нужен ли батч-запрос для архивных лимитов?');
   assert.equal(parseVerdict('status: PASS\nfindings: ревьюер: подтверждено 2, отклонено 1\n').findings, 'ревьюер: подтверждено 2, отклонено 1');
   assert.equal(v1.findings, null);
+  for (const status of ['BYPASS', 'NOT PASS', 'PASS WITH WARNINGS', 'FAILURE', 'PASS/FAIL']) {
+    assert.equal(parseVerdict('status: ' + status).status, null);
+  }
+  assert.equal(parseVerdict('**status:** `pass`').status, 'PASS');
+  assert.equal(parseVerdict('status: ESCALATION_REQUIRED').status, 'ESCALATION_REQUIRED');
   const odd = parseVerdict('Вердикт: всё хорошо\nstatus: maybe\n');
   assert.deepEqual([odd.status, odd.filesChanged, odd.raw], [null, [], 'Вердикт: всё хорошо\nstatus: maybe\n']);
   assert.equal(p.requirements, null);

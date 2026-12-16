@@ -71,7 +71,17 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .resource-pop dl { margin: 0; border-top: 1px solid var(--rule-soft); padding-top: 8px; }
 .resource-acp { display: contents; }
 .resource-pop dd { text-align: end; margin: 0; }
-.sb-service-warning { width: 14px; height: 14px; flex: none; }
+/* Overlay the icon corner so the status bar keeps the same width. */
+.statusbar > .sb-mcp[data-health] { position: relative; }
+.statusbar > .sb-mcp[data-health]::after {
+  content: ""; position: absolute; inset-block-start: 2px; inset-inline-start: 16px;
+  width: 6px; height: 6px; border-radius: 50%; background: var(--health-ink, var(--ink-3));
+  box-shadow: 0 0 0 1px var(--ground); pointer-events: none;
+}
+[data-health="ready"] { --health-ink: var(--lamp-done); }
+[data-health="warning"], .resource-health-summary[data-tone="warning"] { --health-ink: var(--lamp-run); }
+[data-health="error"], .resource-health-summary[data-tone="error"] { --health-ink: var(--lamp-fail); }
+.resource-health-summary { margin: 0; padding: 8px 14px; color: color-mix(in srgb, var(--health-ink) 76%, var(--ink)); }
 .statusbar :is(.conn, .sb-version) { flex-shrink: 0; }
 .statusbar .conn::after { flex: none; }
 .statusbar > button:focus-visible { outline-offset: -2px; }

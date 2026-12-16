@@ -17,7 +17,7 @@ const requestLead = (text) => text.trim().split(/\r?\n/u, 1)[0].toLowerCase().re
 const resembles = (word, forms) => !!word && forms.some((form) => word === form || near(word, form));
 const actionWord = (word, forms) => resembles(word, forms) &&
   !/^(?:продолж|возобнов|додела|доработа|закончи?|заверши?|поправ|исправ)(?:[ую]|и?л[аи]?|[еи]м|[еи]т|ишь)$/u.test(word);
-const continueForms = ['продолжи', 'продолжаем', 'продолжить', 'возобнови', 'возобновить', 'доработай', 'доработать'];
+const continueForms = ['продолжи', 'продолжай', 'продолжаем', 'продолжить', 'возобнови', 'возобновить', 'доработай', 'доработать'];
 const finishForms = ['доделай', 'закончи', 'заверши'];
 const repairForms = ['поправь', 'исправь', 'доработай'];
 const remainderForms = ['оставшееся', 'оставшуюся', 'остальное', 'недостающее'];
@@ -27,6 +27,17 @@ export function continuationTail(text) {
   const word = /^[\p{L}]+(?=$|[\s,.:!?])/u.exec(firstLine)?.[0];
   if (firstLine.endsWith('?') || !word || !(word === 'resume' || word === 'continue' || actionWord(word, continueForms))) return null;
   return firstLine.slice(word.length).replace(/^[\s,.:!-]+/u, '');
+}
+
+/** Only an exact continuation command may address the first line of a longer message. */
+export function continuationAddress(text) {
+  const clean = text.trim();
+  const [firstLine] = clean.split(/\r\n?|\n/u, 1);
+  const line = firstLine.trim().replace(/^(?:пожалуйста|please)[,\s]+/iu, '');
+  const parts = /^([\p{L}]+)(?:\s+|:\s*)(\S.*)$/u.exec(line);
+  const verb = parts?.[1].toLowerCase();
+  if (parts && ['resume', 'continue', ...continueForms, ...finishForms, ...repairForms].includes(verb)) return parts[2];
+  return firstLine === clean ? line : '';
 }
 
 export function remainingWorkRequest(text) {

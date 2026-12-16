@@ -1,5 +1,6 @@
 import { samePath, insidePath } from './workspace-paths.js';
 import { createWorktreeCleanup, gitFacts, unchangedOrphan, verifyWorktreeOwner } from './worktree-cleanup.js';
+import { createWorktreeRetention } from './worktree-retention.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn as spawnProcess } from 'node:child_process';
@@ -345,21 +346,80 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     if (text && meta.lastError?.text === text && (meta.lastError.op === 'cleanup') === failed) return;
     orch.markWorktree(dir, { lastError: text ? { text, op: failed ? 'cleanup' : 'protected', at: Date.now() } : undefined });
   }
+  function retentionActivity(p, ws, wt, meta) {
+    const root = physicalPath(p);
+    const touches = dir => typeof dir === 'string' && (insidePath(p, dir) || insidePath(root, physicalPath(dir)));
+    const uses = db.sessions.filter(s => [s.worktreePath, s.cwd, ...(s.includeDirs ?? [])].some(touches));
+    const sessionIds = new Set(uses.map(s => s.id));
+    const taskIds = new Set(uses.map(s => s.taskId).filter(Boolean));
+    const linked = db.tasks.filter(t => taskIds.has(t.id) || sessionIds.has(t.assigneeSessionId) ||
+      t.workspaceId === ws.id && t.branch === wt.branch ||
+      [...(t.worktrees ?? []), ...(t.unconfirmedWorktrees ?? []), ...(t.ports ?? [])].some(row => touches(row.path ?? row.cwd)));
+    for (const task of linked) taskIds.add(task.id);
+    const plans = Object.values(db.orchestrationPlans ?? {}).filter(plan => sessionIds.has(plan.owner) ||
+      [...plan.nodes, ...(plan.history ?? []).flatMap(row => row.nodes)].some(node => taskIds.has(node.taskId) ||
+        sessionIds.has(node.sessionId) || [node.writerTree, node.integration?.cwd, node.checkpoint?.cwd,
+          ...(node.evidence?.candidates ?? []).map(row => row.cwd)].some(touches)));
+    const reasons = [
+      ...activity(p, ws, wt),
+      (!meta.createdBy || !db.worktreeMeta?.[metaKey(p)]?.creatorIdentity) && 'Владение рабочим деревом не подтверждено',
+      uses.some(s => s.virtual || s.origin === 'cli') && 'Связано с виртуальной сессией или внешним CLI',
+      meta.externalOpenedAt && 'Дерево открывали во внешнем приложении, закрытие не подтверждено',
+      uses.some(s => s.acpRecovery || s.openQuestionCount || s.startBlocked === 'reconciliation' ||
+        sessions.executionQueued(s.id) || db.writeClaims?.[s.id]) &&
+        'Есть незавершённое ожидание, восстановление или резерв записи',
+      Object.values(db.writeClaims ?? {}).some(claim => touches(claim.tree)) && 'Есть резерв записи в рабочем дереве',
+      ([...taskIds].some(id => !tasks.find(id)) || linked.some(t => t.status !== 'done' || t.review && t.review.state !== 'approved' ||
+        t.checks && t.checks.state !== 'passed' || t.unconfirmedWorktrees?.some(row => touches(row.path)))) &&
+        'Задача открыта или её результат не подтверждён',
+      linked.some(t => [t.pr, ...(t.ports ?? []).map(row => row.pr)].some(pr => pr && !['merged', 'declined'].includes(pr.state))) &&
+        'Запрос на слияние открыт или его итог неизвестен',
+      linked.some(t => t.targets?.length > 1 || t.publishTargets?.length || db.targetDeliveries?.[t.id] ||
+        t.ports?.some(row => !['merged', 'declined'].includes(row.pr?.state))) && 'Перенос или публикация не подтверждены',
+      plans.some(plan => !plan.settledAt || plan.nodes.some(node => node.unknown || node.recovery || node.clarification)) &&
+        'План открыт или его итог не подтверждён',
+    ].filter(Boolean);
+    const gitAt = gitTouchedAt(p);
+    const common = wt.branch && git.localWorktree(p)?.commonDir;
+    const branchTimes = common ? ['refs/heads', 'logs/refs/heads'].map(folder => {
+      const base = path.join(common, folder);
+      const ref = path.resolve(base, wt.branch);
+      return insidePath(base, ref) ? Math.floor(fs.statSync(ref, { throwIfNoEntry: false })?.mtimeMs ?? 0) : 0;
+    }) : [];
+    const lastActivityAt = gitAt && Number.isFinite(meta.createdAt) ? Math.max(gitAt, meta.createdAt, meta.lastOpenedAt ?? 0,
+      ...branchTimes, ...uses.map(s => s.lastActivityAt ?? 0), ...linked.map(t => t.updatedAt ?? 0),
+      ...plans.map(plan => plan.settledAt ?? 0)) : null;
+    return { reasons, lastActivityAt, baseOverride: db.prefs?.baseByWorkspace?.[ws.id] ?? null };
+  }
+
   const cleanup = createWorktreeCleanup({
     report: reportCleanup,
     getWorkspace: getWs, samePath, keyOf: (p) => metaKey(physicalPath(p)),
     isPrimary,
     getMeta: (p) => orch.worktreeMeta(p) || {},
-    baseOf: (ws, wt) => taskOf(ws, wt)?.targets?.[0] || projectSettings.baseFor(ws.id),
+    baseOf: (ws, wt, base) => taskOf(ws, wt)?.targets?.[0] || base || projectSettings.baseFor(ws.id),
     activity,
-    removed: (p) => {
-      for (const s of sessionsIn(p)) if (!s.archived) sessions.archive(s.id, true);
+    retentionActivity,
+    workspaces: () => db.workspaces.filter(ws => ws.isGit && !ws.kind),
+    retentionBase: async (ws) => {
+      const detected = await git.defaultBranch(ws.path);
+      const branch = detected?.branch ?? null;
+      const remoteBranch = detected?.source === 'remote' && branch.includes('/') ? branch.slice(branch.indexOf('/') + 1) : null;
+      return { branch, remoteBranch, base: db.prefs?.baseByWorkspace?.[ws.id] ?? branch ?? config.git.defaultBase };
+    },
+    removed: (p, { preserveChats }) => {
+      if (!preserveChats) for (const s of sessionsIn(p)) if (!s.archived) sessions.archive(s.id, true);
       wtCache.delete(p);
       orch.markWorktree(p, { lastError: undefined });
     },
     sleep: (p) => orch.markWorktree(p, { sleeping: true }),
   });
+  const retention = createWorktreeRetention({ store, cleanup });
   sessions.hooks.worktreeReserved = cleanup.reservedPath;
+  sessions.hooks.worktreeRetention = retention.runDue;
+  route('GET', '/api/worktrees/cleanup/policy', () => retention.view());
+  route('PUT', '/api/worktrees/cleanup/policy', ({ body }) => retention.update(body));
+  route('POST', '/api/worktrees/cleanup/candidates', ({ body }) => retention.candidates(body));
   route('POST', '/api/worktrees/cleanup/preview', ({ body }) => cleanup.preview(body?.rows, body?.operation));
   route('POST', '/api/worktrees/cleanup/apply', ({ body }) => cleanup.apply(check(body, { id: 'string' }).id));
   route('DELETE', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
@@ -500,11 +560,13 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     let command;
     let args;
     let revealed;
+    let openPath;
     let explorerFolder, selectedFile;
     // «file»: the default program for it; «reveal»: its folder, the file selected. `path` may be relative to `cwd`.
     if (body.target === 'file' || body.target === 'reveal') {
       check(body, { path: 'string' });
       const f = path.resolve(typeof body.cwd === 'string' ? body.cwd : '', body.path);
+      openPath = f;
       if (!path.isAbsolute(body.path) && typeof body.cwd !== 'string') fail(400, 'path: абсолютный путь (или cwd)');
       // Chat also sends reveal for the workspace directory itself.
       const windowsReveal = process.platform === 'win32' && body.target === 'reveal';
@@ -512,6 +574,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       let stat;
       try { stat = fs.statSync(f); }
       catch (error) { throw Object.assign(new Error(`файла больше нет: ${f}`, { cause: error }), { status: 404 }); }
+      if (!stat.isDirectory()) openPath = path.dirname(f);
       revealed = body.target === 'reveal' || RUNNABLE.test(f);
       command = fm;
       if (process.platform === 'win32' && revealed) {
@@ -523,6 +586,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     } else {
       check(body, { cwd: 'string' });
       const p = path.resolve(body.cwd);
+      openPath = p;
       if (!(await registeredFolder(p))) fail(400, `не зарегистрированная рабочая папка и не её рабочее дерево: ${body.cwd}`);
       if (body.target === 'ide') {
         if (!config.ide?.command) fail(400, 'IDE не настроена (config.ide)');
@@ -535,6 +599,14 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
       }
     }
     const failOpen = (e) => { throw Object.assign(new Error(`Не удалось запустить «${[command].flat()[0]}»: ${e.message}`, { cause: e }), { status: 400 }); };
+    if (cleanup.reservedPath(openPath)) fail(409, 'Рабочее дерево участвует в очистке');
+    const tree = git.localWorktree(openPath);
+    if (tree?.linked && orch.worktreeMeta(tree.root)?.createdBy) {
+      const now = Date.now();
+      orch.markWorktree(tree.root, { lastOpenedAt: now,
+        ...((body.target === 'ide' || body.target === 'file' && !revealed) && { externalOpenedAt: now }) });
+      store.commitDb();
+    }
     let child;
     try {
       const options = spawnOptions({ stdio: 'ignore' }, { group: true });

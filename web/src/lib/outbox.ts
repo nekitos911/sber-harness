@@ -1,15 +1,16 @@
 import { useSyncExternalStore } from 'react'
 import { api, ApiError, errorText } from '../api'
-import { getState, sessionContinuityId } from '../store'
-import type { Message, MessageReply, Session } from '../types'
+import { getState, sessionContinuityId, subscribe } from '../store'
+import type { Message, MessageReply, PlanDelivery, Session } from '../types'
 
 export type DeliveryMode = 'queue' | 'steer'
 
 export type UserMessageIntent = 'info' | 'clarification'
 type State = NonNullable<Message['deliveryState']>
-interface Receipt { id: string; clientMessageId: string; state: State; via?: 'mcp' }
+interface Receipt extends PlanDelivery { id: string; clientMessageId: string; state: State; via?: 'mcp' }
 type RoutingStatus = 'pending' | 'interrupted' | 'selection_required' | 'routed' | 'unknown_delivery' | 'cancelled' | 'rejected'
 interface DeliveryResponse {
+  jumped?: boolean
   receipt?: Receipt
   answered?: boolean
   questionId?: string
@@ -44,6 +45,11 @@ export interface Outgoing {
 }
 
 const storageKey = 'harness.outbox'
+const entryPrefix = storageKey + '.entry.'
+const statusKey = (id: string) => storageKey + '.status.' + id
+const withdrawnPrefix = storageKey + '.withdrawn.'
+const legacyIds = new Set<string>()
+let lastCreatedAt = 0
 const requestOptions = { timeoutMs: 5000, allowDisconnected: true }
 // A receipt is a local read. One slow check must not multiply the send
 // timeout by every remaining probe.
@@ -69,19 +75,41 @@ export const deliveryWaitLabel = (wait?: string | null) => ({
   turn: 'Уйдёт после текущего хода',
 }[wait ?? ''] ?? 'Сохранено в очереди')
 
+type Saved = Outgoing & { skipped?: boolean }
+
+function readSaved(key: string) {
+  try { return JSON.parse(localStorage.getItem(key) ?? 'null') }
+  catch { return null }
+}
+
+function restore(o: Saved): Outgoing | null {
+  if (!o?.id || !o.sessionId || typeof o.text !== 'string' ||
+      (o.skipped === true && !o.receipt && !o.routingStatus && !o.legacyAccepted)) return null
+  const status = readSaved(statusKey(o.id))
+  const saved = status ? { ...o, ...status } as Outgoing : o
+  return { ...saved, restored: true, checking: false, cancelling: false,
+    error: saved.receipt || saved.routingStatus || saved.legacyAccepted || saved.localOnly
+      ? null : 'Приём сообщения не подтверждён' }
+}
+
 function loadOutbox(): Outgoing[] {
   try {
-    // Older windows retained an explicitly withdrawn message as a local card.
-    // A real receipt always takes precedence, including an uncertain one.
-    const saved: (Outgoing & { skipped?: boolean })[] = JSON.parse(localStorage.getItem(storageKey) || '[]')
-    const kept = saved.filter(o => o?.skipped !== true || o.receipt || o.routingStatus || o.legacyAccepted)
-    if (kept.length !== saved.length) {
-      try { localStorage.setItem(storageKey, JSON.stringify(kept)) } catch { /* still clean up the current view */ }
+    const entries = new Map<string, Outgoing>()
+    const saved = readSaved(storageKey)
+    if (Array.isArray(saved)) for (const o of saved) {
+      if (!o?.id || localStorage.getItem(withdrawnPrefix + o.id) !== null) continue
+      const item = restore(o)
+      if (!item) continue
+      legacyIds.add(item.id)
+      entries.set(item.id, item)
     }
-    return kept.filter((o) => o?.id && o.sessionId && typeof o.text === 'string').map(({ skipped: _old, ...o }) => ({
-      ...o, restored: true, checking: false, cancelling: false, error: o.receipt || o.routingStatus || o.legacyAccepted || o.localOnly
-        ? null : 'Приём сообщения не подтверждён',
-    }))
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key?.startsWith(entryPrefix)) continue
+      const item = restore(readSaved(key))
+      if (item) entries.set(item.id, item)
+    }
+    return [...entries.values()].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
   } catch { return [] }
 }
 
@@ -92,15 +120,81 @@ const active = new Set<string>()
 const waitingHere = new Set<string>()
 const put = (next: Outgoing[]) => {
   list = next
-  try { localStorage.setItem(storageKey, JSON.stringify(next)) } catch {}
   subs.forEach((f) => f())
 }
 const find = (id: string) => list.find((o) => o.id === id)
-const patch = (id: string, fields: Partial<Outgoing>) => put(list.map((o) => o.id === id ? { ...o, ...fields } : o))
-function removeFromOutbox(id: string) {
+
+export class OutboxStorageError extends Error {
+  constructor() {
+    super('Не удалось сохранить исходящее сообщение в браузере.')
+    this.name = 'OutboxStorageError'
+  }
+}
+
+// The entry key grants existence. A status write racing with a withdrawal
+// cannot recreate the entry or introduce a second copy of its text.
+function savedStatus(o: Outgoing) {
+  return JSON.stringify({ localOnly: o.localOnly, receipt: o.receipt ?? null, wait: o.wait ?? null,
+    targetId: o.targetId ?? null, routingStatus: o.routingStatus ?? null, routingReason: o.routingReason ?? null,
+    legacyAccepted: o.legacyAccepted ?? false })
+}
+
+function isSaved(id: string) {
+  return legacyIds.has(id) ? localStorage.getItem(withdrawnPrefix + id) === null : localStorage.getItem(entryPrefix + id) !== null
+}
+
+function patch(id: string, fields: Partial<Outgoing>, beforePost = false) {
+  const current = find(id)
+  if (!current) return false
+  const next = { ...current, ...fields }
+  const status = savedStatus(next)
+  if (status !== savedStatus(current)) {
+    try {
+      if (!isSaved(id)) return false
+      localStorage.setItem(statusKey(id), status)
+      if (!isSaved(id)) { localStorage.removeItem(statusKey(id)); return false }
+    } catch {
+      if (beforePost) return false
+    }
+  }
+  put(list.map(o => o.id === id ? next : o))
+  return true
+}
+
+function forget(id: string) {
   waitingHere.delete(id)
   put(list.filter(item => item.id !== id))
 }
+
+function removeFromOutbox(id: string) {
+  if (deleteSaved(id)) forget(id)
+}
+
+function deleteSaved(id: string) {
+  try {
+    if (legacyIds.has(id)) localStorage.setItem(withdrawnPrefix + id, '1')
+    else localStorage.removeItem(entryPrefix + id)
+  } catch {
+    const error = errorText(new OutboxStorageError())
+    if (find(id)?.error !== error) patch(id, { error })
+    return false
+  }
+  try { localStorage.removeItem(statusKey(id)) } catch {}
+  return true
+}
+
+window.addEventListener('storage', (event) => {
+  // Keep the current window's admission order independent of other open
+  // windows. On reload all surviving entries are loaded from storage.
+  const key = event.key
+  const id = key?.startsWith(entryPrefix) && event.newValue === null ? key.slice(entryPrefix.length)
+    : key?.startsWith(withdrawnPrefix) && event.newValue !== null ? key.slice(withdrawnPrefix.length) : null
+  const o = id ? find(id) : undefined
+  if (o) {
+    forget(o.id)
+    advance(outboxSessionId(o))
+  }
+})
 export function dismissOutgoing(id: string) {
   const o = find(id)
   if (!o || active.has(id)) return
@@ -110,6 +204,7 @@ export function dismissOutgoing(id: string) {
 
 const empty: Outgoing[] = []
 const subscribeOutbox = (f: () => void) => { subs.add(f); return () => { subs.delete(f) } }
+export const getOutbox = (): readonly Outgoing[] => list
 
 export function useOutbox(sessionId: string): Outgoing[] {
   // Keep the snapshot stable for tabs which have no pending deliveries.
@@ -140,7 +235,10 @@ export function waitsForPrevious(o: Outgoing) {
 function sendLocal(o: Outgoing) {
   waitingHere.delete(o.id)
   const ready = { ...o, localOnly: false, checking: true }
-  patch(o.id, ready)
+  if (!patch(o.id, ready, true)) {
+    patch(o.id, { error: errorText(new OutboxStorageError()) })
+    return
+  }
   return reconcile(ready, false, true)
 }
 
@@ -151,17 +249,33 @@ function advance(sessionId: string) {
   if (state.conn !== 'open' || state.authExpired) return
   void sendLocal(head)
 }
+
+let connected = getState().conn === 'open' && !getState().authExpired
+subscribe(() => {
+  const state = getState()
+  const open = state.conn === 'open' && !state.authExpired
+  if (connected === open) return
+  connected = open
+  if (!open || !waitingHere.size) return
+  const sessions = new Set(list.filter(o => waitingHere.has(o.id)).map(outboxSessionId))
+  for (const id of sessions) advance(id)
+})
 export const arrived = (o: Outgoing, messages: Message[], session: Session) =>
   (!o.targetId || sessionContinuityId(getState().sessions, o.targetId) === session.id) &&
-  ((session.queue ?? []).some((q) => q.clientMessageId === o.id) || messages.some((m) => m.clientMessageId === o.id))
+  (o.receipt?.state === 'not_received'
+    ? messages.some(m => m.clientMessageId === o.id && m.deliveryState === 'not_received')
+    : (session.queue ?? []).some(q => q.clientMessageId === o.id) || messages.some(m => m.clientMessageId === o.id))
 
 export function syncOutbox(messages: Message[], session: Session) {
-  const next = list.filter((o) => outboxSessionId(o) !== session.id || o.cancelling || !arrived(o, messages, session))
-  if (next.length !== list.length) {
-    for (const o of list) if (!next.includes(o)) waitingHere.delete(o.id)
-    put(next)
-    advance(session.id)
+  const received = list.filter(o => outboxSessionId(o) === session.id && !o.cancelling && arrived(o, messages, session))
+  if (!received.length) return
+  const removed = new Set<string>()
+  for (const o of received) if (deleteSaved(o.id)) {
+    waitingHere.delete(o.id)
+    removed.add(o.id)
   }
+  if (removed.size) put(list.filter(o => !removed.has(o.id)))
+  advance(session.id)
 }
 
 const route = (o: Pick<Outgoing, 'id' | 'sessionId'>) => `/sessions/${encodeURIComponent(o.sessionId)}/delivery/${encodeURIComponent(o.id)}`
@@ -169,20 +283,26 @@ const route = (o: Pick<Outgoing, 'id' | 'sessionId'>) => `/sessions/${encodeURIC
 function observed(o: Outgoing, response: DeliveryResponse | null) {
   const current = find(o.id)
   if (!current || current.cancelling) return
-  if (response?.receipt?.clientMessageId && response.receipt.clientMessageId !== o.id) {
-    patch(o.id, { checking: false, error: 'Квитанция относится к другому сообщению' })
-    return
-  }
   const routingStatus = response?.routingStatus ?? (response?.routing?.state === 'selection_required' ? 'selection_required' : undefined)
   patch(o.id, { receipt: response?.receipt, wait: response?.wait, targetId: response?.sessionId,
     routingStatus, routingReason: response?.routing?.reason,
-    legacyAccepted: !routingStatus && !response?.receipt, checking: false, error: null })
+    legacyAccepted: (response?.jumped === true || !routingStatus) && !response?.receipt, checking: false, error: null })
 }
 
-const receiptStates = new Set<State>(['queued', 'dispatching', 'cli_activity', 'completed', 'unknown_delivery', 'cancelled'])
+const receiptStates = new Set<State>(['queued', 'dispatching', 'cli_activity', 'completed', 'unknown_delivery', 'not_received', 'cancelled'])
 
 // A 2xx with a missing or incomplete body does not establish admission. This
 // is deliberately not a network error that would allow automatic resending.
+class ReceiptMismatchError extends ApiError {
+  constructor() { super('Квитанция относится к другому сообщению', 502) }
+}
+
+function requireReceiptId(id: string, result: DeliveryResponse | null) {
+  if (result?.receipt && result.receipt.clientMessageId !== id) {
+    throw new ReceiptMismatchError()
+  }
+}
+
 function requireConfirmation(result: DeliveryResponse | null) {
   const confirmed = result?.receipt ? receiptStates.has(result.receipt.state)
     : result?.routingStatus || result?.routing?.state === 'selection_required'
@@ -195,6 +315,7 @@ async function lookup(o: Pick<Outgoing, 'id' | 'sessionId'>, requireAdmissionChe
   timeoutMs = requestOptions.timeoutMs): Promise<DeliveryResponse | null> {
   try {
     const result = await api<DeliveryResponse>('GET', route(o), undefined, { ...requestOptions, timeoutMs })
+    requireReceiptId(o.id, result)
     if (requireAdmissionCheck) requireConfirmation(result)
     return result
   } catch (e) {
@@ -209,6 +330,7 @@ async function post(o: Outgoing) {
     text: o.text, replyTo: o.replyTo, replyQuote: o.replyQuote, clientMessageId: o.id, deliveryMode: o.deliveryMode ?? 'queue', manualSend: true, ...(o.cut ? { cut: true } : {}),
     ...(o.force ? { force: true } : {}), ...(o.intent ? { intent: o.intent } : {}),
   }, requestOptions)
+  requireReceiptId(o.id, response)
   const state = getState()
   // Release questions return an answer acknowledgement instead of a chat receipt.
   if (state.features.includes('routed-delivery') && state.sessions.find(s => s.id === o.sessionId)?.kind === 'chat' &&
@@ -245,7 +367,7 @@ async function checkLateReceipt(item: Outgoing) {
   if (find(item.id) !== item || active.has(item.id) || getState().authExpired) return false
   if (!result) return true
   const receipt = result.receipt
-  if (receipt?.clientMessageId === item.id && receiptStates.has(receipt.state)) {
+  if (result.jumped === true || (receipt?.clientMessageId === item.id && receiptStates.has(receipt.state))) {
     observed(item, result)
     advance(outboxSessionId(item))
   }
@@ -313,7 +435,7 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
       detail = ''
       try { await post(o); return }
       catch (e) {
-        if (!(e instanceof ApiError && e.responseLost)) throw e
+        if (!(e instanceof ApiError && e.responseLost) && !(e instanceof ReceiptMismatchError)) throw e
         deadline = performance.now() + receiptBudgetMs
       }
     }
@@ -333,19 +455,19 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean) {
 }
 
 export function deliver(sessionId: string, text: string, deliveryMode: DeliveryMode, force = false, cut = false, intent?: UserMessageIntent, reply?: MessageReply | null) {
-  const o: Outgoing = { id: crypto.randomUUID(), createdAt: Date.now(), sessionId, text, deliveryMode, force, cut, intent,
+  const createdAt = Math.max(Date.now(), lastCreatedAt + 1)
+  const o: Outgoing = { id: crypto.randomUUID(), createdAt, sessionId, text, deliveryMode, force, cut, intent,
     replyTo: reply?.id, replyQuote: reply?.excerpt ? reply.text : undefined, checking: true, error: null }
   const chat = outboxSessionId(o)
   const earlier = firstPending(chat)
   if (earlier) {
-    // A steer overtakes an ordinary server queue item. Preserve ordering
-    // when an earlier submission explicitly chose the queue.
-    if (!o.cut && !o.intent && list.some(item =>
-      item.deliveryMode === 'queue' && outboxSessionId(item) === chat && awaitingAdmission(item))) o.deliveryMode = 'queue'
     o.localOnly = true
     o.checking = false
-    waitingHere.add(o.id)
   }
+  try { localStorage.setItem(entryPrefix + o.id, JSON.stringify(o)) }
+  catch { throw new OutboxStorageError() }
+  lastCreatedAt = createdAt
+  if (earlier) waitingHere.add(o.id)
   put([...list, o])
   window.dispatchEvent(new CustomEvent('harness:sent', { detail: sessionId }))
   if (earlier) {
@@ -364,14 +486,14 @@ export function reconcileOutbox(sessionId: string, routingOnly = false) {
   for (const o of list) {
     if (outboxSessionId(o) !== sessionId || o.legacyAccepted) continue
     if ((routingOnly || o.routingStatus) && !watchesRouting(o)) continue
-    if (!['completed', 'unknown_delivery'].includes(o.receipt?.state ?? '')) void reconcile(o, false, false)
+    if (!['completed', 'unknown_delivery', 'not_received'].includes(o.receipt?.state ?? '')) void reconcile(o, false, false)
   }
   advance(sessionId)
 }
 
 export async function retryOutgoing(id: string) {
   const o = find(id)
-  if (!o || o.legacyAccepted || waitsForPrevious(o)) return
+  if (!o || o.legacyAccepted || o.receipt?.state === 'not_received' || waitsForPrevious(o)) return
   if (o.localOnly) return sendLocal(o)
   await reconcile(o, !o.routingStatus && !o.receipt, false)
 }
@@ -417,14 +539,18 @@ export async function readDelivery(sessionId: string, id: string) {
 
 export const deliveryCancelled = (r?: DeliveryResponse | null) => r?.routingStatus === 'cancelled' || r?.receipt?.state === 'cancelled'
 
+export const clarificationCancellation = 'Уточнение принято для координатора. Чтобы изменить требование, отправьте отдельную поправку в его чат.'
+
 export async function requestCancelDelivery(sessionId: string, id: string) {
   let failure: unknown
   try {
     const response = await api<DeliveryResponse>('DELETE', route({ sessionId, id }), undefined, requestOptions)
+    requireReceiptId(id, response)
     if (deliveryCancelled(response)) return { response, error: null }
   } catch (e) { failure = e }
   const response = await readDelivery(sessionId, id).catch(() => null)
   if (deliveryCancelled(response)) return { response, error: null }
+  if (response?.receipt?.coordinatorAccepted) return { response, error: clarificationCancellation }
   if (response?.receipt?.state === 'cli_activity' || response?.receipt?.state === 'completed') {
     return { response, error: 'Агент уже получил сообщение.' }
   }
@@ -434,7 +560,7 @@ export async function requestCancelDelivery(sessionId: string, id: string) {
 
 export async function cancelOutgoing(id: string) {
   const o = find(id)
-  if (!o || o.cancelling || deliveryCancelled(o)) return
+  if (!o || o.cancelling || deliveryCancelled(o) || o.receipt?.state === 'not_received' || o.receipt?.coordinatorAccepted) return
   patch(id, { cancelling: true, error: null })
   try {
     const { response, error } = await requestCancelDelivery(o.sessionId, id)

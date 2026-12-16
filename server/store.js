@@ -1,5 +1,5 @@
 // JSON persistence under <dataDir>: db.json, transcripts/<sid>.json, terms/<sid>.log, runs/<sid>/, token.
-// Writes are debounced and atomic (tmp + rename); flush() writes everything synchronously (turn end, exit, signals).
+// Writes are debounced and atomic (tmp + rename); flush() writes everything synchronously (exit, signals).
 // db.json and transcripts keep the previous good copy in <file>.bak; an unreadable file is restored from it on load.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -219,8 +219,8 @@ function openStore(dataDir, release) {
     journalSize.delete(sid);
   }
 
-  /** Cheap writes (timer): journals and appends; `full` (turn end, exit, signals): every file whole, journals folded in. */
-  function flush(full = true, durable = false) {
+  /** A turn flush saves metadata and folds its own journal. A full checkpoint folds all loaded journals. */
+  function flush(full = true, durable = false, turnId = null) {
     if (closed) return;
     clearTimeout(timer);
     timer = null;
@@ -228,10 +228,14 @@ function openStore(dataDir, release) {
     let later = false;
     const keys = new Set(dirty);
     if (full) {
-      keys.add('db'); // a full flush (turn end, close, a signal) always writes what is in memory now
+      keys.add('db'); // a turn end, close or signal always writes the current metadata
       dirty.add('db');
     }
-    if (full) for (const sid of journalSize.keys()) if (transcripts.has(sid)) keys.add(`t:${sid}`); // an evicted one stays journaled
+    if (turnId !== null) {
+      if (journalSize.has(turnId) && transcripts.has(turnId)) keys.add(`t:${turnId}`);
+    } else if (full) {
+      for (const sid of journalSize.keys()) if (transcripts.has(sid)) keys.add(`t:${sid}`); // an evicted one stays journaled
+    }
     for (const key of keys) {
       const [file, data] = fileFor(key);
       const [kind, sid] = key.split(':');
@@ -240,7 +244,8 @@ function openStore(dataDir, release) {
           later = true;
           continue;
         }
-        if (kind === 't' && !full && !transcripts.get(sid).needsSnapshot && fs.existsSync(file) && (journalSize.get(sid) || 0) < JOURNAL_MAX) {
+        const journaled = turnId !== null ? sid !== turnId : !full && (journalSize.get(sid) || 0) < JOURNAL_MAX;
+        if (kind === 't' && journaled && !transcripts.get(sid).needsSnapshot && fs.existsSync(file)) {
           const transcript = transcripts.get(sid);
           const separator = transcript.needsSeparator ? '\n' : '';
           const lines = separator + [...(changed.get(sid)?.values() ?? [])].map((m) => `${transcript.record(m)}\n`).join('');
@@ -357,6 +362,7 @@ function openStore(dataDir, release) {
     loadedTranscripts: () => transcripts.size,
     reclaimTranscripts: protectedIds => evict(0, protectedIds),
     flush: () => flush(true),
+    flushTurn: (sid) => flush(true, false, sid),
     checkpoint,
     discard,
     messages: (sid) => getTranscript(sid).messages,

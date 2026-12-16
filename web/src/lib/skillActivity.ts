@@ -1,9 +1,13 @@
-import type { Message, SkillDelivery, ToolCall } from '../types'
+import type { Message, SkillDelivery } from '../types'
+import { messageSkillActivity, skillRefusals, SKILL_ACTIVITY_LIMIT, workflowReceiptTurns,
+  type SkillActivityPage, type SkillActivityRow, type SkillCallState } from '../../../server/transcript-view.js'
+
+export type { SkillActivityPage }
 
 const delivery: Record<SkillDelivery['state'], string> = {
   inline: 'инструкция в запросе',
   partial: 'инструкция передана частично',
-  native: 'запрошен вызов skill',
+  native: 'предложен вызов skill',
   reference: 'передана ссылка для чтения',
   procedure: 'предложена процедура',
   disabled: 'отключён в настройках',
@@ -11,31 +15,55 @@ const delivery: Record<SkillDelivery['state'], string> = {
   scoped: 'требует конкретной роли или этапа',
   unavailable: 'инструкция недоступна',
 }
-const callState: Record<ToolCall['status'], string> = {
-  running: 'выполняется', ok: 'вызов завершён', error: 'ошибка вызова', skipped: 'вызов пропущен',
+const callState: Record<SkillCallState, string> = {
+  running: 'ожидает результата', ok: 'вызов завершён', error: 'ошибка вызова', skipped: 'вызов пропущен',
+  denied: 'в вызове отказано',
 }
-const validName = (name: unknown): name is string =>
-  typeof name === 'string' && /^[a-z0-9][\w.-]{0,79}(?::[a-z0-9][\w.-]{0,79})?$/i.test(name)
 
-// Do not infer use from a mention in free text or from a loaded instruction.
-export function skillActivity(messages?: Message[]) {
-  const rows: { id: string; turn: number; name: string; detail: string }[] = []
-  for (const msg of messages ?? []) {
-    if (msg.imported) continue
-    for (const event of msg.runInfo?.skillEvents ?? []) {
-      if (!validName(event.name) || !Object.hasOwn(delivery, event.state)) continue
-      const origin = event.source === 'profile' ? 'Профиль' : 'Выбор в чате'
-      rows.push({ id: msg.id + '/' + event.source + '/' + event.name, turn: msg.turn, name: event.name,
-        detail: origin + ' · ' + delivery[event.state] })
-    }
-    const tool = msg.tool
-    if (!tool || msg.kind !== 'tool' || !tool.input || typeof tool.input !== 'object') continue
-    const input = tool.input as Record<string, unknown>
-    const native = tool.name === 'skill'
-    if (!native && !/^(?:mcp__harness__|harness\.)?workflow_skill$/.test(tool.name)) continue
-    const name = native ? input.skill ?? input.name : input.name
-    if (validName(name)) rows.push({ id: msg.id, turn: msg.turn, name, detail:
-      (native ? 'skill' : 'workflow_skill') + ' · ' + callState[tool.status] })
+export function skillActivity(messages: Message[] | undefined, offset = 0, sessionId?: string): SkillActivityPage {
+  if (!messages?.length) return { items: [], total: 0 }
+  const inSession = (msg: Message) => sessionId === undefined || msg.sessionId === sessionId
+  const scoped = messages.filter(inSession)
+  const refusals = skillRefusals(scoped)
+  const turns = workflowReceiptTurns(scoped)
+  const items = messages.flatMap((msg, index) => inSession(msg) ? messageSkillActivity(msg, offset + index, refusals, turns) : [])
+  return { items, total: items.length, ...(turns.size > 0 && { workflowReceiptTurns: [...turns] }) }
+}
+
+export function describeSkillActivity(row: SkillActivityRow) {
+  if (row.kind !== 'delivery') return row.kind + ' · ' + (row.kind === 'workflow_skill' && row.state === 'ok'
+    ? 'вызов завершён, выдача не подтверждена' : callState[row.state])
+  if (row.source === 'workflow') {
+    const result = row.state === 'inline' ? 'инструкция в ответе'
+      : row.state === 'partial' ? 'часть инструкции в ответе' : delivery[row.state]
+    return 'workflow_skill · ' + result
   }
-  return rows
+  const origin = row.source === 'profile' ? 'Профиль' : row.source === 'automatic' ? 'Автоподбор' : 'Выбор в чате'
+  return origin + ' · ' + delivery[row.state]
+}
+
+export function skillActivityKey(row: SkillActivityRow) {
+  return row.kind === 'delivery' ? [row.position, row.turn, row.source, row.name, row.state].join('/') : String(row.position)
+}
+
+export function mergeSkillActivity(history: SkillActivityPage | undefined, live: SkillActivityPage): SkillActivityPage {
+  const snapshot = history?.items ?? []
+  const omitted = (history?.total ?? 0) - snapshot.length
+  const earliest = omitted ? snapshot[0]?.position ?? 0 : -1
+  const turns = new Set([...(history?.workflowReceiptTurns ?? []), ...(live.workflowReceiptTurns ?? [])])
+  const show = (row: SkillActivityRow) => row.kind !== 'workflow_skill' ||
+    (row.state !== 'running' && row.state !== 'ok') || !turns.has(row.turn)
+  const merged = new Map(snapshot.filter(show).map(row => [skillActivityKey(row), row]))
+  for (const row of live.items) {
+    if (!show(row)) continue
+    const key = skillActivityKey(row)
+    const previous = merged.get(key)
+    // A GET may see a completed call before the matching WS frame arrives.
+    if (row.state === 'running' && previous && previous.state !== 'running') continue
+    if (previous?.state === 'ok' && row.state === 'denied') continue
+    if (previous?.state === 'denied' && row.state !== 'ok') continue
+    if (previous || row.position > earliest) merged.set(key, row)
+  }
+  const items = [...merged.values()].sort((a, b) => a.position - b.position)
+  return { items: items.slice(-SKILL_ACTIVITY_LIMIT), total: omitted + items.length }
 }

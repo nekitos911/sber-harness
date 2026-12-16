@@ -1,79 +1,85 @@
 import { createHash } from 'node:crypto';
-import { isSddProcedureName, readSddWorkflow, skillDisabledReason, taskSkillCatalog } from './sdd-workflows.js';
+import { hasSkillScope, hiddenSkill, isSddProcedureName, readSddWorkflow, skillDisabledReason, skillDisables,
+  skillInvocationBlock, taskSkillCatalog } from './sdd-workflows.js';
 
 export const SKILL_CONTEXT_LIMIT = 4096;
 const CHUNK_LIMIT = 4096;
 
-function readMethod(resource, options) {
-  const text = readSddWorkflow(resource, { documentationOnly: options.documentationOnly, strictUtf8: true })?.text;
+function readMethod(resource, phase, options) {
+  const text = readSddWorkflow(resource, { ...skillAccess(phase, options), documentationOnly: options.documentationOnly, strictUtf8: true })?.text;
   if (!text?.trim()) return null;
   return { digest: createHash('sha256').update(text).digest('hex'), text, bytes: Buffer.byteLength(text) };
 }
-const purposes = {
-  brainstorming: /brainstorm|design (?:uncertainty|options|alternatives)|варианты (?:дизайна|архитектуры)/iu,
-  'task-requirements-audit': /requirements? audit|compare (?:requirements|specifications)|traceability|сопостав(?:ление|ить) (?:требован|са\b|sdd)|аудит требований/iu,
-  'systematic-debugging': /systematic debugging|debugging (?:a |the )?(?:reproducible )?(?:defect|bug|failure)|root cause|reproduce (?:a |the )?(?:bug|failure)|диагностик[аиу] (?:дефект|сбо)|причин[уы] (?:дефект|сбо)/iu,
-  'test-driven-development': /test.driven|red.green.refactor|failing test first|разработк[аиу] через тесты/iu,
-  'writing-plans': /implementation plan|decompos|декомпозиц|план реализац/iu,
-  'dispatching-parallel-agents': /independent (?:tracks|workstreams)|parallel (?:agents|workstreams)|независим[а-я]+ (?:направлени|поток)/iu,
-  'requesting-code-review': /(?<!feedback from )\b(?:independent|request\w*) (?:code )?review|независим[а-я]+ ревью/iu,
-  'receiving-code-review': /receiv\w+ (?:code )?review|review (?:feedback|findings)|замечани[яй] ревью/iu,
-  'verification-before-completion': /verification before completion|fresh verification evidence|проверка перед завершением/iu,
-  'api-and-interface-design': /api (?:design|contract)|interface design|контракт[а-я]* (?:api|интерфейс)/iu,
-  'security-and-hardening': /security hardening|input validation|безопасность входных данных/iu,
-  'java-junit': /\bjunit\b|java (?:unit )?test/iu,
-  'java-springboot': /spring boot|\bspringboot\b/iu,
-  'ci-cd-and-automation': /ci\/cd|build pipeline|automation pipeline/iu,
-  'vercel-react-best-practices': /react performance|react best practices/iu,
-};
 
 const procedure = ({ resource, metadata }) => isSddProcedureName(resource.name) || isSddProcedureName(metadata?.name);
-const disabledSkills = options => options.disabledSkills ?? options.agentCfg?.disabledSkills;
-const declaredFor = (value, wanted) => !value || value.split(/[\s,[\]]+/).some((entry) => entry === wanted);
+const skillAccess = (phase, options) => ({ phase, role: options.role, disabledSkills: skillDisables(options) });
 const eligibleStates = new Set(['recommended', 'excerpt', 'partial', 'full', 'native-observed', 'selected', 'delivered']);
+const testing = /\btest(?:ing|s)?\b|тест/iu;
+const generalWords = /^(?:add|change|update|implement|fix|write|upgrade|migrate|version|tests?|testing|handler|service|endpoint|api|code|this|that|new|the|for|and|with|from|into|using|please|validation|behavior|behaviour|cache)$/i;
+
 function restriction({ resource, metadata }, phase, options) {
-  const reason = skillDisabledReason(resource, metadata, disabledSkills(options));
-  if (reason) return 'Навык отключён. ' + reason;
-  if (metadata['disable-model-invocation']?.toLowerCase() === 'true') return 'Навык доступен только по явному выбору пользователя.';
-  if (!declaredFor(metadata?.stage, phase) || !declaredFor(metadata?.role, options.role)) return 'Назначен другой этап или роль';
+  const access = skillAccess(phase, options);
+  const block = skillInvocationBlock(resource, metadata, access);
+  if (block === 'disabled') return 'Навык отключён. ' + skillDisabledReason(resource, metadata, access.disabledSkills);
+  if (block === 'manual') return 'Навык доступен только по явному выбору пользователя.';
+  if (block === 'paths') return 'Активацию по пути проверяет GigaCode.';
+  if (block === 'scoped') return 'Назначен другой этап или роль';
   return null;
 }
 export const presentMethod = (row) => row.state === 'delivered' ? { ...row, state: 'excerpt' }
   : row.state === 'selected' ? { ...row, state: 'recommended' } : row.state === 'available' ? { ...row, state: 'discovered' } : row;
 
-export function workflowSkillSelection({ names, phase, options, refresh = false }) {
-  const unique = [...new Set(names)].slice(0, 12);
-  const found = unique.length ? taskSkillCatalog(options, { refresh }).filter(entry => !procedure(entry)) : [];
+export function workflowSkillSelection({ names, phase, options, refresh = false, catalog }) {
+  const unique = [...new Set(names.filter(value => typeof value === 'string' && value))].slice(0, 12);
+  // A named selection takes precedence over catalogue suggestions for this stage.
+  unique.sort((a, b) => Number(a.startsWith('intent/')) - Number(b.startsWith('intent/')));
+  const list = unique.length ? catalog ?? taskSkillCatalog(options, { refresh }) : [];
+  const found = list.filter(entry => !procedure(entry) && !hiddenSkill(entry.metadata));
+  const hidden = new Set(list.filter(entry => hiddenSkill(entry.metadata)).map(entry => entry.resource.name));
   const reported = new Set();
   const materials = new Map();
   const rows = [];
-  for (const purpose of unique) {
-    const matches = found.filter(({ resource, metadata }) => resource.name === purpose ||
-      resource.name.endsWith(':' + purpose) && metadata?.name === purpose ||
-      metadata?.purpose && declaredFor(metadata.purpose, purpose) ||
-      Object.hasOwn(purposes, purpose) && purposes[purpose].test((metadata?.description ?? '').slice(0, 600)))
-      .sort((a, b) => Number(b.resource.name === purpose) - Number(a.resource.name === purpose));
-    if (!matches.length) rows.push({ name: purpose, phase, state: 'unavailable', reason: 'Установленная методика по назначению не найдена' });
-    for (const { resource, metadata, native } of matches.slice(0, 6)) {
+  const diagnostics = [];
+  const note = row => { if (diagnostics.length < 24) diagnostics.push(row); };
+  for (const selector of unique) {
+    // Compatibility for persisted selections: match only an exact name or declared binding.
+    const intent = selector.startsWith('intent/') ? selector.slice(7) : null;
+    const rank = ({ resource, metadata }) => {
+      if (!intent && resource.name === selector) return 4;
+      if (!intent && resource.name.endsWith(':' + selector) && metadata?.name === selector) return 3;
+      return metadata?.purpose && hasSkillScope(metadata.purpose, intent ?? selector) ? 2 : 0;
+    };
+    const matches = found.map(entry => ({ entry, rank: rank(entry) })).filter(item => item.rank)
+      .sort((a, b) => b.rank - a.rank);
+    const purpose = intent ?? selector;
+    if (!matches.length && !hidden.has(selector)) note({ name: purpose, purpose, phase,
+      state: 'unavailable', reason: 'Установленная методика по назначению не найдена' });
+    let recommended = 0;
+    for (const { entry } of matches) {
+      if (recommended >= 6 || rows.length >= 24) break;
+      const { resource, native } = entry;
       if (reported.has(resource.file)) continue;
       reported.add(resource.file);
       const row = { name: resource.name, purpose, phase, source: resource.file };
-      const reason = restriction({ resource, metadata }, phase, options);
+      const reason = restriction(entry, phase, options);
       if (reason) {
-        rows.push({ ...row, state: 'skipped', reason });
-      } else {
-        const material = metadata && readMethod(resource, options);
-        if (!material) rows.push({ ...row, state: 'unavailable', reason: 'Локальная методика недоступна для чтения или изменилась' });
-        else {
-          rows.push({ ...row, digest: material.digest, totalBytes: material.bytes, state: 'recommended' });
-          materials.set(row.source, { ...material, native });
-        }
+        note({ ...row, state: 'skipped', reason });
+        continue;
       }
-      if (rows.length >= 24) break;
+      const material = readMethod(resource, phase, options);
+      if (!material) {
+        note({ ...row, state: 'unavailable', reason: 'Локальная методика недоступна для чтения или изменилась' });
+        continue;
+      }
+      rows.push({ ...row, digest: material.digest, totalBytes: material.bytes, state: 'recommended' });
+      materials.set(row.source, { ...material, native });
+      recommended++;
     }
+    if (rows.length >= 24) break;
   }
-  for (const entry of found.filter(({ resource, metadata }) => !reported.has(resource.file) && metadata?.stage &&
-    declaredFor(metadata.stage, phase) && declaredFor(metadata.role, options.role)).slice(0, 4)) {
+  rows.push(...diagnostics);
+  for (const entry of found.filter(entry => !reported.has(entry.resource.file) && entry.metadata?.stage &&
+    !restriction(entry, phase, options)).slice(0, 4)) {
     rows.push({ name: entry.resource.name, phase, source: entry.resource.file, state: 'discovered',
       reason: 'Этап совпадает, назначение не подтверждено' });
   }
@@ -107,12 +113,17 @@ function chunkBudget(context) {
 
 export function createWorkflowSkillDelivery({ options, lookup, publish }) {
   const pending = new WeakMap();
-  const wantedFor = (record, phase) => phase === 'review-feedback' ? ['receiving-code-review']
-    : phase === 'review' ? ['requesting-code-review'] : record.method?.skillsByPhase?.[phase] ?? [];
+  const wantedFor = (record, phase) => {
+    const byPhase = record.method?.skillsByPhase;
+    // Persisted records stored both review purposes under review, in this order.
+    if (phase === 'review') return byPhase?.review?.slice(0, 1) ?? [];
+    if (phase === 'review-feedback') return byPhase?.[phase] ?? byPhase?.review?.slice(1) ?? [];
+    return byPhase?.[phase] ?? [];
+  };
   const contextStamp = (record, context, names) => JSON.stringify([record.revision, context.cwd, context.role,
-    context.documentationOnly, context.contextEpoch, disabledSkills(context), context.agentCfg?.skillsDir, names]);
+    context.documentationOnly, context.contextEpoch, skillDisables(context), context.agentCfg?.skillsDir, names]);
   // Reselect older recommendations while preserving delivery progress for the same source and scope.
-  const selectionStamp = (record, context, names) => 'catalog:' + contextStamp(record, context, names);
+  const selectionStamp = (record, context, names) => 'catalog:v3:' + contextStamp(record, context, names);
   const continuing = (row) => row.state === 'partial' || row.state === 'recommended' && row.listed;
   function storeRows(owner, record, key, stamp, rows) {
     record.methodStages = { ...record.methodStages, [key]: rows };
@@ -120,10 +131,9 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
     record.methodRevision = (record.methodRevision ?? 0) + 1;
     publish(owner, record);
   }
-  function materialFor(row, context) {
-    const entry = taskSkillCatalog(context).find((item) => item.resource.file === row.source && item.resource.name === row.name);
-    if (!entry || procedure(entry) || restriction(entry, row.phase, context)) return null;
-    const material = readMethod(entry.resource, context);
+  function materialFor(row, context, entry) {
+    if (!entry || entry.resource.file !== row.source || procedure(entry) || restriction(entry, row.phase, context)) return null;
+    const material = readMethod(entry.resource, row.phase, context);
     return material?.digest === row.digest ? { ...material, native: entry.native } : null;
   }
   const recommendationsOf = (rows) => rows.filter((row) => eligibleStates.has(row.state)).map(presentMethod);
@@ -134,15 +144,18 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
     if (requested && requested.phase !== phaseName) return null;
     const context = options(recipient);
     const names = context.documentationOnly && ['implementation', 'review-feedback'].includes(phase) ? [] : wantedFor(record, phase);
-    if (!names.length && !requested && !continuationOnly) return null;
     const key = `${phase}:${recipient.id}`;
     const stamp = selectionStamp(record, context, names);
     const scope = contextStamp(record, context, []);
     const save = (rows) => storeRows(owner, record, key, stamp, rows);
     let rows = record.methodStages?.[key];
+    if (!names.length && !requested && !rows?.some(continuing)) return null;
     let materials;
-    const selectRows = (refresh = false) => {
-      const current = workflowSkillSelection({ names, phase: phaseName, options: context, refresh });
+    let catalog;
+    const currentCatalog = () => catalog ??= new Map(taskSkillCatalog(context, { refresh: true })
+      .map(entry => [entry.resource.name, entry]));
+    const selectRows = () => {
+      const current = workflowSkillSelection({ names, phase: phaseName, options: context, catalog: [...currentCatalog().values()] });
       materials = current.materials;
       const prior = Object.entries(record.methodStages ?? {}).filter(([other]) => other.endsWith(':' + recipient.id))
         .flatMap(([, entries]) => entries).sort((a, b) => (b.contentBytes ?? 0) - (a.contentBytes ?? 0) ||
@@ -152,6 +165,16 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
           (item.scope === scope || !item.scope && item.state === 'delivered' && item.phase === row.phase));
         return same ? { ...row, ...presentMethod(same), phase: row.phase, purpose: row.purpose, scope } : { ...row, scope };
       });
+      // Exact selections already made for this stage can survive a change of
+      // intent, provided the same allowed source and digest still resolve.
+      for (const item of record.methodStages?.[key] ?? []) {
+        if (rows.length >= 24) break;
+        if (!item.agentSelected || item.scope !== scope || rows.some(row => row.source === item.source)) continue;
+        const material = materialFor(item, context, currentCatalog().get(item.name));
+        if (!material) continue;
+        rows.push(presentMethod(item));
+        materials.set(item.source, material);
+      }
       save(rows);
     };
     if (continuationOnly && !rows?.some(continuing)) return null;
@@ -163,12 +186,12 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
     if (requested?.reason?.trim() && !recommendationsOf(rows).some(row => row.name === requested.name)) {
       const name = requested.name;
       if (recipient.workflowVerifier || recipient.blindReview) return null;
-      const entry = taskSkillCatalog(context).find(it => it.resource.name === name);
-      if (!entry || procedure(entry)) return null;
+      const entry = currentCatalog().get(name);
+      if (!entry || procedure(entry) || hiddenSkill(entry.metadata)) return null;
       const why = restriction(entry, phaseName, context);
       if (why) return { available: false, name, reason: why };
-      if (rows.filter(row => row.agentSelected).length >= 3) return { available: false, name, reason: 'Уже выбраны три дополнительные методики для этапа' };
-      const material = readMethod(entry.resource, context);
+      if (rows.filter(row => row.agentSelected).length >= 12) return { available: false, name, reason: 'Достигнут лимит выбранных методик этапа' };
+      const material = readMethod(entry.resource, phaseName, context);
       if (!material || requested.digest && material.digest !== requested.digest) return null;
       const source = entry.resource.file;
       const selected = { name, source, phase: phaseName, scope, state: 'recommended', agentSelected: true,
@@ -181,22 +204,26 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
       item.source === row.source && item.digest === row.digest ? { ...item, ...patch } : item));
     const reservations = pending.get(record) ?? new Map();
     pending.set(record, reservations);
-    const choices = recommendationsOf(rows);
+    const choices = recommendationsOf(rows).filter(row => {
+      const entry = currentCatalog().get(row.name);
+      return entry?.resource.file === row.source && !procedure(entry) && !restriction(entry, phaseName, context);
+    });
     const recs = choices.map(({ name, digest, state, totalBytes }) => ({ name, digest, state, totalBytes }));
     const selected = requested && (choices.find(({ name }) => name === requested.name) ??
       (!rows.some(row => row.name === requested.name) && choices.find(({ purpose }) => purpose === requested.name)));
     if (requested && !selected) {
       const skipped = requested && rows.find(({ name, purpose }) => name === requested.name || purpose === requested.name);
-      return skipped ? { available: false, name: requested.name, reason: skipped.reason } : null;
+      if (!skipped || hiddenSkill(currentCatalog().get(skipped.name)?.metadata)) return null;
+      return { available: false, name: requested.name, reason: skipped.reason ?? 'Источник не подтверждён или изменился' };
     }
-    const getMaterial = (row) => materials?.get(row.source) ?? materialFor(row, context);
+    const getMaterial = (row) => materials?.get(row.source) ?? materialFor(row, context, currentCatalog().get(row.name));
     if (requested) {
       const { name, source, digest, totalBytes } = selected;
       const base = { available: true, name, source, digest, totalBytes };
       if (requested.digest && requested.digest !== digest) return { ...base, available: false, reason: 'Версия навыка изменилась' };
       const material = getMaterial(selected);
       if (!material) {
-        selectRows(true);
+        selectRows();
         const current = rows.find((row) => row.source === source && row.name === name);
         return { ...base, available: false, reason: 'Источник не подтверждён или изменился',
           ...(current?.digest && current.digest !== digest && { currentDigest: current.digest, nextOffset: 0 }) };
@@ -289,7 +316,7 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
     const rows = record.methodStages[key];
     const name = tool.input?.skill;
     const row = rows.find((item) => item.name === name && item.nativeTurn === context.turn);
-    const material = row && materialFor(row, context);
+    const material = row && materialFor(row, context, taskSkillCatalog(context, { refresh: true }).find(entry => entry.resource.name === name));
     if (!material?.native || ![ `Skill ${name} loaded`, material.text.trim() ].includes(tool.output?.trim())) return;
     storeRows(owner, record, key, stamp, rows.map((item) => item === row ? {
       ...item, state: 'native-observed', channel: 'native', nativeEvidence: { toolId: tool.id, turn: context.turn, at: Date.now() },

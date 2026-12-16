@@ -219,50 +219,8 @@ function pythonChecks(root, manifest, files) {
   return [check('python-verification', cwd, null, 'Выберите узкий тест или import smoke в окружении проекта. При смене MCP-инструмента проверьте его регистрацию.')];
 }
 
-function requirementSkills(details, hasRequirements) {
-  const requirements = hasRequirements ? ['task-requirements-audit'] : [];
-  if (details.designUncertain || /(?:варианты|неясн\S*|не определ[её]н\S*)[^.!?\n]{0,40}(?:дизайн|архитектур|подход)|(?:дизайн|архитектур)[^.!?\n]{0,40}(?:варианты|неясн\S*)/iu.test(details.text || '')) {
-    requirements.push('brainstorming');
-  }
-  return requirements;
-}
-
-export function taskIntakeMethod(details) {
-  return {
-    guidance: { mode: taskMode(details), risks: [] },
-    skillsByPhase: { requirements: requirementSkills(details, details.mode === 'draft-sdd' || details.taskRequirements === true) },
-  };
-}
-
-function phaseSkills({ details, docs, sdd, tracker, reviewCount, profile, risk, groups, files }) {
-  const requirements = requirementSkills(details, sdd || tracker || details.changeId || details.mode === 'draft-sdd' || details.taskRequirements === true);
-  const implementation = new Set();
-  const spring = !docs && [...groups].some(([manifest, domain]) => domain === 'java' && /\bspring-boot\b/u.test(readManifest(manifest)));
-  if (!docs && details.independentTracks >= 2) implementation.add('dispatching-parallel-agents');
-  if (!docs && profile !== 'FAST') {
-    if (details.defect || /(?:^|\s)(?:исправь|почини|fix|debug|падает|сломал[ао]?)(?=\s|$)/iu.test(details.text || '')) implementation.add('systematic-debugging');
-    if (risk.has('security')) implementation.add('security-and-hardening');
-    if (risk.has('public-contract')) implementation.add('api-and-interface-design');
-    if (spring) implementation.add('java-springboot');
-    if (details.behaviorChanged === true || (details.behaviorChanged !== false && files.some((file) => ['java', 'ts', 'python'].includes(fileDomain(file))))) {
-      implementation.add('test-driven-development');
-    }
-    if (profile === 'STRICT' && !sdd) implementation.add('writing-plans');
-  }
-  if (!docs && risk.has('public-contract')) implementation.add('api-and-interface-design');
-  if (!docs && risk.has('security')) implementation.add('security-and-hardening');
-  if (!docs && files.some((file) => /[/\\]\.github[/\\]workflows[/\\]/u.test(file))) implementation.add('ci-cd-and-automation');
-  for (const [manifest, domain] of groups) {
-    if (docs) break;
-    if (domain === 'java') {
-      implementation.add('java-junit');
-      if (spring) implementation.add('java-springboot');
-    } else if (domain === 'ts' && files.some((file) => /\.tsx$/u.test(file)) && /"react"\s*:/u.test(readManifest(manifest))) {
-      implementation.add('vercel-react-best-practices');
-    }
-  }
-  const review = reviewCount ? ['requesting-code-review', 'receiving-code-review'] : [];
-  return { requirements, implementation: [...implementation], review, completion: ['verification-before-completion'] };
+export function taskIntakeMethod(details = {}) {
+  return { guidance: { mode: taskMode(details), risks: [] }, skillsByPhase: { requirements: [] } };
 }
 
 // Only a single scalar in a mapping is eligible. Keep the key path unambiguous, including literal dots.
@@ -361,7 +319,7 @@ export function taskMethod(options = {}) {
 }
 
 function selectMethod({ cwd = '.', paths = [], request = {}, risks, firstCritical = false, requestedCrossReview = false, existingProfile, profileFloor = [], preferences = {}, requiredReview = false }, observed = {}) {
-  const details = typeof request === 'string' ? { text: request, mode: request.trimEnd().endsWith('?') ? 'question' : 'normal' } : request || {};
+  const details = request && typeof request === 'object' ? request : {};
   const mode = taskMode(details);
   const docs = mode === 'documentation-only';
   const sdd = mode === 'sdd' || (mode === 'follow-up' && !!details.changeId);
@@ -404,8 +362,7 @@ function selectMethod({ cwd = '.', paths = [], request = {}, risks, firstCritica
   if (!question && groups.size > 1 && files.length) risk.add('cross-module');
   const actionable = [...picks].filter((domain) => domain !== 'docs');
   const domain = docs ? 'docs' : actionable.length > 1 ? 'mixed' : actionable[0] ?? (picks.has('docs') ? 'docs' : 'general');
-  // Only an actual task binding or a standalone key can establish tracker context.
-  const tracker = details.taskRequirements === true || !details.mode && /^[A-Z][A-Z\d]+-\d+$/u.test(details.text?.trim() ?? '');
+  const tracker = details.taskRequirements === true;
   const narrow = files.length > 0 && files.length <= 2 &&
     Number.isFinite(details.estimatedLines) && details.estimatedLines >= 0 && details.estimatedLines <= 20;
   const small = files.length > 0 && files.length <= 2 && details.obvious === true &&
@@ -462,8 +419,7 @@ function selectMethod({ cwd = '.', paths = [], request = {}, risks, firstCritica
   }
 
   const express = profile === 'FAST' && mode === 'normal' && small && Number.isFinite(details.estimatedLines);
-  const skillsByPhase = question ? { requirements: [], implementation: [], review: [], completion: [] }
-    : phaseSkills({ details, docs, sdd: openSpec, tracker, reviewCount, profile, risk, groups, files });
+  const skillsByPhase = { requirements: [], implementation: [], review: [], completion: [] };
   return { domain, profile, reviewCount, checks, skillsByPhase, guidance: {
     mode, express, reviewReason, automaticReview: reviewCount > 0 && !mandatoryReview, sddVerify: openSpec, risks: [...risk],
     scope: { root, outside, confirmExpansion: outside.length > 0 || risk.has('scope-expansion') },

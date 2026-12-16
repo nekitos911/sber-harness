@@ -153,3 +153,106 @@ test('ambiguous writes never retry on connection loss, unreadable success or an 
   await assert.rejects(api('POST', '/write', {}, { until: Date.now() + 1000 }), e => e.details?.execution === 'not_executed');
   assert.equal(calls, 7);
 });
+
+function bridgeFixture(t, url, exchange = '0') {
+  for (const [key, value] of Object.entries({ HARNESS_URL: url, HARNESS_TOKEN: 'fixture',
+    HARNESS_SERVER_JSON: '', HARNESS_CREDENTIAL_EXCHANGE: exchange })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+}
+
+test('correlated send_message keeps the earlier unknown outcome until its receipt is recovered', async t => {
+  bridgeFixture(t, 'http://127.0.0.1:1');
+  const body = { to: 'user', body: 'fixture', client_op_id: 'same-operation' };
+  const confirmation = { accepted: true, target: 'user', receipt: { id: 'original', state: 'published' } };
+  for (const response of ['refused', 'denied', 'unconfirmed', 'receipt']) {
+    const payloads = [];
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      payloads.push(JSON.parse(init.body));
+      if (payloads.length === 1) return new Response('{"receipt":');
+      if (response === 'refused') throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+      if (response === 'denied') return Response.json({ code: 'ACCESS_DENIED', execution: 'not_executed' }, { status: 403 });
+      return Response.json(response === 'receipt' ? confirmation : { accepted: true });
+    });
+    try {
+      const result = api('POST', '/api/agent/send_message', body, { idempotent: true, until: Date.now() + 700 });
+      if (response === 'receipt') assert.deepEqual(await result, confirmation);
+      else await assert.rejects(result, e => e.details?.code === 'UNKNOWN_OUTCOME' && e.details.execution === 'unknown');
+      assert.deepEqual(payloads, [body, body]);
+    } finally { fetch.mock.restore(); }
+  }
+});
+
+test('worker wait aborts the HTTP poll at its deadline and releases the result to the background', async t => {
+  let released = false;
+  let polls = 0;
+  let pollClosed = false;
+  const server = createServer((req, res) => {
+    req.resume();
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname.endsWith('/worker_run')) return res.end('{"sessionId":"fixture-worker"}');
+    if (url.searchParams.get('timeoutMs') === '0') {
+      released = url.searchParams.get('release') === '1';
+      return res.end('{"status":"background","summary":"Report will arrive as mail"}');
+    }
+    polls++;
+    res.on('close', () => { pollClosed = !res.writableEnded; });
+    res.writeHead(200).flushHeaders();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => closeTestServer(server));
+  bridgeFixture(t, 'http://127.0.0.1:' + server.address().port);
+  const scope = { signal: AbortSignal.timeout(450) };
+  assert.deepEqual(await runAndWait('worker_run', { spec: 'test', timeoutMin: 60 / 60000 }, undefined, undefined, scope),
+    { status: 'background', summary: 'Report will arrive as mail', sessionId: 'fixture-worker' });
+  assert.equal(polls, 1);
+  assert.equal(released, true);
+  assert.equal(pollClosed, true);
+});
+
+test('ask wait bounds response headers and credential exchange bounds the response body', async t => {
+  const routes = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    routes.push(req.url.split('?')[0]);
+    if (req.url === '/api/agent/ask') {
+      return res.end(JSON.stringify({ delivered: true, questionId: 'fixture-question', waitMs: 120 }));
+    }
+    if (req.url === '/api/agent/credential') res.writeHead(200).flushHeaders();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => closeTestServer(server));
+  bridgeFixture(t, 'http://127.0.0.1:' + server.address().port);
+  const scope = { signal: AbortSignal.timeout(600) };
+  const progress = [];
+  assert.deepEqual(await askAndWait({ question: 'test?' }, 'ask-progress', step => progress.push(step), scope), {
+    delivered: true, questionId: 'fixture-question', resolution: 'expired',
+    note: 'Wait expired without an answer. Do not treat this as approval.',
+  });
+  assert.deepEqual(progress.map(step => [step.method, step.params.progressToken, step.params.progress]),
+    [['notifications/progress', 'ask-progress', 1]]);
+  assert.equal(scope.signal.aborted, false);
+  process.env.HARNESS_CREDENTIAL_EXCHANGE = '1';
+  await assert.rejects(api('GET', '/api/agent/worker_wait', undefined,
+    { until: Date.now() + 120, signal: AbortSignal.timeout(600), idempotent: true }),
+  e => e.details?.code === 'DEADLINE_EXCEEDED');
+  assert.deepEqual(routes, ['/api/agent/ask', '/api/agent/ask_wait', '/api/agent/credential']);
+});
+
+test('final worker release is bounded and attempted once when its result is unknown', { timeout: 3500 }, async t => {
+  const routes = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    routes.push(req.url);
+    if (req.url.endsWith('/worker_run')) return res.end('{"sessionId":"fixture-worker"}');
+    res.writeHead(200).flushHeaders();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => closeTestServer(server));
+  bridgeFixture(t, 'http://127.0.0.1:' + server.address().port);
+  await assert.rejects(runAndWait('worker_run', { spec: 'test', timeoutMin: -1 }),
+    e => e.details?.code === 'DEADLINE_EXCEEDED' && e.details.execution === 'unknown');
+  assert.deepEqual(routes, ['/api/agent/worker_run', '/api/agent/worker_wait?sessionId=fixture-worker&timeoutMs=0&release=1']);
+});

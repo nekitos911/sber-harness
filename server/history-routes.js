@@ -17,7 +17,7 @@ export function registerHistoryRoutes({ route, config, store, sessions, wss }) {
     return adopter.adopt(days == null ? undefined : Number(days));
   });
   setImmediate(() => adopter.adopt().catch((e) => console.error('[adopt]', e.message)));
-  const adoptTimer = setInterval(() => { if (wss.clients.size > 0) adopter.adopt().catch(() => {}); }, 60000);
+  const adoptTimer = setInterval(() => { if (wss.clients.size > 0) adopter.poll().catch(() => {}); }, 60000);
   adoptTimer.unref?.();
   const linkedFor = (agent, id) => db.sessions.find((s) => s.kind === 'chat' && !s.virtual && s.agent === agent && s.externalSessionId === id)?.id ?? null;
   const historyPaths = async (cwd) => [path.resolve(cwd), (await git.worktrees(cwd).catch(() => []))[0]?.path ?? null];

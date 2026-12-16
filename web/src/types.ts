@@ -371,7 +371,7 @@ export interface Session {
   approvalMode: string | null
   autoReport: boolean
   queued: number
-  queue?: { reply?: MessageReply; recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; priorityTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage; answerTo?: string; questionWake?: string }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
+  queue?: { reply?: MessageReply; recoveryReadOnly?: boolean; id: string; clientMessageId?: string; deliveryMode?: 'steer'; cut?: boolean; interruptTurn?: number; priorityTurn?: number; from: string; text: string; displayText?: string; at: number; recorded?: boolean; inBandTurn?: number; agentMessage?: AgentMessage; answerTo?: string; questionWake?: string; planUserInput?: 'info' | 'clarification' }[] // what waits for the agent (DELETE …/queue/:qid takes one back)
   tokensIn: number
   tokensOut: number
   tokenTrackingSince?: number
@@ -446,11 +446,18 @@ export interface MessageReply { id: string; author: 'user' | 'assistant'; turn: 
 
 export interface SkillDelivery {
   name: string
-  source: 'profile' | 'selection'
+  source: 'profile' | 'selection' | 'automatic' | 'workflow'
+  turn?: number
   state: 'inline' | 'partial' | 'native' | 'procedure' | 'reference' | 'manual' | 'disabled' | 'scoped' | 'unavailable'
 }
 
-export interface Message {
+export interface PlanDelivery {
+  planDelivery?: 'not_received' | 'note'
+  coordinatorSessionId?: string
+  coordinatorAccepted?: boolean
+}
+
+export interface Message extends PlanDelivery {
   outgoingMessage?: { to: string; targets: string[]; subtype: string }
   errorCode?: string
   attemptId?: string
@@ -464,7 +471,7 @@ export interface Message {
   clientMessageId?: string
   queueId?: string
   answerTo?: string
-  deliveryState?: 'queued' | 'dispatching' | 'cli_activity' | 'completed' | 'unknown_delivery' | 'cancelled'
+  deliveryState?: 'queued' | 'dispatching' | 'cli_activity' | 'completed' | 'unknown_delivery' | 'not_received' | 'cancelled'
   deliveryVia?: 'mcp'
   agentMessage?: AgentMessage
   at: number
@@ -480,7 +487,7 @@ export interface Message {
   imported?: boolean // copied from a CLI-recorded chat (turn 0): no timing of its own
   compressionReceipt?: { before: number; after: number; attempts: number }
   runInfo?: { cliMode: string | null; sandbox?: string | null; rootShell?: boolean; rootEditors?: string[]
-    skillEvents?: SkillDelivery[]; autoSkills?: boolean; hooksDisabled?: boolean }
+    skillEvents?: SkillDelivery[]; workflowReceiptTurns?: number[]; autoSkills?: boolean; hooksDisabled?: boolean }
   command?: { name: string; file: string; text: string } | null // «/name …» the harness sent as the command's own text
   // parts: several questions asked in one call (all in one card, answered together)
   question?: { id: string; source?: string; authority?: { kind: 'coordination' | 'technical' | 'user' }; optional?: boolean; deferredUser?: boolean; escalation?: string; originQuestionId?: string; originSessionId?: string; originTurn?: number; text: string; options: { label: string; description?: string; value?: string }[]; multiSelect?: boolean; parts?: { text: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean }[]; answer?: string | null; answerDelivery?: Message['deliveryState']; answered?: boolean; answeredBy?: string; answeredAt?: number; resolved?: string | null } | null

@@ -67,7 +67,7 @@ function candidate(location, relative) {
   } catch { return null; }
 }
 
-function* resourcesIn(group, stage, suffix, disabledSkills) {
+function* resourcesIn(group, stage, suffix, options) {
   const skills = stage === 'validate' ? ['opsx-validate', 'openspec-validate-change'] : ['openspec-' + suffix, 'opsx-' + stage];
   const commands = ['opsx-' + stage, 'opsx:' + stage, 'openspec-' + suffix, 'openspec:' + suffix];
   if (stage === 'verify') {
@@ -84,7 +84,7 @@ function* resourcesIn(group, stage, suffix, disabledSkills) {
           const selected = candidate(location, relative);
           if (!selected) continue;
           const resource = Object.freeze({ kind, name, file: selected.file });
-          snapshots.set(resource, { location, relative, selected, stage, disabledSkills });
+          snapshots.set(resource, { location, relative, selected, stage, options });
           yield resource;
           break;
         }
@@ -126,15 +126,23 @@ export function discoverSddWorkflows(options) {
   for (const [stage, suffix] of Object.entries(catalog ? operations : { ...stages, ff: operations.ff })) {
     if (!catalog && stage === 'ff' && resources.propose) continue;
     if (Object.hasOwn(stages, stage)) resources[stage] = null;
+    let blocked;
+    const seen = new Set();
     for (const group of groups) {
-      for (const hit of resourcesIn(group, stage, suffix, options?.agentCfg?.disabledSkills)) {
+      for (const hit of resourcesIn(group, stage, suffix, options)) {
         const required = stage === 'verify' ? options?.verifyName : stage === 'validate' ? options?.validateName : null;
         if (required && hit.name !== required) continue;
-        if (Object.hasOwn(stages, stage)) resources[stage] ??= hit;
-        if (stage === 'ff') resources.propose ??= hit;
-        if (!catalog) break;
         const key = hit.kind + '/' + hit.name;
-        if (!catalog.has(key)) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (sddProcedureAccess(hit)) {
+          if (Object.hasOwn(stages, stage)) resources[stage] ??= hit;
+          if (stage === 'ff') resources.propose ??= hit;
+          if (!catalog) break;
+        } else {
+          blocked ??= hit;
+        }
+        if (catalog && !catalog.has(key)) {
           const entry = Object.freeze({ ...hit, stage });
           snapshots.set(entry, snapshots.get(hit));
           catalog.set(key, entry);
@@ -142,6 +150,7 @@ export function discoverSddWorkflows(options) {
       }
       if (!catalog && (resources[stage] || (stage === 'ff' && resources.propose))) break;
     }
+    if (Object.hasOwn(stages, stage)) resources[stage] ??= blocked ?? null;
   }
   return catalog ? { resources, catalog: [...catalog.values()] } : { resources };
 }
@@ -168,7 +177,7 @@ export function discoverTaskSkills(names, options) {
       const selected = candidate(location, relative);
       if (!selected || selected.size > BigInt(MAX_BYTES)) continue;
       const resource = Object.freeze({ kind: 'skill', name, file: selected.file });
-      snapshots.set(resource, { location, relative, selected, disabledSkills: options?.agentCfg?.disabledSkills });
+      snapshots.set(resource, { location, relative, selected, options });
       found.push(resource);
       break;
     }
@@ -180,6 +189,8 @@ const taskCatalogCache = new Map();
 const headerLimit = 4096;
 const catalogLimit = 128;
 const safeSkillDir = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
+const skillFlags = new Set(['enabled', 'disabled', 'user-invocable', 'disable-model-invocation']);
+const skillFields = new Set(['name', 'description', 'stage', 'role', 'purpose', 'paths', ...skillFlags]);
 
 function skillHeader(location, relative, selected) {
   let fd;
@@ -190,22 +201,38 @@ function skillHeader(location, relative, selected) {
     const text = bytes.toString('utf8', 0, fs.readSync(fd, bytes, 0, bytes.length, null));
     if (fingerprint(fs.fstatSync(fd, { bigint: true })) !== selected.stamp ||
         candidate(location, relative)?.stamp !== selected.stamp) return null;
-    if (!/^\uFEFF?---[ \t]*\r?\n/.test(text)) return {};
+    if (!/^\uFEFF?---(?=[ \t\r\n]|$)/.test(text)) return {};
+    if (!/^\uFEFF?---[ \t]*\r?\n/.test(text)) return null;
     const front = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(text)?.[1];
     if (front === undefined) return null;
-    const allowed = new Set(['name', 'description', 'enabled', 'disabled', 'stage', 'role', 'purpose', 'disable-model-invocation']);
     const metadata = {};
+    let indent;
     let folded = false;
     for (const line of front.split(/\r?\n/)) {
-      if (folded && /^\s+\S/.test(line)) { metadata.description += ' ' + line.trim(); continue; }
-      const field = /^([\w-]+)[ \t]*:[ \t]*(.*)$/.exec(line);
+      if (/^[ \t]*(?:#|$)/.test(line)) continue;
+      const depth = /^ */.exec(line)[0].length;
+      indent ??= depth;
+      if (depth < indent || line[depth] === '\t') return null;
+      if (depth > indent) {
+        if (folded) metadata.description += ' ' + line.trim();
+        continue;
+      }
+      const field = /^(?:"([\w-]+)"|'([\w-]+)'|([\w.-]+))[ \t]*:[ \t]*(.*)$/.exec(line.slice(indent));
       folded = false;
-      if (!field || !allowed.has(field[1])) continue;
-      const [, key, raw] = field;
+      // Complex root mappings and merges can conceal an access flag.
+      if (!field) {
+        // YAML allows unindented block sequence entries under a mapping key.
+        if (/^-(?: |$)/.test(line.slice(indent))) continue;
+        return null;
+      }
+      const [, doubleQuoted, singleQuoted, plain, raw] = field;
+      const key = doubleQuoted ?? singleQuoted ?? plain;
+      if (!skillFields.has(key)) continue;
       if (Object.hasOwn(metadata, key)) return null;
       const value = key === 'description' ? raw : raw.replace(/\s+#.*$/, '');
       folded = key === 'description' && /^[>|][-+]?\s*$/.test(value);
       metadata[key] = folded ? '' : value.trim().replace(/^(['"])(.*)\1$/, '$2');
+      if (skillFlags.has(key) && !/^(?:true|false)$/i.test(metadata[key])) return null;
     }
     return metadata;
   } catch { return null; }
@@ -214,7 +241,7 @@ function skillHeader(location, relative, selected) {
 
 /** Reuse the OpenSpec resolver's roots, precedence and file identity checks. Read only bounded local metadata. */
 export function taskSkillCatalog(options, { refresh = false } = {}) {
-  const disabledSkills = options.disabledSkills ?? options.agentCfg?.disabledSkills;
+  const disabledSkills = skillDisables(options);
   const packs = Array.isArray(options.agentCfg?.localSkillPacks) ? options.agentCfg.localSkillPacks : [];
   const key = JSON.stringify([options.cwd, options.agentCfg?.skillsDir, options.projectDirs, options.homeDir, disabledSkills,
     options.composer && options.agentCfg?.launcher, packs]);
@@ -255,7 +282,7 @@ export function taskSkillCatalog(options, { refresh = false } = {}) {
         if (selected.size > BigInt(MAX_BYTES)) continue;
         const metadata = skillHeader(location, relative, selected);
         const resource = Object.freeze({ kind: 'skill', name, file: selected.file });
-        snapshots.set(resource, { location, relative, selected, metadata, disabledSkills });
+        snapshots.set(resource, { location, relative, selected, metadata, options: { disabledSkills } });
         const alias = metadata?.name && metadata.name !== name;
         if (alias) ambiguous.add(metadata.name);
         items.set(name, { resource, metadata, native: location.native === true && !alias && !prefix });
@@ -278,9 +305,46 @@ export function skillDisabledReason(resource, metadata, disabled) {
   return null;
 }
 
+export function skillDisables({ agentCfg, disabledSkills } = {}) {
+  const profile = agentCfg?.disabledSkills;
+  if (profile == null) return disabledSkills;
+  if (disabledSkills == null || profile === disabledSkills) return profile;
+  if (!Array.isArray(profile)) return profile;
+  if (!Array.isArray(disabledSkills)) return disabledSkills;
+  return [...new Set([...profile, ...disabledSkills])];
+}
+
+export const hasSkillScope = (binding, value) => !binding || binding.split(/[\s,[\]]+/).some(entry => entry === value);
+export const hiddenSkill = metadata => metadata?.['user-invocable']?.toLowerCase() === 'false' &&
+  metadata['disable-model-invocation']?.toLowerCase() === 'true';
+
+export function skillInvocationBlock(resource, metadata, { invocation = 'model', disabledSkills, role, phase } = {}) {
+  if (skillDisabledReason(resource, metadata, disabledSkills)) return 'disabled';
+  if (invocation === 'user') {
+    if (metadata['user-invocable']?.toLowerCase() === 'false') return 'hidden';
+  } else {
+    if (metadata['disable-model-invocation']?.toLowerCase() === 'true') return 'manual';
+    // The local catalogue does not observe GigaCode's per-session activation state.
+    if (Object.hasOwn(metadata, 'paths')) return 'paths';
+  }
+  if (!hasSkillScope(metadata.role, role) || !hasSkillScope(metadata.stage, phase)) return 'scoped';
+  return null;
+}
+
+export function userSkillAccess({ resource, metadata }, options) {
+  const access = { disabledSkills: skillDisables(options), role: options.role, phase: options.phase };
+  if (skillInvocationBlock(resource, metadata, { ...access, invocation: 'user' })) return null;
+  const modelBlock = skillInvocationBlock(resource, metadata, access);
+  const procedure = isSddProcedureName(resource.name);
+  if (metadata.name !== resource.name && isSddProcedureName(metadata.name)) return null;
+  // Procedure hints go back through an agent tool and must pass both checks.
+  if (modelBlock && (procedure || snapshots.get(resource)?.selected.size > BigInt(SKILL_PROMPT_BYTES))) return null;
+  return { ...access, procedure, inlineOnly: !!modelBlock };
+}
+
 // Read an exact profile choice from the user's directories only. A project
 // cannot shadow it, and its length need not fit the regular skill catalogue.
-export function startupSkillPage(agentCfg, { name, offset = 0, digest }, homeDir, budget = SKILL_PROMPT_BYTES, trace) {
+export function startupSkillPage(agentCfg, { name, offset = 0, digest }, homeDir, budget = SKILL_PROMPT_BYTES, trace, scope) {
   if (typeof name !== 'string' || !safeSkillDir.test(name) || isSddProcedureName(name) ||
       !Array.isArray(agentCfg?.startupSkills) || !agentCfg.startupSkills.includes(name) ||
       !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(budget) || budget < 0 || budget > MAX_BYTES) return null;
@@ -291,11 +355,11 @@ export function startupSkillPage(agentCfg, { name, offset = 0, digest }, homeDir
     if (!selected) continue;
     const metadata = skillHeader(location, relative, selected);
     if (!metadata || metadata.name && metadata.name !== name) return null;
-    const skipped = skillDisabledReason({ name }, metadata, agentCfg.disabledSkills) ? 'disabled'
-      : metadata['disable-model-invocation']?.toLowerCase() === 'true' ? 'manual'
-        : metadata.role || metadata.stage ? 'scoped' : null;
+    const skipped = skillInvocationBlock({ name }, metadata, {
+      disabledSkills: agentCfg.disabledSkills, role: scope?.role, phase: scope?.phase,
+    });
     if (skipped) {
-      if (trace) trace.state = skipped;
+      if (trace) trace.state = skipped === 'paths' ? 'unavailable' : skipped;
       return null;
     }
     const revision = createHash('sha256').update(selected.file).update(selected.stamp).digest('hex');
@@ -319,13 +383,13 @@ export function startupSkillPage(agentCfg, { name, offset = 0, digest }, homeDir
   return null;
 }
 
-export function startupSkillPrompt(agentCfg, homeDir, events) {
+export function startupSkillPrompt(agentCfg, homeDir, events, scope) {
   if (!Array.isArray(agentCfg?.startupSkills)) return '';
   const parts = [];
   let room = SKILL_PROMPT_BYTES;
   for (const name of new Set(agentCfg.startupSkills)) {
     const trace = { name, source: 'profile', state: 'unavailable' };
-    const page = startupSkillPage(agentCfg, { name }, homeDir, room, trace);
+    const page = startupSkillPage(agentCfg, { name }, homeDir, room, trace, scope);
     if (typeof name === 'string' && safeSkillDir.test(name) && events && events.length < 50) events.push(trace);
     if (!page) continue;
     const text = page.text.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?^---[ \t]*(?:\r?\n|$)/m, '').trim();
@@ -362,12 +426,19 @@ export function selectedSkills(items, options) {
   if (!names.size) return [];
   const index = new Map(taskSkillCatalog({ ...options, composer: true }, { refresh: true }).map(row => [row.resource.name, row]));
   const selected = [];
+  let inlineRoom = SKILL_PROMPT_BYTES;
   for (const name of names) {
     const row = index.get(name);
-    if (!row || skillDisabledReason(row.resource, row.metadata, options.agentCfg.disabledSkills)) continue;
-    const procedure = isSddProcedureName(name);
-    const material = !procedure && readSddWorkflow(row.resource, { strictUtf8: true });
-    if (material || procedure) selected.push({ name, native: row.native, procedure, material });
+    const access = row && userSkillAccess(row, options);
+    if (!access) continue;
+    const { procedure, inlineOnly } = access;
+    const material = !procedure && readSddWorkflow(row.resource, { ...access, invocation: 'user', strictUtf8: true });
+    if (!material && !procedure) continue;
+    const bytes = material ? Buffer.byteLength(material.text) : 0;
+    // Manual selections must fit without a model-tool call or a deferred file read.
+    if (inlineOnly && bytes > inlineRoom) continue;
+    if (bytes <= inlineRoom) inlineRoom -= bytes;
+    selected.push({ name, native: row.native && !inlineOnly, procedure, material });
     if (selected.length >= 8) break;
   }
   return selected;
@@ -375,24 +446,31 @@ export function selectedSkills(items, options) {
 
 /** Only metadata from the selected OpenSpec entry, never the general skill library. */
 export function sddProcedureAccess(resource, agentCfg) {
+  return skillResourceAccess(resource, { agentCfg });
+}
+
+function skillResourceAccess(resource, access) {
   const snapshot = snapshots.get(resource);
   if (!snapshot || snapshot.selected.size > BigInt(MAX_BYTES)) return null;
   if (resource.kind === 'command') return { native: true };
   const { location, relative, selected } = snapshot;
   const metadata = snapshot.metadata ??= skillHeader(location, relative, selected);
-  if (skillDisabledReason(resource, metadata, agentCfg?.disabledSkills ?? snapshot.disabledSkills) ||
+  if (skillInvocationBlock(resource, metadata, { ...access, role: access.role ?? snapshot.options?.role,
+    phase: access.phase ?? snapshot.stage,
+    disabledSkills: skillDisables(snapshot.options) }) ||
+      skillDisabledReason(resource, metadata, skillDisables(access)) ||
       (metadata.name !== resource.name && isSddProcedureName(metadata.name))) return null;
   return { native: !!location.native && (!metadata.name || metadata.name === resource.name) };
 }
 
 /** Read one discovery result. Rediscover before reading a serialized or stale selection. */
-export function readSddWorkflow(resource, { maxBytes = MAX_BYTES, documentationOnly = false, strictUtf8 = false } = {}) {
+export function readSddWorkflow(resource, { maxBytes = MAX_BYTES, documentationOnly = false, strictUtf8 = false, ...access } = {}) {
   const snapshot = snapshots.get(resource);
   if (!snapshot || (documentationOnly && (snapshot.stage === 'apply' ||
       (snapshot.stage !== 'ff' && codeOrLifecycleSkill.test(resource.name)))) ||
     !Number.isSafeInteger(maxBytes) || maxBytes < 1) return null;
   const limit = Math.min(maxBytes, MAX_BYTES);
-  if (resource.kind === 'skill' && !sddProcedureAccess(resource)) return null;
+  if (resource.kind === 'skill' && !skillResourceAccess(resource, access)) return null;
   const { location, relative, selected } = snapshot;
   const current = () => {
     if (source(location.dir, location.boundary)?.root !== location.root) return false;

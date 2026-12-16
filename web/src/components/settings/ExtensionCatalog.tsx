@@ -13,10 +13,12 @@ import './ExtensionSources.css'
 type Scope = { workspaceId?: string; sessionId?: string; cwd?: string; treePath?: string }
 type Tab = 'skills' | 'commands' | 'profiles' | 'hooks' | 'mcp'
 type Resource = { kind: 'command' | 'skill'; name: string; file: string }
+type SkillInvocationReason = 'disabled' | 'scoped' | 'manual' | 'paths' | 'hidden' | 'delivery'
 type Item = { name?: string; file?: string; id?: string; description?: string; source?: string; scope?: string | null; catalogScope?: McpCatalogScope; connectionRef?: string;
   observed?: boolean; enabled?: boolean; available?: boolean; workerAvailable?: boolean;
+  userInvocable?: boolean; modelInvocable?: boolean; pathGated?: boolean; invocationReason?: SkillInvocationReason | null;
   shadowed?: Item[]; disabledBy?: Item;
-  model?: string; role?: string; approvalMode?: string; tools?: string[]; event?: string; state?: string;
+  model?: string; role?: string; approvalMode?: string; tools?: string[]; event?: string; state?: string; extension?: string;
   transport?: string | null; reported?: string; reason?: string | null; roles?: ('tasks' | 'pr')[];
   verified?: { state: 'unknown' | 'ready' | 'unavailable'; checkedAt: number | null } | null }
 type Catalog = Record<Tab, Item[]> & {
@@ -52,6 +54,7 @@ function searchCategory(query: string): Tab | undefined {
 }
 
 function itemSource(item: Item) {
+  if (item.extension) return 'Расширение · ' + item.extension
   const source = item.source && (origins[item.source] ?? item.source)
   const folder = item.scope?.split(/[\\/]/).filter(Boolean).at(-1)
   return [source, folder].filter(Boolean).join(' · ')
@@ -63,11 +66,42 @@ function itemSearchText(item: Item) {
     item.shadowed?.map(other => [itemSource(other), other.file].join(' ')).join(' ')].filter(Boolean).join(' ')
 }
 
+function skillInvocation(item: Item): { status?: string; detail?: string } {
+  const { enabled, reason, invocationReason, pathGated, userInvocable, modelInvocable } = item
+  if (enabled === false || invocationReason === 'disabled') return { status: 'Отключён', detail: reason || undefined }
+  if (invocationReason === 'scoped') return {
+    status: 'По роли или этапу',
+    detail: 'Требуется роль или этап, заданные в SKILL.md.' +
+      (pathGated ? ' Для автовызова также действуют условия по путям.' : ''),
+  }
+  if (invocationReason === 'manual') return userInvocable ? {
+    status: 'Только вручную',
+    detail: 'Можно добавить вручную. Вызов агентом отключён в SKILL.md.',
+  } : {
+    status: 'Вызов недоступен',
+    detail: 'Вызов агентом отключён в SKILL.md. Ручное добавление в этой области недоступно.',
+  }
+  if (pathGated) return {
+    status: 'Условие по путям',
+    detail: 'Автовызов зависит от путей. Активность в сессии не проверялась.' +
+      (userInvocable === true ? ' Можно добавить вручную.' : ''),
+  }
+  if (userInvocable === true && modelInvocable === true) return { status: 'Вручную или агентом' }
+  if (modelInvocable === true) return {
+    status: 'Доступен агенту',
+    detail: invocationReason === 'hidden' ? 'Ручной выбор отключён в SKILL.md.' :
+      invocationReason === 'delivery' ? 'Ручное добавление недоступно для этой инструкции.' : undefined,
+  }
+  if (userInvocable === true) return { status: 'Доступен вручную' }
+  if (userInvocable === false && modelInvocable === false) return { status: 'Вызов недоступен' }
+  return { detail: 'Способы вызова не указаны.' }
+}
+
 const empty: Record<Tab, [string, string]> = {
   skills: ['Навыков пока нет', 'Добавьте SKILL.md в папку навыка и обновите список.'],
   commands: ['Нет пользовательских команд', 'После добавления файла в .gigacode/commands обновите список.'],
   profiles: ['Профили агентов не найдены', 'Добавьте профиль в .gigacode/agents или в папку профилей CLI.'],
-  hooks: ['Хуки не настроены', 'Здесь появятся события из раздела hooks в настройках GigaCode.'],
+  hooks: ['Хуки не найдены', 'Здесь появятся события из настроек GigaCode и выбранных личных расширений.'],
   mcp: ['Серверы MCP не найдены', 'Проверьте настройки подключений выбранного профиля.'],
 }
 
@@ -151,50 +185,60 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
   const scoped = !!scope?.workspaceId
   const showSource = scoped || new Set(rows.map(itemSource)).size > 1
   const orchestration = catalog?.skills.find(skill => skill.name === 'harness-orchestration')
+  const orchestrationUse = orchestration && skillInvocation(orchestration)
   const refresh = () => setGeneration(value => value + 1)
   const managedMcp = tab === 'mcp' && !!mcpControls && !!catalog
   const results = catalog && <>
       {rows.length ? <div className="extension-catalog-list" aria-label={categories.find((category) => category.value === tab)?.label}>
         <ScrollList key={requestKey + tab} items={rows} size={16} search={{ label: 'Поиск по названию или источнику', text: itemSearchText }}
-          render={(entry) => <details className="extension-catalog-item" key={entry.id ?? entry.file ?? (entry.source ?? '') + ':' + (entry.name ?? entry.event)}>
-          <summary className="extension-catalog-row" data-single={!showSource || undefined}>
-            <ChevronRight className="extension-catalog-chevron" aria-hidden />
-            <span className="extension-catalog-name">{tab === 'commands' && '/'}{entry.name ?? entry.event}</span>
-            <span className="extension-catalog-description">{entry.description ||
-              (tab === 'profiles' ? [entry.role, entry.model].filter(Boolean).join(' · ') :
-              tab === 'hooks' ? entry.state === 'disabled' ? 'Отключён' : 'Настроен' : entry.reason)}</span>
-            {(showSource || !!entry.shadowed?.length || entry.enabled === false) && <small className="extension-catalog-source">
-              {entry.state !== 'disabled' && entry.enabled === false ? 'Отключено' : itemSource(entry)}
-              {!!entry.shadowed?.length && <span aria-label="Записи ниже по приоритету"> +{entry.shadowed.length}</span>}
-            </small>}
-          </summary>
-          <div className="extension-catalog-details">
-          {entry.description && <p>{entry.description}</p>}
-          <small>{[itemSource(entry), entry.shadowed?.length && 'Выбран по приоритету'].filter(Boolean).join(' · ')}</small>
-          {entry.file && <small className="mono">{entry.file}</small>}
-          {entry.shadowed?.map(other => <small key={other.file}>Ниже по приоритету · {itemSource(other)} · <span className="mono">{other.file}</span></small>)}
-          {!entry.file && entry.scope && <small className="mono">{entry.scope}</small>}
-          {tab === 'profiles' && (entry.model || entry.role || entry.approvalMode || !!entry.tools?.length) &&
-            <small>Заявлено в профиле · {[
-              entry.model && 'модель: ' + entry.model, entry.role && 'роль: ' + entry.role, entry.approvalMode && 'режим: ' + entry.approvalMode,
-              !!entry.tools?.length && 'инструменты: ' + entry.tools.join(', '),
-            ].filter(Boolean).join(' · ')}</small>}
-          {tab === 'hooks' && <small>{entry.disabledBy ? 'Отключено · ' + (entry.disabledBy.scope || itemSource(entry.disabledBy)) : 'Настроен. Выполнение не проверялось.'}</small>}
-          {entry.observed && <small>Обнаружен при запуске CLI</small>}
-          {tab !== 'mcp' && entry.reason && <small>{entry.reason}</small>}
-          {tab === 'mcp' && <>
-            <small>{[
-              entry.transport && entry.transport.toUpperCase(),
-              entry.roles?.map((role) => role === 'tasks' ? 'Трекер задач' : 'Пулл-реквесты').join(' · '),
-              entry.available !== undefined && (entry.available ? 'Доступен чату по политике' : 'Недоступен чату'),
-              entry.workerAvailable !== undefined && (entry.workerAvailable ? 'Доступен исполнителям' : 'Недоступен исполнителям'),
-            ].filter(Boolean).join(' · ')}</small>
-            {entry.reported && <small>{reported[entry.reported] ?? 'CLI сообщил состояние'}</small>}
-            {entry.verified?.checkedAt && <small>{entry.verified.state === 'ready' ? 'Проверка приложения прошла' : 'Проверка приложения не прошла'} · {new Date(entry.verified.checkedAt).toLocaleString()}</small>}
-            {entry.reason && <small>{entry.reason}</small>}
-          </>}
-          </div>
-        </details>} />
+          render={(entry) => {
+            const skill = tab === 'skills' ? skillInvocation(entry) : null
+            const description = skill ? [skill.status, entry.description].filter(Boolean).join(' · ') :
+              tab === 'hooks' ? entry.state === 'disabled' ? 'Отключён' : entry.extension ? 'Объявлен расширением' : 'Настроен' :
+              entry.description || (tab === 'profiles' ? [entry.role, entry.model].filter(Boolean).join(' · ') : entry.reason)
+            const showEntrySource = showSource || !!entry.extension || !!entry.shadowed?.length || (!skill && entry.enabled === false)
+            return <details className="extension-catalog-item" key={entry.id ?? entry.file ?? (entry.extension ?? entry.source ?? '') + ':' + (entry.name ?? entry.event)}>
+              <summary className="extension-catalog-row" data-single={!showEntrySource || undefined}>
+                <ChevronRight className="extension-catalog-chevron" aria-hidden />
+                <span className="extension-catalog-name">{tab === 'commands' && '/'}{entry.name ?? entry.event}</span>
+                <span className="extension-catalog-description">{description}</span>
+                {showEntrySource && <small className="extension-catalog-source">
+                  {!skill && entry.state !== 'disabled' && entry.enabled === false ? 'Отключено' : itemSource(entry)}
+                  {!!entry.shadowed?.length && <span aria-label="Записи ниже по приоритету"> +{entry.shadowed.length}</span>}
+                </small>}
+              </summary>
+              <div className="extension-catalog-details">
+                {entry.description && <p>{entry.description}</p>}
+                <small>{[itemSource(entry), entry.shadowed?.length && 'Выбран по приоритету'].filter(Boolean).join(' · ')}</small>
+                {entry.file && <small className="mono">{entry.file}</small>}
+                {entry.shadowed?.map(other => <small key={other.file}>Ниже по приоритету · {itemSource(other)} · <span className="mono">{other.file}</span></small>)}
+                {!entry.file && entry.scope && <small className="mono">{entry.scope}</small>}
+                {tab === 'profiles' && (entry.model || entry.role || entry.approvalMode || !!entry.tools?.length) &&
+                  <small>Заявлено в профиле · {[
+                    entry.model && 'модель: ' + entry.model, entry.role && 'роль: ' + entry.role, entry.approvalMode && 'режим: ' + entry.approvalMode,
+                    !!entry.tools?.length && 'инструменты: ' + entry.tools.join(', '),
+                  ].filter(Boolean).join(' · ')}</small>}
+                {tab === 'hooks' && <small>{entry.extension ?
+                  'Объявлен расширением. Активацию и запуск проверяет GigaCode.' : entry.state === 'disabled' ?
+                  ['Отключён', entry.disabledBy && (entry.disabledBy.scope || itemSource(entry.disabledBy))].filter(Boolean).join(' · ') :
+                  'Настроен. Выполнение не проверялось.'}</small>}
+                {entry.observed && <small>Обнаружен при запуске CLI</small>}
+                {skill && (skill.status || skill.detail) && <small>{skill.detail ?? skill.status}</small>}
+                {!skill && tab !== 'mcp' && entry.reason && <small>{entry.reason}</small>}
+                {tab === 'mcp' && <>
+                  <small>{[
+                    entry.transport && entry.transport.toUpperCase(),
+                    entry.roles?.map((role) => role === 'tasks' ? 'Трекер задач' : 'Пулл-реквесты').join(' · '),
+                    entry.available !== undefined && (entry.available ? 'Доступен чату по политике' : 'Недоступен чату'),
+                    entry.workerAvailable !== undefined && (entry.workerAvailable ? 'Доступен исполнителям' : 'Недоступен исполнителям'),
+                  ].filter(Boolean).join(' · ')}</small>
+                  {entry.reported && <small>{reported[entry.reported] ?? 'CLI сообщил состояние'}</small>}
+                  {entry.verified?.checkedAt && <small>{entry.verified.state === 'ready' ? 'Проверка приложения прошла' : 'Проверка приложения не прошла'} · {new Date(entry.verified.checkedAt).toLocaleString()}</small>}
+                  {entry.reason && <small>{entry.reason}</small>}
+                </>}
+              </div>
+            </details>
+          }} />
       </div> : <div className="extension-empty" role="status">
         <TabIcon aria-hidden /><strong>{empty[tab][0]}</strong><p>{empty[tab][1]}</p>
       </div>}
@@ -226,10 +270,10 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
       {tab === 'hooks' && hookControls}
       {(tab === 'skills' || tab === 'commands') && <div className="extension-procedures">
         {tab === 'skills' && (skillControls || (orchestration && <details className="extension-methods">
-          <summary>Навык оркестрации Harness <small>{orchestration.enabled === false ? 'Отключён' : itemSource(orchestration)}</small></summary>
+          <summary>Навык оркестрации Harness <small>{orchestrationUse?.status ?? itemSource(orchestration)}</small></summary>
           <div className="extension-catalog-details">
             <code>{orchestration.name}</code>
-            {orchestration.reason && <small>{orchestration.reason}</small>}
+            {orchestrationUse?.detail && <small>{orchestrationUse.detail}</small>}
             <small className="mono">{orchestration.file}</small>
           </div>
         </details>))}

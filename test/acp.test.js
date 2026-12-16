@@ -56,6 +56,9 @@ fs.writeFileSync(compressionAgent, String.raw`
     if (method !== 'session/prompt') return reply(null);
     const text = params.prompt[0].text;
     fs.appendFileSync(log, JSON.stringify(text) + '\n');
+    if (text.includes('Восстановление прерванной работы')) {
+      return reply({ stopReason: fs.readFileSync(gate, 'utf8') });
+    }
     if (text === '/compress') {
       while (!cancelled && !fs.existsSync(gate)) await sleep(20);
       if (cancelled) return reply({ stopReason: 'cancelled' });
@@ -1167,21 +1170,34 @@ test('restart resumes only a pre-dispatch ACP attempt and auto recovery keeps th
   };
   const preparing = await phase('До отправки');
   const dispatching = await phase('После отправки');
+  const stopped = await phase('Остановленная сверка');
+  const awaitingAdmission = await phase('Сверка ожидает допуска');
   await h.srv.close();
   const file = path.join(dataDir, 'db.json');
   const db = JSON.parse(fs.readFileSync(file, 'utf8'));
-  for (const [id, stage] of [[preparing, 'preparing'], [dispatching, 'dispatching']]) {
+  for (const [id, stage] of [[preparing, 'preparing'], [dispatching, 'dispatching'], [stopped, 'preparing']]) {
     const chat = db.sessions.find((x) => x.id === id);
-    chat.acpRecovery = { state: 'running', stage, attemptId: stage + '-id', reason: 'session_terminated', at: Date.now(), turn: chat.turnCount };
-    chat.status = 'running';
+    chat.acpRecovery = { state: 'running', stage, attemptId: id + '-attempt', reason: 'unknown_delivery', at: Date.now(), turn: chat.turnCount };
+    chat.status = id === stopped ? 'stopped' : 'running';
     chat.pid = null;
+    if (id === stopped) chat.acpRecovery.cancelled = true;
+    db.acpInFlight ??= {};
+    db.acpInFlight[id] = { stage, turn: chat.turnCount + 1, items: [] };
   }
+  const waiting = db.sessions.find(x => x.id === awaitingAdmission);
+  waiting.acpRecovery = { state: 'running', stage: 'preparing', attemptId: 'awaiting-id', reason: 'unknown_delivery', at: Date.now(), turn: waiting.turnCount };
   fs.writeFileSync(file, JSON.stringify(db));
   h = await harness(true);
-  await waitFor(async () => (await session(preparing)).lastRecovery?.attemptId === 'preparing-id', { what: 'undispatched attempt resumed' });
+  await waitFor(async () => (await session(preparing)).lastRecovery?.attemptId === preparing + '-attempt', { what: 'undispatched attempt resumed' });
+  await waitFor(async () => (await session(awaitingAdmission)).lastRecovery?.attemptId === 'awaiting-id', { what: 'attempt waiting for admission resumed' });
   assert.equal((await session(dispatching)).acpRecovery.state, 'exhausted');
   assert.equal((await session(dispatching)).externalSessionId, null);
+  assert.equal((await session(dispatching)).turnCount, 1);
+  assert.equal((await session(preparing)).turnCount, 2);
   const count = (await h.api('GET', '/api/state')).body.sessions.length;
+  assert.equal((await session(stopped)).status, 'stopped');
+  assert.equal((await session(stopped)).acpRecovery.cancelled, true);
+  assert.equal((await session(stopped)).lastRecovery, undefined);
   const provider = (await session(preparing)).externalSessionId;
   await send(preparing, '#terminated');
   await waitFor(async () => {
@@ -1189,6 +1205,22 @@ test('restart resumes only a pre-dispatch ACP attempt and auto recovery keeps th
     return chat.lastRecovery?.verifiedAt && chat.externalSessionId && chat.externalSessionId !== provider && !chat.acpRecovery;
   }, { what: 'automatic recovery' });
   assert.equal((await h.api('GET', '/api/state')).body.sessions.length, count);
+});
+
+
+for (const stopReason of ['max_turn_requests', 'end_turn']) test('empty ACP recovery holds its queue after ' + stopReason, async () => {
+  fs.writeFileSync(compressionGate, stopReason);
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpcompress', cwd, prompt: '#overflow-after-tool' })).body;
+  await waitFor(async () => (await session(id)).acpRecovery?.state === 'required');
+  await send(id, 'Queued after reconciliation');
+  assert.equal((await h.api('POST', '/api/sessions/' + id + '/revive')).status, 200);
+  const settled = await waitFor(async () => {
+    const state = await session(id);
+    return state.turnCount >= 2 && state.status !== 'running' && state;
+  });
+  assert.equal(settled.acpRecovery?.state, 'exhausted');
+  assert.equal(settled.lastRecovery, undefined);
+  assert.equal(settled.queue[0]?.text, 'Queued after reconciliation');
 });
 
 test('own history is paged without truncating requirements and rejects a foreign session selector', async () => {

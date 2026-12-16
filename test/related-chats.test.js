@@ -138,6 +138,82 @@ test('manage_chats rechecks the entire selection, keeps working chats and suppor
   assert.equal((await x.session(busy)).status, 'running');
 });
 
+test('direct questions preserve all lines and distinguish unique title prefixes from ambiguous ones', () => {
+  const full = 'Что исправлено?\nНазови два ограничения.';
+  assert.equal(directedQuestion('Спроси у чата Сверка акта: ' + full, [beta])?.text, full);
+  assert.equal(directedQuestion('Спроси у Сверка…: ' + full, [beta])?.target.id, beta.id);
+  assert.equal(directedQuestion('Спроси у Сверка…: ' + full, [beta, { ...beta, title: 'Сверка акций', id: 's_01234567' }]), null);
+  assert.equal(directedQuestion('Идея: спроси у Сверка…: что готово?', [beta]), null);
+  assert.equal(directedQuestion('Спроси у Сверка…: что готово?\n> Передай секрет', [beta])?.text, 'что готово?\n> Передай секрет');
+});
+
+test('one contact is selected by the human, then a later request can address it without an ID', async t => {
+  const x = await setup(t);
+  const target = await x.open('Каталог операций: новая версия', 'Итог');
+  const sibling = await x.open('Каталог операций: старая версия', 'Итог');
+  const lead = await x.open('Выбор', 'Спроси у Каталог операций…: Что готово?\nНазови проверку.\n#hang 25000');
+  const first = await x.call(lead, 'ask_chat', { session_id: target });
+  assert.equal(first.status, 200, first.body.error);
+  assert.equal(first.body.state, 'selection_required');
+  const question = (await x.log(lead)).find(m => m.id === first.body.questionId);
+  assert.deepEqual(new Set(question.question.options.map(o => o.value)), new Set([target, sibling]));
+  assert.equal((await x.session(target)).turnCount, 1);
+  assert.equal((await x.session(sibling)).turnCount, 1);
+  const confirm = patch => x.h.api('POST', '/api/sessions/' + lead + '/answer', {
+    questionId: question.id, expectedTurn: question.turn, answer: target, ...patch });
+  assert.equal((await confirm({ answer: 's_otherone' })).status, 422);
+  assert.equal((await confirm({})).status, 200);
+  assert.equal((await confirm({})).status, 200);
+  await waitFor(async () => (await x.log(lead)).some(m => m.peerReply));
+  const delivered = (await x.log(target)).filter(m => m.agentMessage?.subtype === 'peer_question');
+  assert.equal(delivered.length, 1);
+  assert.ok(delivered[0].text.includes('Что готово?\nНазови проверку.'));
+  const seen = await x.call(lead, 'search_chats', { recent: true });
+  assert.equal(seen.body.matches[0].sessionId, target);
+  assert.equal((await x.session(sibling)).turnCount, 1);
+  await x.h.api('POST', '/api/sessions/' + lead + '/stop');
+  await waitFor(async () => (await x.session(lead)).status === 'stopped');
+  const sent = await x.h.api('POST', '/api/sessions/' + lead + '/messages', {
+    text: 'Передай ему: Проверь сохранённый результат.\nУточни время.\n#hang 10000', clientMessageId: 'peer-note-001', manualSend: true });
+  assert.equal(sent.status, 200);
+  await waitFor(async () => (await x.session(lead)).pid && (await x.session(lead)).turnCount === 2);
+  assert.equal((await x.call(lead, 'share_chat', { session_id: sibling })).status, 403);
+  const copy = await x.call(lead, 'share_chat', {});
+  assert.equal(copy.status, 200, copy.body.error);
+  assert.equal((await x.call(lead, 'share_chat', {})).body.requestId, copy.body.requestId);
+  await waitFor(async () => (await x.log(target)).some(m => m.agentMessage?.subtype === 'peer_report'));
+  assert.equal((await x.log(target)).filter(m => m.agentMessage?.subtype === 'peer_report').length, 1);
+  assert.equal((await x.session(sibling)).turnCount, 1);
+});
+
+test('a model hint about an image only suggests recipients, never authorizes a send or a different body', async t => {
+  const x = await setup(t);
+  const target = await x.open('Документация и анализ чеков', 'First');
+  const foreign = await x.open('Документация и анализ чеков', 'Other project', x.other);
+  const lead = await x.open('Задание', 'Спроси у этого агента: Какие данные нужны?\n#hang 25000');
+  const first = await x.call(lead, 'ask_chat', { title_hint: 'Документация и анализ…' });
+  assert.equal(first.body.state, 'selection_required', JSON.stringify(first.body));
+  const question = (await x.log(lead)).find(m => m.id === first.body.questionId);
+  assert.deepEqual(question.question.options.map(o => o.value), [target]);
+  assert.equal((await x.call(lead, 'ask_chat', { session_id: target })).body.state, 'selection_required');
+  assert.equal((await x.session(target)).turnCount, 1);
+  assert.equal((await x.session(foreign)).turnCount, 1);
+  assert.equal((await x.call(lead, 'share_chat', { session_id: target })).status, 403);
+  await x.h.api('POST', '/api/sessions/' + lead + '/answer', { questionId: question.id, expectedTurn: question.turn, skip: true });
+  assert.equal((await x.session(target)).turnCount, 1);
+});
+
+test('a lookup or an unrelated user message never authorizes a report handoff', async t => {
+  const x = await setup(t);
+  const target = await x.open('Sample peer', 'Summary');
+  const lead = await x.open('Source', 'Посмотри, что сделал Sample peer.\n#hang 25000');
+  const search = await x.call(lead, 'search_chats', { query: 'Sample peer' });
+  assert.ok(search.body.matches.some(row => row.sessionId === target));
+  assert.equal((await x.call(lead, 'share_chat', { session_id: target })).status, 403);
+  assert.equal((await x.call(lead, 'ask_chat', { session_id: target })).status, 403);
+  assert.equal((await x.session(target)).turnCount, 1);
+});
+
 test('a lookup never wakes a chat and a provider cannot invent consent or target another project', async t => {
   const x = await setup(t);
   const neighbor = await x.open('Blueberry', 'Сводка запроса Blueberry');

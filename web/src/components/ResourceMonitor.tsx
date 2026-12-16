@@ -1,3 +1,4 @@
+import { memorySignalMaxAge, readMemorySignal, resourceHealth, type MemorySignal } from '../lib/statusHealth'
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowDown, Bot, ChevronRight, RefreshCw, Settings2, SquareTerminal, TriangleAlert, X } from 'lucide-react'
 import { api, errorText } from '../api'
@@ -69,6 +70,11 @@ function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals:
   </section>
 }
 
+function memoryBudgetExceeded(r: RuntimeResources, used = r.memoryUsedBytes) {
+  const limit = r.memoryBudgetBytes
+  return !!r.memoryBudgetExceeded || (limit != null && limit > 0 && used != null && used >= limit)
+}
+
 function Memory({ r, desktop }: { r: RuntimeResources; desktop?: ResourceUsage | null }) {
   const auto = useStore(s => s.settings?.orchestration?.memoryBudgetMiB === 0)
   const waiting = useStore(s => s.executionBudget?.waitingForMemory ?? 0)
@@ -77,13 +83,15 @@ function Memory({ r, desktop }: { r: RuntimeResources; desktop?: ResourceUsage |
   // У старого сервера нет поля, а явный null означает, что замер недоступен.
   const used = r.memoryUsedBytes === undefined ? sum : r.memoryUsedBytes
   const limit = r.memoryBudgetBytes
-  const exceeded = r.memoryBudgetExceeded || (limit != null && limit > 0 && used != null && used >= limit)
+  const exceeded = memoryBudgetExceeded(r, used)
   const scale = limit || r.totalBytes
   const ratio = scale > 0 && used != null ? Math.min(1, used / scale) : 0
   return <section className="resource-budget" aria-label="Память Harness">
     <div className="resource-memory">
       <strong>{limit ? 'Бюджет памяти' : 'Доля ОЗУ компьютера'}</strong>
-      <span><strong>{ram(used)}</strong> из {ram(scale || null)}{!!limit && auto && <small> · авто</small>}</span>
+      <span>{used == null || !scale ? 'нет данных' : <>
+        <strong>{ram(used)}</strong> из {ram(scale)}{!!limit && auto && <small> · авто</small>}
+      </>}</span>
     </div>
     <div className="process-totals">{parts.map(([label, row]) => <span key={label} data-tip={'ЦП · ' + cpu(row.cpu)}>
       <span>{label}</span><b>{ram(row.bytes)}</b>
@@ -101,7 +109,9 @@ function Memory({ r, desktop }: { r: RuntimeResources; desktop?: ResourceUsage |
     </div>}
     {used == null && !r.accessError && <small className="muted">Полный замер памяти пока недоступен.</small>}
     <div className="resource-system">
-      <span>На компьютере свободно {ram(r.freeBytes)}{!!limit && <> из {ram(r.totalBytes)}</>}</span>
+      <span>{r.totalBytes > 0 && r.freeBytes != null
+        ? <>На компьютере свободно {ram(r.freeBytes)}{!!limit && <> из {ram(r.totalBytes)}</>}</>
+        : 'Свободная память компьютера · нет данных'}</span>
       {desktop !== undefined && <span>Окно приложения · {ram(desktop?.bytes ?? null)} вне бюджета</span>}
     </div>
   </section>
@@ -149,6 +159,7 @@ export function ResourceMonitor() {
   const [terminals, setTerminals] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const [sample, setSample] = useState<{ data: RuntimeResources; desktop?: ResourceUsage | null } | null>(null)
+  const [memory, setMemory] = useState<MemorySignal | null>(null)
   const data = sample?.data
   const canReclaim = useFeature('memory-reclaim')
   const paused = useStore(s => Object.values(s.executionBudget?.waitReasons ?? {}).includes('paused'))
@@ -190,7 +201,19 @@ export function ResourceMonitor() {
   const [failed, setFailed] = useState(false)
   const measuringWindow = useRef(false)
   useEffect(() => {
-    if (!open) return
+    if (connected) return
+    setMemory(null)
+    setSample(null)
+    setMeasured('')
+  }, [connected])
+  useEffect(() => {
+    if (!memory) return
+    const timeout = window.setTimeout(() => setMemory(current => current === memory ? null : current),
+      Math.max(0, memory.at + memorySignalMaxAge - Date.now()))
+    return () => window.clearTimeout(timeout)
+  }, [memory])
+  useEffect(() => {
+    if (!open || !connected) return
     let closed = false
     let request: AbortController
     let timer: number
@@ -199,11 +222,14 @@ export function ResourceMonitor() {
       const deadline = window.setTimeout(() => request.abort(), 6000)
       try {
         const next = await api<RuntimeResources>('GET', '/runtime/resources', undefined, { signal: request.signal })
-        if (closed) return
+        if (closed || getState().conn !== 'open') return
         if (request.signal.aborted) { setFailed(true); return }
         const desktop = getState().desktop
         setSample({ data: next, desktop: desktop?.resourceMetrics ? null : undefined })
-        setMeasured(new Date().toLocaleTimeString('ru-RU'))
+        const at = Date.now()
+        const signal = readMemorySignal(next, at)
+        if (signal) setMemory(signal)
+        setMeasured(new Date(at).toLocaleTimeString('ru-RU'))
         setFailed(false)
         // The window's memory is outside the budget. A stalled IPC must neither
         // block server samples nor attach an old reading to a new snapshot.
@@ -222,10 +248,16 @@ export function ResourceMonitor() {
     }
     void read()
     return () => { closed = true; request.abort(); clearTimeout(timer) }
-  }, [open, refresh])
+  }, [open, connected, refresh])
   const close = () => { setOpen(false); setSample(null); setMeasured(''); setFailed(false); setNotice(''); setFailure('') }
+  const budget = useStore(s => s.executionBudget)
+  const limits = useStore(s => s.settings?.orchestration)
+  const now = Date.now()
+  const health = resourceHealth(connected, budget, limits, data, memory, now)
+  const panelHealth = data && memoryBudgetExceeded(data)
+    ? resourceHealth(connected, budget, limits, data, memory, now, true) : health
   return <>
-    <button ref={anchor} type="button" className="sb-mcp end resource-trigger" aria-label="Ресурсы" data-tip={open ? undefined : 'Ресурсы компьютера и Harness'}
+    <button ref={anchor} type="button" className="sb-mcp end resource-trigger" aria-label="Ресурсы" aria-description={health.text} data-tip={health.text} data-health={health.tone}
       aria-expanded={open} aria-haspopup="dialog" onClick={() => open ? close() : setOpen(true)}><Activity aria-hidden /><span>Ресурсы</span></button>
     <Popover anchor={anchor} open={open} onClose={close} placement="top-end" label="Ресурсы" className="sb-mcp-pop resource-pop">
       <div className="process-nav">
@@ -237,6 +269,8 @@ export function ResourceMonitor() {
         <button type="button" className="icon-btn" aria-label="Закрыть" onClick={() => { close(); anchor.current?.focus() }}><X /></button>
       </div>
       <div className="resource-body">
+        {!terminals && (panelHealth.tone === 'error' || panelHealth.tone === 'warning') &&
+          <p className="resource-health-summary" data-tone={panelHealth.tone} role="status">{panelHealth.text}</p>}
         {!terminals && paused && <div className="resource-pressure">
           <span>Фоновые запуски на паузе</span>
           <Button size="sm" disabled={!connected || busy} onClick={() => void resumeQueues()}

@@ -45,7 +45,8 @@ const sleep = (ms, signal) => new Promise(resolve => {
     signal?.removeEventListener('abort', finish);
     resolve();
   }
-  signal?.addEventListener('abort', finish, { once: true });
+  if (signal?.aborted) finish();
+  else signal?.addEventListener('abort', finish, { once: true });
 });
 const failure = (message, code, execution, retry, hint) => Object.assign(new Error(message), { details: { code, execution, retry, hint } });
 const unknownResult = () => failure('Не удалось подтвердить результат операции.', 'UNKNOWN_OUTCOME', 'unknown',
@@ -54,55 +55,95 @@ const unknownResult = () => failure('Не удалось подтвердить 
 /**
  * One harness API call. Retried while the harness is down: always when the request never reached it (no server.json,
  * connection refused); with `idempotent`, also when the connection broke mid-request.
+ * An explicit `until` also bounds credential exchange and response reads.
  */
-export async function api(method, route, body, { idempotent = false, until = Date.now() + (Number(process.env.HARNESS_RETRY_MS) || 120000), scope = {}, signal = scope.signal } = {}) {
+export async function api(method, route, body, { idempotent = false, until, scope = {}, signal = scope.signal, retry = true } = {}) {
+  const options = { idempotent, until: until ?? Date.now() + (Number(process.env.HARNESS_RETRY_MS) || 120000), scope, signal, retry };
+  if (until == null) return request(method, route, body, options);
+
+  const deadline = new AbortController();
+  const expired = failure('Время ожидания ответа Harness вышло.', 'DEADLINE_EXCEEDED', 'unknown',
+    'after_reconciliation', 'Проверьте состояние операции в локальном Runtime.');
+  const remaining = until - Date.now();
+  if (remaining <= 0) throw expired;
+  const timer = setTimeout(() => deadline.abort(expired), remaining);
+  options.signal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  try {
+    return await request(method, route, body, options);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function request(method, route, body, { idempotent, until, scope, signal, retry }) {
   const replayable = idempotent && (method === 'GET' || method === 'POST' && route === '/api/agent/send_message' &&
     typeof body?.client_op_id === 'string' && /^[\w.:-]{1,100}$/.test(body.client_op_id) &&
     !['contract_proposal', 'contract_confirmation'].includes(body.subtype));
   const payload = body === undefined ? undefined : JSON.stringify(body);
+  let uncertain = false;
+  const canRetry = delay => retry && !signal?.aborted && Date.now() + delay < until;
   for (let delay = 250; ; delay = Math.min(delay * 2, 4000)) {
+    if (signal?.aborted && uncertain) throw unknownResult();
     signal?.throwIfAborted();
     let res;
+    let sent = false;
     try {
       const c = connection();
       const headers = { 'x-harness-token': c.token, 'content-type': 'application/json' };
       if (c.session) headers['x-harness-session'] = c.session;
       if (!scope.token && process.env.HARNESS_CREDENTIAL_EXCHANGE === '1') {
-        let issued;
-        try { issued = await fetch(c.url + '/api/agent/credential', { method: 'POST', headers, redirect: 'error', signal }); }
-        catch (error) { throw Object.assign(error, { beforeCall: true }); }
-        if (!issued.ok) throw Object.assign(new Error('Harness MCP attempt is inactive'), { rejected: true });
-        const lease = await issued.json().catch(() => null);
+        const issued = await fetch(c.url + '/api/agent/credential', { method: 'POST', headers, redirect: 'error', signal });
+        if (!issued.ok) {
+          await issued.body?.cancel().catch(() => {});
+          throw Object.assign(new Error('Harness MCP attempt is inactive'), { rejected: true });
+        }
+        const lease = await issued.json().catch(() => {
+          signal?.throwIfAborted();
+          return null;
+        });
         if (typeof lease?.token !== 'string') throw Object.assign(new Error('Invalid harness MCP credential response'), { rejected: true });
         scope.token = lease.token;
       }
       scope.token ||= c.token;
       headers['x-harness-token'] = scope.token;
+      signal?.throwIfAborted();
+      sent = true;
       res = await fetch(`${c.url}${route}`, { method, headers, signal, redirect: 'error', body: payload });
     } catch (e) {
-      if (e.rejected) throw failure('Учётные данные попытки не подтверждены.', 'ACCESS_DENIED', 'not_executed', 'no', 'Проверьте действующую попытку MCP.');
-      const unsent = e.down || e.beforeCall || e.cause?.code === 'ECONNREFUSED';
-      if (!signal?.aborted && (unsent || replayable) && Date.now() + delay < until) {
+      if (e.rejected) {
+        if (uncertain) throw unknownResult();
+        throw failure('Учётные данные попытки не подтверждены.', 'ACCESS_DENIED', 'not_executed', 'no', 'Проверьте действующую попытку MCP.');
+      }
+      const unsent = !sent || e.cause?.code === 'ECONNREFUSED';
+      uncertain ||= !unsent && method !== 'GET';
+      if ((unsent || replayable) && canRetry(delay)) {
         await sleep(delay, signal);
         continue;
       }
-      if (!unsent && method !== 'GET') throw unknownResult();
+      if (uncertain) throw unknownResult();
+      signal?.throwIfAborted();
       throw failure('Нет соединения с Harness.', unsent ? 'MCP_UNAVAILABLE' : 'TRANSPORT_ERROR', unsent ? 'not_executed' : 'unknown',
         'after_connection', 'Проверьте соединение с локальным Runtime.');
     }
     let data;
     try { data = await res.json(); }
     catch (error) {
-      if (!signal?.aborted && replayable && res.ok && Date.now() + delay < until) {
+      uncertain ||= method !== 'GET' && res.ok;
+      if (replayable && res.ok && canRetry(delay)) {
         await sleep(delay, signal);
         continue;
       }
-      if (res.ok && method !== 'GET') throw unknownResult();
+      if (uncertain || (signal?.aborted && method !== 'GET')) throw unknownResult();
+      signal?.throwIfAborted();
       if (res.ok) throw failure('Ответ Harness не удалось прочитать.', 'TRANSPORT_ERROR', 'unknown', 'after_connection', 'Проверьте соединение.');
       data = { error: `HTTP ${res.status}` };
     }
+    // A later rejection describes that attempt only. Require a receipt from the same payload.
+    if (uncertain && (!res.ok || !(typeof data?.receipt?.id === 'string' || Array.isArray(data?.targets)))) {
+      throw unknownResult();
+    }
     if (res.status === 503 && data?.retryable === true) {
-      if (method === 'GET' && !signal?.aborted && Date.now() + delay < until) {
+      if (method === 'GET' && canRetry(delay)) {
         await sleep(delay, signal);
         continue;
       }
@@ -111,8 +152,11 @@ export async function api(method, route, body, { idempotent = false, until = Dat
     }
     if (!res.ok) {
       if (['INVALID_ARGUMENTS', 'UNKNOWN_TOOL', 'ACCESS_DENIED', 'ADMISSION_REJECTED'].includes(data?.code) && data.execution === 'not_executed') {
-        const { code, tool, execution, missing, invalid, retry, hint } = data;
-        throw Object.assign(new Error(code === 'INVALID_ARGUMENTS' ? 'Неверные аргументы' : data.error), { details: { code, tool, execution, missing, invalid, retry, hint } });
+        const { code, tool, execution, missing, invalid, retry, hint, planAdmission } = data;
+        throw Object.assign(new Error(code === 'INVALID_ARGUMENTS' ? 'Неверные аргументы' : data.error), { details: {
+          code, tool, execution, missing, invalid, retry, hint,
+          ...(route === '/api/agent/submit_plan' && code === 'ADMISSION_REJECTED' && planAdmission && { planAdmission }),
+        } });
       }
       if (res.status === 401 || res.status === 403) throw failure('Недостаточно полномочий для вызова.', 'ACCESS_DENIED', 'unconfirmed', 'no',
         'Проверьте доступ текущей роли и попытки.');
@@ -140,6 +184,7 @@ function callTool(name, args, scope, requestId) {
   return api('POST', route, { ...args, client_op_id }, { scope, idempotent: requestId != null });
 }
 const WAIT_SLICE_MS = 25000;
+const RELEASE_MS = 1500;
 // a CLI gives up on a tool call after its own timeout (GigaCode over ACP: «Request timed out», the configured one not
 // applied): past this the sub-agent goes to the background and its result comes as a message, never to a dead call
 const SYNC_WAIT_MS = (Number(process.env.HARNESS_SYNC_WAIT_MIN) || 5) * 60000;
@@ -160,19 +205,23 @@ export async function runAndWait(name, args, progressToken, notify = () => {}, s
     return { status: 'started', sessionId, note: 'The sub-agent works in the background in its own chat; its result will come to you as a message. Go on with your work or end your turn.' };
   }
   const deadline = Date.now() + Math.min(Math.max(Number(args.timeoutMin) || 60, 0) * 60000, SYNC_WAIT_MS);
-  for (let tick = 1; ; tick++) {
-    const left = deadline - Date.now();
-    if (left <= 0) {
-      // not «timeout» and a lost result: the harness hands it over (or returns it, if it just finished)
-      const r = await api('GET', `/api/agent/worker_wait?sessionId=${encodeURIComponent(sessionId)}&timeoutMs=0&release=1`, undefined, { idempotent: true, scope });
-      return { status: r.status, summary: r.summary, sessionId, ...(r.question ? { question: r.question } : {}) };
-    }
-    // stateless on the server: after a harness restart the same poll simply continues. release=1: this call is over in
-    // this same request — the sub-agent is taken off the waiter only now, so a message to it still ends the call
-    const r = await api('GET', `/api/agent/worker_wait?sessionId=${encodeURIComponent(sessionId)}&timeoutMs=${Math.min(WAIT_SLICE_MS, left)}&release=1`, undefined, { idempotent: true, until: deadline, scope });
+  const route = `/api/agent/worker_wait?sessionId=${encodeURIComponent(sessionId)}`;
+  for (let tick = 1; Date.now() < deadline; tick++) {
+    // The last poll can consume the whole budget before the server replies.
+    if (progressToken !== undefined) notify({ method: 'notifications/progress', params: { progressToken, progress: tick, message: `waiting for sub-agent ${sessionId}` } });
+    const timeoutMs = Math.min(WAIT_SLICE_MS, Math.max(1, deadline - Date.now()));
+    const r = await api('GET', `${route}&timeoutMs=${timeoutMs}&release=1`, undefined,
+      { idempotent: true, until: deadline, scope }).catch(error => {
+      if (error.details?.code !== 'DEADLINE_EXCEEDED') throw error;
+      return null;
+    });
+    if (!r) break;
     if (r.done) return { status: r.status, summary: r.summary, sessionId, ...(r.question ? { question: r.question } : {}) };
-    if (progressToken !== undefined) notify({ method: 'notifications/progress', params: { progressToken, progress: tick, message: `sub-agent ${sessionId}: ${r.status ?? 'running'}` } });
   }
+  // Release the worker to background delivery, or return the report if it just finished.
+  const r = await api('GET', `${route}&timeoutMs=0&release=1`, undefined,
+    { until: Date.now() + RELEASE_MS, retry: false, scope });
+  return { status: r.status, summary: r.summary, sessionId, ...(r.question ? { question: r.question } : {}) };
 }
 
 /**
@@ -188,12 +237,13 @@ export async function askAndWait(args, progressToken, notify = () => {}, scope =
   if (typeof sent.questionId !== 'string' || !sent.questionId.trim()) throw unknownResult();
   const deadline = sent.deadlineAt ?? Date.now() + sent.waitMs;
   for (let tick = 1; Date.now() < deadline; tick++) {
+    if (progressToken !== undefined) notify({ method: 'notifications/progress', params: { progressToken, progress: tick, message: 'waiting for the answer' } });
     const r = await api('GET', `/api/agent/ask_wait?questionId=${encodeURIComponent(sent.questionId)}&timeoutMs=${Math.min(WAIT_SLICE_MS, deadline - Date.now())}`, undefined, { idempotent: true, until: deadline, scope }).catch(() => null);
+    if (!r && Date.now() >= deadline) break;
     if (!r) return { delivered: sent.delivered, questionId: sent.questionId, note: 'Could not verify an answer. Wait for an addressed reply before using one.' };
     if (r.answer != null) return { answer: r.answer, ...(r.agentMessage ? { agentMessage: { ...r.agentMessage, role: 'agent' } } : {}), note: 'This is the answer to your question. Continue the task with it.' };
     if (r.resolution) return { delivered: sent.delivered, questionId: sent.questionId, resolution: r.resolution, note: 'Question closed without an answer. Do not treat this as approval.' };
     if (r.done) break;
-    if (progressToken !== undefined) notify({ method: 'notifications/progress', params: { progressToken, progress: tick, message: 'waiting for the answer' } });
   }
   if (Date.now() >= deadline) return { delivered: sent.delivered, questionId: sent.questionId, resolution: 'expired', note: 'Wait expired without an answer. Do not treat this as approval.' };
   return { delivered: sent.delivered, questionId: sent.questionId, note: sent.note };
@@ -261,12 +311,13 @@ async function handle(msg, notify = () => {}, signal) {
             : await callTool(name, args, scope, msg.id);
         const content = [{ type: 'text', text: JSON.stringify(result) }];
         const optionalAsk = name === 'ask' && args.blocking === false && result?.blocking === false;
-        if (!signal?.aborted && process.env.HARNESS_SESSION_ID && (name !== 'ask' || optionalAsk)) {
+        if (!signal?.aborted && process.env.HARNESS_SESSION_ID && (name !== 'ask' || optionalAsk) &&
+            Buffer.byteLength(JSON.stringify(args)) <= 8192) {
           // A bounded probe can append a block to this final response without replacing the tool result.
           const steer = await api('POST', '/api/agent/steer_response', {
-            tool: name, ...(Buffer.byteLength(JSON.stringify(args)) <= 8192 && { input: args }),
+            tool: name, input: args,
           },
-            { scope, until: Date.now(), signal: AbortSignal.timeout(1500) }).catch(() => null);
+            { scope, until: Date.now() + 1500, retry: false }).catch(() => null);
           if (typeof steer?.text === 'string') content.push({ type: 'text', text: steer.text });
         }
         return { content, isError: false };

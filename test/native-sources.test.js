@@ -91,6 +91,109 @@ test('local source inventory combines all cited files of one OpenSpec change and
   assert.equal(fs.readFileSync(tasks, 'utf8').includes('- [ ] 1.2 Preserve TTL'), true);
 });
 
+test('an explicit SDD path binds the physical file', async (t) => {
+  const h = setup(t, { storage: 'sdd' });
+  const target = 'docs/target.md';
+  h.put(h.cwd, target, '## Requirements\n1. Keep TTL');
+  const alternate = h.put(h.sa, target, '## Requirements\n1. Different spec');
+  await h.begin('Fix TTL. SDD: ' + target);
+  await assert.rejects(h.prepare([]), { status: 409 });
+  await assert.rejects(h.prepare([{ kind: 'sdd', path: alternate }]), { status: 409 });
+  assert.equal((await h.prepare([{ kind: 'sdd', path: target }])).requirements[1].text, 'Keep TTL');
+});
+
+test('a labeled SDD URL requires its own observed document read', async t => {
+  const h = setup(t);
+  const target = 'https://specs.example.invalid/ttl';
+  const wrong = 'https://specs.example.invalid/wrong';
+  const source = path => ({ kind: 'sdd', path });
+  await h.begin('Fix TTL. SDD: [TTL contract](' + target + ')');
+  h.messages.push({ id: 'alternate-spec', kind: 'tool', at: Date.now(),
+    tool: { status: 'ok', name: 'fetch', input: { url: wrong }, output: '## Requirements\n1. Different spec' } });
+  await assert.rejects(h.prepare([source(wrong)]), { status: 409 });
+  h.messages.push({ id: 'ttl-contract', kind: 'tool', at: Date.now(),
+    tool: { status: 'ok', name: 'fetch', input: { url: target }, output: '## Requirements\n1. Keep TTL' } });
+  assert.ok((await h.prepare([source(target)])).requirements.some(({ text }) => text === 'Keep TTL'));
+});
+
+test('the absence of SDD does not require adding a source', async t => {
+  const h = setup(t);
+  await h.begin('Исправь TTL. SDD нет.');
+  await h.prepare([]);
+  assert.equal(h.flow.state(h.s).phase, 'implementing');
+});
+
+test('a whole change includes the specification alongside its tasks', async (t) => {
+  const h = setup(t);
+  const directory = 'openspec/changes/cache';
+  const tasks = directory + '/tasks.md';
+  h.put(h.cwd, tasks, '- [ ] Handle misses');
+  h.put(h.cwd, directory + '/specs/cache/spec.md', spec);
+  const facts = ['cache compatible', 'miss handled', 'TTL retained', 'single source read'];
+  const readme = h.put(h.cwd, 'README.md', facts.join('\n'));
+  await h.begin('Implement ' + directory + '/');
+  const prepared = await h.prepare([{ kind: 'sdd', path: tasks }], { change: 'cache' });
+  assert.ok(prepared.requirements.some(({ text }) => text === 'The service SHALL retain its TTL.'));
+  await h.flow.beginReview(h.s);
+  const ids = prepared.requirements.map(({ id }) => id);
+  await h.flow.acceptReview(h.s, ids, () => ({ id: 'fixture-reviewer' }));
+  h.s.turnCount = 1;
+  h.s.mcpLease = { id: 'test-lease' };
+  const verification = await h.flow.beginVerify(h.s);
+  const tool = 'read_file';
+  const input = { path: readme };
+  for (const [index, requirementId] of ids.entries()) {
+    h.flow.expect(h.s, { id: verification.id, requirementId, tool, input,
+      expect: { path: ['$text'], op: 'contains', value: facts[index] } });
+  }
+  h.messages.push({ id: 'implementation-read', kind: 'tool', sessionId: h.s.id, turn: 1, at: Date.now(),
+    tool: { status: 'ok', name: tool, input, output: fs.readFileSync(readme, 'utf8'), evidenceLease: h.s.mcpLease.id } });
+  const result = await h.flow.verify(h.s, { id: verification.id, outcome: 'passed',
+    items: ids.map(id => ({ id, evidence: ['implementation-read'] })) });
+  assert.equal(result.outcome, 'passed');
+  await h.flow.readyToFinish(h.s);
+  h.put(h.cwd, directory + '/specs/cache/spec.md', spec + '\nThe service SHALL keep new entries.');
+  await assert.rejects(h.flow.readyToFinish(h.s), { status: 409, message: /SDD|OpenSpec/ });
+
+  await h.flow.beginTurn(h.s, [{ from: 'user', id: 'partial', text: 'Implement ' + tasks }]);
+  const partial = await h.prepare([{ kind: 'sdd', path: tasks }], { change: 'cache' });
+  assert.ok(!partial.requirements.some(({ text }) => text === 'The service SHALL retain its TTL.'));
+});
+
+test('a slug alone lists candidate changes from the workspace and configured storage', async (t) => {
+  const h = setup(t, { storage: 'sdd' });
+  const directory = 'openspec/changes/cache';
+  const workspace = h.put(h.cwd, directory + '/tasks.md', '- [ ] Keep old TTL');
+  const storage = h.put(path.join(h.temp, 'sdd'), directory + '/tasks.md', '- [ ] Keep new TTL');
+  await h.begin();
+  const prepared = await h.prepare([], { change: 'cache' });
+  assert.equal(prepared.needsChange, true);
+  assert.deepEqual(new Set(prepared.changeCandidates), new Set([path.dirname(workspace), path.dirname(storage)]));
+});
+
+test('a later explicit procedure replaces the earlier procedure for the same stage', async (t) => {
+  const h = setup(t);
+  const file = 'openspec/changes/cache/tasks.md';
+  h.put(h.cwd, file, '- [ ] Keep TTL');
+  const request = async (id, text) => {
+    h.messages.push({ kind: 'user', from: 'user', queueId: id, text });
+    await h.flow.beginTurn(h.s, [{ from: 'user', id, text }]);
+  };
+  await request('one', 'Run /opsx-verify and /opsx-validate.');
+  const sources = [{ kind: 'sdd', path: file }];
+  await h.prepare(sources);
+  await request('two', 'Correction. Run /openspec-verify instead. Run /openspec-validate-change instead.');
+  await h.prepare(sources);
+  assert.equal(h.flow.state(h.s).verifyProcedure, 'openspec-verify');
+  assert.equal(h.flow.state(h.s).validateProcedure, 'openspec-validate-change');
+  await request('three', 'Keep the compatibility constraint.');
+  await h.prepare(sources);
+  assert.equal(h.flow.state(h.s).verifyProcedure, 'openspec-verify');
+  assert.equal(h.flow.state(h.s).validateProcedure, 'openspec-validate-change');
+  await request('four', 'Run /opsx-verify and /openspec-verify.');
+  await assert.rejects(h.prepare(sources), { status: 409 });
+});
+
 test('different changes and the same slug in different repositories are not merged', async (t) => {
   const h = setup(t);
   const chosen = 'openspec/changes/cache/tasks.md';
@@ -145,6 +248,16 @@ test('authorized includeDirs work in a clean profile and a source edit invalidat
   const revised = await h.prepare([{ kind: 'sa', path: 'criteria.md' }], { obvious: true, paths: ['README.md'], estimatedLines: 1 });
   assert.equal(revised.previousVerification.revision, 1);
   assert.ok(revised.requirements.every((item) => !item.verified && !item.priorEvidence));
+});
+
+test('tracker link completeness is required even with no returned relations', async (t) => {
+  const snapshot = { linksStatus: 'unavailable', related: [] };
+  const h = setup(t, { authority: { id: 'synthetic-task', sourceSnapshot: snapshot } });
+  await h.begin();
+  await assert.rejects(h.prepare([]), { status: 409 });
+  snapshot.linksStatus = 'disabled';
+  await h.prepare([]);
+  assert.equal(h.flow.state(h.s).phase, 'implementing');
 });
 
 test('sources respect physical boundaries and protect private metadata on synthetic folders', async (t) => {

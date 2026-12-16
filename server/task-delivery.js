@@ -68,8 +68,24 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     }
     return !!command && row.check.commandDigest === digest(command) && !verificationPolicy(task, run, row)?.reviewRequired;
   };
-  async function assertChecked(task, run, row) {
+  function latestCheckBlocks(row) {
+    if (!store.db.publicationChecks) return false;
+    const scope = publicationScope(store.db, row.cwd);
+    const latest = scope && store.db.publicationChecks[scope.key]?.required;
+    return latest && latest.assignment === scope.assignment && latest.at >= (row.check.at ?? 0) &&
+      (latest.state !== 'passed' || !latest.ok || latest.timedOut || latest.head !== row.head ||
+       latest.fingerprint !== row.check.fingerprint ||
+       (row.check.commandDigest && latest.commandDigest !== row.check.commandDigest));
+  }
+  function assertLatestCheck(row) {
+    if (latestCheckBlocks(row)) fail('Последняя обязательная проверка цели не пройдена. Повторите проверку.');
+  }
+  async function assertCheckedSnapshot(task, run, row) {
     if (!liveCheck(task, run, row) || (await localState(row)).fingerprint !== row.check.fingerprint) fail('Нет актуальной проверки точного HEAD цели');
+  }
+  async function assertChecked(task, run, row) {
+    await assertCheckedSnapshot(task, run, row);
+    assertLatestCheck(row);
   }
   async function queueRepair(task, run, source, row, retry) {
     if (row.primary || row.check?.failure !== 'unclassified' || row.repair?.state === 'source') return;
@@ -113,14 +129,19 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
   }
   async function checkTarget(task, run, source, row, retry) {
     if (!row || row.status !== 'clean') return false;
-    if (liveCheck(task, run, row)) {
-      try { await assertChecked(task, run, row); return true; }
-      catch (error) {
-        savePort(task, { ...row, check: { ...row.check, state: 'stale', reason: error.message } });
-        return false;
-      }
-    }
     const command = checkFor(row.workspaceId);
+    if (liveCheck(task, run, row)) {
+      if (!latestCheckBlocks(row)) {
+        try {
+          await assertCheckedSnapshot(task, run, row);
+        } catch (error) {
+          savePort(task, { ...row, check: { ...row.check, state: 'stale', reason: error.message } });
+          return false;
+        }
+        if (!latestCheckBlocks(row)) return true;
+      }
+      if (!retry || !command) return false;
+    }
     const policy = verificationPolicy(task, run, row);
     if (sessions.skipTests?.(sessions.find(run.owner)) && testCommand(command, row.cwd)) {
       savePort(task, { ...row, check: { state: 'awaiting', head: row.head, reason: TESTS_REQUIRED } });
@@ -216,8 +237,8 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     if (pull.state === 'open' && !exactRemote(row, refs)) fail('Ветки PR в origin больше не соответствуют проверенному снимку');
     if (pull.state === 'merged' && !refs.base) fail('Целевая ветка слитого PR отсутствует в origin');
     if (await originUrl(row.cwd) !== remote.origin) fail('origin цели изменился');
-    await assertChecked(task, run, row);
     await sourceState(source);
+    await assertChecked(task, run, row);
     const proof = { head, base: row.target, state: pull.state, url: pull.html_url || ref.url, index,
       repo: remote.repo, origin: remote.origin, repoId: row.repoId, provider, reason: null };
     publishProof(task, source, row, proof);
@@ -226,6 +247,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
   }
   async function assertReady(task, run, { refresh = false, checksOnly = false, inspect = false } = {}) {
     if (!run || !active(task, run) || !run.sources.length) fail('Оригинал ожидает актуальной проверки и приёмки');
+    const checked = [];
     for (const source of run.sources) {
       if (inspect) await sourceState(source);
       else await assertSource(task, run, source);
@@ -233,14 +255,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         const row = rowFor(task, source, target);
         if (row?.status !== 'clean') fail('Ожидается перенос в ' + target);
         await assertChecked(task, run, row);
-        if (checksOnly && store.db.publicationChecks) {
-          const scope = publicationScope(store.db, row.cwd);
-          const latest = scope && store.db.publicationChecks[scope.key]?.required;
-          if (latest && latest.assignment === scope.assignment && latest.at >= (row.check.at ?? 0) &&
-              (latest.state !== 'passed' || !latest.ok || latest.timedOut)) {
-            fail('Последняя обязательная проверка цели не пройдена. Повторите проверку.');
-          }
-        }
+        checked.push({ source, target, row });
         if (checksOnly || !required(run, target)) continue;
         if (refresh && row.pull?.index) {
           const remote = await configuredOrigin(row.cwd);
@@ -250,6 +265,13 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
           await observePr(task, run, source, row, remote, row.pull);
         } else if (!acceptedPr(row.pull, row)) fail('Ожидается подтверждённый PR в ' + target);
       }
+    }
+    for (const { source, target, row } of checked) {
+      const current = rowFor(task, source, target);
+      if (current?.check !== row.check || current.head !== row.head || current.status !== 'clean' || !liveCheck(task, run, current)) {
+        fail('Проверка цели изменилась во время приёмки');
+      }
+      assertLatestCheck(current);
     }
     if (!active(task, run)) fail('Приёмка задачи изменилась');
   }

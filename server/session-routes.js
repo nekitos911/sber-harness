@@ -1,6 +1,6 @@
 import { redactHistory } from './acp-recovery.js';
-import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard } from './clipboard-attachments.js';
-import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch } from './transcript-view.js';
+import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard, outsideClipboard } from './clipboard-attachments.js';
+import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch, transcriptSkillActivity } from './transcript-view.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
 import { exactTaskIntent, hasTaskLink } from './task-intent.js';
@@ -80,10 +80,14 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       const where = taskEntryWorkspace(opts.cwd, opts.workspaceId);
       const root = where?.kind === 'root' ? where : null;
       const prepared = prepareTextWorkflow({ config, opts, text: opts.prompt, cwd: opts.cwd ?? where?.path, root, workspaces: db.workspaces });
-      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && exactTaskIntent(opts.prompt, config.integrations.tasks?.urlTemplate, existingTask);
-      if (ref) return (await openTaskInput(where, opts.prompt, opts, ref)).session;
+      const scope = workScope(body);
+      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && !Object.keys(scope).length &&
+        exactTaskIntent(outsideClipboard(opts.prompt).replace(attachmentBlock, ''), config.integrations.tasks?.urlTemplate, existingTask);
+      if (ref) {
+        const { session, delivery } = await openTaskInput(where, opts.prompt, opts, ref, null, { manualSend });
+        return { ...session, ...(delivery?.receipt && { receipt: delivery.receipt }) };
+      }
       if (where && prepared?.workflow.intent !== 'draft-sdd' && targetRequest(opts.prompt)) {
-        const scope = workScope(body);
         const task = releaseScopeTask(opts.prompt, scope);
         const plan = await planReleases(opts.prompt, '', task, null, where.kind ? task?.workspaceId : where.id);
         if (plan.targets || plan.releaseWarning) return (await openReleaseInput(where, opts.prompt, opts, plan, null, scope)).session;
@@ -127,6 +131,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   const OUTPUT_MAX = 64 * 1024;
   route('GET', '/api/sessions/:id/workflow', ({ params }) =>
     orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
+  route('GET', '/api/sessions/:id/skill-activity', ({ params, query }) =>
+    transcriptSkillActivity(sessions.messages(params.id), query.limit));
   route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
     const list = sessions.messages(params.id);
     if (query.view === 'user-nav') return userNavigation(list, query);
@@ -205,7 +211,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       const prior = routing.replayMessage(text, scope, delivery);
       if (prior) return prior;
       const local = sessions.readDelivery(session.id, clientMessageId);
-      if (local?.receipt.state === 'cancelled') return local;
+      if (local?.receipt.state === 'cancelled' && !session.plan) return local;
       if (local) {
         if (Object.keys(scope).length) fail(409, 'Сообщение уже принято без этого маршрута');
         return deliverHere();
@@ -225,8 +231,14 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       return deliverHere();
     }
     if (session.releaseIntake && !cut && !force) return answerRelease(session, { answer: displayText ?? text });
-    const first = !session.turnCount && !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' && !session.queue?.length;
-    const where = first && taskEntryWorkspace(session.cwd, session.workspaceId);
+    const freeChat = !session.workflow && !session.parentId && !session.taskId && session.kind === 'chat' && !session.queue?.length;
+    const first = freeChat && !session.turnCount;
+    const idleConversation = freeChat && ['idle', 'done'].includes(session.status) &&
+      !sessions.isRunning(session.id) && !sessions.executionQueued(session.id) && !session.turnClosing &&
+      !session.stopping && !session.continuedTo && !session.waitingFor && !session.openQuestionCount && !session.pendingQuestion &&
+      !session.interrupted && !session.acpRecovery && !session.startBlocked && !session.orchestrationPlan &&
+      (!session.workRoute || session.workRoute.strategy === 'direct' || !session.routingId && session.workRoute.executionMode === 'solo');
+    const where = (first || idleConversation) && taskEntryWorkspace(session.cwd, session.workspaceId);
     const prepared = first ? prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces }) : null;
     if (prepared?.workflow.intent === 'draft-sdd') {
       const withIssue = await attachDraftIssue(prepared, text);
@@ -242,13 +254,16 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
       const selected = routing.choose(session, { answer: text }, scope, delivery);
       if (selected) return selected;
     }
-    if (first && !cut && !force && !Object.keys(scope).length) {
-      const ref = where && exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask);
+    if (where && idleConversation && !cut && !force && !Object.keys(scope).length) {
+      const address = outsideClipboard(displayText ?? text).replace(attachmentBlock, '');
+      const ref = exactTaskIntent(address, config.integrations.tasks?.urlTemplate, existingTask);
       if (ref) {
         const result = await openTaskInput(where, text, session, ref, session, delivery);
         return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
-          : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
+          : { ...result.delivery, ...(!result.delivery && result.session.jumped && { jumped: true }), sessionId: result.session.id, routing: result.routing };
       }
+    }
+    if (first && !cut && !force && !Object.keys(scope).length) {
       if (where && targetRequest(displayText ?? text)) {
         const plan = await planReleases(displayText ?? text, '', releaseScopeTask(displayText ?? text), null, where.id);
         if (plan.targets || plan.releaseWarning) {
@@ -306,6 +321,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   route('POST', '/api/sessions/:id/answer', ({ params, body }) => {
     const answer = check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' });
     const s = sessions.get(params.id);
+    if (s.peerChoice?.questionId === answer.questionId) return sessions.hooks.peerChoice(s, answer);
     if (s.releaseProposal?.questionId === answer.questionId) return answerReleaseProposal(s, answer);
     return answerRelease(s, answer) ?? routing.choose(s, answer) ?? sessions.answerQuestion(params.id, answer);
   });

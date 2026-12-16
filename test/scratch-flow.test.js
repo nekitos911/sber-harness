@@ -98,6 +98,46 @@ test('temporary helpers do not extend to an adjacent attempt, runtime, registry 
   assert.equal(nativeScratchRoot(data, actor, helper), null);
 });
 
+test('поиск навыков для модели учитывает видимость, доступ и роль', async t => {
+  const cwd = tmpDir();
+  const skillsDir = path.join(cwd, 'skills');
+  for (const [name, header] of [
+    ['model', 'user-invocable: false\nrole: implementer\nstage: requirements\n'],
+    ['manual', 'disable-model-invocation: true\n'],
+    ['hidden-secret', 'user-invocable: false\ndisable-model-invocation: true\n'],
+    ['file-off-secret', 'disabled: true\n'],
+    ['profile-off-secret', 'name: blocked-alias\n'],
+    ['path-secret', 'paths: ["src/**/*.tsx"]\n'],
+    ['manual-path-secret', 'disable-model-invocation: true\npaths: ["src/**/*.tsx"]\n'],
+    ['other-role-secret', 'role: coordinator\n'],
+    ['other-stage-secret', 'stage: profile\n'],
+  ]) {
+    const dir = path.join(skillsDir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\ndescription: scope-probe ' + name + '\n' + header + '---\nPRIVATE-BODY');
+  }
+  const h = await startTestServer({ agents: { fixture: { launcher: 'gigacode', isolatedHome: true,
+    skillsDir, disabledSkills: ['blocked-alias'], modelsDiscovery: null, userHooks: false, approvalModes: ['default', 'plan'] } } });
+  t.after(async () => { await h.close(); rmrf(cwd); });
+  const search = async (approvalMode, skill_query = 'scope-probe') => {
+    const opened = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd, approvalMode });
+    assert.equal(opened.status, 200, opened.body.error);
+    const result = await h.api('POST', '/api/agent/inspect_context', { skill_query },
+      { 'x-harness-session': opened.body.id });
+    assert.equal(result.status, 200, result.body.error);
+    return result.body.matchingSkills;
+  };
+  const visible = await search('default');
+  assert.deepEqual(visible.map(item => item.name), ['model']);
+  assert.deepEqual(await search('default', 'manual'), [{ name: 'manual', disabled: false, manualOnly: true }]);
+  assert.equal(visible[0].source, path.join(skillsDir, 'model', 'SKILL.md'));
+  assert.equal(visible[0].disabled, false);
+  assert.doesNotMatch(JSON.stringify(visible), /secret|PRIVATE-BODY/);
+  assert.deepEqual(await search('plan'), []);
+  fs.writeFileSync(visible[0].source, '---\ndescription: scope-probe model\ndisabled: true\n---\nPRIVATE-BODY');
+  assert.deepEqual(await search('default'), []);
+});
+
 async function exercise(t, area, finish = 'cancelled') {
   const temp = tmpDir();
   const root = path.join(temp, 'projects');
@@ -113,7 +153,9 @@ async function exercise(t, area, finish = 'cancelled') {
   fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
   if (area === 'excluded') fs.writeFileSync(path.join(temp, 'settings.json'), JSON.stringify({ tools: { exclude: ['write_file'] } }));
   const h = await startTestServer({ defaultAgent: 'fixture', workspaces: { root, repos: ['one', 'two'] },
-    orchestration: { strategy: 'adaptive' }, recovery: { autoResume: false },
+    // Measure exactly one paid turn here. The delegation scenario checks the separately scheduled reminder.
+    orchestration: { strategy: 'adaptive', ...(area === 'live' && { smartFeatures: { followThrough: false } }) },
+    recovery: { autoResume: false },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, isolatedHome: true,
       cliEntry: fileURLToPath(new URL('./fixtures/acp-scratch-flow.mjs', import.meta.url)), modelsDiscovery: null,
       transport: 'acp', acpClientFs: true, approvalMode: 'auto', approvalModes: ['auto', 'default', 'plan'],
@@ -173,25 +215,38 @@ async function exercise(t, area, finish = 'cancelled') {
     }, { what: 'ACP turn ' + turn });
     const previous = await settled(1);
     assert.equal(previous.workRoute.executionMode, 'solo');
-    const send = async (text, turn) => {
+    const send = async (text, turn, finalTurn = turn) => {
       const response = await h.api('POST', route + '/messages', { text, clientMessageId: 'flow-followup-' + turn, manualSend: true });
       assert.equal(response.status, 200, response.body.error);
-      return settled(turn);
+      return settled(finalTurn);
     };
     const quoted = await send('Изучи фразу «Распредели отчёты между агентами»', 2);
     assert.equal(quoted.workRoute.executionMode, 'solo');
-    const next = await send('Продолжи. Распредели оставшуюся работу между агентами. Код менять не надо.', 3);
+    const next = await send('Продолжи. Распредели оставшуюся работу между агентами. Код менять не надо.', 3, 4);
     assert.equal(next.workRoute.executionMode, 'team');
     assert.equal(next.workRoute.id, previous.workRoute.id);
     const lines = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const prompts = lines.filter(r => r.prompt);
-    assert.equal(prompts.length, 3);
+    assert.equal(prompts.length, 4);
     assert.equal(prompts[0].sessionId, prompts[2].sessionId);
-    assert.doesNotMatch(prompts[1].prompt, /submit_plan/);
-    assert.match(prompts[2].prompt, /plan_status.*submit_plan/s);
-    assert.match(prompts[2].prompt, /writePaths/);
-    assert.match(prompts[2].prompt, /criteria/);
-    assert.equal(lines.at(-1).nextAction, 'submit_plan');
+    assert.equal(prompts[2].sessionId, prompts[3].sessionId);
+    assert.doesNotMatch(prompts[1].prompt, /Распределение уже выбрано/);
+    assert.match(prompts[2].prompt, /assess_work.*submit_plan/s);
+    assert.match(prompts[3].prompt, /plan_status.*submit_plan/s);
+    assert.doesNotMatch(prompts[3].prompt, /Распредели оставшуюся работу между агентами/);
+    const choices = lines.filter(r => r.assessed);
+    assert.equal(choices.length, 1);
+    const messages = (await h.api('GET', route + '/messages')).body;
+    const source = messages.find(m => m.clientMessageId === 'flow-followup-3');
+    assert.ok(source);
+    const [choice] = choices;
+    assert.equal(choice.sourceId, source.id);
+    assert.match(choice.reason, /независим/);
+    assert.equal(choice.hasPlan, false);
+    assert.equal(choice.nextAction, 'submit_plan');
+    assert.match(choice.planHint, /workspace_list.*submit_plan/);
+    assert.match(choice.planTool, /writePaths/);
+    assert.match(choice.planTool, /acceptance/);
     return;
   }
   if (area === 'answered') {
@@ -234,7 +289,12 @@ async function exercise(t, area, finish = 'cancelled') {
     assert.equal(state.liveTokenDays, undefined);
     assert.equal(state.context.tokens, 22);
     assert.ok(!frames.some(s => s.liveTokenDays && s.tokensIn > 0));
-    assert.match(records[0].prompt, /Распределение уже выбрано/);
+    assert.match(records[0].prompt, /assess_work/);
+    const [{ assessed, sourceId, nextAction }] = records.filter(r => r.assessed);
+    const history = (await h.api('GET', route + '/messages')).body;
+    assert.equal(assessed, true);
+    assert.equal(sourceId, history.find(m => m.clientMessageId === clientMessageId)?.id);
+    assert.equal(nextAction, 'submit_plan');
     return;
   }
   const messages = (await h.api('GET', route + '/messages')).body;

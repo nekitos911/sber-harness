@@ -331,7 +331,7 @@ function savePrefs(prev: State) {
   } catch { /* storage unavailable: prefs stay in memory */ }
 }
 
-const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
+export const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
 const paused = () => () => {}
 
 /** Selector must return a stored reference (or a primitive), never a fresh object. */

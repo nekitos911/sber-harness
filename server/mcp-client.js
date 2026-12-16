@@ -618,14 +618,28 @@ function stdioTransport(name, cfg, root, disconnected) {
   };
 }
 
-function parseSse(text, id) {
-  for (const event of text.split(/\r?\n\r?\n/)) {
-    const data = event.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
-    if (!data) continue;
-    try {
-      const msg = JSON.parse(data);
-      if (msg.id === id) return msg;
-    } catch {}
+async function readSseResponse(response, id) {
+  const decoder = new TextDecoder();
+  let size = 0;
+  let partialLine = '';
+  let data = [];
+  // Returning from the stream iterator cancels the unread body.
+  for await (const chunk of response.body || []) {
+    size += chunk.byteLength;
+    if (size > RPC_MAX_BYTES) throw new Error('MCP response exceeds byte limit');
+    const lines = decoder.decode(chunk, { stream: true }).split('\n');
+    lines[0] = partialLine + lines[0];
+    partialLine = lines.pop();
+    for (const raw of lines) {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+      if (line || !data.length) continue;
+      const event = data.join('\n');
+      data = [];
+      let msg;
+      try { msg = JSON.parse(event); } catch { continue; }
+      if (validRpcMessage(msg) && msg.id === id && !Object.hasOwn(msg, 'method')) return msg;
+    }
   }
   return null;
 }
@@ -652,12 +666,15 @@ function httpTransport(name, cfg, getHeaders = () => cfg.headers) {
     const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...getHeaders() };
     if (sessionId) headers['mcp-session-id'] = sessionId;
     if (protocolVersion) headers['mcp-protocol-version'] = protocolVersion;
-    let res, text;
+    let res, message;
     const signal = AbortSignal.timeout(ms);
     try {
       res = await fetch(cfg.url, { method: 'POST', redirect: 'error', headers, body: JSON.stringify(body), signal, ...(dispatcher ? { dispatcher } : {}) });
       sessionId = res.headers.get('mcp-session-id') || sessionId;
-      if (res.ok && body.id != null) text = await boundedResponse(res);
+      if (res.ok && body.id != null) {
+        message = (res.headers.get('content-type') || '').includes('text/event-stream')
+          ? await readSseResponse(res, body.id) : await boundedResponse(res);
+      }
       else await res.body?.cancel();
     } catch (e) {
       // a bare «fetch failed» says nothing about what to fix: name the reason and the address that did not answer
@@ -669,8 +686,7 @@ function httpTransport(name, cfg, getHeaders = () => cfg.headers) {
       throw rpcError(name, { message: 'HTTP ' + res.status, kind });
     }
     if (body.id == null) return null;
-    // shortcut: an SSE response is read to its end; streamable-HTTP servers close it after the response.
-    const msg = (res.headers.get('content-type') || '').includes('text/event-stream') ? parseSse(text, body.id) : JSON.parse(text);
+    const msg = typeof message === 'string' ? JSON.parse(message) : message;
     if (!validRpcMessage(msg) || msg.id !== body.id || msg.method) throw rpcError(name, { message: 'в потоке событий нет ответа JSON-RPC' });
     if (msg.error) throw rpcError(name, msg.error);
     return msg.result;

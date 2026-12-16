@@ -1,4 +1,14 @@
-const EXECUTE = ['сделай', 'реализуй', 'выполни'];
+const TASK_KEY = /^[A-Z][A-Z0-9_]*-\d+$/;
+const TASK_REF = /^(?:\[[^\]\r\n]+\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>()"«»]+)|([A-Z][A-Z0-9_]*-\d+))(?=$|\s|[.!…,;:?](?=$|\s))/u;
+
+function taskReference(text, template) {
+  const match = TASK_REF.exec(text);
+  if (!match) return null;
+  const raw = match.slice(1).find(Boolean);
+  const ref = match[3] ? raw.replace(/[.!…,;:]+$/u, '') : raw;
+  const key = TASK_KEY.test(ref) ? ref : trackerTaskKey(ref, template);
+  return { ref, key, tail: text.slice(ref.length === raw.length ? match[0].length : ref.length) };
+}
 // Bind bulk execution to board identities before any worker slots are allocated.
 export function batchTaskTargets(text, tasks, workspaceIds, template) {
   // Only a list explicitly addressed for execution. Never interpret incidental ticket
@@ -8,10 +18,15 @@ export function batchTaskTargets(text, tasks, workspaceIds, template) {
     const ids = new Set();
     for (const line of list[1].split(/\r?\n/)) {
       if (!line.trim()) continue;
-      for (const value of line.trim().replace(/^[-*]\s+/, '').split(/[,;\s]+/).filter(Boolean)) {
-        const key = /^[A-Z][A-Z0-9_]*-\d+$/.test(value) ? value : configuredTaskKey(value, template);
-        if (!key) return null;
-        ids.add(key);
+      let rest = line.trim().replace(/^[-*]\s+/, '');
+      while (rest) {
+        const target = taskReference(rest, template);
+        if (!target?.key) return null;
+        ids.add(target.key);
+        if (/^[.!…]?$/u.test(target.tail.trim())) break;
+        if (!/^[,;\s]/u.test(target.tail)) return null;
+        rest = target.tail.replace(/^[,;\s]+/u, '');
+        if (!rest) return null;
       }
     }
     if (ids.size < 2) return null;
@@ -56,29 +71,35 @@ export function nearWord(word, expected) {
 }
 
 export function exactTaskIntent(text, template, knownKey = () => false, allowExplicit = false) {
-  const clean = text.trimStart();
-  // The plural is one edit away from «задачу», but must never launch only the first item.
-  if (/^(?:возьми(?: в работу)?|выполни|сделай|реализуй)\s+(?:задачи|пачку задач)(?=[:\s])/iu.test(clean)) return null;
-  const defect = /^(?:исправь|поправь|почини)\s+(?:баг|ошибку)\s+(?:по ссылке\s+)?/iu.exec(clean);
-  const marker = /^([а-яё]+)\s+([а-яё]+)\s+(?:по\s+ссылке\s+)?/iu.exec(clean);
-  const natural = marker && EXECUTE.some((word) => nearWord(marker[1].toLowerCase(), word)) && nearWord(marker[2].toLowerCase(), 'задачу');
-  const take = /^возьми\s+в\s+работу\s+(?:задачу\s+)?/iu.exec(clean);
-  const slash = allowExplicit && /^\/full-task(?:-harness)?\s+/.exec(clean);
-  if (!defect && !natural && !take && !allowExplicit) return null;
-  const rest = clean.slice(natural ? marker[0].length : defect?.[0].length || take?.[0].length || slash?.[0].length || 0);
-  const target = /^(?:\[[^\]\r\n]+\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>]+)|([A-Z][A-Z0-9_]*-\d+))(?=$|\s)/.exec(rest);
+  const clean = text.trim().replace(/^пожалуйста[, \t]+/iu, '');
+  const command = /^(?:(?:сд(?:ел|ле)ай|реализуй|выполни)\s+задачу|(?:исправь|поправь|почини)\s+(?:баг|ошибку)|возьми\s+в\s+работу(?:\s+задачу)?|(?<postposed>возьми\s+задачу))(?::[ \t]*|[ \t]+)(?:по[ \t]+ссылке[ \t]+)?/iu.exec(clean);
+  const slash = allowExplicit && /^\/full-task(?:-harness)?[ \t]+/u.exec(clean);
+  if (!command && !allowExplicit) return null;
+  const target = taskReference(clean.slice(command?.[0].length ?? slash?.[0].length ?? 0), template);
   if (!target) return null;
-  const ref = target.slice(1).find(Boolean)?.replace(/[.,;]$/, '');
-  if (!ref || (/^https?:/.test(ref) ? !trackedTaskUrl(ref, template) : !allowExplicit && !knownKey(ref))) return null;
-  const otherLinks = [...rest.slice(target[0].length).matchAll(/https?:\/\/[^\s<>()]+/g)]
-    .map(([url]) => url.replace(/[.,;]$/, '')).filter((url) => trackedTaskUrl(url, template));
-  const canonical = (url) => url.replace(/[?#].*$/, '').replace(/\/$/, '');
-  if (otherLinks.some((url) => canonical(url) !== canonical(ref))) {
-    throw Object.assign(new Error('Укажите одну задачу: в поручении несколько разных ссылок'), { status: 409 });
+  const { ref, key } = target;
+  const explicitTrackerKey = allowExplicit && !command && !/^T-\d+$/u.test(ref);
+  if (!knownKey(ref) && !(key && (knownKey(key) || /^https?:\/\//u.test(ref) || explicitTrackerKey))) return null;
+
+  let tail = target.tail;
+  if (command?.groups.postposed) {
+    const suffix = /^[ \t]+в[ \t]+работу(?=$|[\s.!…,;:?])/iu.exec(tail);
+    if (!suffix) return null;
+    tail = tail.slice(suffix[0].length);
   }
-  const notes = rest.slice(target[0].length).trim();
-  if (/^(?:[,.;—-]\s*)?не\s+(?:выполняй|реализуй|делай|запускай)(?=\s|$)/iu.test(notes)) return null;
-  return { ref, notes };
+  const completion = tail.replace(/^[ \t]*[.!…,;:—-]*[ \t]*/u, '');
+  const header = completion.split(/\r?\n/u, 1)[0];
+  const notes = completion.trim();
+  // Only another operand is a conflicting address. Later references can describe dependencies.
+  const second = taskReference(notes.replace(/^(?:и|или|либо)[ \t]+/iu, ''), template);
+  if (second && (second.key || knownKey(second.ref))) {
+    throw Object.assign(new Error('Укажите одну задачу: в поручении несколько адресатов'), { status: 409 });
+  }
+  if (/[?]/u.test(header) || ref.endsWith('?') ||
+      /^(?:или|либо|если|например)(?![\p{L}])/iu.test(notes) ||
+      /(?:^|[\r\n.!;]\s*)это[ \t]+(?:пример|цитата)(?![\p{L}])/iu.test(notes) ||
+      /(?:^|[\s,;.!—])не[ \t]+(?:выполняй|выполнить|реализуй|делай|запускай|бери)(?![\p{L}])/iu.test(notes)) return null;
+  return { ref, key, notes };
 }
 
 export function configuredTaskKey(ref, template) {
@@ -90,20 +111,21 @@ export function configuredTaskKey(ref, template) {
     const comparable = configured[1] ? ref : ref.replace(/[?#].*$/, '');
     if (!comparable.startsWith(configured[0]) || !comparable.endsWith(configured[1])) return null;
     const key = comparable.slice(configured[0].length, comparable.length - configured[1].length);
-    return /^[A-Z][A-Z0-9_]+-\d+$/.test(key) ? key : null;
+    return TASK_KEY.test(key) ? key : null;
   } catch { return null; }
 }
 
-function trackedTaskUrl(ref, template) {
-  if (template?.includes('{key}')) return !!configuredTaskKey(ref, template);
+function trackerTaskKey(ref, template) {
+  if (template?.includes('{key}')) return configuredTaskKey(ref, template);
   try {
     const url = new URL(ref);
-    return !url.username && !url.password && /\/swtr\/units\/all\/unit\/[A-Z][A-Z0-9_]+-\d+\/?$/.test(url.pathname);
-  } catch { return false; }
+    if (!/^https?:$/u.test(url.protocol) || url.username || url.password) return null;
+    return /\/swtr\/units\/all\/unit\/([A-Z][A-Z0-9_]*-\d+)\/?$/u.exec(url.pathname)?.[1] ?? null;
+  } catch { return null; }
 }
 
 export function hasTaskLink(text, template) {
-  return [...text.matchAll(/https?:\/\/[^\s<>]+/g)].some(([url]) => trackedTaskUrl(url, template));
+  return [...text.matchAll(/https?:\/\/[^\s<>()]+/g)].some(([url]) => trackerTaskKey(url.replace(/[.!…,;:]+$/u, ''), template));
 }
 
 export const nativeTemplate = (template) =>

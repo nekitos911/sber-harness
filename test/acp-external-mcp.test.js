@@ -175,9 +175,18 @@ async function routedFixture(t, { approvalMode = 'auto', mcpDisabled = [], proje
   return { h, ws, state, call, lead, root, temp, repo, log, userSettingsPath };
 }
 
+function assertTeamAssessment(messages, turn) {
+  const source = messages.find(m => m.kind === 'user' && m.from === 'user' && m.turn === turn);
+  assert.ok(source);
+  const calls = messages.filter(m => m.turn === turn && m.tool?.name === 'mcp__harness__assess_work');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].tool.status, 'ok');
+  assert.equal(calls[0].tool.input?.source_message_id, source.id);
+}
+
 test('a lead that looked up the team but ended before dispatch gets one targeted continuation', async t => {
   const { h, state, lead } = await routedFixture(t, {
-    prompt: 'Проверь каждый проект и собери отчёты. #survey-only #end-turn',
+    prompt: 'Проверь каждый проект и собери отчёты. #survey-only #end-turn\n#fixture-choose-team',
   });
   const leadState = async () => (await state()).find(s => s.id === lead.id);
   const completed = await waitFor(async () => {
@@ -187,6 +196,7 @@ test('a lead that looked up the team but ended before dispatch gets one targeted
   assert.equal(completed.turnCount, 2);
   assert.ok(!completed.orchestrationPlan);
   const msgs = (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body;
+  assertTeamAssessment(msgs, 1);
   const follow = msgs.filter(m => m.kind === 'user' && m.from === 'harness');
   assert.equal(follow.length, 1);
   assert.match(follow[0].text, /submit_plan/);
@@ -196,10 +206,11 @@ test('a lead that looked up the team but ended before dispatch gets one targeted
 
 test('a full access project team retains the coordinator shell and shares enabled connections with readers and writers', async t => {
   const { h, ws, state, call, lead } = await routedFixture(t, { project: true,
-    prompt: 'Распредели работу между агентами. #local-permission #end-turn' });
+    prompt: 'Распредели работу между агентами. #local-permission #end-turn\n#fixture-choose-team' });
   const messages = async sid => (await h.api('GET', '/api/sessions/' + sid + '/messages')).body;
   const leader = (await state()).find(s => s.id === lead.id);
   assert.equal(leader.workRoute?.executionMode, 'team');
+  assertTeamAssessment(await messages(lead.id), 1);
   assert.ok((await messages(lead.id)).some(m => m.tool?.name === 'run_shell_command' &&
     m.tool.status === 'ok' && m.tool.autoApproved), 'lead shell');
   const agents = [
@@ -228,7 +239,8 @@ test('a full access project team retains the coordinator shell and shares enable
 });
 
 test('ordinary project plans can be closed from the owning chat and a new request can delegate again', async t => {
-  const { h, ws, state, call, lead } = await routedFixture(t, { project: true, mcpDisabled: ['fixture'] });
+  const { h, ws, state, call, lead } = await routedFixture(t, { project: true, mcpDisabled: ['fixture'],
+    prompt: 'Распредели работу между агентами. #end-turn\n#fixture-choose-team' });
   const plan = { nodes: [{ id: 'check', workspaceId: ws.id, access: 'write', writePaths: ['result.md'],
     goal: 'Inspect', requiredMcp: [{ server: 'fixture', tool: 'validateSpec' }], acceptance: ['report'] }], scopeFromNodes: true };
   const created = await call('submit_plan', plan);
@@ -238,27 +250,37 @@ test('ordinary project plans can be closed from the owning chat and a new reques
   assert.equal(owner.canManagePlan, true);
   assert.ok(!owner.canSelectOutput);
   const url = '/api/sessions/' + lead.id;
-  const offer = (await h.api('GET', url + '/plan-actions')).body;
-  assert.equal(offer.canRetire, true, JSON.stringify(offer));
+  const offer = await waitFor(async () => {
+    const actions = (await h.api('GET', url + '/plan-actions')).body;
+    return actions.canRetire && actions;
+  }, { what: 'the pending plan can be retired after the ACP turn settles' });
   const closed = await h.api('POST', url + '/plan-actions', {
     action: 'retire', planId: offer.planId, revision: offer.revision, turn: offer.turn,
   });
   assert.equal(closed.status, 200, JSON.stringify(closed.body));
   assert.equal((await current()).role, 'solo');
-  const sent = await h.api('POST', url + '/messages', { text: 'Подключи агентов для независимых проверок. #end-turn',
+  const sent = await h.api('POST', url + '/messages', { text: 'Подключи агентов для независимых проверок. #end-turn\n#fixture-choose-team',
     clientMessageId: 'new-project-request' });
   assert.equal(sent.status, 200);
-  await waitFor(async () => { const s = await current(); return s.status === 'idle' && s.turnCount > 1; });
+  await waitFor(async () => {
+    const s = await current();
+    return s.status === 'idle' && !s.turnClosing && s.workRoute?.executionMode === 'team' && s;
+  }, { what: 'the next user request selects a team after retirement' });
+  const history = (await h.api('GET', url + '/messages')).body;
+  const request = history.filter(m => m.clientMessageId === 'new-project-request');
+  assert.equal(request.length, 1);
+  assertTeamAssessment(history, request[0].turn);
   assert.equal((await call('plan_status', {})).body.nextAction, 'submit_plan');
 });
 
 test('a shared-folder conversation that starts with a question can delegate a subsequent assignment', async t => {
   const { h, state, call, lead } = await routedFixture(t, { prompt: 'Как устроен проект?' });
   const sent = await h.api('POST', '/api/sessions/' + lead.id + '/messages', {
-    text: 'Проверь каждый сервис и собери отчёты. #end-turn', clientMessageId: 'batch-after-question' });
+    text: 'Проверь каждый сервис и собери отчёты. #end-turn\n#fixture-choose-team', clientMessageId: 'batch-after-question' });
   assert.equal(sent.status, 200, JSON.stringify(sent.body.error));
   const next = await waitFor(async () => (await state()).find(s => s.id === lead.id && s.turnCount >= 2 && s.status === 'idle'));
   assert.equal(next.workRoute?.executionMode, 'team');
+  assertTeamAssessment((await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body, 2);
   assert.equal((await call('plan_status', {})).body.nextAction, 'submit_plan');
 });
 

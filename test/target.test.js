@@ -124,7 +124,8 @@ test('import one issue by key or tracker link, even if not assigned to me; dedup
   assert.equal(tasks.all().length, before, 'already imported by the sync: the same task');
   assert.equal(byLink.externalId, 'PROJ-14904');
   assert.match(byLink.description, /кешировать справочник/);
-  fs.copyFileSync(path.join(fixtures, 'onework.sbertrack_getIssue.json'), path.join(fixtures, 'onework.sbertrack_getIssue.PROJ-20001.json'));
+  fs.writeFileSync(path.join(fixtures, 'onework.sbertrack_getIssue.PROJ-20001.json'),
+    text('# PROJ-20001 — Тестовая задача\n- **Status**: development\n\nОписание задачи.'));
   const fresh = await importIssue({ config: { ...cfg, integrations: { ...cfg.integrations, tasks: { ...cfg.integrations.tasks, urlTemplate: '' } } }, mcp, tasks, ref: 'https://other.example/unit/PROJ-20001' });
   assert.deepEqual([fresh.externalId, fresh.status, fresh.externalUrl, tasks.all().length], ['PROJ-20001', 'in_progress', 'https://other.example/unit/PROJ-20001', before + 1]);
   await assert.rejects(importIssue({ config: cfg, mcp, tasks, ref: 'нет ключа' }), (e) => e.status === 400);
@@ -339,7 +340,7 @@ test('file search keeps identical names and scopes results to the requested work
 });
 
 test('onStartTransition: tracker transition after take-into-work, best effort', async () => {
-  fs.copyFileSync(path.join(FIX, 'onework.tool-error.json'), path.join(fixtures, 'onework.sbertrack_updateIssueStatus.PROJ-99001.json'));
+  fs.copyFileSync(path.join(FIX, 'onework.tool-error.json'), path.join(fixtures, 'onework.sbertrack_updateIssueStatus.PROJ-99002.json'));
   const repo = makeRepo(path.join(dir, 'start repo'));
   const h = await startTestServer({
     mcpServers: { onework: stub('onework') },
@@ -359,9 +360,9 @@ test('onStartTransition: tracker transition after take-into-work, best effort', 
     assert.deepEqual(calls().find((c) => c.tool === 'sbertrack_updateIssueStatus').args, { key: 'PROJ-14904', transition: 'development', comment: 'Взято в работу через harness' });
     await h.api('POST', `/api/sessions/${s.id}/stop`);
 
-    const bad = await mk('PROJ-99001');
+    const bad = await mk('PROJ-99002');
     const r = await h.api('POST', `/api/tasks/${bad.id}/start`, { agent: 'mock' });
-    assert.equal(r.status, 200, 'a tracker failure never fails the start');
+    assert.equal(r.status, 200, 'a failed tracker transition never fails the start');
     const st = (await h.api('GET', '/api/state')).body;
     assert.ok(st.tasks.find((t) => t.id === bad.id).log.some((l) => /^⚠ Трекер: не удалось \(переход «development»\): .*not found \(404\)/.test(l.text)));
     assert.ok(st.notifications.some((n) => n.taskId === bad.id && n.kind === 'error'));

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { installedVerificationOutcome } from '../server/orchestration-evidence.js';
+import { acpEvents } from '../server/acp.js';
+import { installedVerificationOutcome, structuredObservation } from '../server/orchestration-evidence.js';
 import { createNativeWorkflow } from '../server/native-workflow.js';
 
 const cwd = path.resolve('test-worktree');
@@ -67,6 +68,47 @@ test('wrong attempt, stale event, failed status or incomplete execution cannot c
   }
   assert.equal(gate(cmd, [ok], attempt, { ...actor, workflowVerifier: { id: 'old' } }).passed, false);
   assert.equal(gate(cmd, [observed(cmd, { exitCode: 2 }), ok]).passed, true);
+});
+
+test('installed procedure retains complete shell evidence within its UTF-8 budget', () => {
+  const cmd = 'node verify.mjs chosen';
+  const frame = fs.readFileSync(new URL('./fixtures/gigacode.acp-toolcall.ndjson', import.meta.url), 'utf8')
+    .trimEnd().split(/\r?\n/).map(line => JSON.parse(line).params?.update)
+    .find(update => update?.rawOutput?.type === 'shell_result' && update.status === 'completed');
+  assert.equal(frame.rawOutput.text, frame.rawOutput.output);
+  assert.deepEqual(structuredObservation(frame.rawOutput), frame.rawOutput);
+  const ascii = 'x'.repeat(17000);
+  const multibyte = '\u044f';
+  const negative = JSON.stringify({ success: false, detail: ascii });
+  for (const [label, output, extra, state, retained = true] of [
+    ['ASCII', ascii, {}, 'passed'],
+    ['UTF-8 within budget', multibyte.repeat(12000), {}, 'passed'],
+    ['nonzero exit', ascii, { exitCode: 2 }, 'failed'],
+    ['structured negative verdict', negative, {}, 'failed'],
+    ['truncated', ascii, { truncated: true }, undefined],
+    ['ASCII over budget', 'x'.repeat(32768), {}, undefined, false],
+    ['UTF-8 over budget', multibyte.repeat(17000), {}, undefined, false],
+    ['different fields', ascii, { text: ascii + 'different' }, undefined, false],
+    ['other result type', ascii, { type: 'other' }, undefined, false],
+  ]) {
+    const rawOutput = { ...frame.rawOutput, directory: cwd, text: output, output, ...extra };
+    const { text, ...expected } = rawOutput;
+    const event = acpEvents({ ...frame, rawOutput }).find(event => event.type === 'tool_result');
+    const observation = structuredObservation(event.observation);
+    if (retained) {
+      assert.ok(observation && !Object.hasOwn(observation, 'text'), label);
+      assert.deepEqual(observation, expected, label);
+      assert.ok(Buffer.byteLength(JSON.stringify(observation)) <= 32768, label);
+    } else {
+      assert.equal(observation, undefined, label);
+    }
+    assert.equal(rawOutput.text, text, label);
+    const message = observed(cmd);
+    Object.assign(message.tool, { observation, output: event.output, isError: event.isError });
+    const result = gate(cmd, [message]);
+    assert.equal(result.outcomes[0]?.state, state, label);
+    assert.equal(result.passed, state === 'passed', label);
+  }
 });
 
 test('a different change cannot be certified by a matching command string or a foreign status report', () => {

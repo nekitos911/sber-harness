@@ -23,6 +23,7 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const worker = await waitFor(async () => (await state()).sessions.find((session) => session.parentId === owner.id && session.plan && session.pid));
   const post = (body) => h.api('POST', '/api/sessions/' + worker.id + '/messages', body);
+  const receipt = (id) => h.api('GET', '/api/sessions/' + worker.id + '/delivery/' + id);
   const queuedText = 'Informational note during the turn\n#hang 5000';
   const queued = await post({ text: queuedText, clientMessageId: 'running-worker-info', deliveryMode: 'queue' });
   assert.equal(queued.status, 200, JSON.stringify(queued.body));
@@ -46,12 +47,16 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.equal(reported.body.state, 'accepted', JSON.stringify(reported.body));
   const accepted = await chat(worker.id);
   const preserved = await waitFor(async () => (await history(worker.id)).find((message) => message.text === pending.text));
-  assert.equal(preserved.deliveryState, 'completed');
+  assert.equal(preserved.deliveryState, 'not_received');
+  assert.equal(preserved.planDelivery, 'not_received');
+  assert.equal(preserved.coordinatorSessionId, owner.id);
+  assert.equal((await receipt(pending.clientMessageId)).body.receipt.state, 'not_received');
   assert.equal((await chat(worker.id)).turnCount, accepted.turnCount);
   const note = { text: 'Thanks for the evidence', clientMessageId: 'accepted-worker-info' };
   const stored = await post(note);
   assert.equal(stored.status, 200);
   assert.equal(stored.body.receipt.state, 'completed');
+  assert.equal(stored.body.receipt.planDelivery, 'note');
   assert.equal((await post(note)).body.receipt.id, stored.body.receipt.id);
   assert.equal((await chat(worker.id)).turnCount, accepted.turnCount);
   assert.equal((await history(worker.id)).filter((message) => message.text === note.text).length, 1);
@@ -60,6 +65,31 @@ test('a standalone plan chat receives user input and records accepted notes with
   const revised = { text: 'Уточнение исходного требования', clientMessageId: 'accepted-worker-clarification', intent: 'clarification' };
   const rename = fs.renameSync;
   const dbPath = path.join(h.dataDir, 'db.json');
+  const transcript = path.join(h.dataDir, 'transcripts', worker.id + '.json');
+  const lateNote = { text: 'Note awaiting transcript storage', clientMessageId: 'late-note-storage' };
+  fs.renameSync = (from, to) => {
+    if (to === transcript) throw Object.assign(new Error('simulated unavailable transcript'), { code: 'EPERM' });
+    return rename(from, to);
+  };
+  try {
+    assert.equal((await post(lateNote)).status, 503);
+    assert.equal((await receipt(lateNote.clientMessageId)).body.receipt.state, 'queued');
+  } finally { fs.renameSync = rename; }
+  assert.equal((await post(lateNote)).body.receipt.state, 'completed');
+  assert.equal((await history(worker.id)).filter((message) => message.text === lateNote.text).length, 1);
+  fs.renameSync = (from, to) => {
+    if (to === dbPath && Object.values(JSON.parse(fs.readFileSync(from, 'utf8')).orchestrationPlans)
+      .some((record) => record.revision > plan.body.revision)) {
+      throw Object.assign(new Error('simulated unavailable acceptance checkpoint'), { code: 'EPERM' });
+    }
+    return rename(from, to);
+  };
+  try {
+    assert.equal((await post(revised)).status, 503);
+    assert.equal((await receipt(revised.clientMessageId)).status, 404);
+    assert.equal((await call(owner.id, 'plan_status', {})).body.revision, plan.body.revision);
+    assert.ok(!(await history(worker.id)).some((message) => message.text === revised.text));
+  } finally { fs.renameSync = rename; }
   let rejectedRelay = false;
   fs.renameSync = (from, to) => {
     if (to === dbPath && JSON.parse(fs.readFileSync(from, 'utf8')).sessions.find((s) => s.id === owner.id)?.queue
@@ -84,9 +114,11 @@ test('a standalone plan chat receives user input and records accepted notes with
     defaultAgent: 'mock', workspaces: { repos: [repo] }, history: { adopt: false }, mcpServersFrom: null,
     agents: { mock: { modelsDiscovery: null } },
   } });
-  const request = (method, endpoint, body) => fetch(reopened.url + endpoint, { method, headers: {
+  const response = (method, endpoint, body, headers = {}) => fetch(reopened.url + endpoint, { method, headers: {
     'x-harness-token': reopened.token, 'content-type': 'application/json',
-  }, body: body && JSON.stringify(body) }).then((response) => response.json());
+    ...headers,
+  }, body: body && JSON.stringify(body) });
+  const request = (...args) => response(...args).then((response) => response.json());
   const restored = () => request('GET', '/api/sessions/' + owner.id + '/messages');
   const relayed = await waitFor(async () => (await restored()).find((message) => message.text.includes(revised.text)));
   assert.equal(relayed.from, 'harness');
@@ -94,6 +126,51 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.ok(relayed.text.includes(changed.body.receipt.id));
   assert.equal((await request('POST', '/api/sessions/' + worker.id + '/messages', revised)).receipt.id, changed.body.receipt.id);
   assert.equal((await restored()).filter((message) => message.text.includes(revised.text)).length, 1);
+  const replacement = await response('POST', '/api/agent/revise_plan', { revision: after.revision, nodes: [
+    { id: 'read', goal: '#hang 8000\nRead a different requirement', access: 'read', workspaceId, acceptance: ['read evidence'] },
+  ] }, { 'x-harness-session': owner.id });
+  assert.equal(replacement.status, 200, await replacement.text());
+  const oldChat = '/api/sessions/' + worker.id + '/messages';
+  assert.deepEqual((await request('POST', oldChat, revised)).receipt, changed.body.receipt);
+  assert.equal((await response('POST', oldChat, { ...revised, text: 'Different content' })).status, 409);
+  assert.equal((await response('POST', oldChat, { ...revised, clientMessageId: 'old-attempt-new-message' })).status, 409);
+  assert.equal((await restored()).filter((message) => message.text.includes(revised.text)).length, 1);
+});
+
+test('cancellation preserves an active clarification already accepted for the coordinator', async (t) => {
+  const tmp = tmpDir();
+  const repo = makeRepo(path.join(tmp, 'repo'));
+  const h = await startTestServer({ workspaces: { repos: [repo] } });
+  t.after(async () => { await h.close(); rmrf(tmp); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  const workspaceId = (await state()).workspaces.find((workspace) => workspace.path === repo).id;
+  const plan = await call(owner.id, 'submit_plan', { nodes: [
+    { id: 'read', goal: '#hang 8000', access: 'read', workspaceId, acceptance: ['read evidence'] },
+  ] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const worker = await waitFor(async () => (await state()).sessions.find((session) => session.parentId === owner.id && session.plan && session.pid));
+  const correction = { text: 'Read the revised criterion', clientMessageId: 'active-correction', intent: 'clarification', deliveryMode: 'queue' };
+  const messages = '/api/sessions/' + worker.id + '/messages';
+  const posted = await h.api('POST', messages, correction);
+  assert.equal(posted.status, 200, JSON.stringify(posted.body));
+  assert.equal(posted.body.receipt.state, 'queued');
+  assert.equal(posted.body.receipt.coordinatorAccepted, true);
+  assert.equal(posted.body.receipt.coordinatorSessionId, owner.id);
+  const url = '/api/sessions/' + worker.id + '/delivery/' + correction.clientMessageId;
+  const cancelled = await h.api('DELETE', url);
+  assert.equal(cancelled.status, 409);
+  assert.match(cancelled.body.error, /отдельную поправку/);
+  assert.deepEqual((await h.api('GET', url)).body.receipt, posted.body.receipt);
+  assert.deepEqual((await h.api('POST', messages, correction)).body.receipt, posted.body.receipt);
+  assert.equal((await call(owner.id, 'plan_status', {})).body.revision, plan.body.revision + 1);
+  const ownerHistory = async () => (await h.api('GET', '/api/sessions/' + owner.id + '/messages')).body
+    .filter((message) => message.text.includes(correction.text));
+  assert.equal((await waitFor(async () => { const rows = await ownerHistory(); return rows.length && rows; })).length, 1);
+  const done = await call(worker.id, 'worker_done', { status: 'done', summary: 'Read evidence',
+    attemptId: worker.plan.attemptId, criteria: ['read evidence'] });
+  assert.equal(done.status, 409);
 });
 
 test('virtual and independent review chats cannot receive input or have their queues restarted', async (t) => {

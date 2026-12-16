@@ -1,8 +1,26 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
+export function acpPromptIdleTimeout(result) {
+  return result.promptIdleTimeout === true && result.promptSent === true && !!result.sessionId &&
+    !result.sawResult && !result.stopped && !result.detached && !result.cancelUnsettled &&
+    !result.compressionFailure && !result.permissionRejected && !result.workspaceDenied;
+}
+
+export function acpIdleWorkScope(session, plan, workflow) {
+  const completedPlan = !plan || !!plan.settledAt && Array.isArray(plan.nodes) && plan.nodes.every(node =>
+    ['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state) && !node.unknown && !node.recovery &&
+    !node.clarification && node.waitReason !== 'clarification' && node.integrationOutcome?.kind !== 'unknown' &&
+    node.integration?.outcome?.kind !== 'unknown');
+  return completedPlan && (!session.workflow || session.workflow.harness === true && workflow?.phase === 'done') &&
+    !session.parentId && !session.plan && !session.virtual && !session.targetRepair &&
+    !session.sddImplementationOwner && !session.sddParticipant && !session.workflowVerifier && !session.blindReview &&
+    !['queued', 'running'].includes(session.workspaceCheck?.state);
+}
+
 // Classify a prompt failure, never transport stderr or an unrelated HTTP 400.
 export function acpRecoveryReason(result) {
   if (result.cancelUnsettled) return 'cancel_unsettled';
+  if (acpPromptIdleTimeout(result)) return 'unknown_delivery';
   if (!result.promptFailed || !result.sessionId) return null;
   const failure = result.promptFailure;
   if (failure?.method === 'session/prompt' && failure.sessionId === result.sessionId && Number.isSafeInteger(failure.requestId)) {
@@ -110,6 +128,14 @@ export async function retryCompression(error, { codec, manual, sessionId, availa
 }
 
 export const RECOVERY_PROMPT = '[harness] Восстановление прерванной работы. Сверь изменения рабочего дерева, состояние запущенных инструментов и результаты внешних операций. История ниже описывает прежние намерения, а исход прерванного запроса неизвестен. На этом ходе только собери факты и кратко опиши первый подтверждённо незавершённый шаг. Не меняй файлы, не делай коммиты и не запускай операции, результат которых неизвестен.';
+
+export function preparingAcpRecovery(attempt) {
+  return attempt.stage === 'preparing' && !!attempt.attemptId && !attempt.cancelled && !attempt.idleTimeout;
+}
+
+export function acpRecoveryVerified(result) {
+  return result.sawResult && result.stopReason === 'end_turn' && result.recoveryReport === true && !result.error && !result.stopped;
+}
 
 export function recoveryDiagnostic(result) {
   return String(result.error || '').split(/\r?\n/, 1)[0].slice(0, 360) || null;

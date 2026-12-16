@@ -11,9 +11,10 @@ const fail = (status, message) => { throw Object.assign(new Error(message), { st
 
 // Only pre-dispatch validation may issue a definite not-executed receipt.
 // Keep the explanation independent of paths and untrusted job descriptions.
-export function rejectPlan(status, message, hint) {
+export function rejectPlan(status, message, hint, planAdmission) {
   throw Object.assign(new Error(message), { status, details: {
     code: 'ADMISSION_REJECTED', execution: 'not_executed', retry: 'after_correction', hint,
+    ...(planAdmission && { planAdmission }),
   } });
 }
 
@@ -251,7 +252,7 @@ export function validatePlan(nodes, workspaceExists, baselines) {
   return cleaned;
 }
 
-export function createScheduler({ records, save, allowedWorkspace, launch, checkProfile = () => null, canLaunch = () => true, independentWriters = () => false, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, globalLimit = 4, runLimit = 3, startPaused = false }) {
+export function createScheduler({ records, save, allowedWorkspace, launch, checkProfile = () => null, canLaunch = () => true, independentWriters = () => false, writerHeld = () => false, parked = () => false, checkpoint = () => {}, onSettled = () => {}, onTerminal = () => {}, globalLimit = 4, runLimit = 3, startPaused = false }) {
   let draining;
   let wake = false;
   let lastStarted;
@@ -279,6 +280,8 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         let available = limit(globalLimit) - current.reduce((sum, plan) => sum + slots(plan), 0);
         const offset = current.findIndex((plan) => plan.id === lastStarted) + 1;
         for (const plan of [...current.slice(offset), ...current.slice(0, offset)]) {
+          const { nodes, revision } = plan;
+          const isCurrent = () => records[plan.id] === plan && plan.nodes === nodes && plan.revision === revision;
           let allowed = Math.min(available, limit(runLimit) - slots(plan), current.length > 1 ? 1 : Infinity);
           let waitsChanged = false;
           const waiting = (node, reason) => {
@@ -286,14 +289,15 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
             node.waitReason = reason;
             waitsChanged = true;
           };
-          for (const node of plan.nodes) {
-            if (records[plan.id] !== plan) break;
+          for (const node of nodes) {
+            if (!isCurrent()) break;
             if (node.state !== 'pending' || node.clarification) continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));
             if (deps.some((dep) => BLOCKED.has(dep.state) && !dep.unknown)) {
               node.state = 'blocked';
               node.reason = DEPENDENCY_BLOCKED;
               save(plan);
+              onTerminal(plan, node);
               wake = true;
               continue;
             }
@@ -306,22 +310,26 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
             let permitted;
             try {
               const exclusive = leases.filter(({ run, other }) => other.workspaceId === node.workspaceId && (run !== plan || !canShare(plan, node, other)));
-              if (exclusive.length && !await independentWriters(node, exclusive)) {
-                waiting(node, 'writer');
-                continue;
+              if (exclusive.length) {
+                const independent = await independentWriters(node, exclusive);
+                if (!isCurrent()) { wake = true; break; }
+                if (!independent) { waiting(node, 'writer'); continue; }
               }
               permitted = await canLaunch(node, deps, plan, leases);
             }
             catch (error) {
-              if (records[plan.id] === plan && plan.nodes.includes(node) && node.state === 'pending') {
+              if (!isCurrent()) { wake = true; break; }
+              if (node.state === 'pending') {
                 node.state = 'blocked';
                 node.reason = error.message;
                 save(plan);
+                onTerminal(plan, node);
                 wake = true;
               }
               continue;
             }
-            if (records[plan.id] !== plan || !plan.nodes.includes(node) || node.state !== 'pending' ||
+            if (!isCurrent()) { wake = true; break; }
+            if (node.state !== 'pending' || node.clarification ||
               !node.dependencies.every((id) => dependency(plan, id)?.state === 'accepted')) continue;
             if (!permitted) { waiting(node, node.mcpRequirements?.some((row) => row.state === 'denied') ? 'required_mcp' : 'admission'); continue; }
             delete node.waitReason;
@@ -347,11 +355,12 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
                 node.state = 'blocked';
                 node.reason = error.message;
                 save(plan);
+                onTerminal(plan, node);
               }
             }).finally(() => { launches.delete(launching); tick(); });
             launches.add(launching);
           }
-          if (waitsChanged && records[plan.id] === plan) save(plan);
+          if (waitsChanged && isCurrent()) save(plan);
         }
         for (const plan of plans()) {
           if (!plan.settledAt && plan.nodes.every((node) => terminal.has(node.state) && !node.unknown)) {
@@ -386,6 +395,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         throw error;
       }
       save(plan);
+      for (const node of plan.nodes) if (terminal.has(node.state)) onTerminal(plan, node);
       tick();
       return plan;
     },
@@ -473,6 +483,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       try { checkpoint(); }
       catch (error) { Object.assign(plan, prior); throw error; }
       save(plan);
+      for (const node of fresh) if (affected.has(node.id) && terminal.has(node.state)) onTerminal(plan, node);
       tick();
       return plan;
     },
@@ -498,13 +509,19 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         candidate.reason = 'Требования уточнены пользователем. Координатору нужно пересмотреть затронутые узлы.';
       }
       Object.assign(plan, { revision: event.revision, settledAt: null, clarifications: { ...plan.clarifications, [event.id]: event } });
+      // The caller has staged the addressed receipt in the same DB checkpoint.
       try { checkpoint(); }
       catch (error) {
         Object.assign(plan, previous);
         rows.forEach((candidate, index) => Object.assign(candidate, snapshots[index]));
         throw error;
       }
-      save(plan);
+      try {
+        save(plan);
+        for (const node of rows) if (terminal.has(node.state)) onTerminal(plan, node);
+      } catch (error) {
+        console.error('[plan] clarification notifications:', error.message);
+      }
       return event;
     },
     get(planId, nodeId) {
@@ -547,6 +564,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         throw error;
       }
       save(plan);
+      onTerminal(plan, node);
       tick();
     },
     settle(meta) {
@@ -566,10 +584,12 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       Object.assign(node, { state: meta.outcome, evidence: meta.evidence ?? null, reason: meta.reason ?? null });
       delete node.recovery;
       save(plan);
+      if (terminal.has(node.state)) onTerminal(plan, node);
       tick();
       return node;
     },
     async recover(inspect) {
+      const completed = [];
       for (const plan of plans()) {
         for (const node of plan.nodes) {
           if (!OWNS_ATTEMPT.has(node.state)) continue;
@@ -583,11 +603,17 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
               reason: 'Эффект запуска до перезапуска неизвестен' +
                 (candidate ? `. Проверьте подготовленный путь: ${candidate.cwd}` : '') };
           }
-          if (result && plan.nodes.includes(node) && node.state === previous && node.attemptId === attempt) Object.assign(node, result);
+          if (result && records[plan.id] === plan && plan.nodes.includes(node) && node.state === previous && node.attemptId === attempt) {
+            Object.assign(node, result);
+            if (terminal.has(node.state)) completed.push({ plan, node });
+          }
         }
         save(plan);
       }
       checkpoint();
+      for (const { plan, node } of completed) {
+        if (records[plan.id] === plan && plan.nodes.includes(node) && terminal.has(node.state)) onTerminal(plan, node);
+      }
       paused = false;
       tick();
     },

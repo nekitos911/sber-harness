@@ -6,7 +6,7 @@ import WebSocket from 'ws';
 import { startTestServer, waitFor } from './helpers.js';
 import { startServer } from '../server/index.js';
 import assert from 'node:assert/strict';
-import { transcriptPage, transcriptSearch, transcriptRefs, transcriptContext } from '../server/transcript-view.js';
+import { transcriptPage, transcriptSearch, transcriptRefs, transcriptContext, transcriptSkillActivity } from '../server/transcript-view.js';
 
 const list = Array.from({ length: 10 }, (_, n) => ({
   id: 'm' + n, at: n, turn: n, sessionId: 's', kind: n === 0 ? 'user' : 'assistant', text: 'line ' + n,
@@ -141,4 +141,69 @@ test('paged route preserves the old array and subscribes the tail at its cursor'
     socket.terminate();
     await h.close();
   }
+});
+
+test('skill activity includes old structured events outside the message window and returns bounded metadata', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', title: 'Skill history' })).body;
+  const slash = fs.readFileSync(new URL('./fixtures/gigacode.slash.ndjson', import.meta.url), 'utf8').trim().split(/\r?\n/);
+  const nativeCall = JSON.parse(slash[1]).message.content[0];
+  const row = (n, fields = {}) => ({ id: 'm' + n, sessionId: id, at: n, turn: n, kind: 'assistant', text: 'private transcript', ...fields });
+  const call = (n, name, input, status = 'ok') => row(n, { kind: 'tool', tool: { id: 'tool' + n, name, input, status, output: 'private output' } });
+  const first = { name: 'early', source: 'profile', state: 'inline' };
+  const history = [
+    row(0, { kind: 'user' }),
+    row(1, { kind: 'user', runInfo: { skillEvents: [first, first, { name: 'proposed', source: 'selection', state: 'native' }] } }),
+    call(2, nativeCall.name, nativeCall.input),
+    call(3, 'mcp__harness__workflow_skill', { name: 'denied', reason: 'private argument' }, 'error'),
+    call(4, 'skill', { skill: 'blocked' }, 'skipped'),
+    call(5, 'shell', { command: 'skill example', skill: 'example' }),
+    call(6, 'mcp__unrelated__workflow_skill', { name: 'wrong-server' }),
+    call(7, 'skill', JSON.stringify({ skill: 'imitation' })),
+    call(8, 'skill', { skill: 'C:/private' }),
+    { ...call(9, 'skill', { skill: 'imported' }), imported: true },
+    row(10, { text: '{"name":"skill","input":{"skill":"imitation"}}' }),
+    row(11, { kind: 'permission', turn: 3, permission: { transport: 'acp', toolId: 'tool3', resolved: 'custom-option',
+      options: [{ id: 'custom-option', kind: 'reject_once' }], reason: 'private denial details' } }),
+    ...Array.from({ length: 124 }, (_, n) => row(n + 12)),
+  ];
+  fs.writeFileSync(path.join(h.dataDir, 'transcripts', id + '.json'), JSON.stringify(history));
+  const base = '/api/sessions/' + id;
+  const transcript = (await h.api('GET', base + '/messages?view=page')).body;
+  assert.equal(transcript.items.length, 100);
+  assert.ok(transcript.items.every(m => !m.runInfo && !m.tool));
+  const { status, body } = await h.api('GET', base + '/skill-activity');
+  assert.equal(status, 200);
+  assert.equal(body.total, 5);
+  assert.deepEqual(body.items.map(({ turn, name, kind, state }) => [turn, name, kind, state]), [
+    [1, 'early', 'delivery', 'inline'], [1, 'proposed', 'delivery', 'native'],
+    [2, nativeCall.input.skill, 'skill', 'ok'], [3, 'denied', 'workflow_skill', 'denied'],
+    [4, 'blocked', 'skill', 'skipped'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(body), /private|args|https:|wrong-server|imitation/);
+  const limited = (await h.api('GET', base + '/skill-activity?limit=2')).body;
+  assert.deepEqual(limited, { ...body, items: body.items.slice(-2) });
+  const { id: other } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', title: 'Separate skill history' })).body;
+  const secondHistory = Array.from({ length: 205 }, (_, n) =>
+    ({ ...call(n, 'skill', { skill: 'sibling' }), sessionId: other }));
+  fs.writeFileSync(path.join(h.dataDir, 'transcripts', other + '.json'), JSON.stringify(secondHistory));
+  const otherActivity = (await h.api('GET', '/api/sessions/' + other + '/skill-activity')).body;
+  assert.equal(otherActivity.total, 205);
+  assert.equal(otherActivity.items.length, 100);
+  assert.equal(otherActivity.items[0].position, 105);
+  assert.ok(otherActivity.items.every(item => item.name === 'sibling'));
+  assert.deepEqual((await h.api('GET', base + '/skill-activity')).body, body);
+  assert.equal((await h.api('GET', '/api/sessions/absent/skill-activity')).status, 404);
+});
+
+test('skill activity clamps the requested size while counting the whole transcript', () => {
+  const messages = Array.from({ length: 105 }, (_, index) => ({
+    kind: 'tool', turn: index, tool: { name: 'skill', input: { skill: 'example' }, status: 'ok' },
+  }));
+  const { items, total } = transcriptSkillActivity(messages, '10000');
+  assert.equal(total, 105);
+  assert.equal(items.length, 100);
+  assert.equal(items[0].turn, 5);
+  assert.equal(items.at(-1).turn, 104);
 });

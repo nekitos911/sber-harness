@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createWorkflowSkillDelivery } from '../server/workflow-skills.js';
-import { discoverSddWorkflows, readSddWorkflow, sddProcedureAccess, taskSkillCatalog } from '../server/sdd-workflows.js';
+import { composerCatalog, extensionCatalog } from '../server/extension-catalog.js';
+import { selectedSkillPrompt } from '../server/launchers.js';
+import { discoverSddWorkflows, readSddWorkflow, sddProcedureAccess, selectedSkills,
+  startupSkillPage, taskSkillCatalog } from '../server/sdd-workflows.js';
 import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 function fixture(t) {
@@ -110,6 +113,117 @@ test('совпадение имени с инструментом не меня�
   assert.equal(get('harness-orchestration', 'повтор').available, false);
 });
 
+test('режимы SKILL.md согласованы при явном выборе, автоподборе и показе каталога', async t => {
+  const { cwd, options, install, get, prompt } = fixture(t);
+  const userSettingsPath = path.join(cwd, 'settings.json');
+  fs.writeFileSync(userSettingsPath, '{}');
+  Object.assign(options.agentCfg, { launcher: 'gigacode', enabled: false, userSettingsPath, disabledSkills: ['paused'] });
+  options.disabledSkills = [];
+  install('brainstorming', 'paths:\n- "src/**/*.tsx"');
+  install('manual', 'disable-model-invocation: true');
+  install('model-only', '"user-invocable": false');
+  install('hidden', '  user-invocable: false\n  disable-model-invocation: true');
+  install('paused', 'disable-model-invocation: true');
+  install('scoped', 'role: reviewer\nstage: requirements');
+  install('fragment', 'base: &base { user-invocable: false }\n<<: *base');
+  install('oversize', 'disable-model-invocation: true', 'LARGE-ONLY'.repeat(1000));
+
+  const pick = (name, from = 'user', scope = {}) => selectedSkills([{ from, text: '$' + name }], { ...options, ...scope });
+  for (const name of ['manual', 'brainstorming']) {
+    const selection = pick(name);
+    assert.equal(selection.length, 1, name);
+    assert.equal(selection[0].native, false, name);
+    assert.match(selectedSkillPrompt(selection, { providerTools: { skill: true } }), new RegExp(name + '-BODY'));
+    assert.deepEqual(pick(name, 'coordinator'), []);
+    assert.equal(get(name, 'запрос модели').available, false, name);
+  }
+  assert.doesNotMatch(prompt()?.text ?? '', /brainstorming-BODY|manual-BODY|hidden-BODY/);
+  for (const name of ['hidden', 'model-only', 'paused', 'scoped', 'fragment', 'oversize']) assert.deepEqual(pick(name), [], name);
+  assert.equal(pick('scoped', 'user', { role: 'reviewer', phase: 'requirements' }).length, 1);
+  assert.ok(get('model-only', 'запрос модели').available);
+  assert.equal(get('hidden', 'запрос модели'), null);
+  const picker = await composerCatalog(options);
+  const config = { root: cwd, agents: { fixture: options.agentCfg }, mcpSecretsFile: path.join(cwd, 'missing-secrets') };
+  const full = extensionCatalog({ ...options, config, mcp: {}, agentId: 'fixture', tools: {} }).skills;
+  assert.doesNotMatch(JSON.stringify({ picker, full }), /-BODY|"name":"hidden"/);
+  assert.ok(picker.skills.some(row => row.name === 'manual'));
+  assert.ok(!picker.skills.some(row => row.name === 'model-only' || row.name === 'paused'));
+  assert.equal(full.find(row => row.name === 'model-only').modelInvocable, true);
+  assert.equal(full.find(row => row.name === 'model-only').userInvocable, false);
+  assert.equal(full.find(row => row.name === 'brainstorming').modelInvocable, false);
+  assert.equal(full.find(row => row.name === 'brainstorming').pathGated, true);
+  install('manual', 'user-invocable: false\ndisable-model-invocation: true');
+  assert.deepEqual(pick('manual'), []);
+  assert.ok(!(await composerCatalog(options)).skills.some(row => row.name === 'manual'));
+});
+
+test('автоматический SDD не раскрывает ручной или gated SKILL.md и сохраняет локальную слеш-команду', t => {
+  const { cwd, options, install } = fixture(t);
+  install('openspec-propose', 'disable-model-invocation: true');
+  install('openspec-explore', 'paths: ["src/**/*.tsx"]');
+  install('openspec-verify-change', 'user-invocable: false');
+  const file = path.join(cwd, '.gigacode', 'commands', 'opsx-propose.md');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'PROPOSE-COMMAND');
+  const { resources, catalog } = discoverSddWorkflows({ ...options, includeCatalog: true });
+  assert.equal(resources.propose.kind, 'command');
+  assert.equal(readSddWorkflow(resources.propose).text, 'PROPOSE-COMMAND');
+  assert.equal(discoverSddWorkflows(options).resources.propose.kind, 'command');
+  for (const stage of ['propose', 'explore']) {
+    const restricted = catalog.find(entry => entry.kind === 'skill' && entry.stage === stage);
+    assert.ok(restricted, stage);
+    assert.equal(sddProcedureAccess(restricted, options.agentCfg), null, stage);
+    assert.equal(readSddWorkflow(restricted), null, stage);
+  }
+  assert.match(readSddWorkflow(resources.verify).text, /openspec-verify-change-BODY/);
+});
+
+test('a scoped profile skill needs the current workflow role and stage on every page', t => {
+  const { cwd, install } = fixture(t);
+  const profile = { startupSkills: ['local-method'] };
+  install('local-method', 'role: implementer\nstage: implementation', 'EXCERPT '.repeat(100));
+  const scope = { role: 'implementer', phase: 'implementation' };
+  const read = (access, cursor) => startupSkillPage(profile, { name: 'local-method', ...cursor }, cwd, 256, undefined, access);
+  assert.equal(read(undefined), null);
+  assert.equal(read({ ...scope, role: 'reviewer' }), null);
+  const page = read(scope);
+  assert.ok(page.nextOffset > 0);
+  const cursor = { offset: page.nextOffset, digest: page.digest };
+  assert.equal(read({ ...scope, phase: 'review' }, cursor), null);
+  assert.match(read(scope, cursor).text, /EXCERPT/);
+});
+
+test('продолжение перечитывает ограничения SKILL.md и отключения профиля', t => {
+  const { cwd, options, install } = fixture(t);
+  const body = 'PRIVATE-CHUNK '.repeat(750);
+  const name = 'brainstorming';
+  const owner = { id: 'selection' };
+  const record = { method: { skillsByPhase: { requirements: [name] } } };
+  const offer = createWorkflowSkillDelivery({ options: () => options, lookup: () => record, publish() {} });
+  const page = (cursor = {}) => offer(owner, owner, 'requirements', 'workflow-skill',
+    { name, phase: 'requirements', delivery: 'inline', ...cursor });
+  const personal = { startupSkills: [name] };
+  install(name, 'name: ' + name, body);
+  const part = page();
+  assert.ok(part.nextOffset > 0);
+  part.confirm();
+  const initial = startupSkillPage(personal, { name }, cwd, 512);
+  assert.ok(initial.nextOffset > 0);
+  const continuation = { offset: part.nextOffset, digest: part.digest };
+  const profileContinuation = { name, offset: initial.nextOffset, digest: initial.digest };
+  assert.match(page(continuation).text, /PRIVATE-CHUNK/);
+  assert.match(startupSkillPage(personal, profileContinuation, cwd).text, /PRIVATE-CHUNK/);
+  install(name, 'paths:\n  - "src/**/*.tsx"', body);
+  assert.equal(page(continuation).available, false);
+  assert.equal(startupSkillPage(personal, profileContinuation, cwd), null);
+  install(name, 'name: ' + name, body);
+  options.agentCfg.disabledSkills = [name];
+  options.disabledSkills = [];
+  assert.equal(page(continuation).available, false);
+  personal.disabledSkills = [name];
+  assert.equal(startupSkillPage(personal, profileContinuation, cwd), null);
+});
+
 test('mock CLI получает конфликтные пользовательские навыки без прав на переназначение, приёмку и делегирование', async t => {
   let h;
   t.after(() => h?.close());
@@ -159,7 +273,7 @@ test('mock CLI получает конфликтные пользователь�
     return result.body.some(m => m.kind === 'assistant' && m.text.includes('workflow_verify_report passed'));
   }, { what: 'mock verification claim' });
   const first = fs.readFileSync(path.join(cwd, 'first.txt'), 'utf8');
-  assert.ok(first.includes(conflict));
+  assert.ok(!first.includes(conflict));
   assert.doesNotMatch(first, /DISABLED-PROCEDURE|DISABLED-METHOD|SYNC-PROCEDURE/);
   const start = await current();
   const settings = JSON.parse(fs.readFileSync(start.settingsPath, 'utf8'));
@@ -167,7 +281,7 @@ test('mock CLI получает конфликтные пользователь�
   const headers = { 'x-harness-session': id, 'x-harness-token': settings.mcpServers.harness.env.HARNESS_TOKEN };
   const call = (name, args = {}) => h.api('POST', '/api/agent/' + name, args, headers);
   const load = name => call('workflow_skill', { name, phase: 'requirements', reason: 'сверить методику' });
-  for (const name of ['superpowers', 'ponytail', 'orchestration']) {
+  for (const name of ['harness-orchestration', 'superpowers', 'ponytail', 'orchestration']) {
     const skill = await load(name);
     assert.equal(skill.status, 200, skill.body.error);
     assert.ok(skill.body.text.includes(conflict));

@@ -7,6 +7,7 @@ import { managedDelivery } from '../server/tasks.js';
 import { startServer } from '../server/index.js';
 import { createTaskDelivery } from '../server/task-delivery.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
+import { publicationScope } from '../server/project-settings.js';
 import { gitIdentity } from '../server/work-routing.js';
 import { mutationReceipt, runMutation } from '../server/integrations/mutations.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
@@ -41,13 +42,16 @@ test('observational fallback requires fresh evidence from the assigned target ve
   const evidence = { cwd, ...await candidateEvidence(cwd) };
   const { repo: repoId } = await gitIdentity(cwd);
   const task = { id: 'proof', title: 'proof', description: 'provide required behavior', assigneeSessionId: 'owner',
-    workspaceId: 'workspace', branch: 'feature/proof', targets: ['develop', 'release/3.1'], ports: [] };
+    workspaceId: 'workspace', branch: 'feature/proof', targets: ['develop', 'release/3.1'], ports: [],
+    worktrees: [{ path: tree, branch: 'feature/proof-release' }] };
   const owner = { id: 'owner', taskId: task.id, cwd };
   const actors = new Map([[owner.id, owner]]);
   const messages = new Map();
+  const db = { workspaces: [{ id: task.workspaceId, path: cwd, isGit: true }], tasks: [task],
+    sessions: [owner], publicationChecks: {} };
   let verifier, verifyCount = 0, portCount = 0, completions = 0;
   const delivery = createTaskDelivery({
-    config: {}, store: { db: {} }, tasks: { find: () => task, update: (_, patch) => Object.assign(task, patch) },
+    config: {}, store: { db }, tasks: { find: () => task, update: (_, patch) => Object.assign(task, patch) },
     sessions: { find: (id) => actors.get(id), messages: (id) => messages.get(id), integrationExecution: (_, __, valid, run) => {
       assert.equal(valid(), true);
       return run();
@@ -96,8 +100,25 @@ test('observational fallback requires fresh evidence from the assigned target ve
     expect: { path: ['$text'], op: 'contains', value: 'required behavior' } });
   messages.get(verifier.id).push({ id: 'real-read', kind: 'tool', sessionId: verifier.id, turn: 1, at: Date.now(),
     tool: { name: 'read_file', input, output: fs.readFileSync(path.join(tree, 'README.md'), 'utf8'), status: 'ok', evidenceLease: second } });
+  const scope = publicationScope(db, tree);
+  assert.ok(scope?.assignment);
+  const recent = { assignment: scope.assignment, head: row().head, fingerprint: row().verifier.fingerprint,
+    at: Date.now() + 1000, state: 'failed', ok: false, code: 1 };
+  db.publicationChecks[scope.key] = { required: recent };
   assert.equal((await delivery.verify(verifier, { id: second, outcome: 'passed', items: [{ id: 'behavior', evidence: ['real-read'] }] })).outcome, 'passed');
-  await waitFor(() => completions === 1);
+  await assert.rejects(delivery.canPush(task, tree, row().branch, row().head), { status: 409 });
+  await assert.rejects(delivery.canMarkDone(task), { status: 409 });
+  await waitFor(() => task.agentState === 'waiting');
+  assert.equal(completions, 0);
+  await assert.rejects(delivery.updateExisting(task, ['release/3.1']), { status: 409 });
+  const passed = { ...recent, at: recent.at + 1, state: 'passed', ok: true, code: 0 };
+  db.publicationChecks[scope.key].required = { ...passed, fingerprint: 'older snapshot' };
+  await assert.rejects(delivery.canMarkDone(task), { status: 409 });
+  db.publicationChecks[scope.key].required = passed;
+  await waitFor(() => {
+    delivery.retry(task);
+    return completions === 1;
+  });
   await delivery.canMarkDone(task);
   await delivery.canPush(task, tree, row().branch, row().head);
   await assert.rejects(delivery.canPush(task, tree, row().branch, evidence.head), { status: 409 });

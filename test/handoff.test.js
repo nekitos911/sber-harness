@@ -160,6 +160,11 @@ test('dryRun previews tracked task targets and the agent prompt without importin
   const [first, second] = r.body.prompt.split('\n').filter(Boolean);
   assert.equal(first, `${input} срочно`);
   assert.match(second, /^Основная ветка: develop\. Перенос по порядку: release\/1\.54\.0\. Автоматическое слияние запрещено\.$/);
+  const calls = fs.existsSync(trackerLog) ? fs.readFileSync(trackerLog, 'utf8') : '';
+  const declined = await h.api('POST', '/api/handoff', { input: link, notes: 'Не выполняй.', dryRun: true });
+  assert.equal(declined.status, 200, JSON.stringify(declined.body));
+  assert.equal(declined.body.taskKey, null);
+  assert.equal(fs.existsSync(trackerLog) ? fs.readFileSync(trackerLog, 'utf8') : '', calls);
   const after = (await h.api('GET', '/api/state')).body;
   assert.deepEqual([after.sessions.length, after.tasks.length], [before.sessions.length, before.tasks.length]);
   const real = (await h.api('POST', '/api/handoff', { input, notes: 'срочно' })).body;

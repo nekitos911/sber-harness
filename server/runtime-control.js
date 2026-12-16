@@ -172,6 +172,7 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
       } else finish();
     } else if (action === 'drain') {
       mode = 'draining';
+      // Resume live admission while retaining the pause preference for cancellation and restart.
       sessions.pauseExecution(false);
       monitor();
     } else if (action === 'cancel-drain') {

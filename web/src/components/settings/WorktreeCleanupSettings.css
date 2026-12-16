@@ -1,0 +1,28 @@
+.worktree-cleanup-settings .set-row:has(.switch) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.worktree-cleanup-settings .set-row:has(.switch) .set-control { justify-items: end; }
+
+.worktree-cleanup-schedule {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-5);
+  margin: 0;
+  padding-block: var(--sp-2);
+  border-top: 1px solid var(--rule-soft);
+  font-size: var(--fs-sm);
+}
+.worktree-cleanup-schedule dt { color: var(--ink-2); }
+.worktree-cleanup-schedule dd { margin: 0; font-variant-numeric: tabular-nums; }
+.worktree-cleanup-days { width: 7em; max-width: 100%; }
+.worktree-cleanup-controls { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.worktree-cleanup-review {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+.worktree-cleanup-review > li { padding-block: var(--sp-2); border-top: 1px solid var(--rule-soft); }
+.worktree-cleanup-review ul { padding-inline-start: var(--sp-5); }

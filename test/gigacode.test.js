@@ -126,7 +126,7 @@ test('exact argv on new and resumed turns; settings.json without permissions; id
   // orchestration.subagents "harness" (default): the sub-agent context block leads the first prompt of a CLI session
   const prompt = [TEST_POLICY_HINT, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE, SKILLS, 'hello'].join('\n\n');
   assert.deepEqual(first.argv, ['--max-old-space-size=6144', entry, '-p', prompt, ...tail]);
-  assert.deepEqual(second.argv, ['--max-old-space-size=6144', entry, '--resume', ext, '-p', 'again', ...tail]);
+  assert.deepEqual(second.argv, ['--max-old-space-size=6144', entry, '--resume', ext, '-p', 'again\n\n[harness] ' + SKILLS, ...tail]);
   assert.deepEqual(first.env, {
     GIGACODE_PACKAGE_IDENTITY: IDENTITY,
     GIGACODE_PACKAGE_LAUNCHER: shim,
@@ -315,7 +315,10 @@ test('agent info: identity found + its source shim, never the value; effectiveAp
   assert.deepEqual(info.identity, { found: true, source: shim });
   assert.deepEqual((await h.api('GET', '/api/agents/gigabad/info')).body.identity, { found: false, source: null });
   const created = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'giga', cwd: repo, approvalMode: 'auto', prompt: 'mode?' })).body;
-  const s = await waitFor(async () => { const x = (await state()).sessions.find((y) => y.id === created.id); return x.status === 'idle' && x; }, { what: 'giga turn' });
+  const s = await waitFor(async () => {
+    const x = (await state()).sessions.find(y => y.id === created.id);
+    return x?.turnCount === 1 && x.status === 'idle' && !x.turnClosing && x.externalSessionId && x;
+  }, { what: 'completed first GigaCode turn' });
   assert.deepEqual([s.approvalMode, s.effectiveApprovalMode], ['auto', 'auto'], 'auto under the workspace sandbox');
   const user = (await h.api('GET', `/api/sessions/${created.id}/messages`)).body.find((m) => m.kind === 'user');
   assert.deepEqual([user.runInfo.cliMode, user.runInfo.sandbox, user.runInfo.transport, user.runInfo.allowedTools], ['auto', 'workspace', 'headless', []]);

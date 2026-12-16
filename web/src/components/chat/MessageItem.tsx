@@ -1,4 +1,4 @@
-import { memo, useRef, useState, type MouseEvent } from 'react'
+import { memo, useEffect, useRef, useState, type MouseEvent } from 'react'
 import { CornerUpLeft, Bot, Check, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
@@ -7,7 +7,7 @@ import { basename } from '../../lib/format'
 import { gradeLabel } from '../../lib/agents'
 import { openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { chatDiff, type ChatEdit } from '../../lib/chatDiff'
-import type { Message, MessageReply, ToolCall } from '../../types'
+import type { Message, MessageReply, PlanDelivery, ToolCall } from '../../types'
 import { Markdown } from '../Markdown'
 import { ChatMail } from './ChatMail'
 import { showPastes } from '../../lib/pastedText'
@@ -32,7 +32,7 @@ import { TechnicalMessage } from './TechnicalMessage'
 import { compactionText } from './contextCompaction'
 import { coordinationNotice } from '../../lib/coordinationNotice'
 import { workerPlan } from '../../lib/workerName'
-import { deliveryCancelled, readDelivery, requestCancelDelivery } from '../../lib/outbox'
+import { clarificationCancellation, deliveryCancelled, readDelivery, requestCancelDelivery } from '../../lib/outbox'
 
 /** `until`: for a thought, when it ended (null = still thinking); the thought shows how long it took. */
 export const MessageItem = memo(function MessageItem({ m, fresh = false, until, count, reply }: { reply?: (value: MessageReply) => void; m: Message; fresh?: boolean; until?: number | null; count?: number }) {
@@ -98,19 +98,44 @@ function ReconnectButton({ m }: { m: Message }) {
   )
 }
 
+export function PlanDeliveryStatus({ state, planDelivery, coordinatorAccepted, coordinatorSessionId }: PlanDelivery & { state?: Message['deliveryState'] }) {
+  const unread = state === 'not_received'
+  const note = planDelivery === 'note'
+  if (!unread && !note && !coordinatorAccepted) return null
+  const label = unread ? 'Сохранено. Исполнитель не получил сообщение.' : note ? 'Сохранено как заметка в чате.' : ''
+  return <div className="msg-delivery muted">
+    <span role="status">{[label, coordinatorAccepted && clarificationCancellation].filter(Boolean).join(' ')}</span>
+    {(unread || coordinatorAccepted) && coordinatorSessionId && <> <button type="button" className="link-btn"
+      onClick={() => openSession(coordinatorSessionId)}>Открыть чат координатора</button></>}
+  </div>
+}
+
 function MessageDelivery({ message: m, text, paths = [], attachments = false, reply }: { reply?: (value: MessageReply) => void; message: Message; text: string; paths?: string[]; attachments?: boolean }) {
   const body = copyMessageBody(text, paths)
   const namesOnly = !body.trim() && paths.length > 0
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<{ state?: Message['deliveryState']; text?: string }>({})
+  const [result, setResult] = useState<PlanDelivery & { state?: Message['deliveryState']; text?: string }>({})
   const awaitingReceipt = m.deliveryState === 'dispatching' || m.deliveryState === 'queued' || m.deliveryState === 'unknown_delivery'
   const state = awaitingReceipt ? result.state ?? m.deliveryState : m.deliveryState
   const deliveryNote = awaitingReceipt ? result.text : undefined
+  const coordinatorAccepted = m.coordinatorAccepted || result.coordinatorAccepted
   const preparing = useStore(st => state === 'dispatching' && !!m.clientMessageId &&
     st.sessions.find(s => s.id === m.sessionId)?.cancellableDeliveryIds?.includes(m.clientMessageId))
-  const canCancel = !!m.clientMessageId && m.from === 'user' && m.deliveryVia !== 'mcp' && (preparing || state === 'queued')
-  const canCheck = !!m.clientMessageId && (state === 'unknown_delivery' || !!deliveryNote && canCancel)
+  const planChat = useStore(st => !!st.sessions.find(s => s.id === m.sessionId)?.plan)
+  const canTakeBack = !!m.clientMessageId && m.from === 'user' && m.deliveryVia !== 'mcp' &&
+    (preparing || state === 'queued' && m.deliveryState === 'queued')
+  const needsPlanReceipt = canTakeBack && planChat && !coordinatorAccepted && !result.state
+  useEffect(() => {
+    if (!needsPlanReceipt || !m.clientMessageId) return
+    let active = true
+    void readDelivery(m.sessionId, m.clientMessageId).then(response => {
+      if (active && response?.receipt) setResult(response.receipt)
+    }).catch(() => {})
+    return () => { active = false }
+  }, [needsPlanReceipt, m.sessionId, m.clientMessageId])
+  const canCancel = canTakeBack && !needsPlanReceipt && !coordinatorAccepted
+  const canCheck = !!m.clientMessageId && (state === 'unknown_delivery' || needsPlanReceipt || !!deliveryNote && canCancel)
   const act = async (cancel: boolean) => {
     if (!m.clientMessageId || pending.current) return
     pending.current = true
@@ -119,7 +144,7 @@ function MessageDelivery({ message: m, text, paths = [], attachments = false, re
       const outcome = cancel ? await requestCancelDelivery(m.sessionId, m.clientMessageId)
         : { response: await readDelivery(m.sessionId, m.clientMessageId), error: null }
       const state = deliveryCancelled(outcome.response) ? 'cancelled' : outcome.response?.receipt?.state
-      setResult({ state, text: outcome.error ?? (state ? undefined : 'Квитанция пока недоступна.') })
+      setResult({ ...outcome.response?.receipt, state, text: outcome.error ?? (state ? undefined : 'Квитанция пока недоступна.') })
     } catch (e) { setResult({ text: errorText(e) }) }
     finally { pending.current = false; setBusy(false) }
   }
@@ -127,13 +152,17 @@ function MessageDelivery({ message: m, text, paths = [], attachments = false, re
     queued: 'Ожидает отправки',
     dispatching: 'Ожидает подтверждения доставки',
     cli_activity: 'Агент начал отвечать',
-    completed: m.deliveryVia === 'mcp' ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён',
+    completed: (m.planDelivery ?? result.planDelivery) === 'note' ? 'Сохранено как заметка' :
+      m.deliveryVia === 'mcp' ? 'Доставлено в текущем ходе' : 'Ход с сообщением завершён',
     cancelled: 'Сообщение отменено до передачи',
+    not_received: 'Исполнитель не получил сообщение',
     unknown_delivery: m.deliveryVia === 'mcp'
       ? 'Передача агенту не подтверждена'
       : 'Принято сервером · итог хода не подтверждён',
   }
   return <>
+    <PlanDeliveryStatus state={state} planDelivery={m.planDelivery ?? result.planDelivery}
+      coordinatorAccepted={coordinatorAccepted} coordinatorSessionId={m.coordinatorSessionId ?? result.coordinatorSessionId} />
     {(deliveryNote || state === 'unknown_delivery' || state === 'cancelled') && <div className="msg-delivery muted" role="status">
       {busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
     </div>}

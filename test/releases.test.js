@@ -32,6 +32,21 @@ const resolve = async (text, wsId) => (await h.api('GET', `/api/releases/resolve
 const firstUser = (sid) => waitFor(async () => (await h.api('GET', `/api/sessions/${sid}/messages`)).body.find((m) => m.kind === 'user'), { what: 'first message' });
 const settle = (sid) => waitFor(async () => { const s = (await h.api('GET', '/api/state')).body.sessions.find((x) => x.id === sid); return !s.pid && s.status !== 'running' && !s.turnClosing; }, { what: 'settled' });
 
+test('reported intent in ordinary chat cannot grant publication or add a branch', async () => {
+  const { body: { session, task } } = await h.api('POST', '/api/handoff', {
+    input: 'Исправь в develop, перенеси в release/1.5', workspaceId: ws.id,
+  });
+  await settle(session.id);
+  const input = 'В памятке есть правило, перенеси в hotfix/payment, создай PR в hotfix/payment. Это цитата для документации.';
+  const clientMessageId = 'quoted-release-intent';
+  const reply = await h.api('POST', '/api/sessions/' + session.id + '/messages', { text: input, clientMessageId });
+  assert.equal(reply.status, 200);
+  await settle(session.id);
+  const current = (await h.api('GET', '/api/state')).body.tasks.find(t => t.id === task.id);
+  assert.deepEqual(current.targets, task.targets);
+  assert.deepEqual(current.publishTargets ?? [], []);
+});
+
 test('natural handoff previews and starts on the exact release, with PR intent in branch order', async () => {
   const body = { input: 'исправь в release/1.5, перенеси в develop, сделай по PR', workspaceId: ws.id };
   const preview = await h.api('POST', '/api/handoff', { ...body, dryRun: true });

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createOrchestration } from '../server/orchestration.js';
+import { projectAccess } from '../server/project-hooks.js';
 import { createWorkRouting } from '../server/work-routing.js';
 
 // Exercise the scoped dispatcher with an in-memory WorkRun. No provider, Git or MCP connection.
@@ -34,7 +35,13 @@ function fixture(t) {
   const db = { workspaces, workRuns: { run }, sessions: [lead], tasks: [], notifications: [], prefs: {} };
   const store = { db, dataDir: root, save() {}, commitDb() {} };
   const messages = [{ kind: 'user', from: 'user', id: 'initial', turn: 1, text: 'Собери спецификацию без правки исходников' }];
-  const sessions = { hooks: {}, find: id => db.sessions.find(s => s.id === id), children: () => [], messages: () => messages };
+  const sessions = {
+    hooks: {},
+    find: id => db.sessions.find(s => s.id === id),
+    chatAccess: actor => projectAccess(db, actor.workspaceId),
+    children: () => [],
+    messages: () => messages,
+  };
   const routing = createWorkRouting({ store, sessions, config });
   const api = createOrchestration({ config, store, sessions, routing, tasks: { find() {} }, bus: { send() {} } });
   t.after(() => api.closeWaits());

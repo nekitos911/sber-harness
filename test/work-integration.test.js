@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createScheduler, validatePlan } from '../server/orchestration-plan.js';
-import { collectIntegration } from '../server/work-integration.js';
+import { collectIntegration, reconcileIntegration, sealIntegration } from '../server/work-integration.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
 import { gitIdentity } from '../server/work-routing.js';
 import { startServer } from '../server/index.js';
@@ -17,6 +17,7 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   const checkLog = path.join(temp, 'checks.ndjson');
   const check = path.join(temp, 'check.cjs');
   const conflict = mode === 'shared-conflict';
+  const modifyDelete = mode === 'modify-delete';
   const shared = conflict || mode === 'shared-fails';
   const java = 'class Service {\n  int x = 0;\n\n  int total() {\n    return x;\n  }\n}\n';
   if (shared) fs.writeFileSync(path.join(repo, 'Service.java'), java);
@@ -34,6 +35,10 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
     if (combined && ${JSON.stringify(mode)} === 'check-fails') process.exit(3);
     if (combined) {
       const assert = require('node:assert/strict');
+      if (${modifyDelete}) {
+        assert.equal(fs.readFileSync('old.txt', 'utf8'), 'keep this version');
+        process.exit(0);
+      }
       if (${conflict}) assert.ok(fs.readFileSync('Service.java', 'utf8').includes('return 1 + 2'));
       if (${shared && !conflict}) {
         const code = fs.readFileSync('Service.java', 'utf8');
@@ -65,6 +70,7 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   if (shared) { firstPaths.push('Service.java'); secondPaths.push('Service.java'); }
   const nodes = [mk('first', scoped ? { writePaths: firstPaths } : {}), mk('second', scoped ? { writePaths: secondPaths } : {}), mk('integrated', { kind: 'integration', goal: 'Объедини и проверь', dependencies: ['first', 'second'] })];
   if (shared) nodes[2].goal += '\n#hang 7000\n#done combined';
+  if (modifyDelete) nodes[2].goal += '\n#hang 7000';
   if (mode === 'overlap') nodes[2].goal += '\n#done unresolved';
   if (dependent) nodes.push(mk('dependent', { dependencies: ['integrated'], ...(legacyDependent ? {} : {
     writePaths: ['child.txt'], checkpointPaths: rejectCheckpoint ? firstPaths : [...new Set([...firstPaths, ...secondPaths])],
@@ -90,7 +96,8 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
       return [firstWriter.id, secondWriter.id].every((id) => current.some((child) => child.id === id && child.pid && child.status === 'running'));
     }, { timeout: 7500, what: 'both independent writer processes running together' });
   }
-  if (mode === 'overlap') fs.writeFileSync(path.join(first, 'old.txt'), 'first output');
+  if (modifyDelete) fs.writeFileSync(path.join(first, 'old.txt'), 'keep this version');
+  else if (mode === 'overlap') fs.writeFileSync(path.join(first, 'old.txt'), 'first output');
   else {
     fs.renameSync(path.join(first, 'old.txt'), path.join(first, 'new-name.txt'));
     fs.unlinkSync(path.join(first, 'remove.txt'));
@@ -106,7 +113,8 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
     fs.writeFileSync(path.join(first, 'Service.java'), conflict ? java.replace('return x', 'return 1') : java.replace('x = 0', 'x = 1'));
     fs.writeFileSync(path.join(second, 'Service.java'), conflict ? java.replace('return x', 'return 2') : java.replace('return x', 'return x + 1'));
   }
-  fs.writeFileSync(path.join(second, mode === 'overlap' ? 'old.txt' : 'new-file.txt'), 'second output');
+  if (modifyDelete) fs.unlinkSync(path.join(second, 'old.txt'));
+  else fs.writeFileSync(path.join(second, mode === 'overlap' ? 'old.txt' : 'new-file.txt'), 'second output');
   if (!scoped) fs.writeFileSync(path.join(second, 'service.log'), 'service');
   if (mode === 'stale') fs.writeFileSync(path.join(first, 'changed-after-approval.txt'), 'new edits');
 
@@ -126,6 +134,18 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
       assert.match(fs.readFileSync(path.join(worker.cwd, 'Service.java'), 'utf8'), /<<<<<<< /);
       fs.writeFileSync(path.join(worker.cwd, 'Service.java'), java.replace('return x', 'return 1 + 2'));
     }
+  }
+  if (modifyDelete) {
+    const worker = await writer(2);
+    const node = (await view()).nodes[2];
+    assert.deepEqual(node.integrationOutcome.conflicts, ['old.txt']);
+    await waitFor(async () => (await state()).sessions.some((session) => session.id === worker.id && session.pid));
+    const reply = await h.api('POST', '/api/agent/worker_done', {
+      attemptId: node.attemptId, criteria: ['tested'], status: 'done', summary: 'Preserve the modified file',
+      integrationChoice: { head: node.integrationOutcome.head, paths: ['old.txt'] },
+    }, { 'x-harness-session': worker.id });
+    assert.equal(reply.status, 200, JSON.stringify(reply.body));
+    assert.equal(reply.body.checks, 'started', JSON.stringify(reply.body));
   }
   let child;
   if (dependent && !rejectCheckpoint && !legacyDependent) {
@@ -147,6 +167,91 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
   const runs = fs.readFileSync(checkLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   return { h, repo, head, first, second, child, result, runs, owner, root, nodes, submit, view, writer, runStatus, configOverrides };
 }
+
+async function conflictingSnapshots(t, { markerSize = 11, remove = false, merge } = {}) {
+  const temp = tmpDir();
+  t.after(() => rmrf(temp));
+  const repo = makeRepo(path.join(temp, 'repo'));
+  fs.writeFileSync(path.join(repo, '.gitattributes'),
+    'README.md conflict-marker-size=' + markerSize + (merge ? ' merge=' + merge : '') + '\n');
+  gitIn(repo, 'add', '.gitattributes');
+  gitIn(repo, 'commit', '-qm', 'conflict attributes');
+  const base = gitIn(repo, 'rev-parse', 'HEAD');
+  const [first, second, target] = ['first', 'second', 'target'].map((name) => {
+    const cwd = path.join(temp, name);
+    gitIn(repo, 'worktree', 'add', '-q', '--detach', cwd, base);
+    return cwd;
+  });
+  const firstText = 'first version\nline 2\nline 3\n';
+  const secondText = 'second version\nline 2\nline 3\n';
+  fs.writeFileSync(path.join(first, 'README.md'), firstText);
+  if (remove) fs.unlinkSync(path.join(second, 'README.md'));
+  else fs.writeFileSync(path.join(second, 'README.md'), secondText);
+  const sources = await Promise.all([first, second].map(async (cwd, id) => ({
+    id: String(id), cwd, base, ...await candidateEvidence(cwd), tree: (await gitIdentity(cwd)).tree,
+    writePaths: ['README.md'],
+  })));
+  const capture = () => collectIntegration({ repo, base, sources, reconcile: true });
+  const result = async () => collectIntegration({ repo, base, allowCommits: true, sources: [
+    { id: 'target', cwd: target, base, ...await candidateEvidence(target), tree: (await gitIdentity(target)).tree, writePaths: ['README.md'] },
+  ] });
+  return { repo, base, first, second, target, firstText, secondText, capture, result };
+}
+
+test('reconciliation rejects locally configured text and binary drivers before merging', async (t) => {
+  for (const merge of ['text', 'binary']) {
+    const { repo, base, first, second, target, firstText, secondText, capture } = await conflictingSnapshots(t, { merge });
+    gitIn(repo, 'config', 'merge.' + merge + '.driver', 'unused-external-driver');
+    const captured = await capture();
+    await assert.rejects(reconcileIntegration(target, base, captured), { status: 409, message: /merge-драйвер/ });
+    assert.equal(gitIn(target, 'rev-parse', 'HEAD'), base);
+    assert.equal(fs.readFileSync(path.join(first, 'README.md'), 'utf8'), firstText);
+    assert.equal(fs.readFileSync(path.join(second, 'README.md'), 'utf8'), secondText);
+    await captured.verifySources();
+  }
+});
+
+test('edits alongside custom-width conflict markers cannot seal the integration', async (t) => {
+  const { base, target, capture, result, firstText, secondText } = await conflictingSnapshots(t);
+  const outcome = await reconcileIntegration(target, base, await capture());
+  assert.equal(outcome.kind, 'text_conflict');
+  const file = path.join(target, 'README.md');
+  const marked = fs.readFileSync(file, 'utf8');
+  assert.match(marked, /^<{11} /m);
+  assert.ok(marked.includes(firstText.split('\n')[0]) && marked.includes(secondText.split('\n')[0]));
+  for (const marker of ['<', '|', '=', '>']) {
+    fs.writeFileSync(file, 'unrelated edit\n' + marker.repeat(11) + (marker === '=' ? '' : ' remaining') + '\n');
+    const candidate = await candidateEvidence(target);
+    await assert.rejects(sealIntegration(target, outcome, candidate, (await result()).changes), { status: 409 });
+  }
+  fs.writeFileSync(file, 'first and second versions\nline 2\nline 3\n');
+  const candidate = await candidateEvidence(target);
+  assert.notEqual(await sealIntegration(target, outcome, candidate, (await result()).changes), candidate.head);
+});
+
+test('modify/delete requires an explicit current choice to keep the materialized version', async (t) => {
+  const { base, target, capture, result, firstText } = await conflictingSnapshots(t, { remove: true });
+  const outcome = await reconcileIntegration(target, base, await capture());
+  assert.deepEqual(outcome.conflicts, ['README.md']);
+  assert.equal(fs.readFileSync(path.join(target, 'README.md'), 'utf8'), firstText);
+  assert.equal(gitIn(target, 'status', '--porcelain'), '');
+  const candidate = await candidateEvidence(target);
+  const changes = (await result()).changes;
+  const choice = { head: candidate.head, paths: ['README.md'] };
+  await assert.rejects(sealIntegration(target, outcome, candidate, changes), { status: 409 });
+  await assert.rejects(sealIntegration(target, outcome, candidate, changes, [], 2, undefined, { ...choice, head: base }), { status: 409 });
+  await assert.rejects(sealIntegration(target, outcome, { ...candidate, fingerprint: 'old' }, changes, [], 2, undefined, choice), { status: 409 });
+  assert.equal(await sealIntegration(target, outcome, candidate, changes, [], 2, undefined, choice), candidate.head);
+});
+
+test('the mock worker can choose a modify/delete version in its report and run checks on that HEAD', async (t) => {
+  const { result, runs } = await setup(t, 'modify-delete');
+  const node = result.nodes[2];
+  assert.equal(node.state, 'accepted', node.reason);
+  assert.equal(node.integrationOutcome.kind, 'verified');
+  assert.equal(node.integrationOutcome.mergeKind, 'text_conflict');
+  assert.deepEqual(runs.filter((check) => check.combined), [{ cwd: node.integrationPath, combined: true }]);
+});
 
 test('scheduler collects two verified writers, checks the detached result and reuses it on duplicate and restart', async (t) => {
   const { h, repo, head, result, runs, owner, nodes, submit, runStatus, configOverrides } = await setup(t, 'normal');

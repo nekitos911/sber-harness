@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { canCallTool } from '../server/orchestration-policy.js';
-import { startTestServer, tmpDir } from './helpers.js';
+import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 test('check_in is scoped to the agent and does not widen plan permissions', () => {
   const agent = { kind: 'chat', role: 'worker', readOnly: true, plan: { access: 'read' } };
@@ -23,6 +23,43 @@ test('check_in is scoped to the agent and does not widen plan permissions', () =
   assert.equal(canCallTool('check_in', agent, { owner: true }), false);
   assert.equal(canCallTool('check_in', null), false);
 });
+
+for (const tool of ['worker_start', 'worker_run', 'agent', 'submit_plan']) {
+  test(tool + ' gives the authorized worker a check_in prompt', async t => {
+    const root = tmpDir('steer-worker-');
+    const repo = makeRepo(path.join(root, 'repo'));
+    const provider = fileURLToPath(new URL('./fixtures/steer-provider.mjs', import.meta.url));
+    const agentsDir = path.join(root, 'profiles');
+    fs.mkdirSync(agentsDir);
+    fs.writeFileSync(path.join(agentsDir, 'Explore.md'), '---\napprovalMode: plan\n---\nRead only.\n');
+    const h = await startTestServer({ workspaces: { repos: [repo] }, recovery: { autoResume: false },
+      integrations: { pr: { enabled: false } },
+      agents: { fixture: { launcher: 'mock', transport: 'acp', command: [process.execPath, provider], agentsDir, modelsDiscovery: null } } });
+    t.after(async () => { await h.close(); rmrf(root); });
+    const result = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: repo });
+    assert.equal(result.status, 200);
+    const owner = result.body;
+    const state = async () => (await h.api('GET', '/api/state')).body;
+    const workspaceId = (await state()).workspaces.find(w => w.path === repo).id;
+    const spec = 'Read the fixture';
+    const args = {
+      worker_start: { spec, worktree: 'current' },
+      worker_run: { spec, profile: 'Explore', background: true },
+      agent: { prompt: spec, subagent_type: 'Explore', description: spec, run_in_background: true },
+      submit_plan: { nodes: [{ id: 'read', goal: spec, access: 'read', workspaceId, acceptance: ['Read evidence'] }] },
+    };
+    const launched = await h.api('POST', '/api/agent/' + tool, args[tool], { 'x-harness-session': owner.id });
+    assert.equal(launched.status, 200, JSON.stringify(launched.body));
+    const prompt = await waitFor(async () => {
+      const worker = (await state()).sessions.find(s => s.parentId === owner.id && s.role === 'worker');
+      if (!worker) return;
+      const file = path.join(worker.cwd, 'prompts.jsonl');
+      if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8').trim());
+    });
+    assert.equal(prompt.split('check_in({})').length, 2);
+    assert.match(prompt, /перед итоговым отчётом/);
+  });
+}
 
 test('ACP: Enter during shell A changes B via one stdio reply, without cancellation or replay', { timeout: 30000 }, async t => {
   const root = tmpDir('steer-check-in-');

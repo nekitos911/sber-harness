@@ -197,7 +197,7 @@ test('выбор продолжения после большой вставки
   assert.equal((await h.api('POST', '/api/sessions/' + b.id + '/messages', { text: 'Уточни текущее состояние кеша.' })).status, 200);
   await waitFor(async () => (await state()).sessions.some((s) => s.id === b.id && s.turnCount >= 2 && !s.pid && !s.turnClosing));
   const q = questions[0];
-  const reply = { questionId: q.id, expectedTurn: q.turn, answer: 'про кеш выдачи' };
+  const reply = { questionId: q.id, expectedTurn: q.turn, answer: b.id };
   const selected = await h.api('POST', base + '/answer', reply);
   assert.equal(selected.status, 200, JSON.stringify(selected.body));
   assert.equal(selected.body.sessionId, b.id);

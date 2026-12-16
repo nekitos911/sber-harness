@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { taskMethod } from '../server/task-method.js';
+import { taskIntakeMethod, taskMethod } from '../server/task-method.js';
+
+const noSkills = { requirements: [], implementation: [], review: [], completion: [] };
 
 function setup(t) {
   const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'task-method-')));
@@ -28,11 +30,26 @@ test('FAST requires a narrow evidenced edit and keeps verification without separ
   assert.equal(result.profile, 'FAST');
   assert.equal(result.reviewCount, 0);
   assert.equal(result.guidance.express, true);
-  assert.deepEqual(result.skillsByPhase, { requirements: [], implementation: [], review: [], completion: ['verification-before-completion'] });
+  assert.deepEqual(result.skillsByPhase, noSkills);
   assert.deepEqual(result.checks.find((check) => check.name === 'ts-targeted').command, ['node', '--test', real]);
   assert.equal(result.checks.some((check) => check.name === 'ts-test'), false);
   assert.equal(method({ paths: ['src/format.test.js'], request: { obvious: true, estimatedLines: 21 } }).profile, 'STANDARD');
-  assert.equal(method({ paths: ['src/format.test.js'], request: { obvious: true, estimatedLines: 8, text: 'PROJ-103' } }).profile, 'STANDARD');
+  assert.equal(method({ paths: ['src/format.test.js'], request: { obvious: true, estimatedLines: 8, text: 'PROJ-103' } }).profile, 'FAST');
+});
+
+test('free text never changes the method or implies a question, task binding, risk or skill', t => {
+  const { write, method } = setup(t);
+  write('package.json', '{"scripts":{"test":"node --test","typecheck":"tsc --noEmit"}}');
+  const paths = ['src/format.ts'];
+  const baseline = method({ paths });
+  for (const request of ['Почему?', 'PROJ-103', 'Исправь падение Spring Boot и запроси ревью',
+    { text: 'Только документация? Транзакция, миграция, React, нужны два ревью' }]) {
+    assert.deepEqual(method({ paths, request }), baseline);
+  }
+  assert.ok(baseline.checks.some(check => check.name === 'ts-typecheck'));
+  assert.deepEqual(baseline.skillsByPhase, noSkills);
+  assert.deepEqual(taskIntakeMethod({ mode: 'draft-sdd', text: 'Неясен дизайн', taskRequirements: true,
+    designUncertain: true }).skillsByPhase, { requirements: [] });
 });
 
 test('a structured implementation keeps its risk and checks regardless of quotes, negations or reference URLs', (t) => {
@@ -86,8 +103,7 @@ test('STANDARD preserves an implemented capability and requests fresh checks aft
   const result = method(options);
   assert.equal(result.profile, 'STANDARD');
   assert.equal(result.reviewCount, 1);
-  assert.deepEqual(result.skillsByPhase.implementation, ['systematic-debugging', 'test-driven-development']);
-  assert.deepEqual(result.skillsByPhase.review, ['requesting-code-review', 'receiving-code-review']);
+  assert.deepEqual(result.skillsByPhase, noSkills);
   assert.equal(result.guidance.capability, 'preserve-and-verify');
   assert.equal(result.guidance.repeatChecks, true);
   assert.equal(result.guidance.repeatReview, true);
@@ -120,7 +136,7 @@ test('STRICT chooses a second independent review only for the explicit risk list
   assert.equal(method({ request: { mode: 'follow-up' }, existingProfile: 'FAST' }).profile, 'FAST');
 });
 
-test('SDD implementation preserves final verify and requires an audit, documentation and questions have their own method', (t) => {
+test('explicit SDD, documentation and question modes preserve their checks without selecting skills', (t) => {
   const { write, method } = setup(t);
   write('package.json', '{"scripts":{"test":"node --test"}}');
   write('openspec/config.yaml');
@@ -130,18 +146,17 @@ test('SDD implementation preserves final verify and requires an audit, documenta
   const sdd = method({ paths: ['src/calc.ts'], request: { mode: 'sdd', changeId: 'calc' } });
   assert.equal(sdd.profile, 'STRICT');
   assert.equal(sdd.reviewCount, 1);
-  assert.deepEqual(sdd.skillsByPhase.requirements, ['task-requirements-audit']);
-  assert.equal(sdd.skillsByPhase.implementation.includes('writing-plans'), false);
+  assert.deepEqual(sdd.skillsByPhase, noSkills);
   assert.deepEqual(sdd.checks.slice(-2).map(check => check.name), ['sdd-validate', 'sdd-verify']);
   assert.equal(method({ request: { mode: 'follow-up', changeId: 'calc' } }).guidance.sddVerify, true);
   const docs = method({ paths: ['src/calc.ts'], request: { documentationOnly: true, changeId: 'calc' } });
   assert.equal(docs.domain, 'docs');
   assert.equal(docs.guidance.mode, 'documentation-only');
   assert.equal(docs.guidance.sddVerify, false);
-  assert.deepEqual(docs.skillsByPhase.requirements, ['task-requirements-audit']);
+  assert.deepEqual(docs.skillsByPhase, noSkills);
   assert.deepEqual(docs.checks.map((check) => check.name), ['diff', 'documentation']);
   assert.ok(docs.checks.every((check) => check.command === null));
-  const question = method({ paths: ['server/security/auth.ts'], request: 'Как здесь устроена авторизация?' });
+  const question = method({ paths: ['server/security/auth.ts'], request: { mode: 'question', text: 'Как здесь устроена авторизация?' } });
   assert.equal(question.guidance.mode, 'question');
   assert.equal(question.reviewCount, 0);
   assert.deepEqual(question.checks, []);

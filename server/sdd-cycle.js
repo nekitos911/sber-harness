@@ -6,7 +6,7 @@ import { candidateEvidence } from './orchestration-evidence.js';
 import { git } from './git.js';
 import { createSddChange, inspectSddArtifacts, matchSddArtifact, refreshSddArtifacts, resolveProcedureSddArtifacts, resolveSddArtifacts, SddCapabilityError, validateSddChange } from './sdd-artifacts.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { prepareTextWorkflow, writeSddDocument } from './workflow-intent.js';
+import { documentHandoffRequirements, prepareTextWorkflow, writeSddDocument } from './workflow-intent.js';
 import { analystRequest } from './sdd-document-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -328,9 +328,10 @@ export function createSddCycle({ store, sessions, config }) {
           sessions.update(s.id, { sddProcedurePending: !!resource, workflow: { ...s.workflow, documentAction: action, sddStage: stage,
             resource: resource ? { kind: resource.kind, name: resource.name, file: resource.file } : undefined,
             thenImplement: false, implementationApprovalRequired: false, openSpecValidationRequired: false,
+            ...documentHandoffRequirements(user[0].text, request),
             ...(record.plan.changeId ? { change: record.plan.changeId, changeDirectory: record.plan.root } : {}) } });
           save(s, { ...record, cycle: randomUUID(), startedAt: Date.now(), firstTurn: s.turnCount, phase: 'author', request: user[0].text,
-            ...(repin ? { plan: null } : {}), proof: null, accepted: false, round: 0, notice: null, approvalId: null,
+            ...(repin ? { plan: null } : {}), proof: null, accepted: false, round: 0, notice: null, approvalId: null, implementationRevoked: false,
             written: {}, nextArtifactId: current?.nextArtifactId, initial: current?.files.map((file) => file.relativePath) ?? [] });
           return;
         }

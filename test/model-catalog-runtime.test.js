@@ -342,6 +342,103 @@ test('a later catalogue removes a stale warm primary before the next prompt', as
   assert.equal((await fallbackWarnings(f, s.id)).length, 1);
 });
 
+for (const mode of ['running', 'paused', 'stopped']) test(`returning exact ACP model respects a ${mode} queue and never selects a fallback`, async t => {
+  const f = await setup(t, 'acp', { defaultId: bare });
+  f.set([old, bare], old);
+  const chat = await f.open({ model: old });
+  await f.prompt(chat.id, 'prime-exact');
+  await f.done(chat.id);
+  const prompts = () => f.requests().filter(row => row.method === 'session/prompt');
+  const base = '/api/sessions/' + chat.id;
+  f.set([bare], bare);
+  await f.refresh();
+  const queued = await f.prompt(chat.id, 'same-model-return');
+  await waitFor(async () => (await f.session(chat.id)).modelBlocked, { what: 'the original model is missing' });
+  const receipt = async () => (await f.api('GET', base + '/delivery/message-same-model-return')).receipt;
+  assert.equal((await receipt()).state, 'queued');
+  assert.equal(prompts().length, 1);
+
+  const runtime = await f.api('GET', '/api/runtime/status');
+  const control = action => f.api('POST', '/api/runtime/' + action, { instanceId: runtime.instanceId });
+  if (mode === 'paused') await control('pause');
+  if (mode === 'stopped') await f.api('POST', base + '/stop');
+  f.set([old, bare], bare);
+  await f.refresh();
+  assert.ok((await f.info()).models.some(model => model.id === old && model.available === true));
+  if (mode === 'paused') {
+    assert.equal((await receipt()).state, 'queued');
+    assert.equal(prompts().length, 1);
+    await control('resume');
+  } else if (mode === 'stopped') {
+    assert.equal((await f.session(chat.id)).status, 'stopped');
+    assert.equal((await receipt()).state, 'queued');
+    assert.deepEqual(prompts().map(row => row.model), [old]);
+    return;
+  }
+  await waitFor(async () => (await receipt()).state === 'completed', { timeout: 3000, what: 'automatic wake on exact model return' });
+  await f.refresh();
+  assert.equal((await receipt()).id, queued.receipt.id);
+  assert.deepEqual(prompts().map(row => row.model), [old, old]);
+  assert.match(prompts()[1].prompt, /same-model-return/);
+  const history = await f.api('GET', base + '/messages');
+  assert.equal(history.filter(message => message.clientMessageId === 'message-same-model-return').length, 1);
+});
+
+for (const observedVariant of [false, true]) test(`returning pinned ACP model uses the confirmed alias with observedVariant=${observedVariant}`, async t => {
+  const f = await setup(t, 'acp', { defaultId: bare });
+  const returned = old + '-128k';
+  const competing = old + '-262k';
+  const initial = observedVariant ? returned : old;
+  f.set([initial, bare], initial);
+  const chat = await f.open({ model: old });
+  await f.prompt(chat.id, 'prime-alias');
+  await f.done(chat.id);
+  const prompts = () => f.requests().filter(row => row.method === 'session/prompt');
+  f.set([bare], bare);
+  await f.refresh();
+  const queued = await f.prompt(chat.id, 'alias-return');
+  await waitFor(async () => (await f.session(chat.id)).modelBlocked, { what: 'the pinned model is absent' });
+  const receipt = async () => (await f.api('GET', `/api/sessions/${chat.id}/delivery/message-alias-return`)).receipt;
+
+  const unavailable = [[bare, old + '1'], [bare, returned, competing], [bare]];
+  if (observedVariant) unavailable.splice(1, 0, [bare, competing]);
+  for (const models of unavailable) {
+    f.set(models, bare);
+    await f.refresh();
+    assert.equal((await f.session(chat.id)).modelBlocked, true);
+    assert.equal((await receipt()).state, 'queued');
+    assert.equal(prompts().length, 1);
+  }
+
+  f.set([bare, returned], bare);
+  await f.refresh();
+  await waitFor(async () => (await receipt()).state === 'completed', { timeout: 3000, what: 'wake on a confirmed alias' });
+  assert.equal((await receipt()).id, queued.receipt.id);
+  assert.equal((await f.session(chat.id)).model, old, 'do not change the stored pin');
+  assert.deepEqual(prompts().map(row => row.model), [initial, returned]);
+});
+
+for (const effect of [false, true]) test(`returning exact ACP model never replays a submitted request with effect=${effect}`, async t => {
+  const f = await setup(t, 'acp', { defaultId: bare });
+  f.set([old, bare], old, { refusals: { [old]: { message: 'Internal error: 404 Model not found', code: -32603, status: null, effect } } });
+  const chat = await f.open({ model: old });
+  const input = await f.prompt(chat.id, 'submitted-exact');
+  const receipt = async () => (await f.api('GET', `/api/sessions/${chat.id}/delivery/message-submitted-exact`)).receipt;
+  const expected = effect ? 'unknown_delivery' : 'queued';
+  await waitFor(async () => {
+    const state = await f.session(chat.id);
+    return (effect ? state.acpRecovery?.state === 'required' : state.modelBlocked) && (await receipt()).state === expected;
+  });
+  f.set([bare], bare);
+  await f.refresh();
+  f.set([old, bare], bare);
+  await f.refresh();
+  assert.ok((await f.info()).models.some(model => model.id === old && model.available === true));
+  assert.deepEqual(f.requests().filter(row => row.method === 'session/prompt').map(row => row.model), [old]);
+  assert.equal((await receipt()).state, expected);
+  assert.equal((await receipt()).id, input.receipt.id);
+});
+
 test('a provider 404 advances once per configured model and leaves one original receipt if none can start', async t => {
   const f = await setup(t, 'acp', { defaultId: old, gradeSettings: { allowedGrades: ['default'] } });
   f.set([old, bare, large], large, { refusals: {

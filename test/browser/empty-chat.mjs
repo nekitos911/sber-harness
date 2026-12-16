@@ -86,7 +86,7 @@ try {
     socket.addEventListener('open', resolve, { once: true });
     socket.addEventListener('error', reject, { once: true });
   });
-  const call = (method, params = {}) => new Promise((resolve, reject) => {
+  const call = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
     const id = ++sequence;
     const timeout = setTimeout(() => { listeners.delete(id); reject(new Error(method + ' timed out')); }, 20000);
     listeners.set(id, (reply) => {
@@ -95,14 +95,15 @@ try {
       if (reply.error) reject(new Error(reply.error.message));
       else resolve(reply.result);
     });
-    socket.send(JSON.stringify({ id, method, params }));
+    socket.send(JSON.stringify({ id, method, params, sessionId }));
   });
-  const evaluate = async (fn, ...args) => {
+  const evaluateIn = sessionId => async (fn, ...args) => {
     const expression = '(' + fn.toString() + ')(...'+ JSON.stringify(args) + ')';
-    const reply = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    const reply = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
     if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
     return reply.result.value;
   };
+  const evaluate = evaluateIn();
 
   const bench = process.env.HARNESS_EMPTYCHAT_BENCH === '1';
   const key = async (key, windowsVirtualKeyCode) => {
@@ -269,6 +270,15 @@ try {
     await call('Page.navigate', { url: app.srv.url });
     await until('ready store', () => evaluate(async (origin) => location.origin === origin && !!document.querySelector('.app') &&
       (await import('/src/store.ts')).getState().loaded, app.srv.url).catch(() => false));
+    if (process.argv.includes('--outbox')) {
+      await verifyOutboxSubmit(app, evaluate, call);
+      await verifyOutboxWindows(app, evaluate, evaluateIn, call);
+      await verifyOutboxOrder(app, evaluate);
+      console.log('Outbox browser checks passed at 390px and 1280px');
+      await app.close();
+      app = null;
+      break;
+    }
     const workspaces = (await app.api('GET', '/api/state')).body.workspaces;
     const ws = workspaces.find((entry) => entry.path === repos[1]);
     const linkedList = (await app.api('GET', '/api/workspaces/' + ws.id + '/worktrees')).body;
@@ -498,6 +508,8 @@ try {
       await verifyLateReceipt(app, evaluate);
       await verifyParallelLateReceipts(app, evaluate);
       await verifyOutboxOrder(app, evaluate);
+      await verifyOutboxWindows(app, evaluate, evaluateIn, call);
+      await verifyOutboxSubmit(app, evaluate, call);
       await verifyLiveSend(app, evaluate, call);
       await verifyToolTranscript(app, evaluate, call);
       await verifyIdleTranscript(app, evaluate, call);
@@ -542,6 +554,233 @@ try {
   rmrf(root);
 }
 
+
+async function verifyOutboxWindows(server, evaluate, evaluateIn, call) {
+  const { body: { id } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
+  const { targetId } = await call('Target.createTarget', { url: 'about:blank', background: true });
+  const { sessionId } = await call('Target.attachToTarget', { targetId, flatten: true });
+  const second = evaluateIn(sessionId);
+  const install = async (id, first) => {
+    const { getState, openSession } = await import('/src/store.ts');
+    const { deliver } = await import('/src/lib/outbox.ts');
+    const original = window.fetch;
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    const tracker = window.outboxWindowsFixture = { sent: [], reads: [], release, original, deliver };
+    window.fetch = async (input, init) => {
+      const { pathname } = new URL(input, location.href);
+      const route = '/api/sessions/' + id;
+      const ack = clientMessageId => Response.json({ receipt: { id: 'fixture', state: 'queued', clientMessageId } });
+      if (init?.method === 'POST' && pathname === route + '/messages') {
+        const body = JSON.parse(init.body);
+        tracker.sent.push(body);
+        if (body.text === 'A1') { await hold; return ack('foreign'); }
+        if (body.text === 'B1') return Response.json({ error: 'Synthetic rejection' }, { status: 403 });
+        return ack(body.clientMessageId);
+      }
+      if (pathname.startsWith(route + '/delivery/') && tracker.sent[0]) {
+        tracker.reads.push(pathname.split('/').at(-1));
+        return ack(tracker.sent[0].clientMessageId);
+      }
+      return original(input, init);
+    };
+    if (first) openSession(id);
+    return getState().conn;
+  };
+  const forChat = async id => (await import('/src/lib/outbox.ts')).getOutbox().filter(o => o.sessionId === id);
+  const ready = async id => {
+    const store = (await import('/src/store.ts')).getState();
+    return store.loaded && store.conn === 'open' && store.sessions.some(o => o.id === id);
+  };
+  try {
+    await call('Page.navigate', { url: server.srv.url }, sessionId);
+    await until('two independent windows connected', () => second(ready, id).catch(() => false));
+    await until('first window sees the chat', () => evaluate(ready, id));
+    assert.equal(await evaluate(install, id, true), 'open');
+    assert.equal(await second(install, id, false), 'open');
+    await evaluate(id => {
+      const f = window.outboxWindowsFixture;
+      f.first = f.deliver(id, 'A1', 'queue');
+      return f.deliver(id, 'A2', 'steer');
+    }, id);
+    await second(id => window.outboxWindowsFixture.deliver(id, 'B1', 'queue'), id);
+    const firstIDs = (await evaluate(forChat, id)).map(o => o.id);
+    const [b] = await second(forChat, id);
+    assert.equal(b.text, 'B1');
+    assert.equal(firstIDs.length, 2);
+    await call('Page.reload', {}, sessionId);
+    await until('second window restored all IDs without replay', async () => {
+      const rows = await second(forChat, id).catch(() => []);
+      return rows.length === 3 && rows.every(o => o.restored);
+    });
+    assert.deepEqual((await second(forChat, id)).map(o => o.id).sort(), [...firstIDs, b.id].sort());
+    await second(async id => (await import('/src/lib/outbox.ts')).dismissOutgoing(id), b.id);
+    await call('Page.bringToFront');
+    await evaluate(async id => {
+      const { getState, openScreen, subscribe } = await import('/src/store.ts');
+      const { getOutbox } = await import('/src/lib/outbox.ts');
+      openScreen('agents');
+      const f = window.outboxWindowsFixture;
+      f.disconnected = new Promise(resolve => {
+        const unsubscribe = subscribe(() => {
+          if (getState().conn !== 'closed') return;
+          unsubscribe();
+          f.release();
+          void f.first.then(() => resolve({
+            conn: getState().conn,
+            deferred: getOutbox().find(o => o.sessionId === id && o.text === 'A2')?.localOnly,
+            posts: f.sent.length,
+          }));
+        });
+      });
+    }, id);
+    const objectGroup = 'outbox-reconnect';
+    const prototype = await call('Runtime.evaluate', { expression: 'WebSocket.prototype', objectGroup });
+    try {
+      const { objects } = await call('Runtime.queryObjects', { prototypeObjectId: prototype.result.objectId, objectGroup });
+      const { result } = await call('Runtime.callFunctionOn', { objectId: objects.objectId, returnByValue: true,
+        functionDeclaration: `function() {
+          const ws = this.find(socket => socket.readyState === WebSocket.OPEN && new URL(socket.url).pathname === '/ws');
+          ws?.close();
+          return !!ws;
+        }` });
+      assert.equal(result.value, true, 'connected Harness WebSocket was closed');
+    } finally {
+      await call('Runtime.releaseObjectGroup', { objectGroup });
+    }
+    assert.deepEqual(await evaluate(() => window.outboxWindowsFixture.disconnected), { conn: 'closed', deferred: true, posts: 1 });
+    assert.deepEqual(await evaluate(() => window.outboxWindowsFixture.reads), [firstIDs[0]]);
+    await until('hidden chat advanced after reconnect', () => evaluate(async () =>
+      (await import('/src/store.ts')).getState().conn === 'open' && window.outboxWindowsFixture.sent.length === 2));
+    const result = await evaluate(async () => {
+      const { getState } = await import('/src/store.ts');
+      return { screen: getState().view.screen, sent: window.outboxWindowsFixture.sent };
+    });
+    assert.equal(result.screen, 'agents');
+    assert.deepEqual(result.sent.map(o => [o.text, o.deliveryMode, o.clientMessageId]), [
+      ['A1', 'queue', firstIDs[0]], ['A2', 'steer', firstIDs[1]],
+    ]);
+    assert.deepEqual((await server.api('GET', '/api/sessions/' + id + '/messages')).body, []);
+  } finally {
+    await call('Target.closeTarget', { targetId });
+    await evaluate(async id => {
+      const f = window.outboxWindowsFixture;
+      if (!f) return;
+      f.release();
+      await f.first;
+      window.fetch = f.original;
+      const { getOutbox, dismissOutgoing } = await import('/src/lib/outbox.ts');
+      for (const o of getOutbox()) if (o.sessionId === id) dismissOutgoing(o.id);
+    }, id);
+  }
+}
+
+async function verifyOutboxSubmit(server, evaluate, call) {
+  const { body: { id } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
+  const selector = '.tabpanel:not([hidden]) .composer';
+  await until('outbox submit chat', () => evaluate(async id =>
+    (await import('/src/store.ts')).getState().sessions.some(s => s.id === id), id));
+  await evaluate(async id => {
+    const { saveDraft } = await import('/src/lib/draft.ts');
+    const { pasteTag, saveDraftPaste } = await import('/src/lib/pastedText.ts');
+    const { closeSessionTab, getState, setDraft, setState, openSession } = await import('/src/store.ts');
+    const { queueFollowups, sidebar, panel, sessions, view } = getState();
+    const chat = sessions.find(c => c.id === id);
+    const slot = saveDraftPaste(id, 'synthetic large paste');
+    saveDraft('reply:' + id, { id: 'quoted-message', author: 'assistant', turn: 1, text: 'Quoted excerpt', excerpt: true });
+    saveDraft('chat-attachments:' + id, [{ path: 'README.md', name: 'README.md', image: false }]);
+    setDraft(id, 'Keep this draft ' + pasteTag(slot));
+    setState(s => ({ queueFollowups: true, sidebar: false, panel: false,
+      sessions: s.sessions.map(c => c.id === id ? { ...c, status: 'running' } : c) }));
+    openSession(id);
+    const original = window.fetch;
+    const write = Storage.prototype.setItem;
+    const posts = [];
+    window.fetch = async (input, init) => {
+      if (init?.method !== 'POST' || new URL(input, location.href).pathname !== '/api/sessions/' + id + '/messages') return original(input, init);
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      return Response.json({ receipt: { id: 'fixture', clientMessageId: body.clientMessageId, state: 'queued' } });
+    };
+    const fixture = window.outboxSubmitFixture = { posts, writes: 0, deny: true, restore() {
+      window.fetch = original;
+      Storage.prototype.setItem = write;
+      closeSessionTab(id);
+      setState(s => ({ queueFollowups, sidebar, panel, view, sessions: s.sessions.map(c => c.id === id ? chat : c) }));
+    } };
+    Storage.prototype.setItem = function(key, value) {
+      if (key.startsWith('harness.outbox.entry.')) {
+        fixture.writes++;
+        if (fixture.deny) throw new DOMException('Synthetic quota failure', 'QuotaExceededError');
+      }
+      return write.call(this, key, value);
+    };
+  }, id);
+  const send = async () => {
+    await evaluate(sel => document.querySelector(sel + ' textarea').focus(), selector);
+    for (const type of ['keyDown', 'keyUp']) {
+      await call('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 2 });
+    }
+  };
+  const snapshot = () => evaluate(sel => {
+    const el = document.querySelector(sel);
+    const input = el?.querySelector('textarea');
+    if (!input || input.getBoundingClientRect().width === 0) return null;
+    return {
+      text: input.value,
+      quote: el.querySelector('.reply-excerpt')?.textContent,
+      attachments: el.querySelector('.composer-atts')?.innerText,
+      mode: el.querySelector('.composer-send')?.getAttribute('aria-label'),
+      width: innerWidth,
+      geometry: [el, input].map(node => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return [x, y, width, height].map(Math.round);
+      }),
+    };
+  }, selector);
+  try {
+    for (const [index, width] of [390, 1280].entries()) {
+      await call('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false });
+      const before = await until('composer with quote and attachments at ' + width, async () => {
+        const row = await snapshot();
+        return row?.width === width && row.quote === 'Quoted excerpt' && row.attachments?.replace(/\s/g, '').includes('README.md') && row;
+      }).catch(async error => { throw new Error(error.message + ' ' + JSON.stringify(await snapshot())); });
+      assert.equal(before.mode, 'Поставить в очередь');
+      await send();
+      await until('attempted to persist the draft', () => evaluate(count => window.outboxSubmitFixture.writes === count, index + 1));
+      const result = await evaluate(async id => {
+        const { getState } = await import('/src/store.ts');
+        return { posts: window.outboxSubmitFixture.posts, pastes: Object.keys(JSON.parse(localStorage.getItem('harness.pasted.' + id) || '{}')),
+          mode: getState().queueFollowups };
+      }, id);
+      assert.equal(result.posts.length, 0);
+      assert.deepEqual(result.pastes, ['1'], 'failed submit keeps the local paste payload');
+      assert.equal(result.mode, true);
+      await until('visible storage error', () => evaluate(() =>
+        document.querySelector('.toast[data-tone="error"]')?.textContent.includes('Не удалось сохранить исходящее')));
+      assert.deepEqual(await snapshot(), before, 'failed submit keeps the composer contents and layout');
+    }
+    await evaluate(() => { window.outboxSubmitFixture.deny = false; });
+    await pause(120);
+    assert.deepEqual(await evaluate(() => window.outboxSubmitFixture.posts), []);
+    await send();
+    const post = await until('explicit retry makes one POST', () => evaluate(() => window.outboxSubmitFixture.posts[0]));
+    assert.match(post.text, /Keep this draft .*\[\[harness-paste:/);
+    assert.match(post.text, /README\.md/);
+    assert.equal(post.replyTo, 'quoted-message');
+    assert.equal(post.replyQuote, 'Quoted excerpt');
+    assert.equal(post.deliveryMode, 'steer');
+    await until('accepted retry clears the draft', async () => (await snapshot())?.text === '');
+    assert.equal(await evaluate(() => window.outboxSubmitFixture.posts.length), 1);
+  } finally {
+    await evaluate(async id => {
+      window.outboxSubmitFixture.restore();
+      const { getOutbox, dismissOutgoing } = await import('/src/lib/outbox.ts');
+      for (const o of getOutbox()) if (o.sessionId === id) dismissOutgoing(o.id);
+    }, id);
+    await call('Emulation.clearDeviceMetricsOverride');
+  }
+}
 
 async function verifyContextWindowAction(server, evaluate) {
   const { body: { id } } = await server.api('POST', '/api/sessions', {
@@ -637,7 +876,7 @@ async function verifyContextWindowAction(server, evaluate) {
     await until('window action ready before the delivery race', () => evaluate(() =>
       [...document.querySelectorAll('.ctx-pop:popover-open button')].some(x => !x.disabled && x.textContent.includes('Получить размер окна'))));
     const pending = await evaluate(async id => {
-      const { deliver } = await import('/src/lib/outbox.ts');
+      const { deliver, getOutbox } = await import('/src/lib/outbox.ts');
       const fixture = window.contextWindowActionTest;
       const { getState, setState } = await import('/src/store.ts');
       const action = [...document.querySelectorAll('.ctx-pop:popover-open button')].find(x => x.textContent.includes('Получить размер окна'));
@@ -647,7 +886,7 @@ async function verifyContextWindowAction(server, evaluate) {
       setState(s => ({ sessions: s.sessions.map(c => c.id === id ? original : c) }));
       fixture.delivered = deliver(id, 'pending context fixture', 'queue');
       action.click();
-      return fixture.pendingId = JSON.parse(localStorage.getItem('harness.outbox')).find(o => o.sessionId === id && o.text === 'pending context fixture').id;
+      return fixture.pendingId = getOutbox().find(o => o.sessionId === id && o.text === 'pending context fixture').id;
     }, id);
     await until('pending delivery disables the window action', () => evaluate(() => {
       const panel = document.querySelector('.ctx-pop:popover-open');
@@ -656,7 +895,8 @@ async function verifyContextWindowAction(server, evaluate) {
     }));
     await evaluate(async pending => {
       const fixture = window.contextWindowActionTest;
-      const outbox = JSON.parse(localStorage.getItem('harness.outbox'));
+      const { getOutbox } = await import('/src/lib/outbox.ts');
+      const outbox = getOutbox();
       if (outbox.some(o => o.id !== pending && o.sessionId === outbox.find(p => p.id === pending)?.sessionId && o.text === '/context')) {
         throw new Error('click queued /context before React committed the pending delivery');
       }
@@ -921,7 +1161,7 @@ async function verifyPreviousMessage(server, evaluate, call) {
         await new Promise(resolve => setTimeout(resolve, 55));
       }
       const chat = current();
-      const saved = JSON.parse(localStorage.getItem('harness.outbox') || '[]');
+      const saved = (await import('/src/lib/outbox.ts')).getOutbox();
       return { ...counters, loaded: !!store.getState().messages[id], old: chat?.querySelector('.msg-out-state')?.innerText,
         keptWithdrawal: saved.some(o => o.id === 'old-withdrawn-test') || chat?.innerText.includes('Previously withdrawn draft'),
         text: chat?.innerText.includes(expected), loadError: chat?.innerText.includes('Не удалось загрузить историю') };
@@ -1461,9 +1701,9 @@ async function verifyOutboxOrder(server, evaluate) {
   await until('ordered outbox chat', () => evaluate(async id =>
     !!(await import('/src/store.ts')).getState().messages[id], first));
   const result = await evaluate(async (id, other) => {
-    const { deliver, retryOutgoing, dismissOutgoing, reconcileOutbox, skipUnsent, syncOutbox } = await import('/src/lib/outbox.ts');
+    const { deliver, retryOutgoing, dismissOutgoing, reconcileOutbox, skipUnsent, syncOutbox, getOutbox } = await import('/src/lib/outbox.ts');
     const { getState, setState } = await import('/src/store.ts');
-    const read = () => JSON.parse(localStorage.getItem('harness.outbox')).filter(o => o.sessionId === id || o.sessionId === other);
+    const read = () => getOutbox().filter(o => o.sessionId === id || o.sessionId === other);
     const tick = () => new Promise(resolve => setTimeout(resolve, 120));
     const original = window.fetch, sent = [], keys = new Map(), attempts = [], modes = {};
     let release, allow = false, skipReads = 0;
@@ -1564,7 +1804,7 @@ async function verifyOutboxOrder(server, evaluate) {
       // next message from disk must not grant an automatic send on reload.
       const saved = localStorage.getItem('harness.outbox');
       const restored = { sessionId: id, text: 'L', id: crypto.randomUUID(), localOnly: true, deliveryMode: 'queue' };
-      localStorage.setItem('harness.outbox', JSON.stringify([...JSON.parse(saved), restored]));
+      localStorage.setItem('harness.outbox', JSON.stringify([...JSON.parse(saved || '[]'), restored]));
       let restoredPosts;
       try {
         const fresh = await import('/src/lib/outbox.ts?after-refresh');
@@ -1572,7 +1812,10 @@ async function verifyOutboxOrder(server, evaluate) {
         await tick();
         restoredPosts = sent.filter(s => s === 'L').length;
         await fresh.retryOutgoing(restored.id);
-      } finally { localStorage.setItem('harness.outbox', saved); }
+      } finally {
+        if (saved === null) localStorage.removeItem('harness.outbox');
+        else localStorage.setItem('harness.outbox', saved);
+      }
       await deliver(id, 'M', 'queue');
       await skipUnsent(keys.get('M'));
       const afterDrop = read().find(o => o.id === keys.get('M'));
@@ -1598,8 +1841,8 @@ async function verifyOutboxOrder(server, evaluate) {
   assert.equal(result.removedK, true, 'withdrawn local-only message is removed');
   assert.equal(result.retainedCards, false, 'a withdrawal does not leave a receipt card');
   assert.equal(result.unknownJ, 'unknown_delivery', 'a delivery with an unknown outcome cannot be discarded as unsent');
-  assert.equal(result.modeI, 'queue', 'the deferred message cannot jump a queued item');
-  assert.equal(result.modeC, 'queue', 'a third message cannot jump the second once both reach the server');
+  assert.equal(result.modeI, 'steer', 'the deferred message retains the requested mode');
+  assert.equal(result.modeC, 'steer', 'an earlier queue submission does not change the requested mode');
   assert.equal(result.restoredPosts, 0);
   assert.equal(result.manual, 1);
   assert.equal(result.skipReads, 2, 'retry only the interrupted receipt read');
@@ -1617,7 +1860,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
   await until('delivery chat ready', () => evaluate(async id =>
     !!(await import('/src/store.ts')).getState().messages[id], id));
   const run = scenario => evaluate(async (id, scenario) => {
-    const { deliver, dismissOutgoing, reconcileOutbox } = await import('/src/lib/outbox.ts');
+    const { deliver, dismissOutgoing, reconcileOutbox, getOutbox } = await import('/src/lib/outbox.ts');
     const { setState } = await import('/src/store.ts');
     const markTurn = turnCount => setState(s => ({ sessions: s.sessions.map(row =>
       row.id === id ? { ...row, turnCount, status: 'idle' } : row) }));
@@ -1667,7 +1910,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
       const start = performance.now();
       await deliver(id, scenario === 'command' ? '/compact' : 'Продолжай с отмеченной группы', 'steer');
       const elapsed = performance.now() - start;
-      const current = () => JSON.parse(localStorage.getItem('harness.outbox')).find(o => o.id === key);
+      const current = () => getOutbox().find(o => o.id === key);
       const first = current();
       let action;
       if (scenario === 'unknown' || scenario === 'busy') {
@@ -1796,10 +2039,10 @@ async function verifyLateReceipt(server, evaluate) {
   await until('late delivery fixture', () => evaluate(async id =>
     (await import('/src/store.ts')).getState().sessions.some(s => s.id === id), id));
   const run = scenario => evaluate(async (id, scenario) => {
-    const { deliver, dismissOutgoing, skipUnsent } = await import('/src/lib/outbox.ts');
+    const { deliver, dismissOutgoing, skipUnsent, getOutbox } = await import('/src/lib/outbox.ts');
     const original = window.fetch;
     const base = '/api/sessions/' + id;
-    const pending = () => JSON.parse(localStorage.getItem('harness.outbox') || '[]').filter(o => o.sessionId === id);
+    const pending = () => getOutbox().filter(o => o.sessionId === id);
     const sent = [];
     let key, extra = 0, later = false;
     const missing = () => Response.json({ error: 'Сервер пока не принял сообщение' }, { status: 404 });

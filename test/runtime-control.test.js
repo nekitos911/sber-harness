@@ -49,6 +49,8 @@ async function fixture(t, seed = {}) {
   config.agents.mock.modelsDiscovery = null;
   config.agents.acpfixture = { launcher: 'mock', transport: 'acp', env: { MOCK_AGENT_ARGV_FILE: path.join(root, 'acp.jsonl') },
     command: [process.execPath, path.join(CODE_ROOT, 'scripts/mock-acp-agent.js')] };
+  config.agents.acplimit = { launcher: 'mock', transport: 'acp', env: { MOCK_PERMISSION_LOG: path.join(root, 'prompts.jsonl') },
+    command: [process.execPath, path.join(CODE_ROOT, 'test/fixtures/acp-external-permission.mjs')] };
   const file = path.join(root, 'config.json');
   fs.writeFileSync(file, JSON.stringify(config));
   const options = { dataDir, argv: ['--port', '0'], env: { ...process.env, HARNESS_CONFIG: file, MOCK_AGENT_STATE_DIR: root } };
@@ -106,9 +108,29 @@ test('pause is durable, drain finishes its existing queue and rejects new work',
   assert.equal(messages.filter(m => m.kind === 'user' && m.text === 'queued work').length, 1);
 });
 
+for (const paused of [true, false]) test('drain completes ACP continuation with initial pause=' + paused, async t => {
+  const f = await fixture(t);
+  if (paused) assert.equal((await f.command('pause')).data.mode, 'paused');
+  const prompt = 'Original drain task #after-progress #actual-turn-limit';
+  const chat = (await f.api('POST', '/api/sessions', { kind: 'chat', agent: 'acplimit', cwd: f.root, prompt })).data;
+  assert.ok(chat.id);
+  assert.equal((await f.command('drain')).data.mode, 'draining');
+  await assertExited(f.pid, 20000);
+  const prompts = fs.readFileSync(path.join(f.root, 'prompts.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[0].text, /Original drain task/);
+  assert.doesNotMatch(prompts[1].text, /Original drain task/);
+  const messages = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'transcripts', chat.id + '.json')));
+  assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
+  const disk = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'db.json')));
+  assert.equal(!!disk.runtimePaused, paused);
+  assert.equal(disk.sessions.find(s => s.id === chat.id).queue.length, 0);
+});
+
 test('an accepted blocked plan and unresolved external receipt keep drain cancellable; explicit shutdown preserves both', async t => {
   const plan = { id: 'p', owner: 'manual-review', revision: 1, nodes: [{ id: 'review', state: 'pending', clarification: { question: 'confirm' }, dependencies: [] }] };
-  const f = await fixture(t, { orchestrationPlans: { p: plan } });
+  const f = await fixture(t, { runtimePaused: true, orchestrationPlans: { p: plan } });
   // A real pending receipt is an operator reconciliation item, including with no live worker.
   const dir = path.join(f.dataDir, 'integration-receipts');
   fs.mkdirSync(dir, { recursive: true });
@@ -117,7 +139,7 @@ test('an accepted blocked plan and unresolved external receipt keep drain cancel
   assert.equal((await f.command('drain')).data.unknown, 1);
   await sleep(1100);
   assert.match((await f.status()).blockedReason, /сверка/);
-  assert.equal((await f.command('cancel-drain')).data.mode, 'running');
+  assert.equal((await f.command('cancel-drain')).data.mode, 'paused');
   fs.renameSync(receipt, receipt + '.resolved');
   assert.match((await f.command('drain')).data.blockedReason, /плана/);
   await sleep(700);

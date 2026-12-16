@@ -307,13 +307,13 @@ export async function importIssue({ config, mcp, tasks, ref }) {
   const text = String(ref ?? '').trim();
   const key = text.match(/([A-Z][A-Z0-9_]+-\d+)/)?.[1];
   if (!key) throw Object.assign(new Error('нужен ключ задачи (PROJ-1234) или ссылка на неё в трекере'), { status: 400 });
-  const issue = parseIssue(await callText(mcp, cfg, toolOf(cfg, 'get'), { key }));
+  const issue = await verifiedIssue(mcp, cfg, key);
   const priorities = cfg.priorityMap || ONEWORK_PRIORITY_MAP;
   const source = cfg.source || cfg.server;
   upsert(config, tasks, source, key, {
     title: issue.title || key,
     description: issue.description,
-    attachments: issue.key === key ? issue.attachments : undefined,
+    attachments: issue.attachments,
     externalStatus: issue.fields.Status ?? null,
     priority: priorities[String(issue.fields.Priority ?? '').toLowerCase()] ?? null,
     externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key }) : /^https?:\/\//i.test(text) ? text : null,
@@ -330,17 +330,30 @@ function trackerKey(task) {
 
 async function fetchLinks(mcp, cfg, key) {
   if (!cfg.tools?.links) return [];
-  const seen = new Map();
+  const found = [];
+  let retried = false;
   for (let page = 0; page < 5; page++) {
-    const { links, hasNext } = parseLinks(await callText(mcp, cfg, cfg.tools.links, { key, page_size: 100, page_number: page }));
-    for (const l of links) {
-      // one entry per linked task (decomposition wins: it marks a child); links not about this key or to itself are noise
-      if ((l.from !== key && l.to !== key) || l.from === l.to) continue;
-      const other = l.from === key ? l.to : l.from;
-      const prev = seen.get(other);
-      if (!prev || (l.type === 'decomposition' && prev.type !== 'decomposition')) seen.set(other, l);
-    }
-    if (!hasNext || !links.length) break;
+    const args = { key, page_size: 100, page_number: page };
+    const read = () => callText(mcp, cfg, cfg.tools.links, args);
+    const text = await read().catch((error) => {
+      if (retried || (error.status < 500 && ![408, 429].includes(error.status))) throw error;
+      retried = true;
+      return read();
+    });
+    const { links, hasNext } = parseLinks(text);
+    if (!links.length && (hasNext || (text.trim() && !/has_next:\s*false/i.test(text)))) break;
+    found.push(...links.filter(({ from, to }) => from !== to && (from === key || to === key)));
+    if (!hasNext) return found;
+  }
+  throw Object.assign(new Error('OneWork не вернул полный список связей'), { status: 502 });
+}
+
+function displayLinks(links, key) {
+  const seen = new Map();
+  for (const link of links) {
+    const other = link.from === key ? link.to : link.from;
+    const previous = seen.get(other);
+    if (!previous || (link.type === 'decomposition' && previous.type !== 'decomposition')) seen.set(other, link);
   }
   return [...seen.values()];
 }
@@ -464,7 +477,11 @@ function discoveredSources(issue) {
     }
     for (const line of value.split(/\r?\n/)) {
       const explicit = /^\s*(?:[-*]\s+)?(.{1,50}?):\s+(.+)\s*$/.exec(line);
-      const typed = kind ?? (explicit && sourceKind(explicit[1]));
+      const explicitKind = explicit && sourceKind(explicit[1]);
+      const typed = kind ?? explicitKind;
+      if (explicitKind) {
+        for (const address of urlsIn(explicit[2])) add(explicitKind, address, explicit[1]);
+      }
       const local = (explicit ? explicit[2] : line).trim().replace(/^[\x60"«]|[\x60"»]$/g, '');
       if (/\.(?:md|txt)$/i.test(local) && !local.includes('://') && !/^[#*[>]/.test(local)) {
         add(typed || (change.test(local) ? 'sdd' : null), local, label);
@@ -507,16 +524,23 @@ export async function readIssueSnapshot({ config, mcp, ref }) {
     fetchLinks(mcp, cfg, key).catch(() => null),
   ]);
   const externalLinks = [...new Map([...external, ...fieldLinks(issue)].filter(({ url }) => safeAddress(url)).map((item) => [item.url, item])).values()];
+  const linksStatus = !cfg.tools?.links ? 'disabled' : links ? 'read' : 'unavailable';
   const documentSources = discoveredSources(issue);
-  const requiredTasks = (links ?? []).filter(({ type }) => sourceKind(type));
-  if (requiredTasks.length > 6) throw Object.assign(new Error('Слишком много непосредственно связанных задач СА или SDD'), { status: 409 });
-  const related = await Promise.all(requiredTasks.map(async ({ from, to, type }) => {
+  const requiredTasks = new Map();
+  for (const { from, to, type } of links ?? []) {
+    const kind = sourceKind(type);
+    if (!kind) continue;
     const other = from === key ? to : from;
-    if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(other)) return { key: other, status: 'unavailable' };
-    const task = await verifiedIssue(mcp, cfg, other).catch(() => null);
-    return task ? { key: other, status: 'read', sources: discoveredSources(task), title: task.title, description: task.description, kind: sourceKind(type) }
-      : { key: other, status: 'unavailable' };
-  }));
+    if (!requiredTasks.has(other)) requiredTasks.set(other, new Set());
+    requiredTasks.get(other).add(kind);
+  }
+  if (requiredTasks.size > 6) throw Object.assign(new Error('Слишком много непосредственно связанных задач СА или SDD'), { status: 409 });
+  const related = (await Promise.all([...requiredTasks].map(async ([other, kinds]) => {
+    const task = /^[A-Z][A-Z0-9_]+-\d+$/.test(other) ? await verifiedIssue(mcp, cfg, other).catch(() => null) : null;
+    const result = task ? { status: 'read', sources: discoveredSources(task), title: task.title, description: task.description }
+      : { status: 'unavailable' };
+    return [...kinds].sort().map((kind) => ({ key: other, kind, ...result }));
+  }))).flat();
   for (const item of related) if (item.sources) documentSources.push(...item.sources);
   const known = new Set(documentSources.map((item) => item.path));
   const mentioned = new Set(urlsIn(issue.description));
@@ -527,10 +551,10 @@ export async function readIssueSnapshot({ config, mcp, ref }) {
   const unique = [...new Map(documentSources.map((item) => [item.kind + ':' + item.path, item])).values()]
     .sort((a, b) => (a.kind + ':' + a.path).localeCompare(b.kind + ':' + b.path));
   const authorityDigest = createHash('sha256').update(JSON.stringify([issue.title, issue.description, Object.entries(issue.attributes).sort(), unique,
-    related.map(({ key, status, title, description }) => [key, status, title, description])])).digest('hex');
+    linksStatus, related.map(({ key, kind, status, title, description }) => [key, kind, status, title, description])])).digest('hex');
   const digest = createHash('sha256').update(JSON.stringify([authorityDigest,
     referenceLinks.map(({ url, status }) => [url, status]).sort()])).digest('hex');
-  return { ...issue, links: links ?? [], linksStatus: links ? 'read' : 'unavailable', externalLinks,
+  return { ...issue, links: displayLinks(links ?? [], key), linksStatus, externalLinks,
     documentSources: unique, referenceLinks, related, readAt: Date.now(), digest, authorityDigest, status: 'read' };
 }
 
@@ -551,9 +575,9 @@ export async function getExternal({ config, mcp, tasks, task }) {
     externalFields: { ...snapshot.attributes, ...snapshot.fields }, externalLinks: snapshot.externalLinks, documentSources: snapshot.documentSources,
     attachments: snapshot.attachments,
     sourceSnapshot: { digest: snapshot.digest, authorityDigest: snapshot.authorityDigest,
-      readAt: snapshot.readAt, status: snapshot.status, related, referenceLinks: snapshot.referenceLinks },
+      readAt: snapshot.readAt, status: snapshot.status, linksStatus: snapshot.linksStatus, related, referenceLinks: snapshot.referenceLinks },
   }, 'harness');
-  return snapshot;
+  return { ...snapshot, related };
 }
 
 /** Children of a tracker task (decomposition links from it) as subtasks: same workspace and targets, deduped by key. */
@@ -571,7 +595,7 @@ export async function importChildren({ config, mcp, tasks, task }) {
     jobStep(`Подзадача ${child}`, { done: i, total: children.length });
     let issue;
     try {
-      issue = parseIssue(await callText(mcp, cfg, toolOf(cfg, 'get'), { key: child }));
+      issue = await verifiedIssue(mcp, cfg, child);
     } catch (e) {
       failed.push({ key: child, error: e.message }); // one missing child must not block the others
       continue;
@@ -579,7 +603,7 @@ export async function importChildren({ config, mcp, tasks, task }) {
     const fields = {
       title: issue.title || child,
       description: issue.description,
-      attachments: issue.key === child ? issue.attachments : undefined,
+      attachments: issue.attachments,
       externalStatus: issue.fields.Status ?? null,
       priority: priorities[String(issue.fields.Priority ?? '').toLowerCase()] ?? null,
       externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key: child }) : null,

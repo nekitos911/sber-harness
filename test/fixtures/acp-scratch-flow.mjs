@@ -59,6 +59,17 @@ async function run(text) {
       return await teamRun({ text, sessionId, update, log, call });
     }
     log({ prompt: text });
+    const chooseTeam = async current => {
+      const sourceId = current?.workAssessment?.sourceMessageId;
+      if (!sourceId) throw new Error('No current user source for team assessment');
+      const assessment = await call('assess_work', { action: 'new', finding: 'independent_parts', source_message_id: sourceId });
+      if (assessment?.executionMode !== 'team') throw new Error('The active request did not admit team selection');
+      const available = await rpc('tools/list', {});
+      const submit = available.tools.find(tool => tool.name === 'submit_plan');
+      const plan = await call('plan_status', {});
+      log({ sourceId, assessed: true, reason: assessment.reason, hasPlan: plan?.hasPlan, nextAction: plan?.nextAction,
+        planHint: plan?.hint, planTool: submit?.description });
+    };
     if (process.env.MOCK_FLOW_AREA === 'ordinary') {
       const instruction = text.split('\n').at(-1);
       if (['Комить и пушь тесты можешь не гонять', 'Закоммить без тестов', 'Теперь запусти проверки'].includes(instruction)) {
@@ -84,7 +95,9 @@ async function run(text) {
     }
     if (process.env.MOCK_FLOW_AREA === 'delegation') {
       const current = await call('inspect_context', { include_work: true });
-      log({ nextAction: current?.workAssessment?.next ?? null });
+      // The scripted model chooses a team only for the third fixture turn.
+      if (turn === 3) await chooseTeam(current);
+      else log({ nextAction: current?.workAssessment?.next ?? null });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Проверил состояние.' } });
       return 'end_turn';
     }
@@ -105,6 +118,7 @@ async function run(text) {
       return 'end_turn';
     }
     if (process.env.MOCK_FLOW_AREA === 'live') {
+      await chooseTeam(await call('inspect_context', { include_work: true }));
       const sample = (inputTokens, outputTokens) => update({ sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: 'Шаг.' }, _meta: { usage: { inputTokens, outputTokens, cachedReadTokens: 2 } } });
       sample(10, 1);

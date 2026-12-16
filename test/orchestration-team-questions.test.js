@@ -26,7 +26,20 @@ async function setup(t, names, askWaitMin = 1) {
     assert.equal(response.status, 200, JSON.stringify(response.body));
     return nodes;
   };
-  return { h, owner, tools, history, state, plan, node, list, begin, cleanup };
+  const restart = async () => {
+    await h.srv.close();
+    const srv = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides: {
+      defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, orchestration: { askWaitMin },
+      agents: { mock: { modelsDiscovery: null } },
+    } });
+    cleanup.beforeClose = () => srv.close();
+    return async (method, route, body, caller) => {
+      const res = await fetch(srv.url + route, { method, headers: { 'x-harness-token': srv.token, 'content-type': 'application/json',
+        ...(caller ? { 'x-harness-session': caller } : {}) }, body: body && JSON.stringify(body) });
+      return { status: res.status, body: await res.json() };
+    };
+  };
+  return { h, owner, tools, history, state, plan, node, list, begin, restart };
 }
 
 const answerArgs = (q, revision, answer) => ({
@@ -133,17 +146,7 @@ test('a technical question and its evidence survive restart without an extra coo
     m.teamIntent === 'question' && m.agentMessage?.questionId === q.id));
   await waitFor(async () => (await ready()).length === 1);
   await waitFor(async () => !(await x.state()).some((s) => s.pid));
-  await x.h.srv.close();
-  const srv = await startServer({ port: 0, dataDir: x.h.dataDir, configFile: x.h.configFile, configOverrides: {
-    defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, orchestration: { askWaitMin: 0 },
-    agents: { mock: { modelsDiscovery: null } },
-  } });
-  x.cleanup.beforeClose = () => srv.close();
-  const api = async (method, route, body, caller) => {
-    const res = await fetch(srv.url + route, { method, headers: { 'x-harness-token': srv.token, 'content-type': 'application/json',
-      ...(caller ? { 'x-harness-session': caller } : {}) }, body: body && JSON.stringify(body) });
-    return { status: res.status, body: await res.json() };
-  };
+  const api = await x.restart();
   const after = await api('POST', '/api/agent/question_list', {}, x.owner);
   assert.equal(after.body.find((entry) => entry.id === q.id).state, 'pending');
   const input = answerArgs(q, 1, 'catalog-v2');
@@ -174,4 +177,35 @@ test('parked question turns leave a dispatch slot for the queued source', async 
   }, { what: 'the fact source starts despite three parked questions' });
   assert.equal((await x.tools(x.owner, 'worker_inspect', { session_id: source.sessionId })).body.report.summary, 'cache.rev: catalog-v2');
   assert.equal((await x.list()).filter((row) => row.state === 'pending').length, 3);
+});
+
+test('a cascaded dependency failure delivers one addressed technical wake across ticks and restart', async t => {
+  const x = await setup(t, [
+    ['gate', 'Wait for the gate\n#hang 30000'],
+    ['fact', 'Read repository contract #done cache.rev: catalog-v2', ['gate']],
+    ['asker', 'Use contract #ask-technical cache.rev fact Which cache revision?'],
+  ], 0);
+  const nodes = await x.begin();
+  const q = await waitFor(async () => (await x.list()).find(entry => entry.authority?.kind === 'technical'));
+  const gate = await x.node('gate');
+  assert.equal((await x.tools(x.owner, 'worker_stop', { session_id: gate.sessionId })).body.stopped, true);
+  await waitFor(async () => (await x.node('fact')).state === 'blocked');
+  assert.equal((await x.node('fact')).sessionId, undefined);
+  const addressed = async () => (await x.history(x.owner)).filter(m =>
+    m.teamIntent === 'question' && m.agentMessage?.questionId === q.id);
+  const wakes = await waitFor(async () => {
+    const messages = await addressed();
+    return messages.length && messages;
+  }, { timeout: 3000, what: 'the addressed unresolved evidence notification' });
+  assert.equal(wakes[0].agentMessage.subtype, 'technical_evidence_unresolved');
+  assert.equal((await x.tools(x.owner, 'submit_plan', { nodes })).status, 200);
+  assert.equal((await x.list()).find(entry => entry.id === q.id).state, 'pending');
+  assert.equal((await x.tools(x.owner, 'answer_question', answerArgs(q, 1, 'catalog-v2'))).status, 409);
+  assert.equal((await addressed()).length, 1);
+  await waitFor(async () => !(await x.state()).some(s => s.pid));
+  const api = await x.restart();
+  const questions = (await api('POST', '/api/agent/question_list', {}, x.owner)).body;
+  assert.equal(questions.find(entry => entry.id === q.id).state, 'pending');
+  const history = (await api('GET', '/api/sessions/' + x.owner + '/messages')).body;
+  assert.equal(history.filter(m => m.teamIntent === 'question' && m.agentMessage?.questionId === q.id).length, 1);
 });

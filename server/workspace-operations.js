@@ -21,6 +21,15 @@ function projectDenied(message, hint) {
     tool: 'workspace_ops', code: 'ACCESS_DENIED', execution: 'not_executed', retry: 'after_correction', hint,
   } });
 }
+const workspaceWriteHint = 'Выберите относительный путь из workspace_ops(action="areas").writePaths. ' +
+  'Для существующего файла сверьте содержимое и возьмите version через stat или read с zone="workspace". ' +
+  'Передайте version в write с тем же путём. При изменении файла перечитайте его перед правкой.';
+function workspaceVersionConflict(message) {
+  throw Object.assign(new Error(message), { status: 409, details: {
+    tool: 'workspace_ops', code: 'ADMISSION_REJECTED', execution: 'not_executed',
+    retry: 'after_correction', hint: workspaceWriteHint,
+  } });
+}
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const idOf = (st) => `${st.dev}:${st.ino}`;
 const maxBytes = 2 * 1024 * 1024;
@@ -436,6 +445,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const context = authorize(actor);
     if (args.if_read !== undefined && args.action !== 'read') fail(400, 'if_read доступен только для read');
     const zone = args.zone ?? 'workspace';
+    const scopedGitWriter = !!(actor.plan && context.git && context.write && context.writePaths?.length);
     if (args.action === 'replace' && zone !== 'output') fail(400, 'Для точечной правки результата укажите zone="output".');
     if (!['temp', 'workspace', 'output'].includes(zone)) fail(400, 'Неизвестная область');
     if (['zip_list', 'zip_read', 'zip_extract'].includes(args.action)) {
@@ -557,6 +567,8 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
         : shellAvailable ? { handoff: 'Для файлов доступен run_shell_command. При необходимости общую папку для исполнителей можно предложить через request_output.' }
         : actor.atRoot ? { handoff: 'Для общей папки результатов вызови request_output с путём каталога. До подтверждения доступна запись в zone="temp".' } : {}),
       ...(context.write && context.writePaths && { writePaths: context.writePaths }),
+      ...(scopedGitWriter && { workspaceWrite: { zone: 'workspace', action: 'write', pathFormat: 'relative',
+        existingFileVersionFrom: 'stat', hint: workspaceWriteHint } }),
       ...(actor.plan && !output && { handoff: 'Для отчёта за пределами проекта используй write и keep с zone="temp". Передай относительный путь в worker_done. Координатор получит файл через artifact_read после приёмки.' }) };
     }
     const binding = outputFolders && (actor.plan ? sessions.find(actor.parentId) : actor)?.outputFolder;
@@ -598,6 +610,9 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
         }
       }
       return result;
+    }
+    if (scopedGitWriter && zone === 'workspace' && absolute && args.action === 'write') {
+      projectDenied('Запись в назначенном дереве требует относительного пути.', workspaceWriteHint);
     }
     const root = zone === 'temp' ? areas.temp : context.root;
     if (!root && actor.atRoot && ['list', 'stat', 'read', 'search', 'git_status'].includes(args.action)) {
@@ -749,7 +764,12 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       return { entries };
     }
     if (action === 'stat') {
-      const { st } = entry();
+      const { st, relative } = entry();
+      if (zone === 'workspace' && scopedGitWriter && st.isFile() && st.size <= BigInt(maxBytes) &&
+          context.writePaths.some(file => samePath(path.join(root, file), path.join(root, relative)))) {
+        return opened(root, relative, fs.constants.O_RDONLY, (fd, current) =>
+          ({ size: Number(current.size), directory: false, version: hash(bytesOf(fd, current)) }));
+      }
       return { size: Number(st.size), directory: st.isDirectory() };
     }
     if (action === 'read' || action === 'search') {
@@ -820,11 +840,17 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
         fs.writeFileSync(prepareParent(), bytes, { flag: 'wx', mode: 0o600 });
       }
       else {
+        if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
         assertWriteScope(authorize(actor));
         if (useTemporary && !own) fail(403, 'Файл существовал до начала операции');
         opened(root, item.relative, fs.constants.O_RDWR, (fd, st) => {
           const version = hash(bytesOf(fd, st));
-          if (args.version !== version || (own && (own.identity !== idOf(st) || own.version !== version))) fail(409, 'Версия или принадлежность файла изменилась');
+          if (args.version !== version || (own && (own.identity !== idOf(st) || own.version !== version))) {
+            if (scopedGitWriter && zone === 'workspace' && !useTemporary) {
+              workspaceVersionConflict('Версия файла не указана или изменилась.');
+            }
+            fail(409, 'Версия или принадлежность файла изменилась');
+          }
           fs.ftruncateSync(fd);
           fs.writeFileSync(fd, bytes);
         });

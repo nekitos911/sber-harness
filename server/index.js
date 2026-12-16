@@ -2,6 +2,7 @@
 // Usage: node server/index.js [--dev] [--demo] [--print-config] [--check]
 // Programmatic: startServer({ root, configOverrides, configFile, dataDir, port, dev })
 import { diagnostics } from './diagnostics.js';
+import { workflowSkillActivity } from './transcript-view.js';
 import { samePath } from './workspace-paths.js';
 import { storeClipboard } from './clipboard-attachments.js';
 import { accessError, isSharingViolation } from './access-errors.js';
@@ -172,7 +173,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   const catalog = createModelCatalog({ config, store, getUrl: () => url, onChange(agent, change) {
     bus.send({ t: 'agent.models', agent, models: catalog.merged(agent), catalog: { ...catalog.info(agent), running: false },
       defaultModel: catalog.running(agent, null) });
-    queueMicrotask(() => sessions.modelChoicesChanged(agent));
+    queueMicrotask(() => sessions.modelChoicesChanged(agent, change));
     if (change) {
       const label = config.agents[agent]?.label || agent;
       const text = change.added.length || change.removed.length
@@ -1262,13 +1263,22 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       scopeLabel = query.treePath ? path.basename(cwd) : workspace.name || path.basename(cwd) || cwd;
     }
     if (composer) return composerCatalog({ agentCfg, session: activeSession, cwd, projectDirs,
+      skillContext: activeSession && (() => {
+        const current = sessions.find(activeSession.id);
+        if (current?.agent === params.id && current.workspaceId === catalogWorkspaceId && samePath(current.cwd, cwd)) {
+          return sessions.hooks.manualSkillContext?.(current);
+        }
+      }),
       acpCommands: activeSession && sessions.acpCommands(activeSession.id) });
     const tools = discoverSddWorkflows({ cwd, agentCfg, projectDirs, includeCatalog: extensions || query.catalog === '1' });
+    const hookAccess = activeSession || cwd
+      ? sessions.chatAccess(activeSession ?? { kind: 'chat', cwd, workspaceId: catalogWorkspaceId })
+      : undefined;
     if (extensions) return { ...tools, scopeLabel, extensions: extensionCatalog({ config, mcp, agentId: params.id, agentCfg,
       session: activeSession, cwd, projectDirs: projectDirs ?? [],
-      workspaceId: catalogWorkspaceId, tools }) };
+      workspaceId: catalogWorkspaceId, tools, hookAccess }) };
     const facilities = query.catalog === '1' && activeSession
-      ? launchers[agentCfg.launcher]?.facilities?.({ agentCfg, session: activeSession }) : null;
+      ? launchers[agentCfg.launcher]?.facilities?.({ agentCfg, session: activeSession, hookAccess }) : null;
     return { ...tools, scopeLabel, ...(facilities ? { facilities } : {}) };
   });
   route('POST', '/api/agents/:id/commands/install', ({ params, body }) => installShipped(params.id, 'commands', check(body, { name: 'string', force: 'boolean?' }).name, body.force));
@@ -1377,7 +1387,12 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   route('POST', '/api/agent/steer_response', ({ body, req }) => {
     if (!req.harnessActor) return null;
     const { tool, input } = check(body, { tool: 'string' });
-    return sessions.reserveSteerReply(req.harnessActor, tool, input);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+    const schema = Object.keys(input).length === 0
+      ? orch.toolsFor(req.harnessActor, true).find(candidate => candidate.name === tool)?.inputSchema
+      : null;
+    const noArguments = schema?.additionalProperties === false && Object.keys(schema.properties ?? {}).length === 0;
+    return sessions.reserveSteerReply(req.harnessActor, tool, input, noArguments);
   });
   route('POST', '/api/agent/:tool', ({ params, body, req }) => {
     if (req.harnessActor) sessions.mcpSeen(callerId(req));
@@ -1543,8 +1558,17 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
           return hit.r.handler({ req, body, params, query: Object.fromEntries(u.searchParams) });
         };
         const jobId = req.headers['x-job-id'];
+        const skillCaller = params.tool === 'workflow_skill' && req.harnessActor;
+        const skillAttempt = skillCaller && sessions.mcpAttempt(skillCaller)?.id;
         const result = await runtimeControl.run(u.pathname, req.method, req, body, () =>
           typeof jobId === 'string' && JOB_ID_RE.test(jobId) ? runJob({ id: jobId, title: hit.r.title, send: bus.send }, call) : call());
+        if (skillAttempt) res.once('finish', () => {
+          try {
+            if (res.statusCode !== 200 || agentActor(req) !== skillCaller) return;
+            const activity = workflowSkillActivity(result, body.name);
+            if (activity) sessions.recordWorkflowSkill(skillCaller, skillAttempt, activity);
+          } catch { /* Optional diagnostics must not affect the tool result. */ }
+        });
         return sendJson(res, 200, result);
       }
       if (vite) {

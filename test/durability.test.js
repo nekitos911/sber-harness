@@ -281,6 +281,59 @@ test('verified headless reattach preserves the same attempt key and stop revokes
   } finally { await h.srv.close(); }
 });
 
+test('turn finish journals other chats and close folds their journals', async (t) => {
+  const dir = path.join(root, 'turn-flush');
+  const st = createStore(dir);
+  t.after(() => st.close());
+  const neighbors = ['s_parent', 's_active1', 's_active2'];
+  st.keepLoaded = id => neighbors.includes(id);
+  const base = { id: 'base', text: 'x'.repeat(24 * 1024 * 1024) };
+  for (const id of neighbors) st.putMessage(id, base);
+  st.flush();
+  const earlier = { id: 'earlier', text: 'already on disk' };
+  const latest = { id: 'latest', text: 'x'.repeat(34) };
+  st.putMessage(neighbors[0], earlier);
+  const transcript = (id, ext = 'json') => path.join(dir, 'transcripts', id + '.' + ext);
+  await waitFor(() => fs.existsSync(transcript(neighbors[0], 'jsonl')));
+  for (const id of neighbors) st.putMessage(id, latest);
+  st.putMessage('s_finished', { id: 'done', text: 'done' });
+  st.db.agentMeta.marker = 'turn finished';
+  let snapshotBytes = 0;
+  let journalBytes = 0;
+  const rename = fs.renameSync;
+  const append = fs.appendFileSync;
+  const snapshotSpy = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (neighbors.some(id => to === transcript(id))) snapshotBytes += fs.statSync(from).size;
+    return rename(from, to);
+  });
+  const journalSpy = t.mock.method(fs, 'appendFileSync', (file, data, ...rest) => {
+    if (neighbors.some(id => file === transcript(id, 'jsonl'))) journalBytes += Buffer.byteLength(data);
+    return append(file, data, ...rest);
+  });
+  try {
+    st.flushTurn('s_finished');
+  } finally {
+    snapshotSpy.mock.restore();
+    journalSpy.mock.restore();
+  }
+  t.diagnostic(JSON.stringify({ snapshotBytes, journalBytes }));
+  assert.equal(snapshotBytes, 0);
+  assert.equal(journalBytes, neighbors.length * Buffer.byteLength(JSON.stringify({ ...latest, _storeRev: 2 }) + '\n'));
+  assert.equal(JSON.parse(fs.readFileSync(transcript('s_finished'), 'utf8'))[0].id, 'done');
+
+  st.discard(); // Same files as an interrupted process, with no final checkpoint.
+  const recovered = createStore(dir);
+  try {
+    assert.equal(recovered.db.agentMeta.marker, 'turn finished');
+    for (const [i, id] of neighbors.entries()) {
+      assert.deepEqual(recovered.messages(id), i === 0 ? [base, earlier, latest] : [base, latest]);
+    }
+  } finally {
+    recovered.close();
+  }
+  for (const id of neighbors) assert.equal(fs.existsSync(transcript(id, 'jsonl')), false);
+});
+
 test('committing a reordered transcript keeps message revisions attached to their IDs', () => {
   const dir = path.join(root, 'sorted-transcript');
   const store = createStore(dir);

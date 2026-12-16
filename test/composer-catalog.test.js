@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { composerCommands, selectedSkillPrompt } from '../server/launchers.js';
+import { startServer } from '../server/index.js';
+import { createNativeWorkflow } from '../server/native-workflow.js';
 import { selectedSkills } from '../server/sdd-workflows.js';
 
 // Two entries from the ACP transport trace in https://youtrack.jetbrains.com/issue/LLM-25770, session id redacted.
@@ -93,4 +96,76 @@ test('только явный выбор пользователя загружа
   assert.doesNotMatch(sync, /SYNC_BODY/);
   fs.writeFileSync(file, '---\ndisabled: true\n---\nDO_NOT_SEND');
   assert.deepEqual(pick('$inspect'), []);
+});
+
+test('composer and send use the confirmed workflow phase, rechecking it before loading a selected skill', async t => {
+  const temp = tmpDir('composer-skill-context-');
+  t.mock.method(os, 'homedir', () => temp);
+  const repo = makeRepo(path.join(temp, 'project'));
+  const log = path.join(temp, 'argv.jsonl');
+  const skill = (name, header, body) => install(repo, '.gigacode/skills/' + name + '/SKILL.md', '---\n' + header + '\n---\n' + body);
+  skill('current-scope', 'stage: implementation\nrole: implementer', 'PREVIOUS_PHASE_BODY');
+  skill('next-scope', 'stage: requirements\nrole: implementer\ndisable-model-invocation: true\npaths: ["src/**/*.js"]', 'CURRENT_PHASE_BODY');
+  skill('wrong-role', 'stage: requirements\nrole: reviewer', 'WRONG_ROLE_BODY');
+  skill('model-only', 'stage: requirements\nrole: implementer\nuser-invocable: false', 'MODEL_ONLY_BODY');
+  skill('disabled-by-profile', 'stage: requirements\nrole: implementer', 'DISABLED_BODY');
+  const h = await startTestServer({ workspaces: { repos: [repo] }, agents: { mock: {
+    env: { MOCK_AGENT_ARGV_FILE: log }, disabledSkills: ['disabled-by-profile'],
+  } }, orchestration: { smartFeatures: { skills: false } } });
+  let app;
+  t.after(async () => { await app?.close(); await h.close(); rmrf(temp); });
+  const create = async () => (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo })).body.id;
+  const id = await create();
+  const ordinaryId = await create();
+  await h.srv.close();
+  const dbPath = path.join(h.dataDir, 'db.json');
+  const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+  db.sessions.find(s => s.id === id).workflow = { harness: true, intent: 'implement-description' };
+  db.nativeWorkflows = { [id]: { phase: 'implementing', revision: 1, requirements: [], sources: [] } };
+  fs.writeFileSync(dbPath, JSON.stringify(db));
+  app = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides: h.srv.config });
+  const api = async (endpoint, body) => {
+    const response = await fetch(app.url + '/api' + endpoint, { method: body ? 'POST' : 'GET',
+      headers: { 'x-harness-token': app.token, 'content-type': 'application/json', connection: 'close' },
+      body: body && JSON.stringify(body) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const names = async sessionId => (await api('/agents/mock/workflow-tools?composer=1&sessionId=' + sessionId)).skills.map(row => row.name);
+  assert.deepEqual(await names(ordinaryId), []);
+  assert.deepEqual(await names(id), ['current-scope']);
+  await api('/sessions/' + id + '/messages', { text: 'Check the scope $current-scope $next-scope $wrong-role $model-only $disabled-by-profile' });
+  // Inspect the initiating user turn even if an automatic preparation reminder follows it.
+  await waitFor(async () => (await api('/state')).sessions.some(s => s.id === id && s.turnCount >= 1 && s.status === 'idle' && !s.turnClosing && !s.queued));
+  const { argv } = JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n')[0]);
+  const prompt = argv[argv.indexOf('-p') + 1];
+  assert.match(prompt, /CURRENT_PHASE_BODY/);
+  assert.doesNotMatch(prompt, /PREVIOUS_PHASE_BODY|WRONG_ROLE_BODY|MODEL_ONLY_BODY|DISABLED_BODY/);
+});
+
+
+test('manual skill context resolves review and SDD roles without initializing document state', () => {
+  const author = { id: 'author', kind: 'chat', workflow: { intent: 'draft-sdd', documentAction: 'propose' } };
+  const draft = { id: 'draft', kind: 'chat', workflow: { intent: 'draft-sdd', documentAction: 'propose' } };
+  const analyst = { id: 'analyst', kind: 'chat', sddParticipant: { owner: draft.id, stage: 'research', attempt: 'active' } };
+  const owner = { id: 'owner', kind: 'chat', workflow: { harness: true } };
+  const reviewer = { id: 'reviewer', kind: 'chat', parentId: owner.id, role: 'reviewer' };
+  const db = {
+    sddCycles: {
+      [author.id]: { phase: 'author', cycle: 1 },
+      [draft.id]: { phase: 'research', cycle: 1, attempt: 'active', childId: analyst.id },
+    },
+    nativeWorkflows: { [owner.id]: { phase: 'reviewing' } },
+  };
+  const sessions = new Map([author, analyst, draft, owner, reviewer].map(s => [s.id, s]));
+  const native = createNativeWorkflow({ store: { db }, sessions: { find: id => sessions.get(id) }, config: {} });
+  assert.deepEqual(native.manualSkillContext(author), { role: 'author', phase: 'requirements' });
+  assert.deepEqual(native.manualSkillContext(analyst), { role: 'analyst', phase: 'requirements' });
+  assert.equal(native.manualSkillContext({ ...analyst, sddParticipant: { ...analyst.sddParticipant, attempt: 'obsolete' } }), undefined);
+  assert.deepEqual(native.manualSkillContext(reviewer), { role: 'reviewer', phase: 'review' });
+  assert.equal(native.manualSkillContext({ ...reviewer, archived: true }), undefined);
+  assert.deepEqual(db.nativeWorkflows, { [owner.id]: { phase: 'reviewing' } });
+  db.nativeWorkflows[owner.id] = { phase: 'implementing', review: { approved: false }, reason: 'Changes requested' };
+  assert.deepEqual(native.manualSkillContext(owner), { role: 'implementer', phase: 'review' });
+  assert.equal(native.manualSkillContext(reviewer), undefined);
 });

@@ -68,6 +68,15 @@ for (const savedQueue of [true, false]) test('restart reconciles stored plan att
     const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
     const writer = persisted.sessions.find(s => s.id === safe);
     const [queued] = writer.queue.splice(0, 1);
+    if (savedQueue) {
+      assert.equal(queued.clientMessageId, undefined);
+      Object.assign(writer, { status: 'running', pid: null, turnCount: 1 });
+      fs.writeFileSync(path.join(h.dataDir, 'transcripts', safe + '.json'), JSON.stringify([
+        { id: 'm_recorded_writer', queueId: queued.id, kind: 'user', text: queued.text, from: queued.from, at: queued.at, turn: 1 },
+      ]));
+    }
+    const stoppedWorker = persisted.sessions.find(s => s.id === stopped);
+    const stoppedTurn = stoppedWorker.turnCount;
     const other = persisted.sessions.find(s => s.id === unknown);
     const submitted = other.queue.splice(other.queue.findIndex(q => q.clientMessageId === receiptMessage), 1)[0];
     assert.equal(submitted.clientMessageId, receiptMessage);
@@ -76,6 +85,7 @@ for (const savedQueue of [true, false]) test('restart reconciles stored plan att
       ...persisted.headlessInFlight,
       ...(savedQueue ? { [safe]: { stage: 'preparing', turn: 1, items: [queued] } } : {}),
       [unknown]: { stage: 'dispatching', turn: unknownBefore.turnCount + 1, items: [submitted] },
+      [stopped]: { stage: 'preparing', turn: stoppedTurn + 1, items: [{ id: 'q_stopped', from: 'user', text: 'Do not dispatch after Stop', at: Date.now() }] },
     };
     fs.writeFileSync(file, JSON.stringify(persisted));
     running = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides: config });
@@ -93,7 +103,7 @@ for (const savedQueue of [true, false]) test('restart reconciles stored plan att
     assert.equal((await session(safe)).cwd, safeBefore.cwd);
     assert.equal((await session(safe)).plan.attemptId, safeBefore.plan.attemptId);
     const restoredMessages = await messages(safe);
-    if (savedQueue) assert.equal(restoredMessages.filter(m => m.queueId === queued.id).length, 1);
+    if (savedQueue) assert.deepEqual(restoredMessages.filter(m => m.queueId === queued.id).map(m => m.id), ['m_recorded_writer']);
     else {
       const notice = restoredMessages.filter(m => m.clientMessageId === `plan-continue-${safeBefore.plan.attemptId}-${safe}`);
       assert.equal(notice.length, 1);
@@ -110,6 +120,7 @@ for (const savedQueue of [true, false]) test('restart reconciles stored plan att
     assert.equal((await session(unknown)).turnCount, unknownBefore.turnCount);
     assert.equal((await planNode('stopped')).state, 'cancelled');
     assert.equal((await session(stopped)).status, 'stopped');
+    assert.equal((await session(stopped)).turnCount, stoppedTurn);
     assert.equal((await planNode('question')).recovery, 'question');
     const reply = await api('POST', '/api/sessions/' + questionId + '/answer', { questionId: question.id, expectedTurn: question.turn, answer: '#hang 5000' });
     assert.equal(reply.status, 200, JSON.stringify(reply.body));
@@ -135,4 +146,34 @@ for (const savedQueue of [true, false]) test('restart reconciles stored plan att
     assert.ok((await session(unknown)).queue.some(m => m.answerTo === unknownQuestion.id));
     assert.equal((await api('GET', '/api/sessions/' + unknown + '/delivery/' + receiptMessage)).body.receipt.state, 'unknown_delivery');
   } finally { await api('POST', '/api/sessions/' + blocker + '/stop').catch(() => {}); }
+});
+
+test('headless input without a client ID has a durable pre-spawn checkpoint', async t => {
+  const root = tmpDir();
+  const config = { defaultAgent: 'mock', agents: { mock: { modelsDiscovery: null } },
+    mcpServersFrom: null, history: { adopt: false }, recovery: { autoResume: true } };
+  const h = await startTestServer(config);
+  t.after(async () => { await h.close(); rmrf(root); });
+  const { body: chat } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root });
+  const file = path.join(h.dataDir, 'db.json');
+  const checkpoints = [];
+  const rename = fs.renameSync;
+  const observe = t.mock.method(fs, 'renameSync', (source, destination) => {
+    rename(source, destination);
+    if (destination === file) {
+      const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const flight = snapshot.headlessInFlight?.[chat.id];
+      if (flight && checkpoints.at(-1)?.stage !== flight.stage) checkpoints.push(flight);
+    }
+  });
+  const text = 'Original headless input';
+  try {
+    assert.equal((await h.api('POST', '/api/sessions/' + chat.id + '/messages', { text })).status, 200);
+    await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.some(s => s.id === chat.id && s.turnCount === 1 && s.status === 'idle'));
+  } finally { observe.mock.restore(); }
+  assert.deepEqual(checkpoints.map(flight => flight.stage), ['preparing', 'dispatching']);
+  assert.ok(checkpoints[0].items[0].id);
+  assert.equal(checkpoints[0].items[0].clientMessageId, undefined);
+  assert.equal(checkpoints[0].items[0].text, text);
+  assert.equal(checkpoints[1].items[0].id, checkpoints[0].items[0].id);
 });

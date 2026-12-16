@@ -206,10 +206,19 @@ export function targetRequest(text, { explicit = null, directive = false, previo
   if (/^[\/!$]|^#[\p{L}\p{N}_]/u.test(clean) || question) return null;
   const { edit, transfer: addressed, narrow, additional } = targetIntent(clean, refs, directive);
   const port = /^(?:(?:please|пожалуйста)[\s,]+)?(?:backport|forward-port|cherry-pick)(?=\s|$)/iu.test(clean);
-  if (!directive && !publication.length && !port && !additional && !narrow && !ACTION.test(clean)) return null;
   const transfer = addressed || additional || port ||
     (TRANSFER.test(clean) && !NEGATED_BRANCH.test(clean) && (PR_TWO.test(clean) || publication.some(p => ['all', 'context'].includes(p.scope))));
   const hotfix = /^(?:(?:пожалуйста|please|сделай|подготовь|создай|make|prepare|create|a)\s+)*(?:hotfix|хотфикс)(?=$|[\s,.;])/iu.test(clean);
+  // An embedded release action can describe an example rather than a request.
+  // A branch-only adjustment uses the existing syntax at the start of the message.
+  const firstRef = allRefs[0];
+  const firstAddress = firstRef && prefix(firstRef);
+  const leadingAdjustment = firstAddress && (
+    additional && /^(?:ещ[её]|также|also)\s+(?:в|на|in|to)\s*[`"«]?$/iu.test(firstAddress) ||
+    narrow && (/^(?:только|only)\s+(?:в|на|in|on|to|into)\s*[`"«]?$/iu.test(firstAddress) ||
+      excluded.includes(firstRef) && /^(?:в|на|in|on|to|into)\s*[`"«]?$/iu.test(firstAddress)));
+  const withdrawalOnly = !transfer && publication.length && publication.every((command) => command.action === 'deny');
+  if (!directive && !ACTION.test(clean) && !port && !leadingAdjustment && !withdrawalOnly) return null;
   if (!refs.length && !transfer && !hotfix && !publication.length) return null;
   if (!edit && !transfer && !narrow && !hotfix && !publication.length) return null;
   const primary = refs.find((r) => PRIMARY.test(prefix(r)) || /^\s*[`"»]?\s*(?:как\s+основн[а-яё]*|as\s+(?:the\s+)?primary)(?![\p{L}])/iu.test(clean.slice(r.index + r.phrase.length)))

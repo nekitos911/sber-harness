@@ -36,6 +36,8 @@ const LOAD_RETRY_MS = 3000;
 const FOLLOWUP_WINDOW_MS = 15_000;
 const CANCEL_GRACE_MS = 5000;
 const PROCESS_EXIT_MS = 8000;
+const ACP_RPC_TIMEOUT_MS = 3600000;
+const PROMPT_PROGRESS_HISTORY_SIZE = 4096;
 
 export function acpProviderId(agent, cwd, key, isolatedHome) {
   return createHash('sha256').update(JSON.stringify([agent, cwd, key, !!isolatedHome])).digest('hex');
@@ -93,13 +95,48 @@ function connect(child, { onRequest, onNotify, log }) {
   return {
     pending: () => incoming + pending.size,
     uncertain: () => uncertain,
-    request(method, params, timeoutMs = 3600000, onResult) {
+    request(method, params, timeoutMs = ACP_RPC_TIMEOUT_MS, onResult, idle) {
       if (failure) return Promise.reject(failure);
       if (pending.size >= 64) return Promise.reject(new Error('ACP request queue is full'));
       const id = ++seq;
       return new Promise((resolve, reject) => {
-        const timer = timeoutMs ? setTimeout(() => { uncertain = true; pending.delete(id); reject(Object.assign(new Error(`ACP ${method}: нет ответа за ${Math.round(timeoutMs / 1000)} с`), { rpcTimedOut: true })); }, timeoutMs) : null;
+        let timer, duration, deadline, remaining, pauses = 0, disabled = false;
+        const expire = () => {
+          uncertain = true;
+          pending.delete(id);
+          const reason = idle ? 'нет активности' : 'нет ответа';
+          reject(Object.assign(new Error(`ACP ${method}: ${reason} за ${Math.round(timeoutMs / 1000)} с`),
+            { rpcTimedOut: true, ...(idle && { promptIdleTimeout: true }) }));
+        };
+        const arm = (ms) => {
+          clearTimeout(timer);
+          duration = ms;
+          deadline = performance.now() + ms;
+          timer = setTimeout(expire, ms);
+        };
         pending.set(id, { method, sessionId: params?.sessionId, onResult, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+        if (timeoutMs) arm(timeoutMs);
+        if (idle) {
+          const active = () => !disabled && pending.has(id);
+          idle.refresh = () => {
+            if (!active() || pauses) return;
+            // After a permission pause the timer may have a shorter duration.
+            if (duration !== timeoutMs) arm(timeoutMs);
+            else {
+              deadline = performance.now() + timeoutMs;
+              timer.refresh();
+            }
+          };
+          idle.pause = () => {
+            if (!active()) return;
+            if (pauses++ === 0) {
+              remaining = Math.max(0, deadline - performance.now());
+              clearTimeout(timer);
+            }
+            return () => { if (--pauses === 0 && active()) arm(remaining); };
+          };
+          idle.disable = () => { disabled = true; clearTimeout(timer); };
+        }
         write({ id, method, params });
       });
     },
@@ -236,8 +273,9 @@ function externalPermissionTool(calls, { toolCallId: id, _meta: meta }) {
 const rejected = option => /^reject(_once|_always)?$/.test(option?.kind) ||
   !option?.kind && ['reject', 'deny', 'cancel'].includes(option?.optionId);
 
-function holdPermission(c, toolCall, name, input, options, recheck) {
+function holdPermission(c, toolCall, name, input, options, sessionId, recheck) {
   const turn = c.turn;
+  const resumeIdle = sessionId === c.sessionId ? turn.promptIdle?.pause?.() : undefined;
   const id = `p_${randomBytes(4).toString('hex')}`;
   const answer = new Promise(resolve => c.held.set(id, response => {
     if (response.outcome.outcome === 'selected') {
@@ -255,7 +293,36 @@ function holdPermission(c, toolCall, name, input, options, recheck) {
     type: 'permission', id, toolId: toolCall?.toolCallId ?? null, tool: recheck ? name : acpToolCall(toolCall, { label: true }).name,
     permissionName: name, input, options: options.map(x => ({ id: x.optionId, label: x.name, kind: x.kind })),
   });
-  return answer;
+  return resumeIdle ? answer.finally(resumeIdle) : answer;
+}
+
+function rememberRecent(set, key) {
+  const known = set.delete(key);
+  if (!known && set.size >= PROMPT_PROGRESS_HISTORY_SIZE) set.delete(set.values().next().value);
+  set.add(key);
+  return !known;
+}
+
+// ACP updates identify a session, so only the single outstanding prompt can
+// own them. Track recent call IDs and output without changing emitted events.
+function promptProgress(callIds, sessionId) {
+  const activeCalls = new Set();
+  const seen = new Set();
+  return (event) => {
+    if (event.type === 'tool_call') {
+      const key = JSON.stringify([sessionId, event.id]);
+      if (!rememberRecent(callIds, key) || activeCalls.has(event.id)) return false;
+      rememberRecent(activeCalls, event.id);
+      return true;
+    }
+    if (event.type === 'tool_result') return activeCalls.delete(event.id);
+    const text = event.type === 'tool_progress' && activeCalls.has(event.id) ? event.output
+      : ['text', 'thought'].includes(event.type) ? event.text : null;
+    const trimmed = typeof text === 'string' && text.trim();
+    if (!trimmed) return false;
+    const key = createHash('sha256').update(JSON.stringify([event.type, event.id, trimmed])).digest('hex');
+    return rememberRecent(seen, key);
+  };
 }
 
 /**
@@ -618,10 +685,26 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     } finally { clearTimeout(timer); }
   }
 
-  function retireForSettings(sid) {
+  function canRetireForSettings(sid, { preserveSession = false } = {}) {
     const current = conns.get(sid);
-    if (current && (current.keepAlive?.() || current.helperCalls || current.rpc.pending())) {
+    return !current || !(current.keepAlive?.() || current.helperCalls || current.rpc.pending() ||
+      preserveSession && (current.turn || current.rpc.uncertain()));
+  }
+
+  function retireForSettings(sid, { preserveSession = false } = {}) {
+    if (!canRetireForSettings(sid, { preserveSession })) {
       throw Object.assign(new Error('ACP: текущий процесс ещё используется'), { code: 'EBUSY' });
+    }
+    const current = conns.get(sid);
+    if (preserveSession && current?.sessionId) {
+      if (!current.supportsLoad) {
+        throw Object.assign(new Error('ACP: исходная сессия не поддерживает загрузку с обновлёнными настройками'),
+          { code: 'ACP_SESSION_LOAD_UNSUPPORTED' });
+      }
+      if (!evict(current, 'settings')) {
+        throw Object.assign(new Error('ACP: пока не удалось сохранить исходную сессию для загрузки'), { code: 'EBUSY' });
+      }
+      return;
     }
     drop(sid);
   }
@@ -648,6 +731,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       rootClientWrite, o.ctx.rootEditors,
       o.ctx.session?.allowedTools, o.ctx.session?.workspaceFence && o.ctx.session?.plainRootId]);
     if (cur && !cur.dead) {
+      if (cur.expiredPromptSession) throw new Error('ACP: исход предыдущего запроса неизвестен, требуется сверка');
       if (cur.policy === policy) return cur;
       if (cur.keepAlive?.() || cur.helperCalls || cur.rpc.pending()) throw new Error('ACP: изменение режима ожидает завершения фоновой работы');
       drop(o.sid);
@@ -754,6 +838,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           return;
         }
         if (!c.sessionId || params.sessionId !== c.sessionId || c.turn?.cancelling) return;
+        if (c.expiredPromptSession === params.sessionId) return;
         if (c.turn?.permissionTools && params.update) observePermissionTool(c.turn.permissionTools, params.update);
         if (c.turn?.editorWrites?.size && ['completed', 'failed'].includes(params.update?.status)) {
           for (const [file, grant] of c.turn.editorWrites) {
@@ -774,10 +859,15 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           c.turn.fallbackUsage?.(usageFrom(params.update)[0]);
         }
         c.turn.observeToolUpdate?.(params.update);
-        for (const ev of events) c.turn.emit(ev, params.update);
+        for (const ev of events) {
+          const idle = c.turn.promptIdle;
+          if (withoutId && idle?.progress(ev)) idle.refresh();
+          c.turn.emit(ev, params.update);
+        }
       },
       async onRequest(method, params) {
-        if (c.dead || conns.get(o.sid) !== c || c.turn?.cancelling || (c.sessionId && params.sessionId && params.sessionId !== c.sessionId)) {
+        if (c.dead || conns.get(o.sid) !== c || c.turn?.cancelling || c.expiredPromptSession ||
+            (c.sessionId && params.sessionId && params.sessionId !== c.sessionId)) {
           throw Object.assign(new Error('ACP: запрос устарел'), { code: -32600 });
         }
         if (c.turn?.compressionOnly) {
@@ -856,7 +946,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
                 if (mode !== 'ask') return deny();
                 return holdPermission(c, toolCall, external.name, toolCall.rawInput,
                   options.filter(o => o === once || o.kind === 'reject_once' || !o.kind && rejected(o)),
-                  () => ['auto', 'ask'].includes(permission()));
+                  params.sessionId, () => ['auto', 'ask'].includes(permission()));
               }
               const id = toolCall.toolCallId;
               const observed = turn?.permissionTools?.get(id);
@@ -928,7 +1018,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             c.turn.emit({ type: 'permission_auto', toolId: params.toolCall?.toolCallId, tool: call.name, input: call.input, why: yes.why });
             return { outcome: { outcome: 'selected', optionId: yes.optionId } };
           }
-          return holdPermission(c, params.toolCall, call.name, call.input, params.options || []);
+          return holdPermission(c, params.toolCall, call.name, call.input, params.options || [], params.sessionId);
         }
         if (method === 'fs/read_text_file') {
           if (o.ctx.assertPlainRead) {
@@ -1293,10 +1383,20 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           if (res.payload.promptBytes) usage.nextPrompt(lastPromptUsage);
           lastPromptUsage = undefined;
           res.payload.promptBytes += Buffer.byteLength(text);
-          const result = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] },
-            control ? 120000 : undefined, control ? undefined : onPromptResult);
-          if (result?.usage) lastPromptUsage = { ...result.usage, cacheRead: acpCacheRead(result.usage) };
-          return result;
+          const compress = o.ctx.agentCfg?.compressCommand ?? o.launcher.defaults?.compressCommand ?? o.launcher.acpCompression?.command;
+          const context = o.launcher.defaults?.contextCommand;
+          const maintenance = control || o.ctx.acpRecovery || o.compressionRetry?.manual || [compress, context].includes(text.trim());
+          const turn = c.turn;
+          const idle = maintenance ? undefined : { progress: promptProgress(c.promptToolIds ??= new Set(), c.sessionId) };
+          turn.promptIdle = idle;
+          try {
+            const result = await c.rpc.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] },
+              control ? 120000 : undefined, control ? undefined : onPromptResult, idle);
+            if (result?.usage) lastPromptUsage = { ...result.usage, cacheRead: acpCacheRead(result.usage) };
+            return result;
+          } finally {
+            turn.promptIdle = undefined;
+          }
         };
         let r;
         try {
@@ -1304,7 +1404,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         } catch (error) {
           const policy = o.compressionRetry;
           const codec = o.launcher.acpCompression;
-          if (!policy || !codec || stop || !res.sessionId) throw error;
+          if (!policy || !codec || stop || !res.sessionId || error.promptIdleTimeout) throw error;
           const blocker = () => {
             if (stop || c.dead || conns.get(o.sid) !== c || c.sessionId !== res.sessionId || !c.turn ||
                 c.turn.cancelling || c.turn.yielding) return 'session_changed';
@@ -1369,6 +1469,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         res.code = 0;
         res.sawResult = true;
         res.stopReason = r?.stopReason;
+        if (o.ctx.acpRecovery) res.recoveryReport = answered;
         // before the result event: the turn closes at result, an error stop reason must already be known then
         if (r?.stopReason === 'cancelled') {
           // A cooperative yield between finished calls keeps this session and
@@ -1388,6 +1489,12 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         if (stop || e.stopped) res.stopped = true;
         else {
           res.promptFailed = prompting;
+          if (e.rpcTimedOut) res.rpcTimedOut = true;
+          if (e.promptIdleTimeout) {
+            res.promptIdleTimeout = true;
+            res.sideEffectPossible = true;
+            c.expiredPromptSession = res.sessionId;
+          }
           if (e.compressionFailure) res.compressionFailure = true;
           if (prompting && e.rpcFailure?.method === 'session/prompt' && e.rpcFailure.sessionId === res.sessionId) res.promptFailure = e.rpcFailure;
           if (!prompting) {
@@ -1420,6 +1527,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     return {
       get pid() { return c?.child.pid ?? null; },
       startedAt: null, // not re-attachable: the process cannot outlive the harness (stdio pipes)
+      pausePromptIdle(sessionId) {
+        if (!prompting || stop || c?.dead || c?.sessionId !== sessionId || !c.turn || c.turn.cancelling) return;
+        return c.turn.promptIdle?.pause?.();
+      },
       yieldForInput() {
         if (!prompting || stop || compressionController || workspaceDenied || res.permissionRejected || res.sawResult || !c?.turn ||
             c.dead || conns.get(o.sid) !== c || c.turn.yielding || c.turn.cancelling || c.loading ||
@@ -1439,8 +1550,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           drop(o.sid);
           return;
         }
-        if (!c || c.dead) return;
+        if (!c?.turn || c.dead) return;
         c.turn.cancelling = true;
+        c.turn.promptIdle?.disable?.();
         c.rpc.notify('session/cancel', { sessionId: c.sessionId });
         cancelTimer = setTimeout(() => {
           if (conns.get(o.sid) !== c) return;
@@ -1554,6 +1666,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       }
     },
     drop,
+    canRetireForSettings,
     retireForSettings,
     waitForRetired,
     close() {

@@ -83,10 +83,17 @@ const sensitive = /(?:password|credential|secret|authorization|token|api[_-]?key
 export function structuredObservation(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
   try {
-    const encoded = JSON.stringify(raw);
-    if (Buffer.byteLength(encoded) > 32768) return undefined;
-    return JSON.parse(encoded, (key, value) => sensitive.test(key) ? undefined
+    let encoded = JSON.stringify(raw);
+    if (Buffer.byteLength(encoded) > 32768) {
+      if (raw.type !== 'shell_result' || raw.version !== 1 || typeof raw.text !== 'string' || raw.text !== raw.output) return undefined;
+      // Keep the full output for verdict checks and drop only its exact duplicate.
+      const { text, ...compact } = raw;
+      encoded = JSON.stringify(compact);
+      if (Buffer.byteLength(encoded) > 32768) return undefined;
+    }
+    const observation = JSON.parse(encoded, (key, value) => sensitive.test(key) ? undefined
       : typeof value === 'string' ? redactHistory(value) : value);
+    return Buffer.byteLength(JSON.stringify(observation)) <= 32768 ? observation : undefined;
   } catch { return undefined; }
 }
 

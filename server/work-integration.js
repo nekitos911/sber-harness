@@ -250,10 +250,14 @@ export async function reconcileIntegration(cwd, base, captured) {
       captured.parts.some(({ source }) => source.tree === target.tree) ||
       await parentBaseline(cwd) !== base) fail('Для объединения требуется отдельное чистое дерево без ветки на общей базе');
   const dir = await detachedGitDir(cwd);
+  const drivers = await git(cwd, ['config', '--name-only', '--get-regexp', '^merge\\..*\\.driver$'], { ok: [0, 1] });
+  if (drivers.code === 0) fail('Настроен внешний merge-драйвер Git. Автоматическое объединение остановлено.');
   const scratch = await fs.mkdtemp(path.join(dir, 'integration-'));
   const contributors = [];
   const conflicts = new Set();
+  const markerWidths = new Map();
   const files = captured.changes.map(({ file }) => file);
+  const attributePaths = files.length ? files.join('\0') + '\0' : '';
   const versions = new Map();
   const identicalPaths = new Set();
   const mentions = new Map();
@@ -285,11 +289,18 @@ export async function reconcileIntegration(cwd, base, captured) {
       contributors.push({ nodeId: source.id, head: source.head, snapshot });
       if (!head) { head = snapshot; continue; }
       // A repository merge driver may discard a side or execute a command. Only use Git's built-in text/binary handling.
-      for (const ref of [head, snapshot, base]) {
-        for (let offset = 0; offset < files.length; offset += 32) {
-          const attrs = paths((await git(cwd, ['check-attr', '--source=' + ref, '-z', 'merge', '--', ...files.slice(offset, offset + 32)])).stdout);
-          if (attrs.some((value, i) => i % 3 === 2 && !['unspecified', 'unset', 'set', 'text', 'binary'].includes(value))) {
+      for (const ref of [head, snapshot, base, null]) {
+        const { stdout } = await git(cwd, ['check-attr', ...(ref ? ['--source=' + ref] : []), '--stdin', '-z',
+          'merge', 'conflict-marker-size'], { input: attributePaths });
+        const attrs = stdout.split('\0').slice(0, -1);
+        for (let i = 0; i < attrs.length; i += 3) {
+          const [file, attribute, value] = attrs.slice(i, i + 3);
+          if (attribute === 'merge' && !['unspecified', 'unset', 'set', 'text', 'binary'].includes(value)) {
             fail('Для интеграции требуется стандартное трёхстороннее слияние Git');
+          }
+          if (attribute === 'conflict-marker-size') {
+            const width = Number.parseInt(value, 10);
+            if (width > 0 && width < (markerWidths.get(file) ?? 7)) markerWidths.set(file, width);
           }
         }
       }
@@ -307,21 +318,40 @@ export async function reconcileIntegration(cwd, base, captured) {
     await git(cwd, ['checkout', '--detach', head]);
     const kind = conflicts.size ? 'text_conflict' : identicalPaths.size ? 'identical_edits' : 'merged';
     return { kind, mergeKind: kind, base, head, contributors, paths: files, conflicts: [...conflicts], hunks, hunksTruncated,
+      markerWidths: Object.fromEntries([...conflicts].filter((file) => markerWidths.has(file)).map((file) => [file, markerWidths.get(file)])),
       ...(identicalPaths.size && { identicalPaths: [...identicalPaths] }) };
   } finally { await fs.rm(scratch, { recursive: true, force: true }); }
 }
 
-export async function sealIntegration(cwd, outcome, candidate, changes, exclude, maxRepairs = 2, beforeMove) {
+export async function sealIntegration(cwd, outcome, candidate, changes, exclude, maxRepairs = 2, beforeMove, choice) {
   const dir = await detachedGitDir(cwd);
   if (candidate.head !== outcome.head) fail('Изменился закреплённый HEAD интеграции');
   const dirty = paths((await git(cwd, ['diff', '--name-only', '--no-renames', '-z', 'HEAD'])).stdout);
   dirty.push(...paths((await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])).stdout));
   if (dirty.some((file) => !outcome.paths.includes(file))) fail('Исправление вышло за границы файлов интеграции');
-  if (outcome.kind === 'text_conflict' && outcome.conflicts.some((file) => !dirty.includes(file) ||
-    /^(?:<{7}|\|{7}|={7}|>{7})(?: |\r?$)/m.test(changes.find((row) => row.file === file)?.content?.data.toString('utf8') ?? ''))) {
-    fail('Остались неразрешённые конфликты объединения');
+  if (outcome.kind === 'text_conflict') {
+    const keep = choice?.paths ?? [];
+    if (choice && (choice.head !== candidate.head || !Array.isArray(keep) || new Set(keep).size !== keep.length ||
+        keep.some((file) => !outcome.conflicts.includes(file) || dirty.includes(file)))) {
+      fail('Выбор версии должен относиться к неизменённому конфликтному файлу текущего HEAD интеграции');
+    }
+    const changed = new Map(changes.map(({ file, content }) => [file, content]));
+    for (const file of outcome.conflicts) {
+      const edited = dirty.includes(file);
+      if (!edited && !keep.includes(file)) fail('Остались неразрешённые конфликты объединения');
+      const content = changed.has(file) ? changed.get(file) : await readFile(cwd, file, MAX_BYTES);
+      const width = Object.hasOwn(outcome.markerWidths ?? {}, file) ? outcome.markerWidths[file] : 7;
+      // Retain the lower bound from preparation even if the repair edited its attributes.
+      const markers = new RegExp('^(?:<{' + width + ',}|\\|{' + width + ',}|={' + width + ',}|>{' + width + ',})(?: |\\r?$)', 'm');
+      if (content && markers.test(content.data.toString('utf8'))) fail('Остались неразрешённые конфликты объединения');
+    }
   }
-  if (!dirty.length) return candidate.head;
+  if (!dirty.length) {
+    if (outcome.kind === 'text_conflict' && (await candidateEvidence(cwd, exclude)).fingerprint !== candidate.fingerprint) {
+      fail('Снимок выбора версии устарел');
+    }
+    return candidate.head;
+  }
   if ((outcome.repairs ?? 0) >= maxRepairs) fail('Исчерпаны попытки исправления интеграции');
   const scratch = await fs.mkdtemp(path.join(dir, 'integration-'));
   try {

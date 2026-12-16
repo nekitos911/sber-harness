@@ -133,7 +133,7 @@ export function createContextInspection({
       cwd, workspaceId, role: selectedRole === 'researcher' ? 'worker' : selectedRole, investigationOnly: selectedRole === 'researcher',
       profile: profile ?? null, readOnly: mode.readOnly, approvalMode: mode.mode, plan: { access: mode.readOnly ? 'read' : 'write' } };
     const catalog = extensionCatalog({ config, mcp, agentId, agentCfg, session: actor, workerSession: current ? undefined : actor,
-      cwd, projectDirs, workspaceId, tools: {} });
+      cwd, projectDirs, workspaceId, tools: {}, hookAccess: sessions.chatAccess(actor) });
     const operations = toolAllowed('workflow_read_source', actor)
       ? scopedOperationCatalog(config, actor, undefined, { unbound: !boundTask(actor) }).filter(op => op.available) : [];
     const catalogMatch = (name) => !mcp_query || name.toLowerCase().includes(mcp_query.trim().toLowerCase());

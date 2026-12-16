@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
 import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
-async function fixture(t, { linked = false } = {}) {
+async function fixture(t, { linked = false, acpEnv = {} } = {}) {
   const root = tmpDir('project-access-');
   const first = path.join(root, 'first'), other = path.join(root, 'other'), tree = path.join(root, 'tree');
   for (const dir of [first, other]) fs.mkdirSync(dir);
@@ -37,7 +37,7 @@ async function fixture(t, { linked = false } = {}) {
     transport: 'headless', approvalMode: 'default', approvalModes: ['default', 'plan'], modelsDiscovery: null,
     userSettingsPath: path.join(root, 'empty.json'), allowedTools: ['profile-rule'], env: { START_LOG: log } };
   const h = await startTestServer({ defaultAgent: 'fixture', workspaces: { repos: [first, other] }, agents: {
-    fixture: base, warm: { ...base, transport: 'acp' }, locked: { ...base, userHooks: false },
+    fixture: base, warm: { ...base, transport: 'acp', env: { ...base.env, ...acpEnv } }, locked: { ...base, userHooks: false },
   } });
   t.after(async () => { await h.close(); rmrf(root); });
   const state = async () => (await h.api('GET', '/api/state')).body;
@@ -51,9 +51,9 @@ async function fixture(t, { linked = false } = {}) {
   };
   const chat = async id => (await state()).sessions.find(s => s.id === id);
   const rows = id => fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.id === id);
-  const send = async (s, text = 'Привет') => {
+  const send = async (s, text = 'Привет', extra = {}) => {
     const turn = (await chat(s.id)).turnCount || 0;
-    const result = await h.api('POST', '/api/sessions/' + s.id + '/messages', { text });
+    const result = await h.api('POST', '/api/sessions/' + s.id + '/messages', { text, ...extra });
     assert.equal(result.status, 200, result.body.error);
     const settled = await waitFor(async () => {
       const current = await chat(s.id);
@@ -194,4 +194,118 @@ test('an active ACP turn can finish, its scoped token cannot grant trust and the
   assert.equal((await chat(a.id)).status, 'idle');
   assert.equal((await send(a, '#hooktimeout')).hooks, true);
   assert.equal(rows(a.id).length, 2);
+});
+
+test('inherited hook settings are visible and handler edits reload the same ACP session', async t => {
+  const { h, one, first, policy, open, rows, send, chat } = await fixture(t);
+  const marker = 'private-inert-hook-argument';
+  const user = path.join(path.dirname(first), 'empty.json');
+  const project = path.join(first, '.gigacode', 'settings.json');
+  fs.mkdirSync(path.dirname(project));
+  const declaration = (event, suffix, disabled) => JSON.stringify({
+    ...(disabled === undefined ? {} : { disableAllHooks: disabled }),
+    hooks: { [event]: [{ hooks: [{ type: 'command', command: marker + suffix }] }] },
+  });
+  fs.writeFileSync(user, declaration('SessionStart', 'original'));
+  fs.writeFileSync(project, declaration('UserPromptSubmit', 'original', false));
+  const workspaceId = one.id;
+  const catalog = async (agent, scope) => {
+    const { status, body } = await h.api('GET', '/api/agents/' + agent + '/workflow-tools?' +
+      new URLSearchParams({ extensions: '1', ...scope }));
+    assert.equal(status, 200);
+    assert.ok(!JSON.stringify(body).includes(marker));
+    return body.extensions.hooks;
+  };
+  const expected = (hooks, state) => assert.deepEqual(hooks.map(x => [x.source, x.state]),
+    [['user', state], ['project', state]]);
+  const messages = async s => (await h.api('GET', '/api/sessions/' + s.id + '/messages')).body;
+  const flag = async s => (await messages(s)).filter(m => m.kind === 'user').at(-1).runInfo.hooksDisabled;
+
+  const a = await open('warm');
+  const initial = { text: '#slow', clientMessageId: 'original-hook-turn' };
+  const endpoint = '/api/sessions/' + a.id;
+  const firstTurn = send(a, initial.text, { clientMessageId: initial.clientMessageId });
+  await waitFor(async () => (await chat(a.id)).warm, { what: 'active ACP' });
+  fs.writeFileSync(user, declaration('SessionStart', 'changed'));
+  await firstTurn;
+  const nativeId = (await chat(a.id)).externalSessionId;
+  assert.equal(rows(a.id).length, 1, 'the active process completes');
+  assert.equal(await flag(a), false);
+  const readReceipt = async () => (await h.api('GET', endpoint + '/delivery/' + initial.clientMessageId)).body.receipt;
+  const receipt = await readReceipt();
+  assert.equal(receipt.state, 'completed');
+
+  await send(a, 'Продолжай после правки пользователя');
+  assert.equal(rows(a.id).length, 2, 'only a user handler change reloads ACP');
+  assert.equal((await chat(a.id)).externalSessionId, nativeId);
+  fs.writeFileSync(project, declaration('UserPromptSubmit', 'changed', false));
+  await send(a, 'Продолжай после правки проекта');
+  assert.equal(rows(a.id).length, 3, 'only a project handler change reloads ACP');
+  assert.equal((await chat(a.id)).externalSessionId, nativeId);
+  assert.deepEqual(await readReceipt(), receipt);
+  const providerState = JSON.parse(fs.readFileSync(path.join(process.env.MOCK_AGENT_STATE_DIR, 'acp-' + nativeId + '.json'), 'utf8'));
+  assert.equal(providerState.history.length, 3);
+  const entries = await messages(a);
+  assert.equal(entries.filter(m => m.kind === 'user').length, 3);
+  assert.ok(!entries.some(m => m.text?.includes('(replay of:')));
+  assert.ok(!JSON.stringify(entries).includes(marker));
+
+  fs.writeFileSync(project, declaration('UserPromptSubmit', 'changed', true));
+  await send(a);
+  assert.equal(rows(a.id).length, 4);
+  assert.equal(await flag(a), true);
+  expected(await catalog('warm', { sessionId: a.id }), 'disabled');
+  fs.writeFileSync(project, declaration('UserPromptSubmit', 'changed', false));
+  await policy(workspaceId, { hooks: 'off' });
+  const b = await open('fixture');
+  assert.equal((await send(b)).hooks, true);
+  assert.equal(await flag(b), true);
+  expected(await catalog('fixture', { workspaceId }), 'disabled');
+  expected(await catalog('fixture', { sessionId: b.id }), 'disabled');
+  const { status, body } = await h.api('POST', '/api/agent/inspect_context',
+    { include_facilities: true }, { 'x-harness-session': b.id });
+  assert.equal(status, 200);
+  expected(body.facilities.hooks, 'disabled');
+  assert.ok(!JSON.stringify(body.facilities.hooks).includes(marker));
+  await policy(workspaceId, { hooks: 'inherit', trusted: false });
+  assert.equal((await send(b)).hooks, true);
+  assert.equal(await flag(b), true);
+  expected(await catalog('fixture', { sessionId: b.id }), 'disabled');
+  await policy(workspaceId, { trusted: true });
+  assert.equal((await send(b)).hooks, undefined);
+  assert.equal(await flag(b), false);
+  expected(await catalog('fixture', { sessionId: b.id }), 'configured');
+  fs.writeFileSync(user, declaration('SessionStart', 'changed', true));
+  fs.writeFileSync(project, declaration('UserPromptSubmit', 'changed'));
+  assert.equal((await send(b)).hooks, undefined, 'the CLI inherits the setting directly');
+  assert.equal(await flag(b), true);
+  expected(await catalog('fixture', { sessionId: b.id }), 'disabled');
+  fs.writeFileSync(project, declaration('UserPromptSubmit', 'changed', false));
+  const locked = await open('locked');
+  assert.equal((await send(locked)).hooks, true);
+  expected(await catalog('locked', { sessionId: locked.id }), 'disabled');
+});
+
+test('a hook edit cannot send the next ACP prompt on stale settings or discard a session that cannot load', async t => {
+  const { h, first, open, rows, send, chat } = await fixture(t, { acpEnv: { MOCK_ACP_NO_LOAD: '1' } });
+  const user = path.join(path.dirname(first), 'empty.json');
+  const session = await open('warm');
+  const { pid } = await send(session);
+  const { externalSessionId } = await chat(session.id);
+  const base = '/api/sessions/' + session.id;
+  const id = 'hook-reload-without-session-load';
+  fs.writeFileSync(user, JSON.stringify({ hooks: { SessionStart: [{ command: 'inert-hook-edit' }] } }));
+  const result = await h.api('POST', base + '/messages', { text: 'Новый запрос', clientMessageId: id });
+  assert.equal(result.status, 200);
+  const current = await waitFor(async () => {
+    const state = await chat(session.id);
+    return state.status === 'error' && state;
+  }, { what: 'unsupported exact ACP reload' });
+  assert.equal(current.externalSessionId, externalSessionId);
+  assert.equal(current.acpConnection.pid, pid);
+  assert.equal(rows(session.id).length, 1);
+  const { body: { receipt } } = await h.api('GET', base + '/delivery/' + id);
+  assert.equal(receipt.state, 'queued');
+  const messages = (await h.api('GET', base + '/messages')).body;
+  assert.ok(messages.some(m => m.kind === 'error' && /сессия не поддерживает загрузку/.test(m.text)));
 });

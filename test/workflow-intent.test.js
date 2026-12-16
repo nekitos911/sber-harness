@@ -3,10 +3,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
-import { writeSddDocument } from '../server/workflow-intent.js';
+import { authorizesInvestigationEdit, investigationRequest, writeSddDocument } from '../server/workflow-intent.js';
 import { initializeOpenSpecFixtureProject, installOpenSpecFixture } from './fixtures/synthetic-openspec.js';
 
 const URL = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
+test('one line of a composite request cannot decide the permissions of the whole turn', () => {
+  assert.equal(investigationRequest('Compare the two APIs.\nThen fix the implementation.'), false);
+  assert.equal(investigationRequest('Сравни контракты.\n\nВложения:\n1. example.yaml'), true);
+  for (const text of ['Внеси правки в код.\nЭто пример из инструкции.', 'Внеси правки в код. Это цитата.',
+    'Внеси правки в код?', '> Внеси правки в код.', 'Продолжи оставшуюся работу', 'Исправь опечатку в ответе?',
+    'Исправь файл.\nЭто пример команды для справки.', 'Fix the code. This is a quote.']) {
+    assert.equal(authorizesInvestigationEdit(text), false, text);
+  }
+  assert.equal(authorizesInvestigationEdit('Внеси правки в код.'), true);
+  assert.equal(authorizesInvestigationEdit('Поправь код'), true);
+  assert.equal(authorizesInvestigationEdit('Исправь обработчик в src/Example.java'), true);
+  assert.equal(authorizesInvestigationEdit('Fix the missing translation'), true);
+});
 async function setup(t, { installed = true, template, external = false, taskFixture = false } = {}) {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
@@ -66,7 +79,23 @@ async function setup(t, { installed = true, template, external = false, taskFixt
     const row = records().find((r) => r.env.HARNESS_SESSION_ID === id);
     return row && row.argv[row.argv.indexOf('-p') + 1];
   }, { what: 'actual fixture argv' });
-  return { h, a, root, alpha, open, tool, prompt, records, state, storage, cli };
+  const assertSingleAssignment = async (id, text) => {
+    await waitFor(async () => {
+      const session = (await state()).sessions.find(s => s.id === id);
+      return session?.turnCount && !session.pid && !session.turnClosing && !session.queue.length &&
+        ['idle', 'done'].includes(session.status);
+    }, { what: 'assignment and any preparation reminder finished' });
+    const prompts = records().filter(row => row.env.HARNESS_SESSION_ID === id)
+      .map(row => row.argv[row.argv.indexOf('-p') + 1]);
+    assert.ok(prompts[0]?.includes(text), 'the first provider prompt must contain the original assignment');
+    assert.equal(prompts.filter(value => value.includes(text)).length, 1, 'original assignment dispatched once');
+    const reminders = prompts.slice(1);
+    assert.ok(reminders.length <= 1, 'at most one extra provider prompt');
+    for (const reminder of reminders) {
+      assert.match(reminder, /Принятое поручение осталось на этапе подготовки\. Сверь источники и вызови workflow_prepare/u);
+    }
+  };
+  return { h, a, root, alpha, open, tool, prompt, assertSingleAssignment, records, state, storage, cli };
 }
 
 test('запрос на исследование остаётся в обычном чате с исходным поручением и без writer до явной правки', async (t) => {
@@ -125,7 +154,7 @@ test('Home проверяет соответствие реализации СА
 });
 
 test('first ordinary chat routes exact task URL with receipt, original constraints and attachments', async (t) => {
-  const { h, open, prompt, records, state } = await setup(t);
+  const { h, open, prompt, assertSingleAssignment, records, state } = await setup(t);
   const draft = (await open()).body;
   const attachment = await fetch(h.srv.url + '/api/sessions/' + draft.id + '/attachments?name=notes.md', {
     method: 'POST', headers: { 'x-harness-token': h.srv.token, 'content-type': 'text/markdown' }, body: 'fixture',
@@ -153,8 +182,11 @@ test('first ordinary chat routes exact task URL with receipt, original constrain
   assert.equal(transcript.find((item) => item.clientMessageId === body.clientMessageId).text, text);
   const task = (await state()).tasks.find((task) => task.externalId === 'DEMO-41');
   assert.equal((await h.api('POST', `/api/tasks/${task.id}/start`, {})).body.id, id);
-  assert.equal(records().filter((row) => row.env.HARNESS_SESSION_ID === id).length, 1);
+  await assertSingleAssignment(id, text);
   assert.equal(records().filter((row) => row.env.HARNESS_SESSION_ID === draft.id).length, 0);
+  const alternative = await open({ prompt: `Сдлеай задачу ${URL} или ${URL.replace('41', '42')}?` });
+  assert.equal(alternative.status, 409);
+  assert.equal((await state()).tasks.length, 1);
 });
 
 test('same installed task template is used by Home, board and typed slash without double prefixes', async (t) => {
@@ -172,7 +204,7 @@ test('same installed task template is used by Home, board and typed slash withou
 });
 
 test('ordinary first description and SDD implementation share the installed full-task, with exact text and one receipt', async (t) => {
-  const { h, open, prompt, records } = await setup(t);
+  const { h, open, prompt, assertSingleAssignment } = await setup(t);
   const description = 'Исправь чтение кеша по описанию, сохрани TTL и путь D:\\sample\\cache.ts';
   const empty = (await open()).body;
   const url = `/api/sessions/${empty.id}/messages`;
@@ -193,12 +225,12 @@ test('ordinary first description and SDD implementation share the installed full
   assert.doesNotMatch(expanded, /INSTALLED APPLY|INSTALLED UPDATE|INSTALLED EXPLORE/);
   const transcript = (await h.api('GET', url)).body;
   assert.equal(transcript.find((item) => item.clientMessageId === send.clientMessageId).text, description);
-  assert.equal(records().filter((row) => row.env.HARNESS_SESSION_ID === empty.id).length, 1);
+  await assertSingleAssignment(empty.id, description);
 });
 
 test('questions, negation, code URLs, follow-up and steer preserve ordinary delivery', async (t) => {
   const { h, open, prompt, records, state } = await setup(t);
-  for (const text of [`Не выполняй ${URL}`, `Посмотри ${URL}`, 'Исправь чтение кеша?', 'Что такое кэш?',
+  for (const text of [`Не выполняй ${URL}`, `Сдлеай задачу ${URL} не выполняй.`, `Посмотри ${URL}`, 'Исправь чтение кеша?', 'Что такое кэш?',
     'Сделай задачу https://code.example.invalid/repo/blob/main/a.ts']) {
     const normal = await open({ prompt: text });
     assert.equal(normal.status, 200, JSON.stringify(normal.body));

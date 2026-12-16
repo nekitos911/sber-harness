@@ -7,6 +7,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import { execFile } from 'node:child_process';
 import { Agent } from 'undici';
+import { RPC_MAX_BYTES } from '../server/rpc-frames.js';
 import { CODE_ROOT } from '../server/config.js';
 import { createMcpManager, toolResultValue, loadSecrets, secretEnv, serverDefs, setSecret, deleteSecret, secretsSource, customServers, mcpChildEnv, tlsDispatcher, systemRootCertificates } from '../server/mcp-client.js';
 import { createStore } from '../server/store.js';
@@ -194,8 +195,9 @@ test('missing secret: that server reports a problem, the others keep working', a
   assert.ok(!JSON.stringify(rows).includes('Bearer'));
 });
 
-test('http client: SSE responses, Mcp-Session-Id, secret headers and ${env:} refs, per-call connections', async () => {
+test('http client: SSE responses, Mcp-Session-Id, secret headers and ${env:} refs, per-call connections', { timeout: 15000 }, async () => {
   const seen = [];
+  let firstStreamClosed;
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -212,7 +214,24 @@ test('http client: SSE responses, Mcp-Session-Id, secret headers and ${env:} ref
         ? { tools: [{ name: 'echo', description: 'echo' }] }
         : { content: [{ type: 'text', text: JSON.stringify({ echoed: msg.params.arguments }) }] };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: {} })}\n\nevent: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n\n`);
+      firstStreamClosed ??= new Promise(resolve => res.once('close', () => resolve(!res.writableEnded)));
+      if (msg.params?.arguments?.oversize) return res.end(Buffer.alloc(RPC_MAX_BYTES + 1, 0x20));
+      const notification = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: {} });
+      const unrelated = [
+        { jsonrpc: '2.0', id: msg.id + 100, result: {} },
+        { jsonrpc: '1.0', id: msg.id, result: {} },
+      ].map(value => `event: message\r\ndata: ${JSON.stringify(value)}\r\n\r\n`).join('');
+      const reply = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result });
+      res.write(`event: message\r\ndata: ${notification.slice(0, 20)}`);
+      setImmediate(() => {
+        if (res.destroyed) return;
+        res.write(`${notification.slice(20)}\r\n\r\n${unrelated}event: message\r\ndata: ${reply.slice(0, 20)}`);
+        setImmediate(() => {
+          if (res.destroyed) return;
+          res.write(`${reply.slice(20)}\r\n\r`);
+          setImmediate(() => { if (!res.destroyed) res.write('\n'); });
+        });
+      });
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -225,6 +244,7 @@ test('http client: SSE responses, Mcp-Session-Id, secret headers and ${env:} ref
       mcpServers: { remote_other: { enabled: false }, remote: { url: `http://127.0.0.1:${server.address().port}/mcp`, headers: { 'x-team': '${env:HARNESS_TEST_TEAM}' }, timeoutMs: 5000 } },
     }));
     assert.deepEqual((await mcp.listTools('remote')).map((t) => t.name), ['echo']);
+    assert.equal(await firstStreamClosed, true);
     assert.deepEqual(toolResultValue(await mcp.callTool('remote', 'echo', { x: 1 })), { echoed: { x: 1 } });
     assert.deepEqual(seen.map((s) => s.method), ['initialize', 'notifications/initialized', 'tools/list', 'initialize', 'notifications/initialized', 'tools/call']);
     assert.ok(seen.filter((s) => s.method === 'initialize').every((s) => s.session === undefined));
@@ -235,6 +255,7 @@ test('http client: SSE responses, Mcp-Session-Id, secret headers and ${env:} ref
     mcp.invalidate('remote');
     await mcp.listTools('remote');
     assert.equal(seen.filter((s) => s.method === 'initialize').length, 3, 'reconnect opens a new session');
+    await assert.rejects(mcp.callTool('remote', 'echo', { oversize: true }), /MCP response exceeds byte limit/);
     mcp.close();
     for (const [reference, expected] of [['Bearer ${env:HARNESS_TEST_TEAM}', 'Bearer core'], [null, undefined]]) {
       const cfg = baseConfig({ mcpSecretsFile: secrets, mcpServers: { remote: {

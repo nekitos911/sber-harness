@@ -45,8 +45,18 @@ test('inspection returns revision and state only, without writing or authorizing
   await status('required');
 });
 
-async function setup(t, required = true) {
+async function setup(t, required = true, mockGit = false) {
   const root = tmpDir('publication-');
+  if (mockGit) {
+    const temp = Object.fromEntries(['TEMP', 'TMP', 'TMPDIR'].map(key => [key, process.env[key]]));
+    for (const key of Object.keys(temp)) process.env[key] = root;
+    t.after(() => {
+      for (const [key, value] of Object.entries(temp)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+  }
   const cwd = makeRepo(path.join(root, 'work'));
   const origin = path.join(root, 'origin.git');
   fs.mkdirSync(origin);
@@ -54,7 +64,7 @@ async function setup(t, required = true) {
   gitIn(cwd, 'remote', 'add', 'origin', origin.replaceAll('\\', '/'));
   const h = await startTestServer({
     checks: { byWorkspace: {}, timeoutMin: 0.02 },
-    agents: { gigacode: { enabled: false, history: { dirs: [] } }, mock: { history: { dirs: [] } } },
+    agents: { gigacode: { enabled: false, history: { dirs: [] } }, mock: { history: { dirs: [] }, ...(mockGit && { env: { MOCK_GIT_TEST_ROOT: root } }) } },
     integrations: { pr: { enabled: false } },
   });
   t.after(async () => { await h.close(); rmrf(root); });
@@ -216,7 +226,7 @@ test('a configured run cannot authorize a subset of files or a snapshot modified
 });
 
 test('agent prepares the checked commit, Harness publishes only its verified hash', async t => {
-  const { h, cwd, run, git, commit, remote } = await setup(t);
+  const { h, cwd, run, git, commit, remote } = await setup(t, true, true);
   fs.appendFileSync(path.join(cwd, 'README.md'), 'new change\n');
   assert.equal((await run('')).body.ok, true);
   const started = await commit({ via: 'agent', paths: ['README.md'] });

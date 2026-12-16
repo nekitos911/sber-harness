@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { deriveMcpToken } from '../server/mcp-lease.js';
 import { autonomyDirective, autonomyProposal, createWorkspaceOperations } from '../server/workspace-operations.js';
 
 test('общая папка принимает чтение по полному пути и статус только выбранного Git-проекта', async t => {
@@ -189,18 +190,63 @@ test('a scoped writer edits its claim and removes only a temporary artifact crea
   fs.writeFileSync(path.join(repo, 'src/test/Existing.java'), 'original\n');
   gitIn(repo, 'add', '--', 'src/test/Existing.java');
   gitIn(repo, 'commit', '-qm', 'existing test');
-  const h = await startTestServer();
+  const h = await startTestServer({ worktreeRoot: path.join(dir, 'worktrees') });
   t.after(async () => { await h.close(); rmrf(dir); });
   const { body: ws } = await h.api('POST', '/api/workspaces', { path: repo });
   const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
   const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
   const plan = await call(lead.id, 'submit_plan', { nodes: [{ id: 'writer', goal: 'Create a temporary test #hang 60000',
-    workspaceId: ws.id, access: 'write', acceptance: ['temporary test'], writePaths: ['src/test/Existing.java', 'src/test/Owned.java', 'src/test/Foreign.java', 'reports/new/summary.md'] }] });
+    workspaceId: ws.id, access: 'write', acceptance: ['temporary test'], writePaths: ['src/test/Existing.java', 'src/test/Owned.java', 'src/test/Foreign.java', 'reports/new/summary.md', 'linked/Existing.java'] },
+    { id: 'independent', goal: '#done Independent check', workspaceId: ws.id, access: 'read', acceptance: ['checked'] }] });
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const writer = await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find((row) =>
-    row.parentId === lead.id && row.turnCount > 0 && row.inWorktree));
-  const run = (args) => call(writer.id, 'workspace_ops', args);
-  assert.equal((await run({ action: 'areas' })).body.access, 'writer');
+    row.parentId === lead.id && row.plan?.nodeId === 'writer' && row.turnCount > 0 && row.inWorktree && row.mcpLease));
+  const run = args => h.api('POST', '/api/agent/workspace_ops', args, {
+    'x-harness-token': deriveMcpToken(h.srv.token, writer.id, writer.mcpLease.id), 'x-harness-session': writer.id,
+  });
+  const { body: areas } = await run({ action: 'areas' });
+  assert.equal(areas.access, 'writer');
+  assert.equal(areas.shellAvailable, false);
+  assert.deepEqual([areas.workspaceWrite.zone, areas.workspaceWrite.action, areas.workspaceWrite.pathFormat,
+    areas.workspaceWrite.existingFileVersionFrom], ['workspace', 'write', 'relative', 'stat']);
+  const existing = 'src/test/Existing.java';
+  const file = path.join(writer.cwd, existing);
+  const write = args => run({ action: 'write', zone: 'workspace', path: existing, text: 'edited\n', ...args });
+  const absolute = await write({ path: file });
+  assert.equal(absolute.status, 403);
+  assert.equal(absolute.body.execution, 'not_executed');
+  assert.match(absolute.body.hint, /writePaths/);
+  const missing = await write();
+  assert.equal(missing.status, 409);
+  assert.equal(missing.body.execution, 'not_executed');
+  assert.match(missing.body.hint, /stat/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+
+  const stat = await run({ action: 'stat', zone: 'workspace', path: existing });
+  assert.equal(stat.status, 200);
+  assert.match(stat.body.version, /^[a-f0-9]{64}$/);
+  fs.writeFileSync(file, 'concurrent edit\n');
+  const stale = await write({ version: stat.body.version });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.execution, 'not_executed');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'concurrent edit\n');
+  const current = await run({ action: 'read', zone: 'workspace', path: existing });
+  assert.equal(current.body.content, 'concurrent edit\n');
+  const saved = await write({ version: current.body.version });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal((await run({ action: 'stat', zone: 'workspace', path: existing })).body.version, saved.body.version);
+
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'Existing.java'), 'outside');
+  fs.symlinkSync(outside, path.join(writer.cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal((await run({ action: 'stat', zone: 'workspace', path: 'linked/Existing.java' })).status, 403);
+  assert.equal((await write({ path: 'linked/Existing.java', version: saved.body.version })).status, 403);
+  assert.equal(fs.readFileSync(path.join(outside, 'Existing.java'), 'utf8'), 'outside');
+  fs.unlinkSync(path.join(writer.cwd, 'linked'));
+
+  await waitFor(async () => (await call(lead.id, 'plan_status', {})).body.nodes
+    ?.some(node => node.id === 'independent' && node.state === 'accepted'), { what: 'independent read accepted' });
   assert.equal((await run({ action: 'write', path: 'other/blocked.txt', text: 'no' })).status, 403);
   assert.equal(fs.existsSync(path.join(writer.cwd, 'other')), false);
   assert.equal((await run({ action: 'write', path: 'reports/new/summary.md', text: 'report' })).status, 200);
@@ -220,9 +266,14 @@ test('a scoped writer edits its claim and removes only a temporary artifact crea
   assert.equal(removed.status, 200, JSON.stringify(removed.body));
   assert.match(removed.body.status, /\?\? src\/test\/Foreign.java/);
   assert.equal(fs.readFileSync(path.join(writer.cwd, 'src/test/Foreign.java'), 'utf8'), 'preexisting untracked');
-  assert.equal(fs.readFileSync(path.join(writer.cwd, 'src/test/Existing.java'), 'utf8'), 'original\n');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+  assert.equal(fs.readFileSync(path.join(repo, existing), 'utf8'), 'original\n');
   assert.equal(fs.existsSync(path.join(writer.cwd, 'src/test/Owned.java')), false);
   assert.equal(fs.existsSync(path.join(repo, 'src/test/Owned.java')), false);
+  assert.equal((await h.api('POST', '/api/sessions/' + writer.id + '/stop')).status, 200);
+  const revoked = await write({ version: saved.body.version, text: 'revoked' });
+  assert.equal(revoked.status, 401);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
 });
 
 test('ACP inherits automatic reads without approving compound commands or a junction', async (t) => {

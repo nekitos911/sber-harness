@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createOrchestration } from '../server/orchestration.js';
+import { plainFolderEvidence } from '../server/plain-folder-evidence.js';
 import { rmrf, tmpDir } from './helpers.js';
 
 function setup(cwd = process.cwd()) {
@@ -61,11 +62,48 @@ for (const [status, summary] of [
   });
 }
 
+test('native review escalates only a structured critical finding and still requests changes for legacy verdicts', async t => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  for (const [summary, findings, escalated] of [
+    ['CRITICAL: quoted from an earlier report\nVERDICT: CHANGES_REQUESTED', undefined, false],
+    ['CRITICAL: quoted from an earlier report', [{ severity: 'HIGH', message: 'Needs a test' }], false],
+    ['A verified critical regression', [{ severity: 'CRITICAL', message: 'Wrong result' }], true],
+  ]) {
+    const { orchestration, caller, reviewer, task, db } = setup(dir);
+    Object.assign(caller, { workflow: { harness: true }, status: 'idle' });
+    Object.assign(reviewer, { readOnly: true, parentId: caller.id, turnCount: 1 });
+    const nativePolicy = 'policy';
+    db.nativeWorkflows[caller.id] = { phase: 'reviewing', revision: 1, profile: 'FAST',
+      requirements: [], sources: [], reviewCount: 1, review: { policy: nativePolicy } };
+    task.review = { state: 'reviewing', reviewerSessionId: reviewer.id, reviewerTurn: 1,
+      workerSessionId: caller.id, round: 1, nativePolicy,
+      candidates: [{ cwd: dir, ...await plainFolderEvidence(db.workspaces[0], dir) }] };
+    const report = { status: 'done', summary, ...(findings && { verdict: 'CHANGES_REQUESTED', findings }) };
+    const result = await orchestration.call('worker_done', report, reviewer.id);
+    assert.deepEqual(result, { ok: true, verdict: 'CHANGES_REQUESTED' });
+    assert.equal(task.review.state, 'changes_requested');
+    const record = db.nativeWorkflows[caller.id];
+    assert.equal(record.phase, 'implementing');
+    assert.equal(record.firstCritical === true, escalated);
+    assert.equal(record.reviewCount, escalated ? 2 : 1);
+  }
+});
+
 test('reviewing turn ending without a report cannot admit a verdict from the transcript', () => {
   const { reviewer, caller, task, sessions } = setup();
   task.review = { state: 'reviewing', reviewerSessionId: reviewer.id, workerSessionId: caller.id, round: 1 };
   sessions.hooks.turnEnded(reviewer, { reported: false, stopped: false, queueEmpty: true });
   assert.equal(task.review.state, 'review_stopped');
+});
+
+test('a stale or unattached reviewer cannot close an identified round', () => {
+  const { reviewer, caller, task, sessions } = setup();
+  task.review = { state: 'reviewing', reviewerSessionId: reviewer.id, workerSessionId: caller.id, round: 2, attempt: 'second-round' };
+  for (const parentId of [undefined, 'different-worker']) {
+    sessions.hooks.turnEnded({ ...reviewer, parentId }, { reported: false, stopped: false, queueEmpty: true });
+    assert.equal(task.review.state, 'reviewing');
+  }
 });
 
 test('reports from a previous task owner are rejected', async () => {

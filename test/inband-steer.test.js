@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { startServer } from '../server/index.js';
+import { deriveMcpToken } from '../server/mcp-lease.js';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const provider = fileURLToPath(new URL('./fixtures/steer-provider.mjs', import.meta.url));
@@ -719,6 +720,66 @@ test('implicit continuation stays addressed to a running chat in the projects ro
   assert.equal((await f.messages()).find(m => m.clientMessageId === 'steer-root').turn, 1);
   f.gate('second.open');
   f.gate('second.publish');
+});
+
+test('headless: reservation requires matching arguments and an unambiguous call', async t => {
+  const f = await fixture(t, 'headless');
+  await f.send('#steer-flow', 'matching-original');
+  await f.tool('first');
+  const correction = 'Уточнение для операции B';
+  await f.send(correction, 'matching-correction');
+  const { body } = await f.h.api('GET', '/api/state');
+  const { mcpLease } = body.sessions.find(s => s.id === f.chat.id);
+  const headers = { 'x-harness-session': f.chat.id, 'x-harness-token': deriveMcpToken(f.h.srv.token, f.chat.id, mcpLease.id) };
+  const reserve = input => f.h.api('POST', '/api/agent/steer_response', { tool: 'whoami', input }, headers);
+  await t.test('rejects different arguments even with one visible call', async () => {
+    assert.deepEqual(await reserve({ session_id: f.chat.id }), { status: 200, body: { ok: true } });
+    assert.equal((await f.receipt('matching-correction')).state, 'queued');
+  });
+  const output = path.join(f.h.dataDir, 'runs', f.chat.id, 'turn-1.out.ndjson');
+  const event = data => fs.appendFileSync(output, JSON.stringify(data) + '\n');
+  event({ type: 'tool_use', tool_name: 'mcp__harness__whoami', tool_id: 'parallel-identical', parameters: {} });
+  await f.tool('parallel-identical');
+  await t.test('rejects two identical calls', async () => {
+    assert.deepEqual(await reserve({}), { status: 200, body: { ok: true } });
+    assert.equal((await f.receipt('matching-correction')).state, 'queued');
+  });
+  event({ type: 'tool_result', tool_id: 'parallel-identical', status: 'success', output: '{}' });
+  // An unrelated call with the same name stays open during reservation.
+  event({ type: 'tool_use', tool_name: 'mcp__harness__whoami', tool_id: 'parallel-distinct', parameters: { session_id: f.chat.id } });
+  await f.tool('parallel-distinct');
+  const { body: reply } = await reserve({});
+  assert.deepEqual(JSON.parse(reply.text.trim().split('\n').at(-1)).messages, [{ role: 'user', text: correction }]);
+  assert.equal((await f.receipt('matching-correction')).state, 'dispatching');
+});
+
+for (const drop of [false, true]) test(`headless: the live call ${drop ? 'requires an echo' : 'can confirm its reserved reply'} after restart`, async t => {
+  const f = await fixture(t, 'headless');
+  await f.send('#steer-flow', 'restart-original');
+  await f.tool('first');
+  const correction = 'Уточнение для операции B';
+  const queued = await f.send(correction, 'restart-correction');
+  f.gate('first.open');
+  await waitFor(() => f.records('mcp')[0]?.content.length === 2);
+  assert.equal((await f.receipt('restart-correction')).state, 'dispatching');
+  const findChat = state => state.sessions.find(s => s.id === f.chat.id);
+  const pid = findChat((await f.h.api('GET', '/api/state')).body).pid;
+  assert.ok(pid);
+  const api = await f.restart();
+  const state = async () => findChat(await api('GET', '/api/state'));
+  assert.equal((await state()).pid, pid);
+  if (drop) f.gate('first.drop');
+  for (const gate of ['first.publish', 'second.open', 'second.publish']) f.gate(gate);
+  await waitFor(async () => (await state()).status !== 'running');
+  const { receipt } = await api('GET', f.route + '/delivery/restart-correction');
+  const delivery = drop ? 'unknown_delivery' : 'completed';
+  assert.deepEqual([receipt.id, receipt.state], [queued.id, delivery]);
+  const transcript = await api('GET', f.route + '/messages');
+  assert.deepEqual(transcript.filter(m => m.clientMessageId === 'restart-correction').map(m => [m.text, m.deliveryState]),
+    [[correction, delivery]]);
+  assert.equal((await state()).interrupted?.reason, drop ? 'unknown_result' : undefined);
+  assert.equal(f.records('prompts').length, 1);
+  assert.deepEqual(f.records('operations'), drop ? ['A', 'B', 'C'] : ['A', correction, 'B', 'C']);
 });
 
 test('a different ACP tool result cannot confirm an MCP receipt across restart', async t => {

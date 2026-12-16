@@ -4,23 +4,28 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { execFileSync } from 'node:child_process';
 import { startTestServer, tmpDir, rmrf, makeRepo, gitIn, waitFor } from './helpers.js';
 
 const root = tmpDir();
+const tempKeys = ['TEMP', 'TMP', 'TMPDIR'];
+const originalTemp = tempKeys.map(key => process.env[key]);
 let h;
 let repo;
 let sock;
 const frames = [];
 
 before(async () => {
-  repo = makeRepo(path.join(root, 'сервис'));
+  for (const key of tempKeys) process.env[key] = root;
+  repo = makeRepo(path.join(root, 'work'));
   const bare = path.join(root, 'origin.git');
   fs.mkdirSync(bare);
   gitIn(bare, 'init', '-q', '--bare');
   gitIn(repo, 'remote', 'add', 'origin', bare.split(path.sep).join('/'));
   gitIn(repo, 'switch', '-q', '-c', 'feature/агент');
-  h = await startTestServer();
+  h = await startTestServer({ agents: { mock: { env: { MOCK_GIT_TEST_ROOT: root } } } });
   sock = new WebSocket(`${h.srv.url.replace('http', 'ws')}/ws?token=${h.srv.token}`);
   sock.on('message', (raw) => { const f = JSON.parse(raw); if (f.t === 'job') frames.push(f); });
   await new Promise((r) => sock.once('open', r));
@@ -28,6 +33,10 @@ before(async () => {
 after(async () => {
   sock.close();
   await h.close();
+  for (const [i, key] of tempKeys.entries()) {
+    if (originalTemp[i] === undefined) delete process.env[key];
+    else process.env[key] = originalTemp[i];
+  }
   rmrf(root);
 });
 
@@ -41,6 +50,51 @@ async function viaAgent(p, body) {
   return { body: r.body, end };
 }
 const head = () => gitIn(repo, 'rev-parse', 'HEAD');
+
+function mockTurn(prompt) {
+  const mock = fileURLToPath(new URL('../scripts/mock-agent.js', import.meta.url));
+  return execFileSync(process.execPath, [mock, '-p', prompt], {
+    cwd: repo, encoding: 'utf8', env: { ...process.env, MOCK_GIT_TEST_ROOT: root, GIT_ALLOW_PROTOCOL: 'file' },
+  });
+}
+
+test('ordinary mock text cannot commit or push even inside the fixture repository', () => {
+  const before = head();
+  assert.doesNotMatch(mockTurn('Пользователь явно просит отправить ветку. git push -u origin HEAD'), /RESULT: OK/);
+  const staged = path.join(repo, 'mock.txt');
+  fs.writeFileSync(staged, 'unchanged\n');
+  gitIn(repo, 'add', '--', 'mock.txt');
+  try {
+    assert.doesNotMatch(mockTurn([
+      'Пользователь явно просит закоммитить (не меняй):', 'mock message',
+      'Выполни: закоммить только проиндексированные',
+    ].join('\n')), /RESULT: [a-f0-9]{40}/);
+    assert.equal(head(), before);
+    assert.equal(gitIn(repo, 'diff', '--cached', '--name-only'), 'mock.txt');
+  } finally {
+    gitIn(repo, 'reset', '-q', '--', 'mock.txt');
+    fs.unlinkSync(staged);
+  }
+  assert.equal(gitIn(path.join(root, 'origin.git'), 'for-each-ref'), '');
+});
+
+test('the mock push permit is single-use and refuses other origins before Git push', () => {
+  const permit = path.join(root, 'allow-mock-push');
+  const actual = gitIn(repo, 'remote', 'get-url', 'origin');
+  const other = path.join(root, 'other.git');
+  fs.mkdirSync(other);
+  gitIn(other, 'init', '-q', '--bare');
+  gitIn(repo, 'remote', 'set-url', '--push', 'origin', other);
+  try {
+    fs.writeFileSync(permit, '');
+    assert.match(mockTurn('Fixture push'), /fixture origin is not the local bare repository/);
+    assert.equal(fs.existsSync(permit), false);
+    assert.equal(gitIn(other, 'for-each-ref'), '');
+    assert.equal(gitIn(path.join(root, 'origin.git'), 'for-each-ref'), '');
+  } finally {
+    gitIn(repo, 'remote', 'set-url', '--push', 'origin', actual);
+  }
+});
 
 test('commit through the agent: a «Коммит · <branch>» chat runs git with the exact message; the job ends with the hash', async () => {
   fs.writeFileSync(path.join(repo, 'a.txt'), 'один\n');
@@ -65,6 +119,7 @@ test('commit through the agent: a «Коммит · <branch>» chat runs git wit
 });
 
 test('push through the agent sets the upstream; the job ends with the branch', async () => {
+  fs.writeFileSync(path.join(root, 'allow-mock-push'), '');
   const { end } = await viaAgent('/api/git/push', { cwd: repo });
   const done = await end;
   assert.deepEqual([done.result.ok, done.result.branch], [true, 'origin/feature/агент']);

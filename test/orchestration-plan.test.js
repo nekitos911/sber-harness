@@ -44,6 +44,54 @@ test('closing a never-started plan during an admission check prevents any later 
   assert.ok(!records[plan.id]);
 });
 
+test('revising a plan during admission dispatches only the current revision', async () => {
+  const starts = [];
+  const admissions = [];
+  let release, entered;
+  const checking = new Promise(resolve => { entered = resolve; });
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    canLaunch(node, _deps, plan) {
+      admissions.push([node.id, plan.revision]);
+      if (node.id !== 'a') return true;
+      return new Promise(resolve => { release = resolve; entered(); });
+    },
+    launch(_, node) { starts.push(node.id); return node.id; } });
+  scheduler.submit('owner', [makeNode('a'), makeNode('b', ['a'])]);
+  await checking;
+  const plan = scheduler.revise('owner', 1, [makeNode('c')]);
+  release(true);
+  await scheduler.drain();
+  assert.equal(plan.revision, 2);
+  assert.deepEqual(admissions, [['a', 1], ['c', 2]]);
+  assert.deepEqual(starts, ['c']);
+});
+
+test('an unchanged node is checked again after a revision during admission', async () => {
+  const starts = [];
+  const revisions = [];
+  let release;
+  let entered;
+  const checking = new Promise(resolve => { entered = resolve; });
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    canLaunch(_node, _deps, plan) {
+      revisions.push(plan.revision);
+      if (plan.revision === 2) return false;
+      return new Promise(resolve => { release = resolve; entered(); });
+    },
+    launch(_, node) { starts.push(node.id); return node.id; } });
+  const a = makeNode('a');
+  const plan = scheduler.submit('owner', [a, makeNode('b', ['a'])]);
+  await checking;
+  const pending = plan.nodes[0];
+  scheduler.revise('owner', 1, [a]);
+  assert.equal(plan.nodes[0], pending);
+  release(true);
+  await scheduler.drain();
+  assert.deepEqual(revisions, [1, 2]);
+  assert.deepEqual(starts, []);
+  assert.equal(pending.waitReason, 'admission');
+});
+
 test('retryMcp repeats an unchanged settled declaration and its consumers, preserving unrelated results', async () => {
   const starts = [];
   const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,

@@ -5,7 +5,7 @@ import { resolveInside } from './fs.js';
 import { expandHome } from './config.js';
 import { analystRequest } from './sdd-document-intent.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { continuationTail, negatedRequest, remainingWorkRequest } from './work-resume.js';
+import { continuationTail, remainingWorkRequest } from './work-resume.js';
 import { attachmentBlock, outsideClipboard } from './clipboard-attachments.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -33,6 +33,35 @@ export function workflowContext(workflow) {
   return [`[harness] ${instructions[workflow.intent]}`, stage, handoff, workflow.reference && `Указанный пользователем SDD: ${workflow.reference}`, workflow.storage && `Настроенное хранилище SDD: ${workflow.storage}. Указывай абсолютный путь при записи туда.`].filter(Boolean).join('\n');
 }
 
+export function sddAddresses(text) {
+  const clean = outsideClipboard(text ?? '');
+  const token = /(?<=^|[\s([{])(?:\[[^\]\r\n]+\]\((?:<([^>\r\n]+)>|([^\s<>)]+))\)|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|\u00ab([^\u00bb\r\n]+)\u00bb|<([^>\r\n]+)>|([^\s)\]>"\x60\u00ab\u00bb]+))/gm;
+  const files = new Set();
+  const directories = new Set();
+  const change = /(?:^|\/)openspec\/changes\/(?!archive(?:\/|$))[a-z0-9][a-z0-9_-]*(?=\/|$)/i;
+  let listedEnd = -1;
+  for (const match of clean.matchAll(token)) {
+    const raw = match.slice(1, -1).find(Boolean) ?? match.at(-1)?.replace(/[.,;:!?]+$/, '') ?? '';
+    const inline = /^SDD:(?=\S)/i.test(raw);
+    const value = inline ? raw.slice(4) : raw;
+    const url = /^https?:\/\//i.test(value);
+    const address = url ? value : value.replaceAll('\\', '/');
+    const pathname = url ? URL.parse(address)?.pathname ?? '' : address;
+    const prefix = clean.slice(0, match.index);
+    const labeled = inline || /(?:^|[^\p{L}\p{N}_])SDD(?:[ \t]*:[ \t]*|[ \t]+)$/iu.test(prefix) ||
+      listedEnd >= 0 && /^[ \t]*,[ \t]*$/u.test(clean.slice(listedEnd, match.index));
+    if (labeled && (url || /\.(?:md|txt)$/i.test(pathname))) {
+      files.add(address);
+      listedEnd = match.index + match[0].replace(/,$/, '').length;
+    } else if (change.test(pathname) && /\.md$/i.test(pathname)) {
+      files.add(address);
+    }
+    if (!url && change.test(pathname.replace(/\/$/, '')) &&
+      /(?:^|\/)openspec\/changes\/[a-z0-9][a-z0-9_-]*\/?$/i.test(pathname)) directories.add(address.replace(/\/$/, ''));
+  }
+  return { files: [...files], directories: [...directories] };
+}
+
 function textIntent(text) {
   const clean = text.trim().replace(/^пожалуйста[,\s]+/iu, '');
   if (!clean || clean.startsWith('/') || /\?$/.test(clean)) return null;
@@ -58,122 +87,17 @@ export function simpleWorkQuestion(text) {
     || /^(?:объясни|расскажи|explain|can you explain|could you explain)(?=\s)/iu.test(clean);
 }
 
-export const independentWork = text => /(?:^|[^\p{L}])(?:независим[а-яё]*|independent|in parallel|параллельно)(?=$|[^\p{L}])/iu.test(text);
-
-function requestProse(text) {
-  return outsideClipboard(text.replace(/\r\n/g, '\n').replace(attachmentBlock, ''))
-    .replace(/^[ \t]*>[^\n]*|\x60{3}[\s\S]*?(?:\x60{3}|$)|~{3}[\s\S]*?(?:~{3}|$)|\x60[^\x60\n]*\x60|«[^»]*»|“[^”]*”|"[^"\n]*"|(?<!\p{L})'[^'\n]*'/gmu, ' ');
-}
-
-export function requestsDelegation(text) {
-  const request = requestProse(text);
-  return delegationRequest(request) ?? (batchRequest(request) || multiPartRequest(request));
-}
-
-// A request for agents is a scheduling preference, independent of whether
-// the assignment also authorizes code changes. Ignore quoted instructions.
-const proseWords = new Intl.Segmenter('ru', { granularity: 'word' });
-const teamNouns = new Set(['агенты', 'агентов', 'агентам', 'агентами', 'агентах',
-  'исполнители', 'исполнителей', 'исполнителям', 'исполнителями', 'исполнителях', 'agents', 'workers', 'subagents']);
-const delegateVerbs = new Set(['распредели', 'распределить', 'раскидай', 'раскидать', 'раздели', 'разделить',
-  'раздай', 'поручи', 'поручить', 'делегируй', 'запусти', 'запустить', 'подключи', 'подключить',
-  'привлеки', 'используй', 'задействуй', 'заведи', 'создай', 'подними', 'разнеси', 'распараллель',
-  'split', 'distribute', 'delegate', 'assign', 'use', 'spawn', 'launch', 'start']);
-const declineVerbs = new Set(['распределяй', 'раскидывай', 'разделяй', 'раздавай', 'поручай',
-  'запускай', 'подключай', 'привлекай', 'используй', 'зови', 'заводи', 'создавай', 'поднимай', 'разноси', 'задействуй']);
-const modifiers = new Set(['лучше', 'можно', 'нужно', 'давай', 'надо', 'пусть']);
-const excludeTeam = new Set(['без', 'никаких', 'no', 'without']);
-const negateAction = new Set(['не', 'never', "don't", 'not']);
-
-// An explicit per-target deliverable can be split even when the registered
-// workspace list hasn't been inspected yet. A quantity alone is not a request.
-const batchUnit = /^(?:проекта?[хм]?|проектов|проекты|проекту|проекте|репозитори[яйию]|репозитори(?:ев|ях|ям)|сервис(?:а|ов|ы|у|е|ах|ам)?|модул(?:ь|я|и|ю|ей|ях|ям)|контракт(?:а|ов|ы|у|е|ах|ам)?|задач[аиу]?|файл(?:а|ов|ы|у|е|ах|ам)?|projects?|repos?|repositor(?:y|ies)|services?|modules?|contracts?|tasks?|files?)$/u;
-const batchVerb = /^(?:проверь|провалидируй|обработай|сверь|исследуй|проанализируй|протестируй|подготовь|собери|выполни|доделай|заверши|исправь|проведи|сделай|audit|check|validate|inspect|verify|test|review|analyse|analyze|prepare|process|finish)$/u;
-const wordsOfRequest = text => Array.from(proseWords.segment(text.toLowerCase().replace(/sub-agents?/gu, 'subagents')))
-  .filter(w => w.isWordLike).map(({ segment }) => segment.replace(/^с[ау]б(?=агент)/u, ''));
-
-function batchRequest(prose) {
-  return prose.split(/[.!;\n]/u).some(sentence => {
-    const line = sentence.trim().replace(/^(?:[-*]\s+|пожалуйста[,\s]+|please[,\s]+)/iu, '');
-    if (!line || line.includes('?') || line.startsWith('/')) return false;
-    const words = wordsOfRequest(line);
-    if (!words.some(w => batchUnit.test(w))) return false;
-    const action = words.findIndex(w => batchVerb.test(w));
-    if (action < 0 || action > 0 && !/^(?:для|по|в|во|for|in)$/u.test(words[0])) return false;
-    if (words.some((w, i) => negateAction.has(w) && (batchVerb.test(words[i + 1]) || words[i + 1] === 'параллельно'))) return false;
-    const each = words.findIndex(w => /^(?:кажд(?:ого|ому|ом|ую|ый|ой)|each|every)$/u.test(w));
-    return each >= 0 && (batchUnit.test(words[each + 1]) || /^(?:по|для|for)$/u.test(words[each - 1])) ||
-      words.some(w => batchUnit.test(w) && /(?:ы|ов|ах|ей|ия|ях|и|s)$/u.test(w)) &&
-        /(?:по отдельности|параллельно|независимо|отдельн(?:ые|ый) отч[её]т|separately|in parallel|independently)/iu.test(line);
-  });
-}
-
-// An adaptive choice concerns scheduling only. Never infer project IDs,
-// write paths or external permissions from the component names in prose.
-function multiPartRequest(request) {
-  if (/(?:^|[\s.!;,])(?:в одном чате|без команды|в одиночку|одним агентом|без делегирования|не дели задачу|работай один|do it yourself|work alone|do not delegate)(?=$|[\s,.!;])/iu.test(request)) return false;
-  const layers = new Set();
-  for (const sentence of request.split(/[.!;\n]/u)) {
-    const line = sentence.trim().replace(/^(?:[-*]\s+|\d+\)\s*|пожалуйста[,\s]+|please[,\s]+)/iu, '');
-    if (!line || line.includes('?') || line.startsWith('/')) continue;
-    const words = wordsOfRequest(line);
-    const action = words.findIndex(w => batchVerb.test(w) || /^(?:обнови|добавь|реализуй|создай|мигрируй|переведи|внедри|разработай|update|implement|migrate|add|build)$/u.test(w));
-    if (action < 0 || action && !/^(?:для|по|в|во|for|in|across)$/u.test(words[0])) continue;
-    if (words.some((w, i) => negateAction.has(w) && i <= action)) continue;
-    const project = /^(?:проект(?:ы|ах|ам|ов)|сервис(?:ы|ах|ам|ов)|репозитори(?:и|ях|ям|ев)|модул(?:и|ях|ям|ей)|services|projects|repositories|repos|modules)$/u;
-    if (words.some((word, i) => project.test(word) && /^(?:все|всех|всем|all)$/u.test(words[i - 1]))) return true;
-    if (words.some(w => project.test(w)) &&
-        /(?:^|\s)(?:пачк[ауи]\s+(?:(?:одинаковы|однотипны)х\s+)?задач|(?:одинаковы|однотипны)[ех]\s+(?:задач[иу]?|изменени[яй]|правк[иу])|batch\s+of\s+tasks)(?=$|[\s,.:])/iu.test(line)) return true;
-    if (!/^(?:добавь|реализуй|создай|разработай|внедри|сделай|implement|add|build)$/u.test(words[action])) continue;
-    // "Экран ошибок API" describes one screen. Count two parts only
-    // when listed separately or requested in separate action sentences.
-    for (const part of line.split(/[,;]|\s+(?:и|а также|and|plus)\s+/iu)) {
-      const match = /(?:^|[^\p{L}])(?:(серверную|бэкенд|бекенд|backend|api|апи)|(экран|форму|интерфейс|фронтенд|frontend|ui|screen)|(миграцию|миграции|migration|migrations))(?=$|[^\p{L}])/iu.exec(part);
-      if (match) layers.add(match[1] ? 'server' : match[2] ? 'ui' : 'data');
-    }
-    if (layers.size >= 2 && !negatedRequest(request)) return true;
-  }
-  return false;
-}
-
-function delegationRequest(prose) {
-  let choice;
-  for (const sentence of prose.split(/[.!;\n]/u)) {
-    const line = sentence.trim().replace(/^(?:[-*]\s+|пожалуйста[,\s]+|please[,\s]+)/iu, '');
-    if (!line || line.includes('?') || /^(?:как|почему|объясни|пример|цитата|если|if|how|explain|example)(?=[:\s])/iu.test(line)) continue;
-    const words = wordsOfRequest(line);
-    if (!words.some((word, i) => teamNouns.has(word) ||
-        ['агента', 'агенту', 'исполнителя', 'исполнителю', 'agent', 'worker'].includes(word) &&
-        (['по', 'два', 'двух', 'три', 'четыре'].includes(words[i - 1]) || /^[2-9]\d*$/.test(words[i - 1]) ||
-          words.some(w => w.startsWith('кажд') || w === 'each')))) continue;
-    // Scope a refusal to delegation itself. A separate constraint on editing,
-    // testing or doing the workers' job cannot override an earlier selection.
-    const declined = words.some((word, i) => teamNouns.has(word) && excludeTeam.has(words[i - 1]) ||
-      (delegateVerbs.has(word) || declineVerbs.has(word)) && negateAction.has(words[i - 1]));
-    if (declined) { choice = false; continue; }
-    const action = words[modifiers.has(words[0]) ? 1 : 0];
-    if (delegateVerbs.has(action) || action === 'агенты' && words.includes('параллельно')) choice = true;
-  }
-  return choice;
-}
-
-export function executionChoice(text, { preference = 'adaptive', approvalMode, simple, investigating, workspaceCount = 0, targetCount = 0, mayAssess = true }) {
+export function executionChoice(_text, { preference = 'adaptive', approvalMode, simple, investigating, workspaceCount = 0, targetCount = 0, mayAssess = true }) {
   const result = (executionMode, reason, assessmentPending = false) => ({ executionMode, reason, preference, assessmentPending });
   if (preference === 'plan' || approvalMode === 'plan') return result('plan', 'Планирование на чтение. Запись требует перехода к исполнению');
-  if (simple) return result('solo', 'Для ответа достаточно текущего чата');
+  if (simple && preference === 'adaptive' && !investigating) {
+    return result('solo', 'Начинаем с ответа в текущем чате', mayAssess);
+  }
   if (investigating) return result('solo', 'Исследование выполняется на чтение');
   if (preference === 'solo') return result('solo', 'Выбран один исполнитель. Узлы выполняются последовательно');
-  if (workspaceCount > 1) return result('team', 'Задание охватывает несколько зарегистрированных репозиториев');
+  if (workspaceCount > 1) return result('team', 'Для работы явно выбраны несколько проектов');
   if (preference === 'team' || targetCount > 1) {
     return result('team', 'Координатор распределяет независимые направления по узлам');
-  }
-  const request = requestProse(text);
-  const delegation = delegationRequest(request);
-  if (delegation) return result('team', 'Пользователь поручил распределить работу между исполнителями');
-  if (delegation !== false && batchRequest(request)) return result('team', 'Нужны отдельные результаты по нескольким объектам');
-  if (delegation !== false && multiPartRequest(request)) return result('team', 'В задаче несколько проектов или самостоятельных частей');
-  if (delegation !== false && independentWork(request) && textIntent(request) && !negatedRequest(request)) {
-    return result('team', 'Пользователь явно запросил независимые изменения');
   }
   return !mayAssess ? result('solo', 'Для локального изменения достаточно одного исполнителя')
     : result('solo', 'Координатор уточняет объём в этом чате', true);
@@ -195,7 +119,8 @@ export function turnBriefIntent(text, { crossRepo } = {}) {
 }
 
 export function investigationRequest(text) {
-  const lead = outsideClipboard(text).trim().split(/\r?\n/u, 1)[0].replace(/^пожалуйста[,\s]+/iu, '');
+  const lead = outsideClipboard(text).replace(/\r\n/g, '\n').replace(attachmentBlock, '').trim().replace(/^пожалуйста[,\s]+/iu, '');
+  if (/[\r\n]/u.test(lead)) return false;
   return /^(?:investigate why|check whether|research why|compare|find where|найди[,\s]+где|проверь[,\s]+какие|сравни|разберись[,\s]+почему|проверь[,\s]+соответствует\s+ли)(?=\s)/iu.test(lead)
     && !/(?:[,;.!]\s*|\s+(?:и|затем|потом|and|then)\s+)(?:исправь|почини|поправь|внеси|реализуй|fix|implement|change)(?=\s|$)/iu.test(lead);
 }
@@ -209,11 +134,24 @@ export function investigationTaskContext(task) {
 }
 
 export function authorizesInvestigationEdit(text) {
-  const lead = outsideClipboard(text).trim().split(/\r?\n/u, 1)[0]
+  // Restore the existing policy for an explicit edit request. A generic
+  // continuation or the first sentence of a longer message is insufficient.
+  const lead = outsideClipboard(text).replace(/\r\n/g, '\n').replace(attachmentBlock, '').trim()
     .replace(/^пожалуйста[,\s]+/iu, '').replace(/^(?:теперь|да)[,\s]+/iu, '');
-  if (lead.endsWith('?')) return false;
-  return !!textIntent(lead) || remainingWorkRequest(lead) ||
+  if (/[\r\n?]|[.;!]\s+\p{L}/u.test(lead)) return false;
+  return !!textIntent(lead) ||
     /^(?:внеси\s+(?:правки|исправления|изменения)\s+в\s+код|поправь\s+код)(?=$|[\s.!])/iu.test(lead);
+}
+
+export function documentHandoffRequirements(text, document) {
+  const validationRequested = text.split(/[\n.!?;]/u).some(sentence =>
+    !/(?:не\s+(?:запускай|выполняй|проверяй)|без\s+валидации|do\s+not\s+run|skip\s+validation)/iu.test(sentence) &&
+    /(?:\b(?:run|require)\s+|(?:запусти|выполни|требуется|обязательно)\s+)[\x60"«]?openspec\s+validate\b|(?:с\s+обязательной\s+валидацией|обязательн[а-яё]*\s+валидаци[а-яё]*)\s+openspec\b/iu.test(sentence));
+  return {
+    ...(document?.thenImplement ? { thenImplement: true } : {}),
+    ...(document?.implementationApprovalRequired ? { implementationApprovalRequired: true } : {}),
+    ...(validationRequested ? { openSpecValidationRequired: true } : {}),
+  };
 }
 
 export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces }) {
@@ -225,8 +163,11 @@ export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces 
   if (!intent || !cwd || !cfg || cfg.enabled === false || !['gigacode', 'mock'].includes(cfg.launcher)) return null;
   if (intent !== 'draft-sdd') {
     if (cfg.launcher !== 'gigacode') return null;
-    const requiredSource = /openspec[/\\]changes[/\\][a-z0-9_-]+[/\\][a-z0-9_./\\-]+?\.md(?=$|[\s`"».,;])/i.exec(text)?.[0]?.replaceAll('\\', '/');
-    return { workflow: { intent, harness: true, ...(requiredSource ? { requiredSource } : {}) }, agent, approvalMode: opts.approvalMode };
+    const { files, directories } = sddAddresses(text);
+    return { workflow: { intent: files.length && intent === 'implement-description' ? 'implement-sdd' : intent, harness: true,
+      ...(files.length ? { requiredSources: files } : {}), ...(files.length === 1 && { requiredSource: files[0] }),
+      ...(directories.length ? { requiredChangePaths: directories } : {}) },
+    agent, approvalMode: opts.approvalMode };
   }
 
   const approvalMode = opts.approvalMode === 'plan' || (!opts.approvalMode && cfg.approvalMode === 'plan') ? 'plan' : 'default';
@@ -261,18 +202,14 @@ export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces 
   if (new Set(targets).size > 1 && !change) fail(409, 'Укажите один целевой документ или существующее изменение OpenSpec.');
   const reference = targets[0];
   const documentFormat = action === 'analyse' ? 'research' : !change && (plainRequest || reference) ? 'markdown' : 'openspec';
-  const validationRequested = text.split(/[\n.!?;]/u).some(sentence =>
-    !/(?:не\s+(?:запускай|выполняй|проверяй)|без\s+валидации|do\s+not\s+run|skip\s+validation)/iu.test(sentence) &&
-    /(?:\b(?:run|require)\s+|(?:запусти|выполни|требуется|обязательно)\s+)[\x60"«]?openspec\s+validate\b|(?:с\s+обязательной\s+валидацией|обязательн[а-яё]*\s+валидаци[а-яё]*)\s+openspec\b/iu.test(sentence));
   const { resources } = documentFormat === 'markdown' ? { resources: {} } :
     discoverSddWorkflows({ cwd: address ?? cwd, agentCfg: cfg, projectDirs: workspaces.filter((ws) => !ws.kind).map((ws) => ws.path) });
   const selected = readSddWorkflow(resources[stage], { documentationOnly: true });
   return { agent, approvalMode, workflow: {
     intent, approvalMode, ...(root ? { projectsRoot: true } : {}), ...(reference ? { reference } : {}),
     ...(storage ? { storage } : {}), sddStage: stage, documentAction: action, documentFormat,
-    ...(validationRequested ? { openSpecValidationRequired: true } : {}),
-    ...(document?.thenImplement ? { thenImplement: true, implementationApprovalMode: opts.approvalMode || cfg.approvalMode || 'default',
-      ...(document.implementationApprovalRequired ? { implementationApprovalRequired: true } : {}) } : {}),
+    ...documentHandoffRequirements(text, document),
+    ...(document?.thenImplement ? { implementationApprovalMode: opts.approvalMode || cfg.approvalMode || 'default' } : {}),
     ...(selected ? { resource: { kind: selected.kind, name: selected.name, file: selected.file } } : {}),
     ...(change ? { change } : {}), ...(address ? { changeDirectory: address } : {}),
   } };

@@ -213,12 +213,13 @@ function Handoff() {
       const key = JSON.stringify([text, opts, where?.id])
       if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
       const r = handoff
-        ? await api<{ session: Session; task: Task | null; jumped?: boolean; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
+        ? await api<{ session: Session & { jumped?: boolean }; task: Task | null; receipt?: { id: string }; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
           { input: text, requestId: request.current.id, ...opts, workspaceId }, { jobId: id })
-        : { session: await api<Session>('POST', '/sessions', { kind: 'chat', cwd, workspaceId: where?.id, prompt: text, ...opts }, { jobId: id }) }
+        : { session: await api<Session & { jumped?: boolean; receipt?: { id: string } }>('POST', '/sessions', { kind: 'chat', cwd, workspaceId: where?.id, prompt: text, ...opts }, { jobId: id }) }
       request.current = null
       if ('trackerError' in r && r.trackerError) toast(`Трекер не ответил (${r.trackerError}), агент запущен по тексту`, 'info')
-      if ('jumped' in r && r.jumped) toast('Задача уже в работе: открыл текущую сессию')
+      const receipt = ('receipt' in r && r.receipt) || ('receipt' in r.session && r.session.receipt)
+      if (r.session.jumped) toast(receipt ? 'Уточнение принято в чате задачи' : 'Открыт чат задачи')
       if ('releaseWarning' in r && r.releaseWarning) toast(r.releaseWarning, 'info')
       setAutonomy(undefined)
       history.reset()

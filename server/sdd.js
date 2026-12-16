@@ -51,7 +51,8 @@ export function parseVerdict(raw) {
   }
   const asList = (v) => (Array.isArray(v) ? v : v ? v.split(/\s*[,;]\s*/).filter(Boolean) : []);
   const text = (v) => (Array.isArray(v) ? v.join('\n') : v) || null;
-  const status = String(text(fields.status) || '').toUpperCase().match(new RegExp(VERDICTS.join('|')))?.[0] ?? null;
+  const value = typeof fields.status === 'string' ? fields.status.toUpperCase() : null;
+  const status = VERDICTS.includes(value) ? value : null;
   return {
     status,
     filesChanged: asList(fields.files_changed),

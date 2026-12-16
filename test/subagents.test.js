@@ -218,10 +218,18 @@ test('worker_run over MCP: progress notifications while waiting; past its wait t
     assert.equal(result.status, 'background', `not «timeout» and a result nobody receives: ${reply.result.content[0].text}`);
     assert.match(result.summary, /итог придёт тебе отдельным сообщением/);
     assert.ok(result.sessionId);
-    assert.ok(lines.some((l) => l.method === 'notifications/progress' && l.params.progressToken === 'p1'));
+    assert.ok(lines.slice(0, lines.indexOf(reply)).some((l) => l.method === 'notifications/progress' && l.params.progressToken === 'p1'));
     const sub = (await state()).sessions.find((s) => s.id === result.sessionId);
     assert.equal(sub.status, 'running', 'the sub-agent keeps running');
     assert.deepEqual([sub.awaitedBy ?? null, sub.askedParent], [null, true], 'its result will reach the caller as a message');
+    const report = { status: 'done', summary: 'background MCP fixture result' };
+    const complete = () => h.api('POST', '/api/agent/worker_done', report, { 'x-harness-session': sub.id });
+    assert.equal((await complete()).status, 200);
+    const received = async () => (await messages(caller.id)).filter(m => m.from === sub.id && m.text.includes(report.summary));
+    await waitFor(async () => (await received()).length, { what: 'background report in caller chat' });
+    assert.equal((await complete()).body.duplicate, true);
+    assert.equal((await received()).length, 1);
+    assert.equal(lines.filter(l => l.id === 1).length, 1);
     await h.api('POST', `/api/sessions/${result.sessionId}/stop`);
   } finally {
     mcp.kill();

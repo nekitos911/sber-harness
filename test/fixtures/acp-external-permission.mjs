@@ -1,5 +1,6 @@
-// Synthetic ACP peer. No actual tool calls or MCP connections.
+// Synthetic ACP peer. Only explicit fixture directions use the local Harness MCP bridge.
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -7,9 +8,47 @@ import { setTimeout as pause } from 'node:timers/promises';
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
 const pending = new Map();
 const attempts = new Map();
+const bridges = new Map();
 const retryMode = process.env.MOCK_RETRY_COMPRESSION;
 let next = 0;
 let replacement;
+
+async function chooseTeam(bridge, update) {
+  if (!bridge) throw new Error('Harness MCP bridge unavailable');
+  const env = { ...process.env, ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) };
+  const proc = spawn(bridge.command, bridge.args, { env, windowsHide: true });
+  const replies = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+  async function rpc(method, params) {
+    const id = ++next;
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    const response = JSON.parse((await replies.next()).value);
+    if (response.id !== id || !response.result) throw new Error(method + ': ' + JSON.stringify(response.error));
+    return response.result;
+  }
+  async function call(name, args) {
+    const toolCallId = name + '-' + ++next;
+    const toolName = 'mcp__harness__' + name;
+    update({ sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput: args,
+      _meta: { toolName, provenance: 'mcp', serverId: 'harness' } });
+    const result = await rpc('tools/call', { name, arguments: args });
+    update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.isError ? 'failed' : 'completed',
+      content: result.content.map(content => ({ type: 'content', content })) });
+    if (result.isError) throw new Error(name + ': ' + result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  }
+  try {
+    await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'synthetic', version: '1' } });
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    const names = async () => (await rpc('tools/list', {})).tools.map(tool => tool.name);
+    if (!(await names()).includes('assess_work')) throw new Error('assess_work missing before team selection');
+    const source = (await call('inspect_context', { include_work: true })).workAssessment?.sourceMessageId;
+    if (!source) throw new Error('Missing current user source for assess_work');
+    const decision = await call('assess_work', { finding: 'independent_parts', action: 'new', source_message_id: source });
+    if (decision.executionMode !== 'team' || !(await names()).includes('submit_plan')) {
+      throw new Error('submit_plan unavailable after team selection');
+    }
+  } finally { proc.stdin.end(); }
+}
 
 createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params, result, error } = JSON.parse(line);
@@ -26,11 +65,13 @@ createInterface({ input: process.stdin }).on('line', async line => {
     replacement = null;
     return;
   }
-  if (method === 'session/new') return send({ id, result: { sessionId: randomUUID(), ...(process.env.MOCK_PERMISSION_MODEL && {
-    models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL }] },
-  }) } });
-  if (method === 'session/load') return send({ id, result: process.env.MOCK_PERMISSION_MODEL
-    ? { models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL }] } } : {} });
+  if (method === 'session/new' || method === 'session/load') {
+    const sessionId = method === 'session/new' ? randomUUID() : params.sessionId;
+    bridges.set(sessionId, params.mcpServers?.find(server => server.name === 'harness'));
+    return send({ id, result: { ...(method === 'session/new' && { sessionId }), ...(process.env.MOCK_PERMISSION_MODEL && {
+      models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL }] },
+    }) } });
+  }
   if (method !== 'session/prompt') return;
   const { sessionId } = params;
   const text = params.prompt[0].text;
@@ -157,6 +198,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const attempt = 1 + (attempts.get(sessionId) ?? 0);
   attempts.set(sessionId, attempt);
+  if (/^#fixture-choose-team\s*$/m.test(text)) {
+    try { await chooseTeam(bridges.get(sessionId), update); }
+    catch (error) { return send({ id, error: { code: -32603, message: error.message } }); }
+  }
   if (attempt === 1 && text.includes('#survey-only')) {
     const toolName = 'mcp__harness__workspace_list';
     update({ sessionUpdate: 'tool_call', toolCallId: 'survey', title: toolName, status: 'pending', rawInput: {},

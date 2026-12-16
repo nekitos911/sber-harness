@@ -8,7 +8,7 @@ import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpe
 const link = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
 const implementation = 'Исправь чтение кеша по описанию, сохрани TTL.';
 const secret = 'FULL_TASK_POISON_SHOULD_NOT_APPEAR';
-async function setup(t, { transport = 'headless', installed = false, poison = false, probeFixture = false, ponytail = false, verificationMode = 'business', cli = false } = {}) {
+async function setup(t, { transport = 'headless', installed = false, poison = false, probeFixture = false, ponytail = false, verificationMode = 'business', cli = false, extraEnv = {} } = {}) {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
   fs.mkdirSync(projects);
@@ -47,6 +47,8 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
     fs.appendFileSync(${JSON.stringify(hookLog)}, JSON.stringify({
       id: process.env.HARNESS_SESSION_ID,
       fullTask: process.env.GIGACODE_FULL_TASK_HINT,
+      safeMode: process.argv.includes('--safe-mode'),
+      automaticApproval: process.argv.includes('auto'),
       ponytailHome: process.env.CLAUDE_CONFIG_DIR,
       ponytailDefault: process.env.PONYTAIL_DEFAULT_MODE,
       disableAllHooks: JSON.parse(fs.readFileSync(process.env.GIGACODE_SYSTEM_SETTINGS_PATH, 'utf8')).disableAllHooks,
@@ -142,7 +144,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       } },
       taskPromptTemplate: '/full-task {taskUrl}{notes}', freePromptTemplate: '/full-task-harness {text}{notes}',
       reworkPromptTemplate: '/full-task {taskUrl} Extra: {notes}',
-      env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: providerState, ...(ponytail ? {
+      env: { MOCK_AGENT_ARGV_FILE: log, MOCK_AGENT_STATE_DIR: providerState, ...extraEnv, ...(ponytail ? {
         CLAUDE_CONFIG_DIR: ponytailHome, PONYTAIL_DEFAULT_MODE: 'off',
       } : {}) } } },
   };
@@ -178,18 +180,31 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
   return { h, a, projects, open, tool, prompt, records, state, session, messages, witness, configOverrides, gate, command, commands, enableCheck, hookEnv, ponytailHome };
 }
 
-for (const transport of ['headless', 'acp']) test(`native ${transport} suppresses only automatic full-task hints`, async t => {
-  const s = await setup(t, { transport, poison: true });
+for (const transport of ['headless', 'acp']) test(`native ${transport} preserves the user's hook setting and explicit full-task command`, async t => {
+  const key = 'GIGACODE_FULL_TASK_HINT';
+  const before = process.env[key];
+  process.env[key] = 'fixture-parent';
+  t.after(() => {
+    if (before === undefined) delete process.env[key];
+    else process.env[key] = before;
+  });
+  const extraEnv = transport === 'acp' ? { [key]: 'fixture-profile' } : {};
+  const s = await setup(t, { transport, poison: true, extraEnv });
   const native = await s.open(implementation);
   const ordinary = await s.open('Объясни, откуда берутся промахи кеша?');
   const explicit = await s.open('/full-task Use the explicitly selected command');
   for (const response of [native, ordinary, explicit]) assert.equal(response.status, 200);
   const [nativeEnv, ordinaryEnv, explicitEnv] = await Promise.all([native, ordinary, explicit].map(r => s.hookEnv(r.body.id)));
-  assert.equal(nativeEnv.fullTask, '1');
-  assert.equal(ordinaryEnv.fullTask, process.env.GIGACODE_FULL_TASK_HINT);
-  assert.equal(explicitEnv.fullTask, process.env.GIGACODE_FULL_TASK_HINT);
-  for (const row of [nativeEnv, ordinaryEnv, explicitEnv]) assert.equal(row.disableAllHooks, undefined);
-  assert.doesNotMatch(await s.prompt(native.body.id), new RegExp(secret));
+  for (const row of [nativeEnv, ordinaryEnv, explicitEnv]) {
+    assert.equal(row.fullTask, extraEnv[key] ?? 'fixture-parent');
+    assert.equal(row.disableAllHooks, undefined);
+    assert.equal(row.safeMode, false);
+    assert.equal(row.automaticApproval, false);
+  }
+  assert.equal(process.env[key], 'fixture-parent');
+  const nativePrompt = await s.prompt(native.body.id);
+  assert.match(nativePrompt, /workflow_prepare/);
+  assert.doesNotMatch(nativePrompt, new RegExp(secret));
   assert.match(await s.prompt(explicit.body.id), new RegExp(secret));
 });
 
@@ -206,12 +221,92 @@ test('native processes leave the configured optional hook environment and off st
   assert.equal(fs.readFileSync(path.join(s.ponytailHome, '.ponytail-active'), 'utf8'), 'off');
 });
 
+test('ordinary Home text starts the native workflow without a slash command and leaves verification to the agent', async t => {
+  const s = await setup(t, { poison: true, probeFixture: 'manual' });
+  const workspaceId = (await s.state()).workspaces.find(w => w.name === 'alpha').id;
+  assert.equal((await s.h.api('PUT', '/api/projects/' + workspaceId + '/hooks', { trusted: false })).status, 200);
+  for (const [name, stage, flags, body] of [
+    ['import-audit', 'implementation', '', 'IMPORT_AUDIT_BODY'],
+    ['review-only', 'review', '', 'REVIEW_ONLY_BODY'],
+    ['disabled-audit', 'implementation', 'disabled: true\n', 'DISABLED_AUDIT_BODY'],
+  ]) {
+    const dir = path.join(s.a, '.gigacode', 'skills', name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'),
+      `---\nname: ${name}\npurpose: diagnose-failure\nrole: implementer\nstage: ${stage}\n${flags}---\n${body}\n`);
+  }
+  const handoff = async (input, requestId) => {
+    const response = await s.h.api('POST', '/api/handoff',
+      { input, requestId, agent: 'fixture', workspaceId, manualSend: true });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const { id } = response.body.session;
+    return { id, prompt: await s.prompt(id) };
+  };
+  const finishMock = async id => {
+    const gate = path.join(s.gate, id + '-1');
+    fs.writeFileSync(gate, '[]');
+    fs.writeFileSync(gate + '.done', '');
+    await waitFor(async () => (await s.session(id)).status === 'idle', { what: 'mock prompt finished' });
+  };
+
+  const conversation = 'Объясни, откуда берутся ошибки импорта?';
+  const casual = await handoff(conversation, 'ordinary-conversation');
+  assert.ok(casual.prompt.includes(conversation));
+  assert.equal((await s.h.api('GET', '/api/sessions/' + casual.id + '/workflow')).status, 404);
+  assert.doesNotMatch(casual.prompt, /workflow_prepare|\/full-task/);
+  await finishMock(casual.id);
+
+  const request = 'Исправь ошибку импорта и проверь тесты';
+  const work = await handoff(request, 'ordinary-implementation');
+  assert.equal((await s.session(work.id)).workflow.intent, 'implement-description');
+  assert.match(work.prompt, /workflow_prepare/);
+  assert.ok(work.prompt.includes(request));
+  assert.doesNotMatch(work.prompt, /\/full-task|FULL_TASK_POISON|IMPORT_AUDIT_BODY/);
+  const launched = await s.hookEnv(work.id);
+  assert.equal(launched.disableAllHooks, true);
+  assert.equal(launched.automaticApproval, false);
+  const details = () => s.h.api('GET', '/api/sessions/' + work.id + '/workflow');
+  assert.equal((await s.session(work.id)).nativeWorkflow.phase, 'preparing');
+  assert.deepEqual((await details()).body.requirements, []);
+  const { settingsPath } = await s.session(work.id);
+  const { env } = JSON.parse(fs.readFileSync(settingsPath, 'utf8')).mcpServers.harness;
+  const auth = { 'x-harness-token': env.HARNESS_TOKEN, 'x-harness-session': work.id };
+  const registered = await s.h.api('GET', '/api/agent/tools', undefined, auth);
+  assert.equal(registered.status, 200);
+  for (const name of ['inspect_context', 'workflow_prepare', 'workflow_skill', 'workflow_begin_verify', 'workflow_verify']) {
+    assert.ok(registered.body.some(tool => tool.name === name), name);
+  }
+
+  // From here the test plays the model using its current bridge token.
+  const invoke = (tool, args) => s.h.api('POST', '/api/agent/' + tool, args, auth);
+  assert.equal((await invoke('workflow_begin_verify', {})).status, 409);
+  const prepared = await invoke('workflow_prepare', { sources: [], criteria: ['Импорт исправлен, тесты проходят'], paths: ['README.md'] });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  assert.equal((await s.session(work.id)).nativeWorkflow.phase, 'implementing');
+  assert.doesNotMatch(JSON.stringify(prepared.body), /IMPORT_AUDIT_BODY|REVIEW_ONLY_BODY|DISABLED_AUDIT_BODY/);
+  const catalog = await invoke('inspect_context', { skill_query: 'audit' });
+  assert.equal(catalog.status, 200);
+  assert.ok(catalog.body.matchingSkills.some(row => row.name === 'import-audit'));
+  assert.ok(!catalog.body.matchingSkills.some(row => ['review-only', 'disabled-audit'].includes(row.name)));
+  const selected = await invoke('workflow_skill', { name: 'import-audit', phase: 'implementation',
+    reason: 'Проверить ошибку на входных данных', delivery: 'inline' });
+  assert.equal(selected.status, 200, JSON.stringify(selected.body));
+  assert.match(selected.body.text, /IMPORT_AUDIT_BODY/);
+  assert.doesNotMatch(selected.body.text, /REVIEW_ONLY_BODY|DISABLED_AUDIT_BODY/);
+  assert.equal((await invoke('worker_done', { status: 'done', summary: 'Without verification' })).status, 409);
+  await finishMock(work.id);
+  assert.equal((await s.session(work.id)).nativeWorkflow.phase, 'implementing');
+  assert.equal((await details()).body.requirements[0].verified, false);
+  assert.equal((await s.state()).sessions.filter(row => row.parentId === work.id).length, 0);
+});
+
 for (const transport of ['headless', 'acp']) test(`native description over ${transport} needs no legacy command, no DAG and no DONE before verification`, async t => {
   const s = await setup(t, { transport, poison: true });
   await s.enableCheck();
   const opened = await s.open(implementation);
   assert.equal(opened.status, 200);
   const { id } = opened.body;
+  assert.equal((await s.hookEnv(id)).fullTask, undefined);
   const prompt = await s.prompt(id);
   assert.ok(prompt.includes(implementation));
   assert.doesNotMatch(prompt, /FULL_TASK_POISON|установленн.{0,30}\/full-task/);
@@ -335,7 +430,7 @@ test('native SDD uses reviewed full inventory, an actual separate verifier and r
   assert.equal(review.body.phase, 'reviewing', JSON.stringify(review.body));
   const reviewer = (await s.state()).sessions.find((child) => child.parentId === id && child.role === 'reviewer');
   assert.ok(reviewer);
-  assert.equal((await s.hookEnv(reviewer.id)).fullTask, '1');
+  assert.equal((await s.hookEnv(reviewer.id)).fullTask, undefined);
   const request = await s.prompt(reviewer.id);
   const board = (await s.state()).tasks.find((task) => task.review?.reviewerSessionId === reviewer.id);
   assert.equal(board?.review?.state, 'reviewing');
@@ -349,7 +444,7 @@ test('native SDD uses reviewed full inventory, an actual separate verifier and r
   assert.notEqual(verify.body.verifierSessionId, reviewer.id);
   const reader = verify.body.verifierSessionId;
   await s.prompt(reader);
-  assert.equal((await s.hookEnv(reader)).fullTask, '1');
+  assert.equal((await s.hookEnv(reader)).fullTask, undefined);
   const procedure = await s.tool(reader, 'workflow_skill', { name: 'opsx-verify', phase: 'completion' });
   assert.equal(procedure.status, 200, JSON.stringify(procedure.body));
   assert.ok(procedure.body.text.includes(s.command));
@@ -404,10 +499,44 @@ test('STRICT description does not invent an SDD or separate SA, but an explicitl
   assert.equal((await s.tool(b, 'workflow_prepare', { sources: [{ kind: 'sdd', path: 'openspec/changes/chosen/tasks.md' }], criteria: ['Keep TTL'] })).status, 200);
 });
 
+for (const transport of ['headless', 'acp']) test('unprepared native work gets one bounded continuation on ' + transport, async t => {
+  const s = await setup(t, { transport });
+  const settle = async id => waitFor(async () => {
+    const item = await s.session(id);
+    return item.turnCount && item.status === 'idle' && !item.turnClosing && !item.queued && !item.executionQueued && item;
+  }, { what: 'native completion and follow-through' });
+  for (const prompt of ['Реализуй по SDD openspec/changes/chosen/tasks.md', 'Реализуй API и экран, добавь миграцию в отдельном модуле']) {
+    const { id } = (await s.open(prompt)).body;
+    await s.prompt(id);
+    const chat = await settle(id);
+    assert.equal(chat.turnCount, 2, prompt);
+    const history = await s.messages(id);
+    const requests = history.filter(m => m.kind === 'user');
+    assert.equal(requests.filter(m => m.from === 'user' && m.text === prompt).length, 1);
+    const notes = requests.filter(m => m.from === 'harness' && m.text.includes('workflow_prepare'));
+    assert.equal(notes.length, 1);
+    assert.ok(!notes[0].text.includes(prompt));
+    assert.ok(history.some(m => m.kind === 'system' && m.text.includes('workflow_prepare')));
+    assert.equal(chat.nativeWorkflow.phase, 'preparing');
+    assert.equal(chat.report, undefined);
+  }
+  const plain = await s.open('Объясни, откуда берутся ошибки импорта?');
+  assert.equal((await settle(plain.body.id)).turnCount, 1);
+});
+
 for (const transport of ['headless', 'acp']) test('restart keeps accepted evidence without launching ' + transport + ' again', async t => {
   const s = await setup(t, { transport });
   const owner = (await s.open('Переименуй подпись настройки.')).body.id;
   await s.prompt(owner);
+  // This fixture prepares the work through HTTP after the simulated model exits.
+  // Account for its one automatic reminder before comparing launches across restart.
+  await waitFor(async () => {
+    const current = await s.session(owner);
+    return current.turnCount === 2 && current.status === 'idle' && !current.queued && !current.turnClosing;
+  });
+  const launches = () => s.records().filter(row => row.env.HARNESS_SESSION_ID === owner).length;
+  const beforeRestart = launches();
+  assert.equal(beforeRestart, transport === 'acp' ? 1 : 2);
   const prepared = await s.tool(owner, 'workflow_prepare', { sources: [], criteria: ['Label changed'], paths: ['README.md'], obvious: true, estimatedLines: 1 });
   assert.equal(prepared.body.profile, 'FAST');
   fs.appendFileSync(path.join(s.a, 'README.md'), '\nNew label\n');
@@ -443,12 +572,21 @@ for (const transport of ['headless', 'acp']) test('restart keeps accepted eviden
     assert.equal(after.revision, 1);
     assert.equal(after.requirements[0].verified, true);
     assert.equal((await read('/messages')).filter((message) => message.clientMessageId === 'status-one').length, 1);
-    assert.equal(s.records().filter((row) => row.env.HARNESS_SESSION_ID === owner).length, 1);
+    assert.equal(launches(), beforeRestart);
 
+    assert.ok((await send('Почему ты выбрал такую подпись?', 'explain-label')).ok);
+    await waitFor(async () => (await read('/delivery/explain-label')).receipt?.state === 'completed');
+    const explained = await read('/workflow');
+    const stateAfter = (await (await fetch(next.url + '/api/state', { headers })).json()).sessions.find(item => item.id === owner);
+    assert.equal(stateAfter.nativeWorkflow.phase, 'done');
+    assert.equal(stateAfter.report?.status, 'done');
+    assert.equal(explained.revision, 1);
+    assert.equal(explained.requirements[0].verified, true);
+    assert.equal(launches(), beforeRestart + 1);
     const nextRequirement = 'Как статус? Добавь новую подпись.';
     const nextInputs = await Promise.all([send('Статус?', 'status-three'), send(nextRequirement, 'requirement')]);
     assert.ok(nextInputs.every((response) => response.ok));
-    await waitFor(async () => s.records().filter((row) => row.env.HARNESS_SESSION_ID === owner).length === 2);
+    await waitFor(async () => (await read('/delivery/requirement')).receipt?.state === 'completed');
     assert.equal((await read('/workflow')).revision, 2);
     assert.equal((await read('/messages')).filter((message) => message.text === nextRequirement).length, 1);
   } finally { await next.close(); }
@@ -483,6 +621,23 @@ test('missing mandatory OpenSpec verify is blocked after review without launchin
   assert.equal((await s.tool(id, 'worker_done', { status: 'done', summary: 'Not checked' })).status, 409);
   assert.equal((await s.state()).sessions.filter((child) => child.parentId === id).length, 1);
 });
+
+for (const request of ['Реализуй по SDD docs/target.md', 'Исправь TTL. SDD: docs/target.md']) {
+  test('HTTP закрепляет точный Markdown SDD: ' + request, async t => {
+    const s = await setup(t);
+    fs.mkdirSync(path.join(s.a, 'docs'));
+    fs.writeFileSync(path.join(s.a, 'docs', 'target.md'), '## Requirements\n1. Keep TTL');
+    fs.writeFileSync(path.join(s.a, 'docs', 'wrong.md'), '## Requirements\n1. Remove TTL');
+    const { id } = (await s.open(request)).body;
+    await s.prompt(id);
+    const prepare = sources => s.tool(id, 'workflow_prepare', { sources, criteria: ['Keep cache compatible'] });
+    assert.equal((await prepare([])).status, 409);
+    assert.equal((await prepare([{ kind: 'sdd', path: 'docs/wrong.md' }])).status, 409);
+    const admitted = await prepare([{ kind: 'sdd', path: 'docs/target.md' }]);
+    assert.equal(admitted.status, 200, JSON.stringify(admitted.body));
+    assert.ok(admitted.body.requirements.some(({ text }) => text === 'Keep TTL'));
+  });
+}
 
 test('явно обязательная OpenSpec verify не заменяется checklist для связанного Markdown SDD', async t => {
   const s = await setup(t, { installed: true });
@@ -851,10 +1006,12 @@ async function reviewedChange(s, { cli = false, verifyProcedure, namedInRequest 
   return { id, ids, tool };
 }
 
-test('без OPSX после ревью проверяются критерии, предупреждение сохраняется до завершения', async t => {
-  const s = await setup(t);
+for (const retained of [true, false]) test('без OPSX после ревью проверяются критерии, даже при exit 0: ' + retained, async t => {
+  const s = await setup(t, { probeFixture: 'manual' });
   await s.enableCheck();
   const { id, ids, tool } = await reviewedChange(s);
+  const gate = path.join(s.gate, id + '-1');
+  t.after(() => fs.existsSync(s.gate) && fs.writeFileSync(gate + '.done', ''));
   const begin = await tool('workflow_begin_verify', {});
   assert.equal(begin.body.method, 'checklist', JSON.stringify(begin.body));
   assert.match(begin.body.warning, /verify/);
@@ -862,8 +1019,29 @@ test('без OPSX после ревью проверяются критерии,
   assert.equal(begin.body.missingResource, 'verify');
   const report = items => tool('workflow_verify', { id: begin.body.id, outcome: 'passed', items });
   assert.equal((await report(ids.map(id => ({ id })))).status, 409);
-  const result = await report(ids.map(id => ({ id, projectCheck: true })));
-  assert.equal(result.body.trust, 'local-check', JSON.stringify(result.body));
+  assert.equal((await report(ids.map(id => ({ id, projectCheck: true })))).status, 409);
+  const facts = ['Verified implementation', retained ? 'Keep TTL proof' : 'Missing TTL marker', 'Handle misses proof'];
+  const shell = 'run_shell_command';
+  const input = { command: 'node read-readme.js', directory: s.a };
+  const technical = await tool('workflow_expect', { id: begin.body.id, requirementId: ids[0], tool: shell, input,
+    expect: { path: ['outcome'], op: 'equals', value: 'completed' } });
+  assert.equal(technical.status, 400);
+  for (const [index, requirementId] of ids.entries()) {
+    const expected = await tool('workflow_expect', { id: begin.body.id, requirementId, tool: shell, input,
+      expect: { path: ['$text'], op: 'contains', value: facts[index] } });
+    assert.equal(expected.status, 200, JSON.stringify(expected.body));
+  }
+  fs.writeFileSync(gate, JSON.stringify([{ tool: shell, input, output: JSON.stringify({ type: 'shell_result', version: 1,
+    directory: s.a, exitCode: 0, outcome: 'completed', truncated: false, output: fs.readFileSync(path.join(s.a, 'README.md'), 'utf8') }) }]));
+  const observed = await waitFor(async () => (await s.messages(id)).find(m => m.tool?.name === shell && m.tool.status === 'ok'));
+  const result = await report(ids.map(id => ({ id, evidence: [observed.id] })));
+  if (!retained) {
+    assert.equal(result.body.outcome, 'failed', JSON.stringify(result.body));
+    assert.ok(result.body.issues.some(issue => issue.requirementId === ids[1] && issue.observation === observed.id));
+    assert.equal((await tool('worker_done', { status: 'done', summary: 'Exit 0' })).status, 409);
+    return;
+  }
+  assert.equal(result.body.trust, 'observed-tools', JSON.stringify(result.body));
   assert.equal(result.body.specificationValidation, undefined);
   const done = await tool('worker_done', { status: 'done', summary: 'Проверено локально' });
   assert.equal(done.status, 200, JSON.stringify(done.body));

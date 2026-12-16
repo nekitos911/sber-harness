@@ -56,10 +56,10 @@ test('assessment keeps explicit modes and never adds authority for worker, revie
   }
 });
 
-test('a direct request to split reports among agents is independent of permission to change source code', () => {
+test('prose does not authorize parallel work or change explicit scheduling choices', () => {
   const prompt = 'Возьми задачи по сервисам.\nЛучше раскидать работу на своих агентов, чтобы они параллельно делали.\nКод править не надо.';
   for (const text of [prompt, 'Подготовь отчёты. Распредели задачи между исполнителями.', 'Split the work between agents. Do not edit code.']) {
-    assert.equal(executionChoice(text, {}).executionMode, 'team', text);
+    assert.equal(executionChoice(text, {}).assessmentPending, true, text);
   }
   for (const preference of ['solo', 'plan']) assert.equal(executionChoice(prompt, { preference }).executionMode, preference);
   for (const text of ['Не распределяй задачи между агентами', 'Объясни, как распределить задачи между агентами?',
@@ -69,7 +69,7 @@ test('a direct request to split reports among agents is independent of permissio
   }
 });
 
-test('adaptive routing recognises direct delegation and independent batches without naming a provider', () => {
+test('delegation and batch phrases leave assessment to the agent', () => {
   for (const text of [
     'Заведи сабагентов и раздай им работу.', 'Используй субагентов для проверки.',
     'Разнеси задачи по агентам. Код не менять.', 'Запусти по агенту на каждый проект.',
@@ -78,7 +78,7 @@ test('adaptive routing recognises direct delegation and independent batches with
     'Для каждого проекта проверь сборку и дай отчёт.', 'Провалидируй все контракты по отдельности.',
     'Check each repository and save a report for each.',
   ]) {
-    assert.equal(executionChoice(text, {}).executionMode, 'team', text);
+    assert.equal(executionChoice(text, {}).assessmentPending, true, text);
     assert.equal(executionChoice(text, { preference: 'solo' }).executionMode, 'solo', text);
     assert.equal(executionChoice(text, { approvalMode: 'plan' }).executionMode, 'plan', text);
   }
@@ -91,7 +91,7 @@ test('adaptive routing recognises direct delegation and independent batches with
   ]) assert.equal(executionChoice(text, {}).executionMode, 'solo', text);
 });
 
-test('adaptive mode delegates a batch and one large feature with independent deliverables without needing agent vocabulary', () => {
+test('multipart prose and quoted samples do not set the execution mode', () => {
   for (const prompt of [
     'Выполни одинаковую задачу во всех сервисах и собери общий отчёт.',
     'Обнови схемы во всех проектах команды.',
@@ -103,7 +103,7 @@ test('adaptive mode delegates a batch and one large feature with independent del
     'Update dependencies across all repositories.',
     'Implement an import feature with a backend and a frontend.',
   ]) {
-    assert.equal(executionChoice(prompt, {}).executionMode, 'team', prompt);
+    assert.equal(executionChoice(prompt, {}).assessmentPending, true, prompt);
     assert.equal(executionChoice(prompt, { preference: 'solo' }).executionMode, 'solo', prompt);
     assert.equal(executionChoice(prompt, { approvalMode: 'plan' }).executionMode, 'plan', prompt);
   }
@@ -141,22 +141,24 @@ test('a follow-up batch turns a shared-folder solo assessment into a team withou
   assert.equal(sent.status, 200);
   const s = await waitFor(async () => { const s = await x.session(id); return s.turnCount > 1 && s; });
   assert.equal(s.workRoute.id, before.workRoute.id);
-  assert.equal(s.workRoute.executionMode, 'team');
-  assert.equal(s.workRoute.assessmentPending, false);
+  assert.equal(s.workRoute.assessmentPending, true);
+  const live = await x.agent(id);
+  assert.equal((await live.assess({ finding: 'independent_parts', action: 'new' })).body.executionMode, 'team');
+  assert.equal((await x.session(id)).workRoute.assessmentPending, false);
 });
 
-test('a later restriction on doing the work solo does not cancel team selection', () => {
+test('a configured team stays explicit in the presence of textual constraints', () => {
   const request = 'Распредели оставшуюся работу между своими агентами параллельно через Harness. ';
   for (const tail of ['Не выполняй последовательно всю работу за исполнителей.',
     'Агенты не должны менять код.', 'Не жди всех агентов, продолжай независимую работу.']) {
-    assert.equal(executionChoice(request + tail, { mayAssess: false }).executionMode, 'team');
+    assert.equal(executionChoice(request + tail, { preference: 'team', mayAssess: false }).executionMode, 'team');
   }
   for (const tail of ['Нет, лучше без агентов.', 'Не запускай агентов.', 'Do not use workers.']) {
     assert.equal(executionChoice(request + tail, {}).executionMode, 'solo');
   }
 });
 
-test('a stopped shared-folder chat picks up an explicit request to delegate without a prior assessment', async t => {
+test('a stopped shared-folder chat admits an explicit team decision after a new user request', async t => {
   const x = await setup(t);
   const id = await x.open('Подготовь отчёты по сервисам\n#hang 15000', { path: x.root });
   const url = '/api/sessions/' + id;
@@ -176,8 +178,9 @@ test('a stopped shared-folder chat picks up an explicit request to delegate with
   const live = await x.agent(id);
   const route = (await x.session(id)).workRoute;
   assert.equal(route.id, original.id);
-  assert.equal(route.executionMode, 'team');
-  assert.equal(route.assessmentPending, false);
+  assert.equal(route.executionMode, 'solo');
+  assert.equal(route.assessmentPending, true);
+  assert.equal((await live.assess({ finding: 'independent_parts', action: 'new' })).body.executionMode, 'team');
   assert.deepEqual(route.workspaceIds, original.workspaceIds);
   const run = (await x.h.api('GET', '/api/work-runs/' + route.id)).body;
   assert.equal(run.executionMode, 'team');

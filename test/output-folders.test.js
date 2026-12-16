@@ -128,7 +128,7 @@ test('plan admission points to the exact dirty projects and keeps pre-existing w
 test('a technical choice before team dispatch does not open a question in full access', async t => {
   const x = await setup(t);
   const automatic = await x.tool(x.owner, 'ask', { question: 'Каким способом записать файл?',
-    options: ['Скриптом', 'Вручную'], blocking: true });
+    answer_authority: 'execution', options: ['Скриптом', 'Вручную'], blocking: true });
   assert.equal(automatic.body.state, 'continue', JSON.stringify(automatic.body));
   assert.ok(!(await x.session(x.owner)).openQuestionCount);
 });

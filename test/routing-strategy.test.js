@@ -23,7 +23,7 @@ test('Auto evaluates ambiguous work once, RU and EN questions stay direct, Plan 
   for (const prompt of ['Как работает кеш', 'How does the cache work?', 'Какой сейчас статус?', 'Any updates?']) {
     const s = await open(prompt);
     assert.deepEqual([s.workRoute.executionMode, s.workRoute.strategy, s.parentId, s.taskId], ['solo', 'direct', null, null]);
-    assert.equal(s.workRoute.assessmentPending, false);
+    assert.equal(s.workRoute.assessmentPending, true);
   }
   for (const prompt of ['Сравни реализации кеширования в проектах', 'Compare caching implementations across projects']) {
     assert.equal((await open(prompt)).investigationOnly, true);
@@ -39,7 +39,13 @@ test('Auto evaluates ambiguous work once, RU and EN questions stay direct, Plan 
   const local = await open('Fix the typo in README.md', repo);
   await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === local.id)?.status === 'idle');
   assert.equal((await h.api('GET', '/api/state')).body.sessions.find(s => s.id === local.id).workRoute.executionMode, 'solo');
-  const parallel = await open('Implement two independent changes in this repository', repo);
+  const parallel = await open('Two independent changes in this repository.\n#hang 8000', repo);
+  const available = await waitFor(async () => {
+    const r = await call(parallel.id, 'inspect_context', { include_work: true });
+    return r.status === 200 && r.body.workAssessment;
+  });
+  assert.equal((await call(parallel.id, 'assess_work', { finding: 'independent_parts', action: 'new',
+    source_message_id: available.sourceMessageId })).body.executionMode, 'team');
   await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === parallel.id)?.workRoute?.executionMode === 'team');
   assert.equal((await call(parallel.id, 'worktree_claim', { paths: ['README.md'] })).status, 403);
   assert.equal((await call(parallel.id, 'worker_start', { spec: 'bypass' })).status, 403);

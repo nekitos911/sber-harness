@@ -153,10 +153,10 @@ for (const projects of [1, 2]) test('two task writers overlap without sharing tr
   assert.deepEqual(await reports(owners[0]), projects === 1 ? [[a.id, 'stopped', null]] : [[a.id, 'failed', ['failed-A']]]);
 });
 
-test('an automatic team waits before its first turn while an ordinary solo question stays interactive', async t => {
+test('a configured coordinator waits before its first turn while an ordinary solo question stays interactive', async t => {
   const { repos: [repo], api, open, state, messages } = await fixture(t, 1);
   const lead = await open(repo);
-  const team = await open(repo, 'solo');
+  const team = await open(repo, 'coordinator');
   const solo = await open(repo, 'solo');
   const send = (target, text) => api('sessions/' + target.id + '/messages', { text });
   const session = async target => (await state()).sessions.find(s => s.id === target.id);

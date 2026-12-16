@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import WebSocket from 'ws';
@@ -71,7 +72,8 @@ test('reader binds editor and agent versions, claims, background activity and te
 test('both routes commit only the chosen index blob, including partial staging; the real index is byte-identical', async t => {
   const temp=tmpDir('partial-commit-');
   const root=makeRepo(path.join(temp,'repo'));
-  const h=await startTestServer({git:{excludeFromCommit:[]}});
+  t.mock.method(os, 'tmpdir', () => temp);
+  const h=await startTestServer({git:{excludeFromCommit:[]}, agents: { mock: { env: { MOCK_GIT_TEST_ROOT: temp } } }});
   t.after(async()=>{ await h.close(); rmrf(temp); });
   const api=(endpoint, body={})=>h.api('POST','/api/git/'+endpoint,{cwd:root,...body});
   for (const via of ['harness','agent']) {

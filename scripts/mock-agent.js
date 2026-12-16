@@ -210,26 +210,42 @@ if (generate) {
   emit({ type: 'result', status: 'success', result: answer, stats: { input_tokens: 1, output_tokens: 1 } });
   process.exit(0);
 }
-// the harness's commit / push request («Пользователь явно просит …»): really run git in the cwd, answer RESULT
-// (#gitfail in the request = RESULT: ERROR without touching anything)
-if (prompt.includes('Пользователь явно просит')) {
-  const run = (...args) => execFileSync('git', args, { encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+// Git effects are fixture-only. A prompt cannot opt into the fixture.
+const gitFixture = process.env.HARNESS_TEST_NO_REAL_CLI === '1' && process.env.MOCK_GIT_TEST_ROOT;
+const gitCwd = gitFixture ? fs.realpathSync(process.cwd()) : null;
+const fixturePath = gitFixture && gitCwd ? path.relative(gitFixture, gitCwd) : '';
+const insideFixture = !!fixturePath && !fixturePath.startsWith('..') && !path.isAbsolute(fixturePath);
+const candidateCommit = insideFixture && path.basename(gitCwd) === 'checkout' &&
+  path.basename(path.dirname(gitCwd)).startsWith('harness-commit-') &&
+  process.env.GIT_WORK_TREE === gitCwd && process.env.GIT_DIR === path.join(gitCwd, '.git') &&
+  process.env.GIT_INDEX_FILE === path.join(gitCwd, '.git', 'index') && process.env.GIT_ALLOW_PROTOCOL === '';
+const pushPermit = gitFixture && path.join(gitFixture, 'allow-mock-push');
+const fixturePush = insideFixture && gitCwd === path.join(gitFixture, 'work') && fs.existsSync(pushPermit);
+if (candidateCommit || fixturePush) {
+  const env = { ...process.env, GIT_ALLOW_PROTOCOL: candidateCommit ? '' : 'file' };
+  const gitArgs = ['-c', 'core.hooksPath=' + path.join(gitFixture, 'no-hooks')];
+  const run = (...args) => execFileSync('git', [...gitArgs, ...args], { encoding: 'utf8', windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'], env }).trim();
   let line;
   try {
     if (prompt.includes('#gitfail')) throw new Error('mock: отказано (#gitfail)');
-    if (prompt.includes('закоммитить')) {
+    if (candidateCommit) {
       const message = prompt.match(/не меняй\):\n([\s\S]*?)\nВыполни:/)[1].trim();
-      const only = prompt.match(/закоммить только эти файлы: git add -- (.+?), затем/)?.[1].match(/"[^"]+"|\S+/g).map((p) => p.replace(/^"|"$/g, ''));
-      if (only) run('add', '--', ...only);
-      else if (!prompt.includes('только проиндексированные')) run('add', '-A');
-      execFileSync('git', ['commit', '-q', '-F', '-', ...(only ? ['--', ...only] : [])], { input: message, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      execFileSync('git', [...gitArgs, 'commit', '-q', '-F', '-'], { input: message, env, windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'] });
       const hash = run('rev-parse', 'HEAD');
-      if (prompt.includes('git push -u origin HEAD')) run('push', '-q', '-u', 'origin', 'HEAD');
-      line = prompt.includes('git push -u origin HEAD') ? `RESULT: ${hash} ${run('rev-parse', '--abbrev-ref', 'HEAD')}` : `RESULT: ${hash}`;
-    } else if (prompt.includes('отправить ветку')) {
+      line = `RESULT: ${hash}`;
+    } else {
+      fs.unlinkSync(pushPermit);
+      const urls = run('remote', 'get-url', '--push', '--all', 'origin').split(/\r?\n/);
+      const origin = path.join(gitFixture, 'origin.git');
+      if (urls.length !== 1 || !path.isAbsolute(urls[0]) || fs.realpathSync(urls[0]) !== origin ||
+          run('--git-dir=' + origin, 'rev-parse', '--is-bare-repository') !== 'true') {
+        throw new Error('mock: fixture origin is not the local bare repository');
+      }
       run('push', '-q', '-u', 'origin', 'HEAD');
       line = `RESULT: OK ${run('rev-parse', '--abbrev-ref', 'HEAD')}`;
-    } else line = 'RESULT: ERROR в демо агент не создаёт PR — нажмите «Сделать напрямую»';
+    }
   } catch (e) {
     line = `RESULT: ERROR ${String(e.message).split('\n')[0]}`;
   }
@@ -607,7 +623,7 @@ else if (done) {
 }
 
 // #hang <ms>: the step works on its own (no call, no output) and ends when it ends — a command of its own, say
-const hang = last(/#hang\s+(\d+)/g); // the caller's own work (a #hang inside a sub-agent's spec is the sub-agent's)
+const hang = last(/(?<!\\n)#hang\s+(\d+)/g); // the caller's own work (a #hang inside a sub-agent's spec is the sub-agent's)
 if (hang && !ownWork) await sleep(Number(hang[1]));
 
 if (!demoUi) await say(' Done.');

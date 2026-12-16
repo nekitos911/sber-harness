@@ -13,6 +13,7 @@ import { ExtensionCatalog } from '../components/settings/ExtensionCatalog'
 import type { McpEntry } from '../components/settings/McpAccessTable'
 import { ResourcePreferences } from '../components/settings/ResourcePreferences'
 import { OrchestrationPreferences } from '../components/settings/OrchestrationPreferences'
+import { WorktreeCleanupSettings } from '../components/settings/WorktreeCleanupSettings'
 import { SmartFeatureOptions } from '../components/settings/SmartFeatures'
 import { matchesSettingSearch } from '../lib/settingsSearch'
 import { createPortal } from 'react-dom'
@@ -258,7 +259,10 @@ export function SettingsView() {
                     {workspace.kind !== 'folder' && <ProjectGitSettings workspace={workspace} form={form} update={update} fieldError={fieldError} />}
                   </ProjectPreferences>
                 : <ProjectDirectory open={openProject} />)}
-              {(q || category === 'Задачи и Git') && <ProjectGitSettings form={form} update={update} fieldError={fieldError} open={openProject} />}
+              {(q || category === 'Задачи и Git') && <>
+                <WorktreeCleanupSettings />
+                <ProjectGitSettings form={form} update={update} fieldError={fieldError} open={openProject} />
+              </>}
               {(q || category === 'Безопасность') && <SecuritySection form={form} update={update} fieldError={fieldError} main={giga || main} />}
               {(q || category === 'Диагностика') && <>
                 <Diagnostics />
@@ -1519,7 +1523,7 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
           <Row label="Архивировать неактивные чаты через" hint="Вернуть чат из архива можно на экране «Агенты».">
             <Select label="Автоархив неактивных чатов" value={!form.sessions.autoArchiveDays ? 'off' : String(form.sessions.autoArchiveDays)}
               onChange={(v) => update({ ...form, sessions: { ...form.sessions, autoArchiveDays: v === 'off' ? 0 : Number(v) } })}
-              options={[{ value: 'off', label: 'выкл' }, { value: '1', label: '1 день' }, { value: '3', label: '3 дня' }, { value: '7', label: '7 дней' }, { value: '30', label: '30 дней' }]} />
+              options={[{ value: 'off', label: 'выкл' }, { value: '1', label: '1 день' }, { value: '3', label: '3 дня' }, { value: '5', label: '5 дней' }, { value: '7', label: '7 дней' }, { value: '30', label: '30 дней' }]} />
           </Row>
           <Row label="Удалять архив через" hint="Чаты в архиве дольше этого удаляются вместе с историей и логами. Закреплённые и привязанные к незакрытой задаче остаются.">
             <Select label="Удалять архив через" value={!(form.sessions.purgeArchivedDays ?? 0) ? 'off' : String(form.sessions.purgeArchivedDays ?? 0)}

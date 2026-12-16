@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { getExternal, importIssue, readIssueSnapshot } from '../server/integrations/tasks.js';
+import { getExternal, importChildren, importIssue, readIssueSnapshot } from '../server/integrations/tasks.js';
 import { createTasks } from '../server/tasks.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
@@ -267,4 +267,154 @@ test('черновик SDD получает read-only снимок OneWork на 
   assert.equal(unauthorized.status, 200);
   assert.equal(unauthorized.body.workflow?.taskSnapshot, undefined);
   assert.equal(found(), 3);
+});
+
+const trackerText = (text) => ({ content: [{ type: 'text', text }] });
+const demoIssue = (key, description = 'Описание', title = 'Задача') =>
+  trackerText('# ' + key + ' — ' + title + '\n- **Status**: development\n\n' + description);
+const demoTasks = () => createTasks({ store: { db: { tasks: [], seq: { task: 0 } }, save() {} }, bus: { send() {} } });
+
+test('D1: явные строки СА и SDD определяют только безопасные адреса', async () => {
+  const issue = demoIssue('DEMO-11', [
+    'SDD: https://wiki.example.invalid/design',
+    'СА: https://wiki.example.invalid/analysis',
+    'SDD: https://wiki.example.invalid/private?token=hidden-value',
+    'Справка: https://wiki.example.invalid/reference',
+    'Дополнение: https://wiki.example.invalid/optional',
+  ].join('\n'));
+  const mcp = { callReadTool: async (_, name) => name === 'sbertrack_getIssue' ? issue : trackerText('') };
+  const snapshot = await readIssueSnapshot({ config, mcp, ref: 'DEMO-11' });
+  assert.deepEqual(snapshot.documentSources.map(({ kind, path }) => [kind, path]), [
+    ['sa', 'https://wiki.example.invalid/analysis'], ['sdd', 'https://wiki.example.invalid/design'],
+  ]);
+  assert.deepEqual(snapshot.referenceLinks.map(({ url }) => url), [
+    'https://wiki.example.invalid/reference', 'https://wiki.example.invalid/optional',
+  ]);
+});
+
+test('D2: связи сохраняют полноту чтения, повтор и независимость типов', async () => {
+  const tasks = demoTasks();
+  const task = tasks.create({ title: 'Локальная копия', source: 'onework', externalId: 'DEMO-11' });
+  const calls = [];
+  let links = [new Error('timeout'), new Error('timeout')];
+  const mcp = { callReadTool: async (_, name, { key }) => {
+    calls.push([name, key]);
+    if (name === 'sbertrack_getIssue') return demoIssue(key, 'SDD: https://wiki.example.invalid/' + key);
+    const answer = links.shift();
+    if (answer instanceof Error) throw answer;
+    assert.notEqual(answer, undefined, 'неожиданный повтор');
+    return trackerText(answer);
+  } };
+  const read = () => getExternal({ config, mcp, tasks, task });
+  assert.equal((await read()).linksStatus, 'unavailable');
+  assert.equal(task.sourceSnapshot.linksStatus, 'unavailable');
+  assert.deepEqual(task.sourceSnapshot.related, []);
+  assert.equal(calls.filter(([name]) => name === 'sbertrack_listLinks').length, 2);
+  const incompleteDigest = task.sourceSnapshot.digest;
+  links = [new Error('timeout'), ''];
+  const empty = await read();
+  assert.equal(empty.linksStatus, 'read');
+  assert.notEqual(empty.digest, incompleteDigest);
+  assert.deepEqual(empty.links, []);
+  links = ['1. DEMO-11 **decomposition** -> DEMO-12\n2. DEMO-12 **SDD** -> DEMO-11\n3. DEMO-12 **СА** -> DEMO-11'];
+  const both = await read();
+  assert.deepEqual(both.links, [{ from: 'DEMO-11', to: 'DEMO-12', type: 'decomposition' }]);
+  assert.deepEqual(both.related.map(({ kind }) => kind).sort(), ['sa', 'sdd']);
+  assert.equal(calls.filter(([name, key]) => name === 'sbertrack_getIssue' && key === 'DEMO-12').length, 1);
+  links = [new Error('timeout'), new Error('timeout')];
+  assert.deepEqual((await read()).related.map(({ status }) => status), ['unavailable', 'unavailable']);
+  assert.equal(task.sourceSnapshot.related.length, 2);
+  const disabled = structuredClone(config);
+  disabled.integrations.tasks.tools.links = false;
+  assert.equal((await getExternal({ config: disabled, mcp, tasks, task })).linksStatus, 'disabled');
+  assert.deepEqual(task.sourceSnapshot.related, []);
+});
+
+test('D4: чужой заголовок не меняет карточку и попадает в ошибки дочернего импорта', async () => {
+  const tasks = demoTasks();
+  const parent = tasks.create({ title: 'Исходная', source: 'onework', externalId: 'DEMO-11' });
+  const before = structuredClone(parent);
+  const mcp = { callReadTool: async (_, name) => name === 'sbertrack_getIssue'
+    ? demoIssue('DEMO-99', 'Чужое описание')
+    : trackerText('1. DEMO-11 **decomposition** -> DEMO-12') };
+  for (const ref of ['DEMO-11', 'DEMO-12']) {
+    await assert.rejects(importIssue({ config, mcp, tasks, ref }), { status: 502 });
+  }
+  const result = await importChildren({ config, mcp, tasks, task: parent });
+  assert.deepEqual([result.imported, result.updated, result.failed.map(({ key }) => key)], [0, 0, ['DEMO-12']]);
+  assert.deepEqual(tasks.all(), [before]);
+});
+
+test('D3: первый prompt после sync и доработка получают свежую карточку', async (t) => {
+  const temp = tmpDir();
+  const repo = makeRepo(path.join(temp, 'service'));
+  const mcpLog = path.join(temp, 'mcp.ndjson');
+  const agentLog = path.join(temp, 'agent.ndjson');
+  const readLog = (file) => fs.existsSync(file)
+    ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  const issueReads = () => readLog(mcpLog).filter(({ tool }) => tool === 'sbertrack_getIssue');
+  const put = (tool, answer) => fs.writeFileSync(path.join(temp, 'onework.' + tool + '.json'), JSON.stringify(answer));
+  const address = (version) => 'https://wiki.example.invalid/design-' + version;
+  const setIssue = (version) => put('sbertrack_getIssue.DEMO-11', demoIssue('DEMO-11', 'SDD: ' + address(version)));
+  put('sbertrack_findIssues', trackerText('Found 1 issues (page 0, has_next: False)\n\n1. **DEMO-11** — Задача [development | low] @me'));
+  put('sbertrack_listLinks', trackerText(''));
+  setIssue('old');
+  const h = await startTestServer({
+    workspaces: { root: temp, repos: ['service'] },
+    integrations: { tasks: { ...config.integrations.tasks, space: 'DEMO', refreshSec: 0,
+      tools: { ...config.integrations.tasks.tools, find: 'sbertrack_findIssues' } } },
+    mcpServers: { onework: { transport: 'stdio', command: process.execPath,
+      args: [path.resolve('scripts/mock-mcp.js'), '--fixtures', temp, '--server', 'onework'], env: { MOCK_MCP_LOG: mcpLog } } },
+    agents: { mock: { env: { MOCK_AGENT_ARGV_FILE: agentLog } } },
+  });
+  t.after(async () => { await h.close(); rmrf(temp); });
+  const api = async (method, url, body) => {
+    const response = await h.api(method, url, body);
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    return response.body;
+  };
+  const state = () => api('GET', '/api/state');
+  const task = await api('POST', '/api/tasks/import', { ref: 'DEMO-11' });
+  assert.ok(task.description.includes(address('old')));
+  const workspaceId = (await state()).workspaces.find(item => item.path === repo).id;
+  setIssue('fresh');
+  await api('POST', '/api/tasks/sync', {});
+  assert.equal(issueReads().length, 1, 'sync читает только список');
+  const prompts = () => readLog(agentLog).map(({ argv }) => argv[argv.indexOf('-p') + 1]);
+  const first = await api('POST', '/api/tasks/' + task.id + '/start', { workspaceId, agent: 'mock' });
+  const prompt = await waitFor(() => prompts()[0]);
+  assert.ok(prompt.includes(address('fresh')), prompt);
+  assert.ok(!prompt.includes(address('old')));
+  assert.equal(issueReads().length, 2);
+  const startedCard = (await state()).tasks.find(({ id }) => id === task.id);
+  assert.deepEqual(startedCard.documentSources.map(({ path }) => path), [address('fresh')]);
+  await waitFor(async () => (await state()).sessions.find(({ id }) => id === first.id)?.status === 'idle');
+  setIssue('rework');
+  const reworked = await api('POST', '/api/tasks/' + task.id + '/rework', { notes: 'Уточни критерий', agent: 'mock' });
+  assert.equal(reworked.id, first.id);
+  const next = await waitFor(() => prompts()[1]);
+  assert.ok(next.includes(address('rework')), next);
+  assert.ok(!next.includes(address('fresh')));
+  assert.equal(issueReads().length, 3);
+  const reworkedCard = (await state()).tasks.find(({ id }) => id === task.id);
+  assert.notEqual(reworkedCard.sourceSnapshot.digest, startedCard.sourceSnapshot.digest);
+  assert.deepEqual(reworkedCard.documentSources.map(({ path }) => path), [address('rework')]);
+
+  put('sbertrack_getIssue.DEMO-11', demoIssue('DEMO-99'));
+  const refused = await h.api('POST', '/api/tasks/' + task.id + '/rework', { notes: 'Без подтверждения' });
+  assert.equal(refused.status, 502, JSON.stringify(refused.body));
+  assert.equal(prompts().length, 2);
+
+  put('sbertrack_getIssue.DEMO-12', demoIssue('DEMO-12'));
+  const other = await api('POST', '/api/tasks/import', { ref: 'DEMO-12' });
+  put('sbertrack_getIssue.DEMO-12', demoIssue('DEMO-99'));
+  const blocked = await h.api('POST', '/api/tasks/' + other.id + '/start', { workspaceId, agent: 'mock' });
+  assert.equal(blocked.status, 502, JSON.stringify(blocked.body));
+  assert.ok(!(await state()).tasks.find(({ id }) => id === other.id).assigneeSessionId);
+
+  const reads = readLog(mcpLog).length;
+  const chat = await api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  await api('POST', '/api/sessions/' + chat.id + '/messages', { text: 'Обычный чат' });
+  await waitFor(() => prompts()[2]);
+  assert.equal(readLog(mcpLog).length, reads);
 });

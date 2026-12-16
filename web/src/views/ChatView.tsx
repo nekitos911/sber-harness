@@ -9,7 +9,7 @@ import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from 
 import { isHistoryAsk, mergePages, WINDOW_SIZE, pageCapacity, PAGE_SIZE, pendingMessage, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, fullTime, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
-import { skillActivity } from '../lib/skillActivity'
+import { describeSkillActivity, mergeSkillActivity, skillActivity, skillActivityKey, type SkillActivityPage } from '../lib/skillActivity'
 import { modeShort } from '../lib/agents'
 import { useGit } from '../lib/git'
 import { useCliLive, useElapsed } from '../lib/live'
@@ -33,7 +33,7 @@ import { ChatManagement } from '../components/chat/ChatManagement'
 import { OutputRequest, OutputSettings } from '../components/chat/OutputFolder'
 import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
-import { MessageItem } from '../components/chat/MessageItem'
+import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { sessionVisualState, workflowStage } from '../lib/sessionState'
@@ -978,18 +978,21 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
   const canRepeat = routedDelivery && !o.routingStatus && !o.receipt
   const behind = waitsForPrevious(o)
   const checkLabel = o.localOnly ? 'Отправить' : canRepeat ? 'Проверить и повторить' : 'Проверить приём'
-  const needsCheck = !!o.error || o.receipt?.state === 'unknown_delivery' || o.routingStatus === 'unknown_delivery'
+  const notReceived = o.receipt?.state === 'not_received'
+  const savedNote = o.receipt?.planDelivery === 'note'
+  const needsCheck = !notReceived && !savedNote && (!!o.error || o.receipt?.state === 'unknown_delivery' || o.routingStatus === 'unknown_delivery')
   const viaMcp = o.receipt?.via === 'mcp'
   const cancelled = deliveryCancelled(o)
   const canCancel = !cancelled && !viaMcp && !elsewhere && !o.legacyAccepted && o.routingStatus !== 'unknown_delivery' &&
-    o.receipt?.state === 'queued'
+    o.receipt?.state === 'queued' && !o.receipt.coordinatorAccepted
   return (
     <div className="msg-wrap msg-out" data-kind="user" data-failed={!!o.error || undefined}>
       <div className="msg msg-user">
         {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
         {(text || paths.length > 0) && <Markdown text={text} files={paths.length ? { cwd, paths } : undefined} />}
       </div>
-      {(o.localOnly || o.checking || o.cancelling || cancelled || o.error || routingText || o.receipt?.state === 'unknown_delivery' || o.receipt?.state === 'queued' && o.wait) && <div className="msg-out-state">
+      {o.receipt && <PlanDeliveryStatus {...o.receipt} />}
+      {!notReceived && !savedNote && (o.localOnly || o.checking || o.cancelling || cancelled || o.error || routingText || o.receipt?.state === 'unknown_delivery' || o.receipt?.state === 'queued' && o.wait) && <div className="msg-out-state">
         {o.checking || o.cancelling ? <LoaderCircle className="spinner" aria-hidden /> : o.error && <TriangleAlert aria-hidden />}
         <span role="status">{restoredAt && !cancelled && <>Сообщение от {restoredAt}. </>}
           {o.cancelling ? 'Проверяем отмену…' : cancelled ? 'Сообщение отменено до передачи'
@@ -1014,7 +1017,7 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
         {!cancelled && !o.checking && (o.localOnly || o.error && !o.receipt && !o.routingStatus && !o.legacyAccepted) && (
           <IconButton size="sm" label={o.localOnly ? 'Отменить отправку' : 'Проверить и снять с отправки, если сообщение не принято'} icon={<X />} onClick={() => void skipUnsent(o.id)} />
         )}
-        {(cancelled || o.legacyAccepted || o.receipt?.state === 'completed') && (
+        {(cancelled || o.legacyAccepted || notReceived || o.receipt?.state === 'completed') && (
           <IconButton size="sm" label="Скрыть квитанцию" icon={<X />} onClick={() => dismissOutgoing(o.id)} />
         )}
         {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={o.cancelling} onClick={() => void cancelOutgoing(o.id)} />}
@@ -1164,9 +1167,9 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
           {reworkOpen && task && <ReworkPopover task={task} anchor={moreAnchor} open onClose={() => {
             setReworkOpen(false); moreAnchor.current?.querySelector('button')?.focus()
           }} />}
-          {techOpen && <Popover anchor={moreAnchor} open placement="bottom-end" label="Технические сведения" className="chat-tech-info"
+          {active && techOpen && <Popover anchor={moreAnchor} open placement="bottom-end" label="Технические сведения" className="chat-tech-info"
             onClose={() => { setTechOpen(false); moreAnchor.current?.querySelector('button')?.focus() }}>
-            <ChatTechnicalInfo session={session} onClose={() => { setTechOpen(false); moreAnchor.current?.querySelector('button')?.focus() }} />
+            <ChatTechnicalInfo key={session.id} session={session} onClose={() => { setTechOpen(false); moreAnchor.current?.querySelector('button')?.focus() }} />
           </Popover>}
         </div>
       </div>
@@ -1281,8 +1284,34 @@ function acpResultLabel(result: Session['lastAcpTurn']) {
 function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: () => void }) {
   const messages = useStore(st => st.messages[session.id])
   const notes = messages?.filter(isChatTechnicalNote)
-  const skills = useMemo(() => skillActivity(messages), [messages])
+  const offset = useStore(st => st.transcripts[session.id]?.offset ?? 0)
+  const [skillRead, setSkillRead] = useState<{ sessionId: string; history?: SkillActivityPage; failed?: boolean }>()
+  const skillSnapshot = skillRead?.sessionId === session.id ? skillRead : undefined
+  const skillHistory = skillSnapshot?.history
+  const skillWindow = Math.floor(offset / PAGE_SIZE)
+  // Refresh the full count as the live window advances and when a turn settles.
+  useEffect(() => {
+    const controller = new AbortController()
+    // StrictMode can clean up the first effect before an actual request is needed.
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return
+      void api<SkillActivityPage>('GET', `/sessions/${session.id}/skill-activity`, undefined,
+        { signal: controller.signal, timeoutMs: 8000 }).then(result => {
+        if (!controller.signal.aborted) setSkillRead({ sessionId: session.id, history: result })
+      }, () => {
+        if (!controller.signal.aborted) setSkillRead(current => ({
+          sessionId: session.id,
+          history: current?.sessionId === session.id ? current.history : undefined,
+          failed: true,
+        }))
+      })
+    })
+    return () => controller.abort()
+  }, [session.id, session.turnCount, session.status, skillWindow])
+  const skills = useMemo(() => mergeSkillActivity(skillHistory, skillActivity(messages, offset, session.id)),
+    [skillHistory, messages, offset, session.id])
   const run = messages?.findLast(m => m.kind === 'user' && m.runInfo)?.runInfo
+  const autoSkills = messages?.findLast(m => m.sessionId === session.id && !m.imported && m.kind === 'user' && m.runInfo)?.runInfo?.autoSkills
   const requested = session.approvalPolicy?.requested ?? session.approvalMode
   const payload = session.lastAcpPayload
   const size = (n: number) => n < 1024 ? n + ' Б' : (n / 1024).toLocaleString('ru-RU', { maximumFractionDigits: 1 }) + ' КиБ'
@@ -1306,19 +1335,22 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
     ['Повторное сжатие', compressionDetail(session.lastCompression)],
     ['Терминал агента', run?.rootShell == null ? null : run.rootShell ? 'Доступен' : 'Недоступен на этом ходе'],
     ['Разрешённые редакторы', run?.rootEditors?.length ? run.rootEditors.join(', ') : null],
-    ['Автоподбор навыков', run?.autoSkills == null ? null : run.autoSkills ? 'Включён' : 'Выключен'],
-    ['Хуки CLI', run?.hooksDisabled == null ? null : run.hooksDisabled ? 'Отключены Harness' : 'Не отключены Harness'],
+    ['Настройка автоподбора навыков', autoSkills == null ? null : autoSkills ? 'Включён' : 'Выключен'],
+    ['Хуки CLI', run?.hooksDisabled == null ? null : run.hooksDisabled ? 'Отключены по настройкам' : 'Запрет не зафиксирован'],
     ['Песочница запуска', run?.sandbox ?? (run?.sandbox === null ? 'Не запрошена Harness' : null)],
   ]
   return <>
     <header><strong>Технические сведения</strong><IconButton icon={<X />} label="Закрыть" onClick={onClose} /></header>
     <dl>{rows.filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-    {!!skills.length && <details className="chat-skill-activity" open>
-      <summary>Навыки в загруженной истории · {skills.length}</summary>
-      <ul>{skills.map(row => <li key={row.id}><strong>{row.name}</strong> · ход {row.turn}
-        <div className="muted">{row.detail}</div></li>)}</ul>
+    {(!skillHistory || skillSnapshot?.failed) && <small className="muted" role="status">{skillSnapshot?.failed
+      ? 'Не удалось обновить историю навыков.' : 'Загружается история навыков…'}</small>}
+    {!!skills.items.length && <details className="chat-skill-activity" open>
+      <summary>Навыки{skillHistory ? '' : ' в загруженной истории'} · {skills.items.length}
+        {skills.total > skills.items.length ? ' из ' + skills.total : ''}</summary>
+      <ul>{skills.items.map(row => <li key={skillActivityKey(row)}><strong>{row.name}</strong> · ход {row.turn}
+        <div className="muted">{describeSkillActivity(row)}</div></li>)}</ul>
     </details>}
-    {!skills.length && run?.autoSkills != null && <small className="muted">В загруженной истории нет записей о навыках.</small>}
+    {skillHistory && !skills.items.length && <small className="muted">В истории нет записей о навыках.</small>}
     {!!notes?.length && <details><summary>Служебные записи загруженной истории</summary>
       <ul>{notes.map(m => <li key={m.id}>{m.text}</li>)}</ul></details>}
   </>
