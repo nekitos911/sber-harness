@@ -381,6 +381,7 @@ export interface Session {
   tokensOut: number
   tokenTrackingSince?: number
   incompleteTurn?: number
+  incompleteReason?: 'file_arguments' | 'tool_error'
   tokenUsagePartial?: boolean
   tokensCacheInput?: number // portion of the input with a provider cache measurement
   tokensCacheRead?: number
@@ -745,6 +746,7 @@ export interface AgentSettings {
   maxStarting?: number // processes of this agent cold-starting at once (0 = no limit); not a limit on agents at work
   userHooks?: boolean // false: the harness runs go with disableAllHooks
   startupSkills?: string[]
+  startupInstructions?: string
   launcher?: string // gigacode, mock…: rows that only one CLI understands show for it alone
   enabled?: boolean
   transport?: 'headless' | 'acp' // acp: one long-lived process with interactive permissions (feature acp)

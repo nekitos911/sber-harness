@@ -1,4 +1,4 @@
-import { Square } from 'lucide-react'
+import { LoaderCircle, LockKeyhole, Square } from 'lucide-react'
 import { api } from '../../api'
 import { useStore } from '../../store'
 import { runAction, useActionJob } from '../../lib/jobs'
@@ -27,12 +27,14 @@ export function StopCommand({ owner, id, compact }: { owner: string; id: string;
   if (!shell.canStop || !connected) {
     const reason = !connected ? 'Нет связи с Harness.' : shell.stopReason || 'Нет подтверждения принадлежности процесса чату.'
     const checking = connected && shell.checkingStop === true
-    const status = checking ? 'Проверяем' : 'Стоп недоступен'
+    const status = checking ? 'Проверяем возможность остановки' : 'Остановка недоступна'
     const next = !connected ? 'Дождитесь восстановления связи.' : checking
       ? 'Дождитесь результата проверки.' : 'Следите за итогом команды в карточке.'
     return compact
       ? <details className="chat-stop-reason">
-        <summary aria-description={reason + ' ' + next}>{status}</summary>
+        <summary className="icon-btn icon-btn-sm" aria-label={status} aria-description={reason + ' ' + next} data-tip={reason}>
+          {checking ? <LoaderCircle className="spin" aria-hidden /> : <LockKeyhole aria-hidden />}
+        </summary>
         <small>{reason} {next}</small>
       </details>
       : <p className="chat-command-note" role="status" tabIndex={0}>{reason} {next}</p>

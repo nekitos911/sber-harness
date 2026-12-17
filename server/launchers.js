@@ -83,6 +83,50 @@ export function unwrapToolCall(name, input) {
   return { name: /^tool_?search$/i.test(inner) ? 'tool_search' : inner, input: isEmptyInput(args) ? null : args };
 }
 
+// The native shell can publish its command and background result in separate
+// ACP frames. Keep the exact provider input only for this prompt. A title,
+// a repeated ID or a conflicting frame cannot establish process ownership.
+export function gigaShellInput(calls, update) {
+  const { toolCallId: id, _meta: meta, rawInput: raw, status, sessionUpdate } = update;
+  if (!id) return;
+  const first = sessionUpdate === 'tool_call';
+  if (first && !calls.has(id) && meta?.toolName === 'run_shell_command' &&
+      meta.provenance === 'builtin' && meta.serverId === undefined) calls.set(id, { input: {} });
+  else if (first) { calls.set(id, null); return; }
+  const row = calls.get(id);
+  if (!row) return;
+  if (row.settled || status === 'failed' || meta?.serverId !== undefined ||
+      meta?.toolName !== undefined && meta.toolName !== 'run_shell_command' ||
+      meta?.provenance !== undefined && meta.provenance !== 'builtin' ||
+      raw != null && (Array.isArray(raw) || typeof raw !== 'object')) { calls.set(id, null); return; }
+  for (const [key, value] of Object.entries(raw ?? {})) {
+    if (key === 'description') continue;
+    if (!['command', 'run_in_background', 'is_background', 'timeout', 'timeout_ms', 'dir_path', 'cwd', 'working_directory', 'directory'].includes(key) ||
+        (key === 'run_in_background' || key === 'is_background') && value !== true ||
+        Object.hasOwn(row.input, key) && !isDeepStrictEqual(row.input[key], value)) { calls.set(id, null); return; }
+    row.input[key] = value;
+  }
+  if (status === 'completed') row.settled = true;
+}
+
+export function gigaBackgroundFlag(input) {
+  return input?.is_background === true && (input.run_in_background === undefined || input.run_in_background === true) ||
+    input?.run_in_background === true && input.is_background === undefined;
+}
+
+// Only request a separate OS inspection. This receipt never authorizes a signal.
+export function gigaShellReceipt(row, shell, displayed) {
+  if (!row?.settled || !gigaBackgroundFlag(row.input) || typeof row.input.command !== 'string' || !row.input.command.trim() ||
+      !shell?.id || !Number.isSafeInteger(shell.pid) || shell.pid <= 4 || !shell.statusFile || !shell.outputFile ||
+      !displayed || typeof displayed !== 'object' ||
+      !Object.keys(displayed).every(key => key === 'description' ||
+        Object.hasOwn(row.input, key) && isDeepStrictEqual(displayed[key], row.input[key]))) return false;
+  const status = shell.statusFile.replaceAll('/', '\\');
+  if (status.split(path.win32.sep).includes('..')) return false;
+  return /^[a-z]:\\(?:[^\\]+\\)*\.gigacode\\sandbox\\output\\shell-[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}\.status$/i.test(status) &&
+    status.slice(0, -7) + '.output' === shell.outputFile.replaceAll('/', '\\');
+}
+
 // Only a provider's tool identity can certify an MCP call. Wrapper input and display titles are user-controlled.
 export function providerMcpName(name, meta) {
   if (typeof name !== 'string' || (meta?.provenance && meta.provenance !== 'mcp')) return null;
@@ -1233,6 +1277,13 @@ export function gigaMissingToolName(tool, output) {
 export function gigaWorkspaceArgsRejected(tool, output) {
   return !tool?.mcpCall && ['mcp__harness__workspace_ops', 'harness.workspace_ops'].includes(tool?.name) &&
     String(output ?? '').trim() === 'params must NOT have additional properties';
+}
+
+// Exact CLI diagnostics only. A matching string in a successful response is data.
+export function gigaFileArgumentsRejected(output) {
+  if (typeof output !== 'string') return false;
+  const text = output.trim();
+  return text === "params must have required property 'path'" || text === 'params must NOT have additional properties';
 }
 
 export function gigaNativeRefusal(tool, output) {

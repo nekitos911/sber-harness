@@ -107,14 +107,14 @@ export function ContextRing({ session, running }: { session: Session; running: b
     ? result : null
   const compressedThrough = compression?.state === 'completed' ? compression.turn : compressed?.turn
   const gaugeUsed = measured ?? compressed?.after
-  const fullLimit = window?.limit ?? (compressed && modelId && model?.available !== false ? session.contextLimit : null)
+  const fullLimit = window?.limit ?? (modelId && model?.available !== false && (compressed ||
+    (ctx && session.contextMatchesWindow === true && sameModel(session.contextWindow?.model))) ? session.contextLimit : null)
   const shownWindow = window?.displays?.nominal ?? (fullLimit ? number.format(fullLimit) : null)
   const nominal = gauge?.percent == null && fullLimit && !window?.stale && fullLimit > 0 && gaugeUsed != null && gaugeUsed >= 0
     ? 100 * gaugeUsed / fullLimit : null
   const pct = gauge?.percent ?? nominal
   const limitLabel = nominal != null ? shownWindow : compressed ? null : gauge?.limitDisplay ?? (gauge?.limit ? number.format(gauge.limit) : null)
   const share = pct == null ? null : Math.max(0, Math.min(1, pct / 100))
-  const usageOnly = share == null && gaugeUsed != null && Number.isFinite(gaugeUsed) && gaugeUsed >= 0
   const estimated = !!compressed || gauge?.estimated || (pct != null && (nominal != null ? window?.precision === 'approximate'
     : sessionWindow?.policyPrecision === 'approximate' || sessionWindow?.policyScope === 'estimate'))
   const pctLabel = pct == null ? null : pct > 0 && pct < 0.01 ? '<0,01%'
@@ -186,9 +186,8 @@ export function ContextRing({ session, running }: { session: Session; running: b
       <div className="ctx-anchor" onMouseEnter={() => setPreview(!open)} onMouseLeave={() => setPreview(false)}
         onFocus={() => setPreview(!open)} onBlur={() => setPreview(false)} onKeyDown={e => { if (e.key === 'Escape') setPreview(false) }}>
       <button ref={btn} type="button" className="ctx-ring" data-level={level} data-compressed={!!compressed || undefined} aria-label={hint} aria-expanded={open} aria-haspopup="dialog"
-        aria-description={loadText} data-show-count={usageOnly || undefined}
+        aria-description={loadText}
         onClick={() => { setPreview(false); setOpen(!open) }}>
-        {usageOnly && <span className="ctx-used-count" aria-hidden>{tokens(gaugeUsed)}</span>}
         <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden>
           <circle cx="9" cy="9" r={R} className="ctx-track" />
           {share != null && share > 0 && <circle cx="9" cy="9" r={R} className="ctx-fill" strokeDasharray={C} strokeDashoffset={C * (1 - share)} transform="rotate(-90 9 9)" />}

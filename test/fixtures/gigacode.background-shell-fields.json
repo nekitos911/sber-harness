@@ -1,0 +1,7 @@
+{
+  "name": "run_shell_command",
+  "inputKeys": ["command", "timeout", "description", "directory", "is_background"],
+  "is_background": true,
+  "statusKeys": ["id", "status", "command", "cwd", "startTime", "updatedAt", "pid"],
+  "status": "running"
+}

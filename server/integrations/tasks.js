@@ -101,6 +101,20 @@ const asStr = (v) => (v == null ? null : typeof v === 'string' ? v : typeof v ==
 const disabled = (what) => Object.assign(new Error(what), { status: 501 });
 const markdown = (cfg) => cfg.format === 'onework-markdown';
 
+// Scope for a correction message in the same live turn's context. Never use
+// this as a permission, an operation receipt or evidence for crash recovery.
+export function taskLookup(tool, cfg, calls) {
+  const match = /^mcp__([\w.-]{1,96}?)__([\w.-]{1,128})$/.exec(tool.mcpCall ?? '');
+  if (!match || tool.mcpIdentityConflict || tool.name !== tool.mcpCall && tool.name !== match[2]) return false;
+  const [, server, name] = match;
+  if (server === cfg?.server && [cfg.tools?.get, cfg.tools?.find].includes(name)) return true;
+  // Only the paired search and context tools of the same provider. A tool
+  // whose name simply contains "search" is not sufficient.
+  const reader = server + '_getTaskContext';
+  return (name === reader || name === server + '_search') && calls.some(({ tool: other }) =>
+    other.mcpCall === 'mcp__' + server + '__' + reader && !other.mcpIdentityConflict && other.status === 'ok');
+}
+
 function settings(config) {
   const cfg = config.integrations?.tasks;
   if (!cfg?.enabled) throw disabled('Интеграция с трекером выключена (integrations.tasks.enabled)');

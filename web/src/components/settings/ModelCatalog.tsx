@@ -72,6 +72,10 @@ export function ModelCatalog({ catalog, settings, set, refresh }: {
           ['Предупреждение', meta?.displays?.warn ?? quantity(meta?.thresholds?.warn)], ['Автосжатие', meta?.displays?.auto ?? quantity(meta?.thresholds?.auto)],
           ['Жёсткий предел', meta?.displays?.hard ?? quantity(meta?.thresholds?.hard)],
         ] as const).map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text}</dd></div>)}</dl>
+        {own && m.available === false && <button type="button" className="btn btn-ghost btn-sm"
+          onClick={() => set({ models: (settings.models ?? []).filter((_, index) => configured[index] !== own) })}>
+          Убрать из настроек профиля
+        </button>}
       </details>
     })}
     <div className="model-catalog-default"><span><strong>Резервный размер окна</strong><small>Для моделей без собственного значения</small></span>

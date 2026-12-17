@@ -55,6 +55,16 @@ export function fillTemplate(tpl, vars) {
 
 const readTool = (mcp, ...args) => (mcp.callReadTool || mcp.callTool).call(mcp, ...args);
 
+// A provider-bound read, never a tool title or a name supplied by the model.
+export function sourceReadKind(tool, cfg) {
+  if (!tool?.mcpCall || tool.mcpIdentityConflict || tool.mcpArtifact) return null;
+  const prefix = 'mcp__' + (cfg?.server ?? 'sourcecontrol') + '__';
+  if (!tool.mcpCall.startsWith(prefix)) return null;
+  const name = tool.mcpCall.slice(prefix.length);
+  if (tool.name !== tool.mcpCall && tool.name !== name) return null;
+  return name === 'git_get_file_content' ? 'file' : name === 'git_get_pull_request' ? 'pull' : null;
+}
+
 async function listPulls(cfg, mcp, args) {
   const pulls = [];
   let page = Number(args.page) || 1;

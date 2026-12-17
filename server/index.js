@@ -318,6 +318,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         maxStarting: a.maxStarting ?? 4, // cold starts at once (0 = no limit), not agents at work
         userHooks: a.userHooks !== false,
         ...(a.launcher === 'gigacode' && {
+          startupInstructions: typeof a.startupInstructions === 'string' ? a.startupInstructions : '',
           startupSkills: Array.isArray(a.startupSkills) ? a.startupSkills.filter(name => typeof name === 'string') : [],
         }),
         launcher: a.launcher, // read-only: which CLI it is (GigaCode-only rows show for GigaCode)
@@ -405,6 +406,13 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     if (!isObj(a)) fail(400, `agents.${id}: нужен объект`);
     const p = {};
     const where = (k) => `agents.${id}.${k}`;
+    if ('startupInstructions' in a) {
+      const value = a.startupInstructions;
+      if (cur.launcher !== 'gigacode' || typeof value !== 'string' || value.length > 4096 || value.includes('\0')) {
+        fail(400, where('startupInstructions') + ': укажите до 4096 символов для профиля GigaCode');
+      }
+      p.startupInstructions = value;
+    }
     if ('startupSkills' in a) {
       const field = where('startupSkills');
       const list = a.startupSkills;

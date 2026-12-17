@@ -40,7 +40,7 @@ import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, LiveTurnFiles, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { turnFilesKey } from '../components/chat/turnItems'
-import { sessionVisualState, workflowStage } from '../lib/sessionState'
+import { missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
 import { CompressionActivity, ContextCommandStatus } from '../components/chat/ContextDivider'
@@ -770,6 +770,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     !session.parentId && !session.virtual && !session.archived && !cliLive && !session.continuedTo && !session.taskId &&
     !session.userInputRestriction && !session.orchestrationPlan && !session.interrupted && !session.waitingFor && !session.workRoute
   const historyRecovery = recoveryInHistory(session)
+  const unfinished = missingReply(session)
   const failure = <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
     session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
     reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
@@ -980,6 +981,22 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               <button type="button" className="btn btn-sm" onClick={() => void branchCli()}>Ответвить чат</button>
             </div>}
             {session.plan && <p className="field-hint">Рабочий чат исполнителя плана. Уточнения требований передаются координатору.</p>}
+            {unfinished && !cliLive && !session.queued && !session.acpRecovery && !outgoing.length && <div className="chat-alert chat-stall" role="status">
+              <TriangleAlert aria-hidden />
+              <span className="chat-alert-text">{unfinished === 'file_arguments'
+                ? 'Не удалось прочитать файл. Проверьте параметры запроса.'
+                : 'Агент остановился после ошибки. Сверьте результат последнего действия.'}</span>
+              {!hasDraft && !reply && <button type="button" className="link-btn" onClick={() => {
+                const current = getState().sessions.find(s => s.id === id)
+                if (!current || current.turnCount !== session.turnCount || !missingReply(current) || getState().drafts[id] ||
+                    current.queued || current.archived) return
+                const hint = unfinished === 'file_arguments'
+                  ? 'Сверь схему чтения файла, укажи path и убери лишние поля. '
+                  : ''
+                setDraft(id, hint + 'Сверь уже выполненное и продолжи с места остановки. Не повторяй операции с неизвестным результатом. Сообщи итог.')
+                requestAnimationFrame(() => chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')?.focus())
+              }}>Подготовить уточнение</button>}
+            </div>}
             {fresh && !hasDraft && !outgoing.length && <div className="chat-starters"><RequestStarters choose={text => {
               if (getState().drafts[id]) return
               setDraft(id, text)
@@ -1162,7 +1179,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
   const displayTitle = plan ? name.primary : chatDisplayTitle(title, task)
   const recorded = useStore(st => !!st.messages[session.id]?.length)
   const turnStatus = statusText(session, activeKids, recorded)
-  const visibleState = coordinatorPlanStatus(session) || (activeKids && !session.waitingFor && ['idle', 'done'].includes(session.status)
+  const visibleState = missingReply(session) ? turnStatus : coordinatorPlanStatus(session) || (activeKids && !session.waitingFor && ['idle', 'done'].includes(session.status)
     ? 'Ожидает исполнителей' : !session.waitingFor && session.nativeWorkflow ? workflowStage(session.nativeWorkflow) : turnStatus)
 
   const saveTitle = async () => {
@@ -1428,7 +1445,8 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
     ['Модель для запуска', session.modelSelection?.chosen],
     ['Подтверждена CLI', session.cliModel],
     ['Причина выбора модели', session.modelSelection?.reason],
-    ['Последний ход ACP', acpResultLabel(session.lastAcpTurn)],
+    ['Последний ход ACP', missingReply(session) && session.lastAcpTurn?.turn === session.turnCount
+      ? acpResultLabel(session.lastAcpTurn) + ' · нет итогового ответа' : acpResultLabel(session.lastAcpTurn)],
     ['Последний лимит хода', session.lastAcpLimit?.turn !== session.lastAcpTurn?.turn ? acpResultLabel(session.lastAcpLimit) : null],
     ['Запросы Harness', payload ? size(payload.promptBytes) + (payload.omittedHintBytes
       ? ' · исключено повторов на ' + size(payload.omittedHintBytes) : '') : null],

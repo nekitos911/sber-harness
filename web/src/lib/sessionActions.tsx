@@ -97,6 +97,7 @@ export const isLive = (s: Session) => s.status === 'running' || !!s.turnClosing
 
 /** A person's own chat whose turn ended after they last looked at it: «Ждут вас» · ответил, until opened. */
 export const unseenReply = (s: Session) => s.kind === 'chat' && !s.parentId && !s.virtual && !s.archived && !isLive(s) && !s.waitingFor
+  && (s.incompleteTurn == null || s.incompleteTurn !== s.turnCount)
   && (s.status === 'idle' || s.status === 'done') && (s.finishedAt ?? 0) > (s.dismissedAt ?? 0)
 
 /** A sub-agent's «задача выполнена» not opened since it finished: a bright check in the sidebar, dimmed once seen. */

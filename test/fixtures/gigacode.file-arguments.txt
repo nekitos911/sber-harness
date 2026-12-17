@@ -1,0 +1,3 @@
+params must have required property 'path'
+params must NOT have additional properties
+params must NOT have additional properties

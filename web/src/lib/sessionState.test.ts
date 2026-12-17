@@ -1,7 +1,18 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cliLive, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
+import { cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
+
+test('a missing report stays visible only on the failed turn, before the next send', () => {
+  const chat = { kind: 'chat', status: 'idle', turnCount: 2, incompleteTurn: 2, incompleteReason: 'file_arguments' } as const
+  assert.equal(v(chat), 'error')
+  assert.equal(missingReply(chat), 'file_arguments')
+  assert.equal(missingReply({ ...chat, turnCount: 3 }), undefined)
+  assert.equal(missingReply({ ...chat, waitingFor: 'answer' }), undefined)
+  assert.equal(missingReply({ ...chat, status: 'running' }), undefined)
+  assert.equal(missingReply({ ...chat, executionQueued: true }), undefined)
+  assert.equal(missingReply({ ...chat, incompleteReason: undefined }), undefined)
+})
 
 test('priority: waiting answer beats stalled beats starting beats running', () => {
   assert.equal(v({ kind: 'chat', status: 'running', waitingFor: 'answer', stalled: true }), 'waiting_answer')

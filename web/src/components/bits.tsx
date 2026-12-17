@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Activity, ClipboardCheck, GitMerge, SearchCheck, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
-import { sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
+import { missingReply, sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
 // CSS restarts an animation after display:none. Anchor each new instance to
@@ -23,6 +23,7 @@ function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   if (s.cliPending) return { state: 'unknown' as const, label: 'В журнале CLI ещё нет результата' }
   const shells = s.bgShells?.length ?? 0
   const state = sessionIndicatorState(s, kidsWorking > 0 || shells > 0)
+  if (state === 'error' && missingReply(s)) return { state, label: 'Нет итогового ответа' }
   if (s.deferredQuestionCount && state === 'waiting_answer' && !s.waitingFor) return { state, label: s.status === 'running' ? 'Работает · нужно уточнение' : 'Нужно уточнение' }
   if (state === 'kids') return { state, label: [
     kidsWorking && `Исполнители: ${kidsWorking}`, shells && `В фоне: ${shells}`,

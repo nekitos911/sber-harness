@@ -80,6 +80,12 @@ test('new and warm turns offer the same route to the catalogue without choosing 
     cliEntry: entry, userSettingsPath: profile, modelsDiscovery: null, transport: 'acp', skillsDir, userHooks: false,
     isolatedHome: true, env: { CHAT_SKILL_LOG: log } } } });
   t.after(async () => { await h.close(); rmrf(cwd); });
+  const rule = 'При работе с кодом выбери методику по задаче. Не загружай повторно.';
+  const save = startupInstructions => h.api('PUT', '/api/settings', { agents: { fixture: { startupInstructions } } });
+  assert.equal((await save('x'.repeat(4097))).status, 400);
+  assert.equal((await save(42)).status, 400);
+  assert.equal((await save(rule)).status, 200);
+  assert.equal((await h.api('GET', '/api/settings')).body.agents.fixture.startupInstructions, rule);
   const opened = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd });
   assert.equal(opened.status, 200, opened.body.error);
   const id = opened.body.id;
@@ -93,9 +99,12 @@ test('new and warm turns offer the same route to the catalogue without choosing 
     const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const actual = prompts.at(-1);
     assert.equal(prompts.length, index + 1);
+    assert.equal(actual.split(rule).length - 1, index ? 0 : 1);
     assert.equal(actual.split(SKILLS).length - 1, 1, actual);
     assert.doesNotMatch(actual, /PRIVATE-METHOD-BODY|synthetic-suite|m-one|m-two/);
   }
   const history = await h.api('GET', '/api/sessions/' + id + '/skill-activity');
   assert.deepEqual(history.body.items, []);
+  assert.equal((await save('')).status, 200);
+  assert.equal((await h.api('GET', '/api/settings')).body.agents.fixture.startupInstructions, '');
 });

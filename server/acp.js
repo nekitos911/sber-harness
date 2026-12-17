@@ -12,7 +12,7 @@ import { createMemoryPressure } from './execution-admission.js';
 import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
-import { acpCacheRead, editorTargets, providerMcpName, ROOT_EDITORS, rootShellAllowed } from './launchers.js';
+import { acpCacheRead, editorTargets, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed } from './launchers.js';
 import { isDeepStrictEqual } from 'node:util';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
@@ -1287,6 +1287,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let settle;
     const usage = o.tokenUsage ?? turnTokenUsage();
     const inspections = new Set();
+    const nativeShells = o.ctx.agentCfg?.launcher === 'gigacode' && process.platform === 'win32' ? new Map() : null;
     const done = new Promise((resolve) => { settle = resolve; });
     const emit = (ev) => {
       res.eventCount++;
@@ -1341,6 +1342,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (!['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) return;
             if (this.compressionOnly) this.compressionConflict = true;
             if (prompting) tools?.observeUpdate(update);
+            if (nativeShells && prompting && !this.compressionOnly) gigaShellInput(nativeShells, update);
           },
           observeToolPermission(toolCall) {
             if (prompting) tools?.observePermission(toolCall);
@@ -1364,6 +1366,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
                 } else if (ev.name && ev.name !== 'tool') inspections.delete(ev.id);
               }
               const inspect = ev.type === 'tool_result' && inspections.delete(ev.id);
+              if (ev.type === 'tool_result' && nativeShells?.get(ev.id)?.settled && !ev.isError && !ev.unconfirmed) {
+                ev = { ...ev, nativeShell: nativeShells.get(ev.id) };
+              }
               // Measure only text we actually saw on this ACP transport. The
               // provider's private context and token accounting are separate.
               if (ev.type === 'tool_result' && typeof ev.output === 'string') {

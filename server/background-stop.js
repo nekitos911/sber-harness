@@ -15,6 +15,33 @@ function batchLaunch(command) {
   return /^(?:(?:cmd(?:\.exe)?\s+(?:\/d\s+)?(?:\/s\s+)?\/c|call)\s+)?(?:"[^"]+\.(?:cmd|bat)"|[^\s"]+\.(?:cmd|bat))(?:\s+(?:"[^"]*"|[^\s"]+))*$/iu.test(body);
 }
 
+function mavenLaunch(command, cwd) {
+  const local = /^[a-z]:\\(?:[\p{L}\d_.() -]+\\)*[\p{L}\d_.() -]+$/iu;
+  const localPath = value => typeof value === 'string' && local.test(value) &&
+    value.slice(3).split(path.win32.sep).every(part => !/[. ]$|^ |^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part));
+  const match = /^(?<launch>(?:"[^"]+"|[^\s"]+)(?:[ \t]+(?:"[^"]+"|[^\s"]+?))+?)(?:[ \t]+>[ \t]*(?<log>"[^"]+"|[^\s"]+)[ \t]+2>&1[ \t]+&[ \t]+findstr(?:\.exe)?[ \t]+\/i[ \t]+"BUILD ERROR FAIL"(?:[ \t]+(?<source>"[^"]+"|[^\s|"]+))?(?:[ \t]+\|[ \t]+findstr(?:\.exe)?[ \t]+(?:\/v(?:[ \t]+\/i)?|\/i[ \t]+\/v)[ \t]+"jacoco instrument")?)?$/iu.exec(command);
+  if (!match) return null;
+  const literal = arg => arg.replace(/^"(.*)"$/u, '$1');
+  const { launch, log, source } = match.groups;
+  const [program, ...tokens] = launch.match(/"[^"]+"|[^\s"]+/gu);
+  const file = literal(program);
+  const args = tokens.map(literal);
+  const logFile = log && literal(log);
+  if (!localPath(file) || !/\\bin\\mvn\.cmd$/i.test(file) ||
+      (/[()]/u.test(file) && !program.startsWith('"')) || !localPath(cwd) ||
+      (log && (!localPath(logFile) || !/\.(?:log|txt)$/i.test(logFile) || (/[()]/u.test(logFile) && !log.startsWith('"')))) ||
+      (source && (literal(source) !== logFile || (/[()]/u.test(logFile) && !source.startsWith('"'))))) return null;
+  if (args.shift() !== '-o') return null;
+  const firstGoal = args.findIndex(arg => !arg.startsWith('-D'));
+  if (firstGoal < 0) return null;
+  const goals = args.slice(firstGoal);
+  if (!(goals.length === 1 && goals[0] === 'test' ||
+        goals.length === 2 && goals[0] === 'clean' && goals[1] === 'verify') ||
+      !args.slice(0, firstGoal).every(arg => /^-D[\p{L}\d_.-]+(?:=[\p{L}\d_.,:+/\\=@ -]+)?$/u.test(arg) &&
+        !/[\\/]{2}/u.test(arg))) return null;
+  return { launch, file, args: ['-o', ...args], home: path.win32.dirname(path.win32.dirname(file)), cwd, log: logFile };
+}
+
 // A stop capability names the reported child and, for a Windows test shell, its exact runner.
 // Never pass a PID to a tree killer or interpret the command as shell code.
 function nodeTest(command, cwd) {
@@ -114,13 +141,142 @@ function checkWorker($info) {
   }
 }
 
+function localMavenPath($path, $kind) {
+  if ($path -notmatch '^[a-z]:\\(?:[\p{L}\d_.() -]+\\)*[\p{L}\d_.() -]+$' -or
+      $path.Substring(3) -match '(?:^|\\)(?: |(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|\\|$))|[. ](?:\\|$)' -or
+      [IO.Path]::GetFullPath($path) -ne $path) { deny 'mavenPath' }
+  $root = [IO.Path]::GetPathRoot($path)
+  if ([IO.DriveInfo]::new($root).DriveType -ne [IO.DriveType]::Fixed) { deny 'mavenPath' }
+  if (($kind -eq 'file' -and ![IO.File]::Exists($path)) -or
+      ($kind -eq 'directory' -and ![IO.Directory]::Exists($path))) { deny 'mavenPath' }
+  while ($path -and $path -ne $root) {
+    if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { deny 'mavenPath' }
+    $path = [IO.Path]::GetDirectoryName($path)
+  }
+}
+function mavenArgv($line) {
+  if ($line -notmatch '^(?:"[^"]+"|[^\s"]+)(?:[ \t]+(?:"[^"]+"|[^\s"]+))*$') { deny 'mavenChild' }
+  foreach ($arg in [regex]::Matches($line, '"[^"]+"|[^\s"]+')) { $arg.Value.Trim('"') }
+}
+function checkMavenJava($info, $argv) {
+  if ($info.ExecutablePath -notmatch '\\bin\\java\.exe$' -or $argv[0] -ne $info.ExecutablePath) { deny 'mavenChild' }
+  localMavenPath $info.ExecutablePath file
+}
+function checkedJvmMain($argv, $main, $surefire) {
+  $index = 1
+  for (; $index -lt $argv.Count -and $argv[$index] -cne $main; $index++) {
+    $arg = $argv[$index]
+    if ($arg -cmatch '^-(?:X(?:ms|mx|ss)\d+[kKmMgG]?|ea|esa)$|^--enable-native-access=ALL-UNNAMED$|^-XX:[+-]Use(?:G1|Parallel|Serial|Z)GC$') { continue }
+    if ($arg -cmatch '^-D(?:maven\.wagon\.[\w.-]+|maven\.resolver\.transport|file\.encoding|sun\.jnu\.encoding|java\.awt\.headless|user\.(?:language|country|timezone)|jansi\.(?:mode|force|strip|passthrough))=[\w.+-]+$') { continue }
+    if ($surefire -and $arg -cmatch '^-javaagent:(?<jar>[a-zA-Z]:\\.+\\org\\jacoco\\org\.jacoco\.agent\\(?<version>[\d.]+)\\org\.jacoco\.agent-\k<version>-runtime\.jar)=destfile=(?<dest>[^,]+)(?:,append=(?:true|false))?$') {
+      $jar = $Matches.jar
+      $dest = $Matches.dest
+      if ($dest -notmatch ('^' + [regex]::Escape("$($x.maven.cwd)\") + '(?:[\p{L}\d_.() -]+\\)*target\\[\p{L}\d_.()-]+\.exec$')) { deny 'mavenChild' }
+      localMavenPath $jar file
+      localMavenPath ([IO.Path]::GetDirectoryName($dest)) directory
+      if ([IO.File]::Exists($dest)) { localMavenPath $dest file }
+      continue
+    }
+    deny 'mavenChild'
+  }
+  if ($index -ge $argv.Count) { deny 'mavenChild' }
+  return $index
+}
+function checkMavenLauncher($info) {
+  $argv = @(mavenArgv $info.CommandLine)
+  checkMavenJava $info $argv
+  $mavenHome = $x.maven.home
+  $i = checkedJvmMain $argv '-classpath' $false
+  if ($argv.Count -ne $i + 7 + $x.maven.args.Count -or
+      $argv[$i+1] -notmatch ('^' + [regex]::Escape("$mavenHome\boot\") + 'plexus-classworlds-[\d.]+\.jar$') -or
+      $argv[$i+2] -ne "-Dclassworlds.conf=$mavenHome\bin\m2.conf" -or $argv[$i+3] -ne "-Dmaven.home=$mavenHome" -or
+      $argv[$i+4] -ne "-Dlibrary.jansi.path=$mavenHome\lib\jansi-native" -or
+      $argv[$i+5] -ne "-Dmaven.multiModuleProjectDirectory=$($x.maven.cwd)" -or
+      $argv[$i+6] -cne 'org.codehaus.plexus.classworlds.launcher.Launcher') { deny 'mavenChild' }
+  localMavenPath $argv[$i+1] file
+  localMavenPath "$mavenHome\bin\m2.conf" file
+  for ($j=0; $j -lt $x.maven.args.Count; $j++) {
+    if ($argv[$i+7+$j] -cne $x.maven.args[$j]) { deny 'mavenChild' }
+  }
+}
+function checkSurefire($info, $java) {
+  $argv = @(mavenArgv $info.CommandLine)
+  checkMavenJava $info $argv
+  $i = checkedJvmMain $argv '-jar' $true
+  $jar = $argv[$i+1]
+  if ($info.ExecutablePath -ne $java -or $argv.Count -ne $i + 7 -or
+      $jar -notmatch ('^' + [regex]::Escape("$($x.maven.cwd)\") + '(?:[\p{L}\d_.() -]+\\)*target\\surefire\\surefirebooter-[\w-]+\.jar$') -or
+      $argv[$i+2] -ne [IO.Path]::GetDirectoryName($jar) -or $argv[$i+3] -cnotmatch '^[\dT_.-]+$' -or
+      $argv[$i+4] -cnotmatch '^jvmRun\d+$' -or $argv[$i+5] -cnotmatch '^surefire-[\w-]+\.tmp$' -or
+      $argv[$i+6] -cnotmatch '^surefire_\d+-[\w-]+\.tmp$') { deny 'mavenChild' }
+  localMavenPath $jar file
+  return $argv
+}
+function cmdPayload($info, $prefix) {
+  if ($info.ExecutablePath -ne "$env:SystemRoot\System32\cmd.exe" -or
+      $info.CommandLine -notmatch ('^(?:"[^"]+"|\S+)\s+' + $prefix + '(.+)$')) { deny 'mavenChild' }
+  return $Matches[1]
+}
+function mavenChain($rootInfo, $root) {
+  $m = $x.maven
+  localMavenPath $m.file file
+  localMavenPath $m.cwd directory
+  if ($m.log) { localMavenPath $m.log file }
+  localMavenPath "$($m.home)\lib" directory
+  $core = @([IO.Directory]::GetFiles("$($m.home)\lib", 'maven-core-3.9.*.jar'))
+  if ($core.Count -ne 1 -or [IO.Path]::GetFileName($core[0]) -notmatch '^maven-core-3\.9\.\d+\.jar$') { deny 'mavenPath' }
+  localMavenPath $core[0] file
+  $cmd = "$env:SystemRoot\System32\cmd.exe"
+  $chain = @($root)
+  $next = @(children $root)
+  if ($next.Count -ne 1) { deny 'mavenChild' }
+  if ($next[0].ExecutablePath -eq $cmd) {
+    $body = cmdPayload $next[0] '(?:/d\s+)?(?:/s\s+)?/c\s+'
+    if ($body -cne $m.launch -and $body -cne ('"' + $m.launch + '"')) { deny 'mavenChild' }
+    $chain += pin $next[0] $root
+    $next = @(children $chain[-1])
+  } elseif ($rootInfo.ExecutablePath -ne $cmd) { deny 'mavenChild' }
+  if ($next.Count -ne 1) { deny 'mavenChild' }
+  $launcher = $next[0]
+  $chain += pin $launcher $chain[-1]
+  checkMavenLauncher $launcher
+  $next = @(children $chain[-1])
+  $wrapper = $null
+  if ($next.Count -eq 1 -and $next[0].ExecutablePath -eq $cmd) {
+    $wrapper = cmdPayload $next[0] '(?:/d\s+)?/x\s+(?:/s\s+)?/c\s+'
+    $chain += pin $next[0] $chain[-1]
+    $next = @(children $chain[-1])
+    if ($next.Count -ne 1) { deny 'mavenChild' }
+  }
+  if ($next.Count -gt 1) { deny 'mavenChild' }
+  if ($next.Count) {
+    $chain += pin $next[0] $chain[-1]
+    $argv = @(checkSurefire $next[0] $launcher.ExecutablePath)
+    if ($wrapper) {
+      if (!$wrapper.StartsWith('"') -or !$wrapper.EndsWith('"')) { deny 'mavenChild' }
+      $body = $wrapper.Substring(1, $wrapper.Length - 2)
+      if ($body -match '^cd /d ("[^"]+"|[^\s"]+) && (.+)$') {
+        $cd = $Matches[1].Trim('"')
+        $body = $Matches[2]
+        if ($cd -ne $m.cwd -and !$cd.StartsWith($m.cwd + '\', [StringComparison]::OrdinalIgnoreCase)) { deny 'mavenChild' }
+        localMavenPath $cd directory
+      }
+      $wrapped = @(mavenArgv $body)
+      if ($wrapped.Count -ne $argv.Count) { deny 'mavenChild' }
+      for ($i=0; $i -lt $argv.Count; $i++) { if ($wrapped[$i] -cne $argv[$i]) { deny 'mavenChild' } }
+    }
+    if (children $chain[-1]) { deny 'mavenChild' }
+  }
+  return $chain
+}
+
 $info = Get-CimInstance Win32_Process -Filter "ProcessId=$($x.pid)"
 $p = pin $info $null
 $stamp = $p.StartTime.ToUniversalTime().Ticks.ToString()
 $born = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds()
 if ($born -lt $x.earliest -or $born -gt $x.latest -or ($x.stamp -and $stamp -cne $x.stamp)) { deny 'identity' }
 if ($info.ParentProcessId -ne $x.parent) { deny 'identity' }
-if (!$x.stamp -and $p.StartTime -lt [Diagnostics.Process]::GetProcessById($x.parent).StartTime) { deny 'identity' }
+if ((!$x.stamp -or $x.maven) -and $p.StartTime -lt [Diagnostics.Process]::GetProcessById($x.parent).StartTime) { deny 'identity' }
 $runner = $p
 $workers = @()
 if ($x.demo) {
@@ -139,25 +295,33 @@ if ($x.demo) {
   for ($i=0; $i -lt $argv.Count; $i++) { if ($argv[$i] -cne $x.test.args[$i]) { deny 'command' } }
 } else { checkShell $info }
 
-if ($x.batch) {
+if ($x.batch -or $x.maven) {
   # Only an unbranched local command with the exact same pinned descendants
   # at admission and stop. No service, GUI or persistent JVM daemon.
-  $chain = @($p)
+  $chain = @(if ($x.maven) { mavenChain $info $p } else { $p })
   $identity = "$stamp,$born"
-  while ($true) {
-    $current = $chain[-1]
+  if (!$x.maven) {
+    while ($true) {
+      $current = $chain[-1]
+      if ($current.HasExited -or $current.MainWindowHandle -ne 0) { deny 'identity' }
+      $next = @(children $current)
+      if (!$next.Count) { break }
+      if ($next.Count -ne 1 -or $chain.Count -ge 6) { deny 'children' }
+      $child = $next[0]
+      if ($child.ExecutablePath -ne "$env:SystemRoot\System32\cmd.exe" -and
+          $child.ExecutablePath -ne $x.node -and
+          !($child.Name -ieq 'java.exe' -and $child.CommandLine -match '\b(?:classworlds\.launcher\.Launcher|MavenWrapperMain|GradleWrapperMain|GradleMain)\b')) { deny 'children' }
+      $chain += pin $child $current
+    }
+  }
+  foreach ($current in $chain) {
     if ($current.HasExited -or $current.MainWindowHandle -ne 0) { deny 'identity' }
     $identity += ",$($current.Id),$($current.StartTime.ToUniversalTime().Ticks)"
-    $next = @(children $current)
-    if (!$next.Count) { break }
-    if ($next.Count -ne 1 -or $chain.Count -ge 6) { deny 'children' }
-    $child = $next[0]
-    if ($child.ExecutablePath -ne "$env:SystemRoot\System32\cmd.exe" -and
-        $child.ExecutablePath -ne $x.node -and
-        !($child.Name -ieq 'java.exe' -and $child.CommandLine -match '\b(?:classworlds\.launcher\.Launcher|MavenWrapperMain|GradleWrapperMain|GradleMain)\b')) { deny 'children' }
-    $chain += pin $child $current
   }
-  if ($x.identity -and $identity -cne $x.identity) { deny 'identity' }
+  if ($x.identity -and $identity -cne $x.identity) {
+    if ($x.maven) { deny 'mavenChanged' }
+    deny 'identity'
+  }
   if ($x.stamp) {
     for ($i=0; $i -lt $chain.Count; $i++) {
       $current = $chain[$i]
@@ -254,6 +418,10 @@ const reasons = {
   identity: 'Не подтверждены владелец, время запуска или связь процесса с этим чатом.',
   children: 'У команды есть дочерние процессы, которые нельзя безопасно остановить.',
   command: 'Не удалось точно сопоставить программу и её аргументы с командой чата.',
+  mavenCommand: 'Не подтверждена разрешённая форма локальной команды Maven.',
+  mavenPath: 'Не подтверждены локальные пути Maven 3.9, рабочего каталога, журнала или JVM.',
+  mavenChild: 'Не подтверждена цепочка запуска Maven 3.9 и Surefire с ожидаемыми аргументами.',
+  mavenChanged: 'Состав процессов Maven изменился после проверки запуска.',
 };
 
 async function inspect(input, rejected) {
@@ -276,7 +444,7 @@ async function inspect(input, rejected) {
 }
 
 // The returned capability is kept only in the runtime. Never reconstruct it from saved chat data.
-export async function proveShellChild({ parent, shell, at, mock, cwd, approvedBatch = false, rejected }) {
+export async function proveShellChild({ parent, shell, at, mock, cwd, approvedBatch = false, nativeMaven = false, rejected }) {
   const { pid, startedAt, command, id } = shell;
   if (!Number.isSafeInteger(pid) || pid <= 4 || pid > 0x7fffffff || [process.pid, process.ppid, parent?.pid].includes(pid) ||
       !Number.isSafeInteger(parent?.pid) || parent.pid <= 4 || parent.exitCode !== null || parent.signalCode !== null ||
@@ -288,7 +456,13 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, approvedBa
     Object.assign(input, { demo: id, seconds: command.split(' ').at(-1), node: process.execPath, demoFile });
   } else if (process.platform === 'win32') {
     const test = nodeTest(command, cwd);
+    const maven = nativeMaven === true && mavenLaunch(command, cwd);
     if (test) Object.assign(input, { test, node: process.execPath });
+    else if (maven) input.maven = maven;
+    else if (nativeMaven === true && /(?:^|[\s\\/"'])mvn\.cmd(?:[\s"']|$)/i.test(command)) {
+      rejected?.(reasons.mavenCommand);
+      return null;
+    }
     else if (batchLaunch(command)) {
       // An empty batch tree still requires the same approval as a populated one.
       if (approvedBatch !== true) {
@@ -305,8 +479,9 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, approvedBa
   if (!receipt || parent.exitCode !== null || parent.signalCode !== null) return null;
   const fields = receipt.split(',');
   const [stamp, born] = fields;
-  const identity = input.batch ? receipt : fields.slice(0, 4).join(',');
+  const identity = input.batch || input.maven ? receipt : fields.slice(0, 4).join(',');
   const workers = {};
   for (let i = 4; i < fields.length; i += 2) workers[fields[i]] = fields[i + 1];
-  return { pid, pidStartedAt: Number(born), stop: async () => await inspect({ ...input, stamp, identity, workers }) === identity };
+  return { pid, pidStartedAt: Number(born),
+    stop: async stopRejected => await inspect({ ...input, stamp, identity, workers }, stopRejected) === identity };
 }

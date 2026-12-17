@@ -16,7 +16,9 @@ import path from 'node:path';
 import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
 import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat-inputs.js';
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedPushRetry } from './turn-mutations.js';
-import { pullRequestKeys } from './integrations/pr.js';
+import { pullRequestKeys, sourceReadKind } from './integrations/pr.js';
+import { taskLookup } from './integrations/tasks.js';
+import { gigaBackgroundFlag, gigaShellReceipt } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills, startupSkillPrompt } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
@@ -28,7 +30,7 @@ import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaContextTooLarge, gigaNativeRefusal, gigaMissingToolName, gigaWorkspaceArgsRejected, gigaMessageArgsRejected, gigaShellExitCode, hookPolicyOverride, editorTargets, ROOT_EDITORS, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaContextTooLarge, gigaNativeRefusal, gigaMissingToolName, gigaWorkspaceArgsRejected, gigaMessageArgsRejected, gigaFileArgumentsRejected, gigaShellExitCode, hookPolicyOverride, editorTargets, ROOT_EDITORS, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
@@ -2195,7 +2197,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           } else old.bindings = old.bindings.filter(row => bindings.some(next => next.key === row.key && next.proof === row.proof));
         }
         if (ev.approvedShell && m.tool.status === 'running' && m.tool.name === 'run_shell_command' &&
-            !m.tool.mcpCall && !protectedCall && ev.input?.run_in_background === true) {
+            !m.tool.mcpCall && !protectedCall && gigaBackgroundFlag(ev.input)) {
           (c.shellInputs ??= new Map()).set(m, ev.input);
         }
         const approved = c.shellInputs?.get(m);
@@ -2351,7 +2353,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (m.tool.mcpReceipt) hooks.requiredMcpObserved?.(s);
           if (m.tool.name === 'skill' && status === 'ok') hooks.nativeMethodObserved?.(s, m.tool);
           if (m.tool.subSessionId && !owned) closeVirtual(s, ev, m);
-          if (sh) trackShell(s, m, sh, wasRunning && status === 'ok' && !protectedCall, c.shellInputs?.get(m));
+          if (sh) trackShell(s, m, sh, wasRunning && status === 'ok' && !protectedCall, c.shellInputs?.get(m), ev.nativeShell);
           c.shellInputs?.delete(m);
           if (wasRunning) recordMutationResult(c, m, !ev.unconfirmed && !sh && !denied && !protectedCall && !unverifiedPull);
           if (wasRunning) {
@@ -2388,6 +2390,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       case 'result':
         if (r.sandboxAbort) break;
         c.turnLimit = ev.turnLimit === true;
+        // A completed prompt acknowledges delivery. It is not necessarily a reply.
+        // Detect this before closeAtResult advertises an idle, answered chat.
+        if (!c.refusal && !c.answeredSinceCall && !ev.text?.trim() && !ev.isError && ev.deliveryCompleted === true &&
+            sessionTransport(s) === 'acp' && missingToolReply(s, r)) {
+          c.refusal = 'missing_reply';
+        }
         // A provider can report progress *after* a tool and then signal a
         // per-turn limit. Only that explicit stop reason can override text.
         if (!c.refusal && (!c.answeredSinceCall || ev.turnLimit && !r.compressing && !r.recoveringAcp &&
@@ -2678,7 +2686,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     clearTimeout(r.waitNudge);
     r.waitNudge = null;
     const min = config.chat?.waitNudgeMin ?? 10;
-    if (!(min > 0) || isPeerQuestion(r.lastItems?.[0]) || s.virtual || s.kind !== 'chat' || !smartEnabled(config, 'followThrough') ||
+    if (!(min > 0) || s.incompleteTurn === s.turnCount || isPeerQuestion(r.lastItems?.[0]) || s.virtual || s.kind !== 'chat' || !smartEnabled(config, 'followThrough') ||
         config.orchestration?.planCheck === false || r.lastItems?.some(item => item.followThrough)) return;
     const last = store.messages(s.id).findLast((m) => m.kind === 'assistant');
     if (!last || last.turn !== s.turnCount || !waitsAtEnd(last.text) || asksForDecision(last.text)) { r.waitNudges = 0; return; }
@@ -2706,9 +2714,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * «you will be notified» reached only a process still in its turn, so an agent that ended «жду тесты» sat idle.
    * s.bgShells holds the ids of the cards still at work (it survives a restart).
    */
-  function trackShell(s, m, sh, fresh, approvedInput) {
+  function trackShell(s, m, sh, fresh, approvedInput, nativeShell) {
     if (m.tool.bgShell) return;
-    const cmd = m.tool.input && typeof m.tool.input === 'object' ? m.tool.input.command ?? m.tool.input.cmd : null;
+    const nativeLaunch = s.launcherId === 'gigacode' && sessionTransport(s) === 'acp' && process.platform === 'win32' &&
+      m.tool.name === 'run_shell_command' && !m.tool.mcpCall && !m.tool.mcpIdentityConflict && !m.tool.unconfirmed &&
+      gigaShellReceipt(nativeShell, sh, m.tool.input);
+    const input = m.tool.input;
+    const launch = nativeLaunch ? nativeShell.input : input;
+    const cmd = launch && typeof launch === 'object' ? launch.command ?? launch.cmd : null;
     const shell = { ...sh, command: typeof cmd === 'string' ? cmd : null, state: 'running', startedAt: Date.now(), tail: '',
       canStop: false, checkingStop: true, stopReason: 'Проверяем принадлежность процесса чату.' };
     m.tool = { ...m.tool, bgShell: shell };
@@ -2739,19 +2752,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return explain('Нет подтверждения запуска этой фоновой команды в текущем чате.');
     }
     if (approvedInput === null) return explain('Параметры запуска изменились после подтверждения команды.');
-    if (!shell.command || m.tool.input?.run_in_background !== true) return explain('Агент не передал команду и признак фонового запуска вместе.');
+    if (!shell.command || !gigaBackgroundFlag(launch)) return explain('Не удалось связать команду с подтверждением фонового запуска.');
     if (!sh.pid || !sh.id) return explain('Агент не передал идентификатор команды или процесса.');
-    const input = m.tool.input;
     if (m.tool.mcpCall || m.tool.mcpIdentityConflict || input.command != null && input.cmd != null ||
-        Object.keys(input).some(k => !['command', 'cmd', 'description', 'run_in_background', 'timeout', 'timeout_ms', 'dir_path', 'cwd', 'working_directory', 'directory'].includes(k)) ||
-        [sh.statusFile, sh.outputFile, input.cwd, input.dir_path, input.directory, input.working_directory]
+        Object.keys(launch).some(k => !['command', 'cmd', 'description', 'run_in_background', 'is_background', 'timeout', 'timeout_ms', 'dir_path', 'cwd', 'working_directory', 'directory'].includes(k)) ||
+        [sh.statusFile, sh.outputFile, launch.cwd, launch.dir_path, launch.directory, launch.working_directory]
           .some(v => v != null && (typeof v !== 'string' || /^(?:[\\/]{2}|[a-z]+:\/\/)/i.test(v)))) {
       return explain('Не удалось подтвердить, что команда выполняется локально.');
     }
     const parent = r.handle?.resourceHandle ?? acp.processes().find(p => p.sid === s.id && p.pid === r.handle?.pid)?.handle;
     if (!parent || parent.pid !== r.handle?.pid) return explain('Нет подтверждённого процесса агента для этой команды.');
     const approvedBatch = approvedInput === input && s.launcherId === 'gigacode' && sessionTransport(s) === 'acp';
-    const mayRetry = approvedInput === input || s.launcherId === 'mock';
+    const nativeMaven = nativeLaunch && /(?:^|[\s\\/"'])mvn\.cmd(?:[\s"']|$)/i.test(shell.command);
+    const directories = [launch.directory, launch.cwd, launch.dir_path, launch.working_directory].filter(v => v != null);
+    const cwd = nativeMaven && directories.length ? path.resolve(s.cwd, directories[0]) : s.cwd;
+    if (nativeMaven && directories.some(dir => !samePath(path.resolve(s.cwd, dir), cwd))) return explain('Папка запуска команды изменилась.');
+    const mayRetry = approvedInput === input || s.launcherId === 'mock' || nativeMaven;
     const sameLaunch = () => r.running && r.turn === m.turn && r.handle?.pid === parent.pid &&
       parent.exitCode === null && parent.signalCode === null;
     (r.checkingShells ??= new Set()).add(m.id);
@@ -2768,8 +2784,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const measurementError = 'Операционная система не подтвердила принадлежность процесса.';
       let reason = defaultReason;
       let unavailable = true;
-      const measure = () => proveShellChild({ parent, shell, at: m.at, cwd: s.cwd, mock: s.launcherId === 'mock',
-        approvedBatch, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
+      const measure = () => proveShellChild({ parent, shell, at: m.at, cwd, mock: s.launcherId === 'mock',
+        approvedBatch, nativeMaven, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
         .catch(() => { reason = measurementError; return null; });
       let proof = await measure();
       // Only a missing measurement can be retried. Keep the original PID, launch window and parent.
@@ -4208,6 +4224,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.compressing) s.compressedAtHighUsage = true;
     r.lastItems = items;
     delete s.incompleteTurn;
+    delete s.incompleteReason;
     r.followup = null;
     const beforeTurn = { status: s.status, errorKind: s.errorKind, delegationBlocked: s.delegationBlocked, workerLiveness: s.workerLiveness };
     if (s.sidebarHidden) delete s.sidebarHidden;
@@ -4484,10 +4501,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         : [];
       const explicitSkills = selectedSkillPrompt(manualSkills, s, skillEvents);
       if (!peerQuestion && (!s.externalSessionId || attachContract || isAcp && !r.mcpRevision) && !cmd && !prompt.startsWith('/') &&
-          !r.compressing && !r.recoveringAcp && !s.blindReview && !s.workflowVerifier && smartEnabled(config, 'skills')) {
-        const defaults = startupSkillPrompt(agentCfg, undefined, skillEvents,
-          agentCfg.startupSkills?.length ? hooks.manualSkillContext?.(s) : undefined, manualSkills);
-        if (defaults) prompt += '\n\n' + defaults;
+          !r.compressing && !r.recoveringAcp && !s.blindReview && !s.workflowVerifier) {
+        if (agentCfg.launcher === 'gigacode' && !recoveryReadOnly && !s.sddParticipant && !s.targetRepair && !s.investigationOnly &&
+            typeof agentCfg.startupInstructions === 'string' && agentCfg.startupInstructions.trim()) {
+          prompt += '\n\n[harness] Правила профиля. Учитывай их в рамках задания, полномочий и роли.\n' +
+            agentCfg.startupInstructions.trim();
+        }
+        if (smartEnabled(config, 'skills')) {
+          const defaults = startupSkillPrompt(agentCfg, undefined, skillEvents,
+            agentCfg.startupSkills?.length ? hooks.manualSkillContext?.(s) : undefined, manualSkills);
+          if (defaults) prompt += '\n\n' + defaults;
+        }
       }
       // New chats already receive the project preference in their preamble.
       if (area && (documentation || s.externalSessionId && !attachContract)) prompt += '\n\n[harness] ' + area.text;
@@ -5754,6 +5778,42 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     });
   }
 
+  function missingToolReply(s, r) {
+    if (r.stopRequested || r.compressing || r.recoveringAcp || r.flags.recoveryOnly || r.flags.reported ||
+        r.flags.communicated || s.kind !== 'chat' || s.parentId || s.virtual || s.ephemeral || s.plan || s.workflowVerifier ||
+        s.sddParticipant || s.role === 'reviewer' || s.archived || s.continuedTo || s.startBlocked || s.interrupted ||
+        s.acpRecovery || s.queue.length || s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.deferredQuestionCount ||
+        s.bgShells?.length || s.shellWakes?.length || s.orchestrationPlan && !s.orchestrationPlan.settledAt ||
+        ['reviewing', 'verifying'].includes(s.nativeWorkflow?.phase) || hooks.waits?.(s)) return false;
+    if (!r.lastItems?.some(item => item.from === 'user' && !item.agentMessage && !item.recoveryReadOnly ||
+        item.afterRefusal || item.followThrough)) return false;
+    const calls = [...r.cur.tools.values()];
+    return (calls.at(-1)?.tool.status === 'error' || r.lastItems[0].afterRefusal?.fileRead) &&
+      !calls.some(m => m.tool.subSessionId || m.tool.status === 'running');
+  }
+
+  function fileReadCorrection(s, r, res) {
+    if (s.launcherId !== 'gigacode' || res.stopReason !== 'end_turn' || r.cur.unsettledStep || res.untrackedSideEffect ||
+        !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false || admission.isPaused() ||
+        r.lastItems?.length !== 1 || r.lastItems[0].from !== 'user' || r.lastItems[0].answerTo ||
+        r.cur.acpConflicts?.size || r.cur.acpOrphans?.size || r.cur.receivedCorrection || !missingToolReply(s, r)) return false;
+    const calls = [...r.cur.tools.values()];
+    const tracker = config.integrations?.tasks;
+    if (sourceReadKind(calls.at(-1)?.tool, config.integrations?.pr) !== 'file') return false;
+    return calls.every(({ tool }) => {
+      if (tool.unconfirmed || tool.stillRunning || tool.bgShell || tool.mcpIdentityConflict || tool.mcpArtifact || mutationTool(tool)) return false;
+      if (!tool.mcpCall) {
+        // A locally rejected assessment can precede the lookup. No shell, editor or opaque MCP call.
+        if (tool.name === 'mcp__harness__assess_work') return tool.status === 'ok' || tool.status === 'error';
+        return tool.status === 'ok' && /^(?:tool_search|mcp__harness__(?:inspect_context|whoami|workflow_skill|check_in|mcp_search|mcp_describe))$/.test(tool.name);
+      }
+      if (taskLookup(tool, tracker, calls)) return tool.status === 'ok' || tool.status === 'error';
+      const read = sourceReadKind(tool, config.integrations?.pr);
+      if (tool.status === 'error') return read === 'file' && gigaFileArgumentsRejected(tool.output);
+      return tool.status === 'ok' && !!read;
+    });
+  }
+
   // Only a settled, silent stop can schedule a continuation. Never replay
   // the original request, a tool call, or an unconfirmed operation.
   function continueAfterRefusal(s, r, res) {
@@ -5765,6 +5825,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!res.promptSent || !res.sawResult || res.error || res.permissionRejected ||
         !(res.workspaceDenied || res.testSkipped || ['end_turn', 'max_turn_requests'].includes(res.stopReason)) ||
         !s.externalSessionId || res.sessionId !== s.externalSessionId) return;
+    if (r.cur.refusal === 'missing_reply' && !fileReadCorrection(s, r, res)) return;
     const count = r.lastItems?.[0]?.afterRefusal?.count ?? 0;
     const paused = admission.isPaused();
     if (paused || count >= 2) {
@@ -5784,7 +5845,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text, actions: ['open'] });
       return;
     }
-    const hint = r.cur.refusal === 'code_mode' ? codeModeHint(s, r.cur)
+    const hint = r.cur.refusal === 'missing_reply'
+      ? 'Чтение файла не удалось из-за параметров. Заново сверь схему доступного инструмента. Укажи обязательный path, убери лишние поля. Если прочитать файл нельзя, объясни причину и назови непроверенные пункты.'
+      : r.cur.refusal === 'code_mode' ? codeModeHint(s, r.cur)
       : r.cur.refusal === 'editor'
       ? 'Редактор не выполнил запись. Если нужен временный файл, узнай свою папку через workspace_ops({action:"areas"}), создай файл через workspace_ops({action:"write",zone:"temp",path:"<имя>",text:"<содержимое>"}). Для замены прочитай его через read и укажи version. В доступной области output для итогов используй write или replace и сверь stat. Не пытайся обойти запрет на запись в чужую область.'
       : r.cur.refusal === 'execution_policy' ? 'Не повторяй отклонённую команду и не пытайся обойти политику запуска. Продолжи независимые разрешённые шаги и сообщи, если что-то осталось недоступным.'
@@ -5808,7 +5871,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const assess = sourceMessageId && smartEnabled(config, 'context') && s.workRoute?.assessmentPending &&
       hooks.workspaceToolAllowed?.(s, 'assess_work') ? '\n\n' + ASSESS(sourceMessageId) + '\n\n' : ' ';
     r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(),
-      afterRefusal: { sessionId: s.externalSessionId, count: count + 1, sourceMessageId },
+      afterRefusal: { sessionId: s.externalSessionId, count: count + 1, sourceMessageId,
+        ...(r.cur.refusal === 'missing_reply' && { fileRead: true }) },
       text: '[harness] ' + hint + assess + 'Продолжай доступную часть текущего задания, сохраняя исходные требования. Не повторяй выполненные или неподтверждённые операции. Сообщи, что осталось непроверенным.' }];
   }
 
@@ -6061,6 +6125,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (status !== 'error' && !stopped) captureNativeContext(s, r, res);
     if (!r.compressing && !steered && !paused && !reconnecting) planCheck(s, { res, status, stopped, reviving, tools: turnTools, r,
       cleanWorkflowResult: sessionTransport(s) !== 'acp' || res.stopReason === 'end_turn' });
+    if (r.cur?.refusal === 'missing_reply' && !reviving && !stopped && !steered && !paused && !reconnecting &&
+        status === 'idle' && s.incompleteTurn !== s.turnCount && missingToolReply(s, r)) {
+      s.incompleteTurn = s.turnCount;
+      const last = turnTools.at(-1);
+      const args = s.launcherId === 'gigacode' && last?.status === 'error' &&
+        sourceReadKind(last, config.integrations?.pr) === 'file' && gigaFileArgumentsRejected(last.output);
+      s.incompleteReason = args ? 'file_arguments' : 'tool_error';
+      const text = args
+        ? 'Нет итогового ответа. Инструмент чтения файла отклонил параметры. Проверьте обязательный path и лишние поля.'
+        : 'После ошибки инструмента нет итогового ответа. Проверьте последние действия перед продолжением.';
+      addMessage(s, { kind: 'system', text });
+      hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text, actions: ['open'] });
+    }
     emit(s);
     hooks.turnClosed?.(s); // a call of this turn that is no longer polled stops being marked as waited for
     if (s.workerMcpRequest?.legacyResume && !stopped && !reviving) applyWorkerMcp(s);

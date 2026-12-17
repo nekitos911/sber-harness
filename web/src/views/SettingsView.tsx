@@ -692,6 +692,13 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
           </Row>
         )}
       </div>
+      {a.startupInstructions !== undefined && <div className="set-rows">
+        <Row label="Общие правила для агентов" wide hint="Для новых чатов и исполнителей этого профиля во всех проектах. Укажите, когда применять навыки и инструменты. Не добавляйте пароли и ключи.">
+          <Textarea rows={4} maxLength={4096} aria-label="Общие правила для агентов"
+            placeholder="Например, перед правкой сверяй правила проекта."
+            value={a.startupInstructions} onChange={e => set({ startupInstructions: e.target.value })} />
+        </Row>
+      </div>}
       <Advanced id={`agent-${id}`} label="Шаблоны сообщений для задач">
       <div className="set-rows">
         <CommandRow id={id} a={a} set={set} error={fieldError('command')} />

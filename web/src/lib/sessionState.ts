@@ -6,7 +6,12 @@ export type VisualState =
 
 export type IndicatorState = VisualState | 'kids' | 'unknown' | 'verifying' | 'reported' | 'dependency' | 'blocked'
 
-type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait' | 'turnCount' | 'incompleteTurn'>>
+type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait' | 'turnCount' | 'incompleteTurn' | 'incompleteReason'>>
+
+export function missingReply(s: StateInput) {
+  return s.status === 'idle' && s.incompleteTurn != null && s.turnCount === s.incompleteTurn &&
+    !s.waitingFor && !s.interrupted && !s.executionQueued && !s.startWait ? s.incompleteReason : undefined
+}
 
 /** The contract's priority order; fields an older server does not send count as absent. */
 export function sessionVisualState(s: StateInput): VisualState {

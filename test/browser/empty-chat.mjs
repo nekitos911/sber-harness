@@ -968,9 +968,10 @@ async function verifyUnknownContextLimit(server, evaluate) {
     const model = 'fixture-selected';
     const tick = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     try {
-      for (const test of ['missing', 'known', 'zero', 'estimated', 'stale', 'other', 'absent', 'busy', 'expired']) {
+      for (const test of ['missing', 'known', 'configured', 'legacy', 'zero', 'estimated', 'stale', 'other', 'absent', 'busy', 'expired']) {
         const now = Date.now();
-        const limit = ['known', 'stale'].includes(test)
+        const limit = test === 'configured' ? { model, limit: 262144, source: 'configured', precision: 'exact' }
+          : ['known', 'stale'].includes(test)
           ? { model, limit: 200000, source: 'catalogue', precision: 'exact', stale: test === 'stale' } : null;
         const load = ['busy', 'expired'].includes(test)
           ? { level: 'high', at: now - 120000, expiresAt: test === 'expired' ? now - 1 : now + 150000, source: 'catalogue' } : null;
@@ -978,7 +979,7 @@ async function verifyUnknownContextLimit(server, evaluate) {
           agents: s.agents.map(a => a.id === 'mock' ? { ...a, models: [{ id: model, available: true, contextWindow: limit, load }] } : a),
           sessions: s.sessions.map(c => c.id !== id ? c : { ...c, status: 'idle', turnCount: 1, model, cliModel: model,
             context: test === 'absent' ? null : { model: test === 'other' ? 'earlier' : model, tokens: test === 'zero' ? 0 : 154862, at: now, turn: 1 },
-            contextWindow: limit, contextMatchesWindow: test !== 'other',
+            contextWindow: limit, contextLimit: ['other', 'legacy'].includes(test) ? 262144 : null, contextMatchesWindow: test !== 'other',
             contextGauge: test === 'estimated' ? { used: 4000, estimated: true, percent: null, level: 'unknown' } : null }),
         }));
         await tick();
@@ -994,6 +995,8 @@ async function verifyUnknownContextLimit(server, evaluate) {
           width: button.getBoundingClientRect().width,
           hint: button.getAttribute('aria-label'),
           fill: !!button.querySelector('.ctx-fill'),
+          fraction: button.querySelector('.ctx-fill') ? 1 - Number(button.querySelector('.ctx-fill').getAttribute('stroke-dashoffset')) /
+            Number(button.querySelector('.ctx-fill').getAttribute('stroke-dasharray')) : null,
           preview: preview?.innerText || '',
           fits: button.scrollWidth <= button.clientWidth + 1,
         };
@@ -1018,14 +1021,67 @@ async function verifyUnknownContextLimit(server, evaluate) {
   assert.equal(result.absent.text, '');
   assert.match(result.busy.preview, /высокая/i);
   assert.match(result.expired.preview, /устарели/i);
+  const controls = await evaluate(async id => {
+    const { getState, setState, setDraft } = await import('/src/store.ts');
+    const saved = getState();
+    const chat = saved.sessions.find(s => s.id === id);
+    const tick = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const find = css => document.querySelector('.tabpanel:not([hidden]) ' + css);
+    const priorDraft = saved.drafts[id] || '';
+    const values = {};
+    try {
+      setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...c, turnCount: 2, status: 'idle',
+        incompleteTurn: 2, incompleteReason: 'file_arguments' } : c) }));
+      await tick();
+      values.status = find('.chat-head-state')?.textContent;
+      const draft = find('.chat-alert button.link-btn');
+      draft?.click();
+      await tick();
+      values.draft = getState().drafts[id];
+      values.preserved = !find('.chat-alert button.link-btn');
+      setDraft(id, priorDraft);
+      const change = canStop => setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...chat, bgShells: ['bg-check'] } : c),
+        messages: { ...s.messages, [id]: [{ id: 'bg-check', sessionId: id, turn: 1, at: Date.now(), kind: 'tool', text: 'run_shell_command',
+          tool: { id: 'cmd', name: 'run_shell_command', status: 'ok', input: { command: 'mvn.cmd -o test', is_background: true },
+            bgShell: { command: 'mvn.cmd -o test', state: 'running', verifiedAt: Date.now(), startedAt: Date.now(), canStop,
+              stopReason: canStop ? undefined : 'Не подтверждён процесс' } } }] } }));
+      change(false);
+      await tick();
+      find('.chat-activity-toggle')?.click();
+      await tick();
+      const lock = document.querySelector('.chat-stop-reason summary');
+      values.compact = !!lock?.querySelector('svg') && !lock.textContent.trim() && lock.offsetWidth <= 36;
+      lock?.click();
+      await tick();
+      const line = lock?.closest('.chat-activity-row');
+      const reason = document.querySelector('.chat-stop-reason small');
+      values.reason = reason?.getBoundingClientRect().height > 0 && reason.innerText.includes('Не подтверждён процесс') &&
+        line.scrollWidth <= line.clientWidth + 1;
+      change(true);
+      await tick();
+      values.stop = !!document.querySelector('.chat-activity-row [aria-label="Остановить фоновую команду"]') &&
+        !document.querySelector('.chat-stop-reason');
+      find('.chat-activity-toggle')?.click();
+    } finally {
+      setDraft(id, priorDraft);
+      setState(s => ({ sessions: s.sessions.map(c => c.id === id ? chat : c), messages: { ...s.messages, [id]: saved.messages[id] || [] } }));
+    }
+    return values;
+  }, id);
+  assert.equal(controls.status, 'Нет итогового ответа');
+  assert.match(controls.draft, /укажи path/);
+  assert.ok(controls.preserved && controls.compact && controls.reason && controls.stop, JSON.stringify(controls));
+  assert.equal((await server.api('GET', '/api/sessions/' + id + '/messages')).body.length, 0, 'draft does not submit a request');
   for (const [name, sample] of Object.entries(result)) {
     assert.ok(sample.fits, name);
     assert.ok(sample.ring, name);
-    const expected = { missing: '154.9k', zero: '0', estimated: '4k', stale: '154.9k', busy: '154.9k', expired: '154.9k' }[name];
-    assert.equal(sample.text, expected ?? '', name);
-    assert.ok(expected ? sample.width > result.known.width && sample.width < 94 : sample.width === result.known.width, name);
-    assert.equal(sample.dashed, name !== 'known', name);
-    if (name !== 'known') {
+    assert.equal(sample.text, '', name);
+    assert.equal(sample.width, result.known.width, name);
+    const known = ['known', 'configured', 'legacy'].includes(name);
+    assert.equal(sample.dashed, !known, name);
+    if (known) {
+      assert.ok(Math.abs(sample.fraction - 154862 / (name === 'known' ? 200000 : 262144)) < 0.00001, name);
+    } else {
       assert.equal(sample.fill, false);
       assert.doesNotMatch(sample.hint, /%/);
     }

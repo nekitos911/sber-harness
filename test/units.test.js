@@ -6,7 +6,7 @@ import path from 'node:path';
 import { render } from '../server/orchestration.js';
 import { readRegistry } from '../server/registry.js';
 import { findLiteralSecrets } from '../server/config.js';
-import { expandCommand } from '../server/launchers.js';
+import { expandCommand, gigaShellInput, gigaShellReceipt } from '../server/launchers.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from '../server/background-agents.js';
 import { exitCodeText } from '../server/runner.js';
 import { tmpDir, rmrf } from './helpers.js';
@@ -202,6 +202,46 @@ test('a background sub-agent\'s answer without a result line: its last text-only
   // a result line, where a CLI writes one, still wins at once
   fs.appendFileSync(file, `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'итог' })}\n`);
   assert.deepEqual(backgroundResult(file), { output: 'итог', isError: false });
+});
+
+test('only a bound ACP shell and a matching native receipt can request a local Maven inspection', () => {
+  const updates = fs.readFileSync(new URL('./fixtures/gigacode.acp-toolcall.ndjson', import.meta.url), 'utf8')
+    .trim().split(/\r?\n/).filter(line => line.includes('call_shell4')).map(line => JSON.parse(line).params.update);
+  const [start, progress, end] = updates;
+  const receipt = backgroundShell(fs.readFileSync(new URL('./fixtures/gigacode.background-shell.txt', import.meta.url), 'utf8'));
+  const command = 'mvn.cmd -o clean verify';
+  const running = { ...progress, rawInput: { command } };
+  const completed = { ...end, rawOutput: undefined };
+  const replay = (...frames) => {
+    const calls = new Map();
+    for (const update of frames) gigaShellInput(calls, update);
+    return calls.get(start.toolCallId);
+  };
+  const shape = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.background-shell-fields.json', import.meta.url), 'utf8'));
+  const actual = { command, timeout: 60000, description: 'build', directory: 'C:\\repo', is_background: shape.is_background };
+  assert.equal(shape.name, start._meta.toolName);
+  assert.deepEqual(Object.keys(actual), shape.inputKeys);
+  const active = { ...running, rawInput: actual };
+  const input = replay(start, active, completed);
+  assert.equal(gigaShellReceipt(input, receipt, actual), true);
+  assert.equal(gigaShellReceipt(replay(start, running, completed), receipt, { command }), false);
+  assert.equal(gigaShellReceipt(replay(start, active, { ...running, rawInput: { run_in_background: false } }, completed), receipt, actual), false);
+  assert.equal(gigaShellReceipt(replay(start, { ...active, rawInput: { ...actual, is_background: 'true' } }, completed), receipt, actual), false);
+  assert.equal(gigaShellReceipt(input, receipt, { command }), true);
+  assert.equal(gigaShellReceipt(input, receipt, { command: command + ' test' }), false);
+  assert.equal(gigaShellReceipt(input, { ...receipt, pid: null }, { command }), false);
+  assert.equal(gigaShellReceipt(input, { ...receipt, statusFile: receipt.statusFile + '.old' }, { command }), false);
+  assert.equal(gigaShellReceipt(input, { ...receipt, outputFile: 'other.output' }, { command }), false);
+  assert.equal(gigaShellReceipt(replay(start, running, { ...running, rawInput: { run_in_background: true } }, completed),
+    receipt, { run_in_background: true }), true);
+  for (const frames of [[running, completed], [start, completed], [start, running, start, running, completed],
+    [start, running, { ...running, rawInput: { command: 'other' } }, completed],
+    [start, running, { ...running, rawInput: { remote: true } }, completed],
+    [start, running, { ...running, rawInput: { run_in_background: false } }, completed],
+    [start, running, { ...completed, status: 'failed' }],
+    [start, running, { ...completed, _meta: { ...end._meta, serverId: 'other' } }],
+    [start, { ...running, _meta: { ...progress._meta, provenance: 'mcp' } }, completed],
+  ]) assert.equal(gigaShellReceipt(replay(...frames), receipt, { command }), false);
 });
 
 test('a background shell launch: its id, pid and files; its status file in any layout', () => {

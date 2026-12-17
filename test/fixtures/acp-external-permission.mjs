@@ -213,6 +213,44 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const attempt = 1 + (attempts.get(sessionId) ?? 0);
   attempts.set(sessionId, attempt);
+  const fileMode = process.env.MOCK_FILE_ARGUMENTS;
+  if (fileMode && (attempt === (fileMode === 'followup' ? 2 : 1) || fileMode === 'repeat')) {
+    const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    const call = (toolName, n, failure, serverId = 'sourcecontrol') => {
+      const toolCallId = 'file-' + n;
+      update({ sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput: {},
+        _meta: serverId ? { toolName: 'mcp__' + serverId + '__' + toolName, provenance: 'mcp', serverId }
+          : { toolName, provenance: 'builtin' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId, status: failure ? 'failed' : 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: failure || 'ok' } }] });
+    };
+    say('Продолжаю в том же чате.');
+    if (fileMode === 'followup') {
+      // Synthetic mix of discovery, context and ticket reads before the three observed refusals.
+      for (let i = 0; i < 2; i++) {
+        call('tool_search', 'find-' + i, null, null);
+        call('assess_work', 'assess-' + i, i ? null : 'TOOL_ERROR', 'harness');
+        call('inspect_context', 'inspect-' + i, null, 'harness');
+      }
+      call('workflow_skill', 'skill', null, 'harness');
+      for (let i = 0; i < 3; i++) call('fixture_getTaskContext', 'context-' + i, i ? null : 'TOOL_ERROR', 'fixture');
+      call('fixture_search', 'search', null, 'fixture');
+      call('sbertrack_findIssues', 'locate', 'TOOL_ERROR', 'onework');
+      for (let i = 0; i < 2; i++) call('sbertrack_getIssue', 'issue-' + i, null, 'onework');
+    }
+    call('git_get_pull_request', 'one', null);
+    call('git_get_pull_request', 'two', null);
+    if (fileMode === 'write') call('edit_item', 'change', null);
+    const errors = fs.readFileSync(new URL('./gigacode.file-arguments.txt', import.meta.url), 'utf8').trim().split(/\r?\n/);
+    for (const [i, error] of errors.entries()) call('git_get_file_content', i, fileMode === 'other' ? 'Remote service unavailable' : error,
+      fileMode === 'foreign' ? 'other' : 'sourcecontrol');
+    if (fileMode === 'answered') say('Проверка заблокирована. Нужен путь к документу.');
+    if (fileMode === 'queue') {
+      fs.writeFileSync(process.env.MOCK_PERMISSION_GATE + '.ready', '');
+      for (let i = 0; i < 400 && !fs.existsSync(process.env.MOCK_PERMISSION_GATE); i++) await pause(25);
+    }
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (/^#fixture-choose-team\s*$/m.test(text)) {
     try { await chooseTeam(bridges.get(sessionId), update); }
     catch (error) { return send({ id, error: { code: -32603, message: error.message } }); }

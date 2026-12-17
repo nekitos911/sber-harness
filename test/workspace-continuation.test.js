@@ -7,7 +7,7 @@ import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const cliEntry = fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url));
 
-async function exercise(t, directive, env = {}, { enabled = false, queue = false, project = false } = {}) {
+async function exercise(t, directive, env = {}, { enabled = false, queue = false, project = false, followThrough = true } = {}) {
   const root = tmpDir();
   makeRepo(path.join(root, 'repo'));
   const shim = path.join(root, 'fixture.cmd');
@@ -20,6 +20,7 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   }));
   fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
   const h = await startTestServer({ workspaces: { root, repos: ['repo'] }, recovery: { autoResume: true },
+    orchestration: { smartFeatures: { followThrough } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry, isolatedHome: true,
       modelsDiscovery: null, transport: 'acp', approvalMode: 'auto', approvalModes: ['auto', 'default', 'plan'],
       userSettingsPath, env: { ...env, MOCK_PERMISSION_LOG: log, ...(queue && { MOCK_PERMISSION_GATE: gate }) } } } });
@@ -28,6 +29,14 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
     kind: 'chat', agent: 'fixture', cwd: project ? path.join(root, 'repo') : root,
   });
   const route = '/api/sessions/' + chat.id;
+  const prior = env.MOCK_FILE_ARGUMENTS === 'followup' ? 1 : 0;
+  if (prior) {
+    assert.equal((await h.api('POST', route + '/messages', { text: 'Начни проверку', clientMessageId: 'first-message' })).status, 200);
+    await waitFor(async () => {
+      const state = (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
+      return state.turnCount === 1 && state.status === 'idle' && !state.turnClosing;
+    });
+  }
   const clientMessageId = 'validation-input';
   const res = await fetch(h.srv.url + route + '/attachments?name=work.zip', {
     method: 'POST', headers: { 'x-harness-token': h.srv.token }, body: Buffer.from('archive fixture'),
@@ -44,7 +53,7 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   }
   const state = await waitFor(async () => {
     const s = (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
-    return s.turnCount >= (queue ? 2 : 1) && !s.turnClosing && !s.executionQueued && s.status !== 'running' && s;
+    return s.turnCount >= prior + (queue ? 2 : 1) && !s.turnClosing && !s.executionQueued && s.status !== 'running' && s;
   });
   if (project) assert.ok(!state.atRoot && !state.parentId);
   else assert.ok(state.routingId && state.readOnly && state.atRoot);
@@ -53,15 +62,58 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   const receipt = (await h.api('GET', route + '/delivery/' + clientMessageId)).body.receipt;
   assert.equal(receipt.state, 'completed', 'the provider received the prompt even if the tool was denied');
   const users = messages.filter(m => m.kind === 'user' && m.from === 'user');
-  assert.equal(users.length, queue ? 2 : 1);
-  assert.equal(users[0].text, text);
-  assert.equal(users[0].deliveryState, 'completed');
+  assert.equal(users.length, prior + (queue ? 2 : 1));
+  assert.equal(users[prior].text, text);
+  assert.equal(users[prior].deliveryState, 'completed');
   assert.ok(!messages.some(m => /Остановлено пользователем/.test(m.text)));
   assert.ok(!messages.some(m => /canceled by the user/i.test(m.tool?.output)));
   assert.ok(!state.interrupted && !state.acpRecovery && !state.startBlocked);
   assert.equal(state.status, 'idle');
   return { prompts, messages, state };
 }
+
+const fileTurn = (t, mode, opts) => exercise(t, '#read-required', { MOCK_FILE_ARGUMENTS: mode }, { project: true, ...opts });
+
+test('silent MCP failures: one schema hint in the same project chat without replaying the human request', async t => {
+  const { prompts, messages, state } = await fileTurn(t, 'recover');
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[1].text, /схем.*path/is);
+  assert.doesNotMatch(prompts[1].text, /Собери контракты|work\.zip|#read-required/);
+  assert.equal(messages.filter(m => m.tool?.status === 'error').length, 3);
+  assert.equal(messages.filter(m => m.kind === 'assistant').at(-1).text, 'Mock response');
+  assert.equal(state.incompleteTurn, undefined);
+});
+
+test('silent MCP failures: second turn with 19 calls including discovery, skills and a task lookup', async t => {
+  const { prompts, messages, state } = await fileTurn(t, 'followup');
+  assert.equal(messages.filter(m => m.kind === 'tool' && m.turn === 2).length, 19);
+  assert.equal(prompts.length, 3);
+  assert.equal(new Set(prompts.map(p => p.sessionId)).size, 1);
+  assert.match(prompts[2].text, /схем.*path/is);
+  assert.doesNotMatch(prompts[2].text, /Собери контракты|Начни проверку|work\.zip|#read-required/);
+  assert.equal(state.incompleteTurn, undefined);
+});
+
+for (const mode of ['repeat', 'other', 'write', 'disabled', 'foreign']) test('silent MCP failures: visible incomplete result, bounded continuation — ' + mode, async t => {
+  const { prompts, messages, state } = await fileTurn(t, mode, { followThrough: mode !== 'disabled' });
+  assert.equal(prompts.length, mode === 'repeat' ? 2 : 1);
+  assert.equal(state.incompleteTurn, state.turnCount);
+  assert.equal(state.incompleteReason, mode === 'other' || mode === 'foreign' ? 'tool_error' : 'file_arguments');
+  assert.equal(state.lastAcpTurn.stopReason, 'end_turn');
+  assert.ok(messages.some(m => m.kind === 'system' && /нет итогового ответа/i.test(m.text)));
+});
+
+test('silent MCP failures: a real reply or newer queued request wins', async t => {
+  const replied = await fileTurn(t, 'answered');
+  assert.equal(replied.prompts.length, 1);
+  assert.equal(replied.state.incompleteTurn, undefined);
+  const queued = await fileTurn(t, 'queue', { queue: true });
+  assert.equal(queued.prompts.length, 2);
+  assert.match(queued.prompts[1].text, /Уточни отчёт/);
+  assert.equal(queued.state.incompleteTurn, undefined);
+  assert.ok(!queued.messages.some(m => m.kind === 'system' && /нет итогового ответа/i.test(m.text)));
+});
 
 for (const [label, directive, env] of [
   ['нет доступа к внешнему MCP', '#mcp-permission', {}],

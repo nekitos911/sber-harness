@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -39,6 +39,7 @@ test('Windows requires batch approval even before any child starts', windows, as
   assert.equal(await proveShellChild({ ...run, rejected: value => { reason = value; } }), null);
   assert.match(reason, /подтверждения запуска/);
   assert.equal(await proveShellChild({ ...run, approvedBatch: 'true' }), null);
+  assert.equal(await proveShellChild({ ...run, nativeMaven: true }), null);
   const proof = await proveShellChild({ ...run, approvedBatch: true });
   assert.ok(proof);
   assert.equal(await proof.stop(), true);
@@ -95,6 +96,129 @@ for (const changed of [false, true]) test('Windows stops only a verified local b
   await waitPidGone(child);
   assert.equal(await proof.stop(), false);
 });
+
+async function startMaven(t, { log, fork, wrapper, foreign } = {}) {
+  const cwd = tmpDir('local maven ');
+  const home = path.join(cwd, 'maven');
+  const java = path.join(cwd, 'jdk', 'bin', 'java.exe');
+  const mvn = path.join(home, 'bin', 'mvn.cmd');
+  const boot = path.join(home, 'boot', 'plexus-classworlds-2.8.0.jar');
+  const config = path.join(home, 'bin', 'm2.conf');
+  const core = path.join(home, 'lib', 'maven-core-3.9.6.jar');
+  const surefire = path.join(cwd, 'module', 'target', 'surefire');
+  const jar = path.join(surefire, 'surefirebooter-123.jar');
+  const agent = path.join(cwd, 'repo', 'org', 'jacoco', 'org.jacoco.agent', '0.8.12', 'org.jacoco.agent-0.8.12-runtime.jar');
+  for (const file of [mvn, boot, core, java, jar, agent]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  for (const file of [boot, core, config, jar, agent]) fs.writeFileSync(file, '');
+  const stub = path.join(cwd, 'java.cs');
+  fs.writeFileSync(stub, [
+    'using System; using System.Diagnostics; using System.IO; using System.Threading;',
+    'class Fixture {',
+    '  public static void Main(string[] args) {',
+    '    bool leaf = Array.IndexOf(args, "-jar") >= 0;',
+    '    File.WriteAllText(leaf ? "fork-pid" : "launcher-pid", Process.GetCurrentProcess().Id.ToString());',
+    '    Process child = null;',
+    '    for (int i = 0; i < 2500 && !File.Exists("finish"); i++) {',
+    '      if (!leaf && child == null && File.Exists("fork")) {',
+    '        child = Process.Start(new ProcessStartInfo(File.ReadAllText("fork-exe"), File.ReadAllText("fork-args"))',
+    '          { UseShellExecute = false, CreateNoWindow = true });',
+    '      }',
+    '      Thread.Sleep(20);',
+    '    }',
+    '    if (child != null) child.WaitForExit(3000);',
+    '  }',
+    '}',
+  ].join('\n'));
+  const framework = path.join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  execFileSync(framework, ['/nologo', '/out:' + java, stub], { cwd, windowsHide: true });
+  const quote = value => '"' + value + '"';
+  const forkArgs = [
+    '-ea', quote('-javaagent:' + agent + '=destfile=' + path.join(cwd, 'module', 'target', 'coverage.exec')),
+    '-jar', quote(foreign ? jar.replace('surefirebooter-', 'other-') : jar), quote(surefire), '2026-12-16T00-00-00_1',
+    'jvmRun1', 'surefire-123.tmp', 'surefire_0-123.tmp',
+  ].join(' ');
+  fs.writeFileSync(path.join(cwd, 'fork-exe'), wrapper ? process.env.ComSpec : java);
+  fs.writeFileSync(path.join(cwd, 'fork-args'), wrapper ? '/d /X /C "' + quote(java) + ' ' + forkArgs + '"' : forkArgs);
+  if (fork) fs.writeFileSync(path.join(cwd, 'fork'), '');
+  fs.writeFileSync(mvn, ['@echo off', [
+    quote(java), '-Xmx1g', '--enable-native-access=ALL-UNNAMED', '-Dmaven.wagon.http.retryHandler.count=2',
+    '-classpath', quote(boot), quote('-Dclassworlds.conf=' + config), quote('-Dmaven.home=' + home),
+    quote('-Dlibrary.jansi.path=' + path.join(home, 'lib', 'jansi-native')),
+    quote('-Dmaven.multiModuleProjectDirectory=' + cwd), 'org.codehaus.plexus.classworlds.launcher.Launcher', '%*',
+  ].join(' '), ''].join('\r\n'));
+  const logfile = path.join(cwd, 'test.log');
+  const command = quote(mvn) + ' -o -Dexample.flag=value ' + (log ? 'test > ' + quote(logfile) +
+    ' 2>&1 & findstr /i "BUILD ERROR FAIL"' + (log === 2 ? ' | findstr /v "jacoco instrument"' : '') : 'clean verify');
+  const script = [
+    "const child = require('node:child_process').spawn(process.env.ComSpec, ['/d','/s','/c', '\"'+process.argv[1]+'\"'],",
+    "{ windowsHide:true, windowsVerbatimArguments:true, stdio:'ignore' });",
+    "console.log(child.pid);child.once('exit',()=>process.exit(0));",
+  ].join('\n');
+  const at = Date.now();
+  const parent = spawn(process.execPath, ['-e', script, command], { cwd, windowsHide: true });
+  const ended = once(parent, 'exit');
+  t.after(async () => { fs.writeFileSync(path.join(cwd, 'finish'), ''); await ended; rmrf(cwd); });
+  const [line] = await once(parent.stdout, 'data');
+  const shell = { pid: Number(line), command, id: 'bg_maven', startedAt: Date.now() };
+  const pidFrom = file => waitFor(() => fs.existsSync(path.join(cwd, file)) && Number(fs.readFileSync(path.join(cwd, file))));
+  const launcher = await pidFrom('launcher-pid');
+  return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true };
+}
+
+for (const options of [{ log: 2, fork: true, wrapper: true }, { log: 1, fork: true }, {}]) {
+  test('Windows stops only the verified native Maven chain ' + JSON.stringify(options), windows, async t => {
+    const run = await startMaven(t, options);
+    const fork = options.fork && await run.forkPid();
+    let reason;
+    const rejected = value => { reason = value; };
+    assert.equal(await proveShellChild({ ...run, nativeMaven: false, rejected }), null);
+    assert.match(reason, options.log ? /сопоставить/ : /подтверждения запуска/);
+    assert.equal(await proveShellChild({ ...run, nativeMaven: 'true' }), null);
+    assert.equal(await proveShellChild({ ...run, cwd: path.dirname(run.cwd), rejected }), null);
+    assert.match(reason, /аргументами/);
+    assert.equal(await proveShellChild({ ...run, parent: { pid: process.pid, exitCode: null, signalCode: null }, rejected }), null);
+    assert.match(reason, /владелец/);
+    if (options.log === 2) {
+      for (const command of [
+        run.shell.command + ' & echo unexpected',
+        run.shell.command.replace('findstr /v', 'more /v'),
+        run.shell.command.replace(' -o ', ' '),
+        run.shell.command.replace(run.logfile, '\\\\server\\share\\test.log'),
+        run.shell.command.replace(run.logfile, 'C:\\local\\..\\test.log'),
+      ]) {
+        assert.equal(await proveShellChild({ ...run, shell: { ...run.shell, command }, rejected }), null);
+        assert.match(reason, /форма локальной команды Maven/);
+      }
+      assert.equal(await proveShellChild({ ...run, shell: { ...run.shell, command: run.shell.command.replace('value', 'other') }, rejected }), null);
+      assert.match(reason, /точно сопоставить/);
+    }
+    const proof = await proveShellChild({ ...run, rejected });
+    assert.ok(proof, reason);
+    assert.equal(await proof.stop(rejected), true, reason);
+    for (const pid of [run.shell.pid, run.launcher, fork].filter(Boolean)) await waitPidGone(pid);
+  });
+}
+
+for (const foreign of [false, true]) {
+  test('Windows refuses a changed or foreign Maven fork, foreign=' + foreign, windows, async t => {
+    const run = await startMaven(t, { log: 2, fork: foreign, foreign });
+    let reason;
+    const rejected = value => { reason = value; };
+    if (foreign) {
+      await run.forkPid();
+      assert.equal(await proveShellChild({ ...run, rejected }), null);
+      assert.match(reason, /цепочка запуска Maven/);
+    } else {
+      const proof = await proveShellChild({ ...run, rejected });
+      assert.ok(proof, reason);
+      fs.writeFileSync(path.join(run.cwd, 'fork'), '');
+      await run.forkPid();
+      assert.equal(await proof.stop(rejected), false);
+      assert.match(reason, /Состав процессов Maven изменился/);
+    }
+    for (const pid of [run.shell.pid, run.launcher, await run.forkPid()]) process.kill(pid, 0);
+  });
+}
 
 function fixture(packageRun = false) {
   const cwd = tmpDir('local shell ');
