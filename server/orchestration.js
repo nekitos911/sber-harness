@@ -3,7 +3,7 @@
 import { checkArgs } from './tool-arguments.js';
 import { executionLimits, limiter } from './execution-admission.js';
 import { insidePath, samePath } from './workspace-paths.js';
-import { verificationInstructions, buildAgentInstructions, nativeStageInstructions, PREPARE_TEAM, teamPlanGuide, scopeHint, NO_SUBAGENTS, WORKTREE_RULE } from './agent-instructions.js';
+import { verificationInstructions, buildAgentInstructions, nativeStageInstructions, PREPARE_TEAM, teamPlanGuide, sharedWriterRoute, sharedWriterGuide, scopeHint, NO_SUBAGENTS, WORKTREE_RULE } from './agent-instructions.js';
 import { hiddenSkill, isSddProcedureName, skillInvocationBlock, taskSkillCatalog } from './sdd-workflows.js';
 import { workflowSkillPhase } from './workflow-skills.js';
 import { pageChatHistory, redactHistory } from './acp-recovery.js';
@@ -4475,10 +4475,26 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workflow_prepare',
-      description: 'Record authority and checked sources before writing. Select workspaceIds for a projects-folder workflow.',
-      inputSchema: obj({ workScope: workScopeSchema, sources: { type: 'array', items: { type: 'object' } }, criteria: strArr('itemized requirements'), paths: strArr('actual files in scope'), risks: strArr('confirmed risk factors'), obvious: { type: 'boolean' }, estimatedLines: { type: 'number' }, coverage: { type: 'object', description: 'Complex native work: requirements [{id,criterion,sourceRefs}], context [{ref,reason}], retire [{id,messageId}], compatibility {mode,reason,workspaceId?,comparisons:[{requirementId,left:{workspaceId,path},right:{workspaceId,path}}]}' }, audit: { type: 'array', items: { type: 'object' }, description: 'For SA+SDD: {id,code,decision,reason} per requirement' }, workspaceIds: strArr('registered project IDs'),
+      description: 'Record authority and checked sources before writing. Select workspaceIds for a projects-folder workflow. sources lists files with path, not message IDs. Cite user messages in coverage.requirements[].sourceRefs using briefSources from inspect_context and read_chat_history(scope="requirements"). Line numbers are one-based and inclusive.',
+      inputSchema: obj({ workScope: workScopeSchema, sources: { type: 'array', description: 'Existing SA or SDD documents only. Use [] if none.', items: {
+        type: 'object', required: ['kind', 'path'], properties: {
+          kind: { type: 'string', enum: ['sa', 'sdd'] }, path: str('Existing document path or observed URL'),
+          workspaceId: str('Registered source project'), required: { type: 'boolean' },
+          revision: str('Shared-folder SDD only: local commit SHA or refs/heads/... or refs/remotes/... in workspaceId. Use path openspec/changes/<change> once. Reads the bundle without checkout.'),
+        },
+      } }, criteria: strArr('itemized requirements'), paths: strArr('actual files in scope'), risks: strArr('confirmed risk factors'), obvious: { type: 'boolean' }, estimatedLines: { type: 'number' }, coverage: { type: 'object', description: 'Use ref={messageId,fromLine,toLine}. requirements [{id,criterion,sourceRefs:[ref]}], optional context [{ref,reason}] for non-requirement message lines only, retire [{id,messageId}], for multiple projects include compatibility {mode:required|independent,reason,workspaceId (required for mode=required),comparisons?:[{requirementId,left:{workspaceId,path},right:{workspaceId,path}}]}' }, audit: { type: 'array', items: { type: 'object' }, description: 'For SA+SDD: {id,code,decision,reason} per requirement' }, workspaceIds: strArr('registered project IDs'),
         profile: str('FAST, STANDARD or STRICT', { enum: ['FAST', 'STANDARD', 'STRICT'] }), conflict: str('unresolved discrepancy'), change: str('confirmed OpenSpec change ID for the selected SDD'), validateRequired: { type: 'boolean' }, validateProcedure: str('exact validation procedure only when explicitly required, otherwise omit'), verifyRequired: { type: 'boolean' }, verifyProcedure: str('exact required procedure name, e.g. opsx-verify'), reviewRequired: { type: 'boolean', description: 'Require one independent review when required by the task' }, independentModel: { type: 'boolean', description: 'Requires two distinct reviewer families, both different from the observed implementer family' } }, ['sources', 'criteria']),
       run: async (args, caller) => {
+        const context = args.coverage?.context;
+        if (Array.isArray(context)) {
+          const index = context.findIndex(item => typeof item?.ref?.messageId !== 'string');
+          if (index >= 0) {
+            const hint = `coverage.context[${index}].ref ожидает {messageId, fromLine, toLine} из briefSources. Если все строки учтены в requirements, опусти context. Названия задач сюда не входят.`;
+            throw Object.assign(new Error(hint), { status: 400, details: {
+              tool: 'workflow_prepare', code: 'ADMISSION_REJECTED', execution: 'not_executed', retry: 'after_correction', hint,
+            } });
+          }
+        }
         const result = await native.prepare(caller, args);
         const { phase } = native.state(caller);
         const methodContext = native.methodResponse(caller, phase === 'preparing' ? 'requirements' : phase === 'implementing' ? 'implementation' : null);
@@ -4677,12 +4693,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'read_chat_history',
-      description: 'Read prior visible messages in your own Harness chat, including earlier provider attempts. Set scope=requirements for user instructions and answers. Pass next as cursor until it is null.',
+      description: 'Read prior visible messages in your own Harness chat, including earlier provider attempts. Set scope=requirements for user instructions and answers, including the current WorkRun request. Pass next as cursor until it is null.',
       inputSchema: obj({ scope: str('all or requirements', { enum: ['all', 'requirements'] }), cursor: str('continuation cursor from the previous page') }),
       run: (args, caller) => {
         if (!caller) fail(403, 'История доступна только из своего чата');
         if (Object.keys(args).some((key) => key !== 'scope' && key !== 'cursor')) fail(400, 'Можно указать только scope и cursor');
-        return pageChatHistory(sessions.historyForRecovery(caller.id), args, caller.parentId);
+        return pageChatHistory(sessions.historyForRecovery(caller.id, args.scope), args, caller.parentId);
       },
     },
     {
@@ -4994,13 +5010,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           return plan;
         }
         const executionMode = c?.workRoute?.executionMode;
-        const team = executionMode === 'team' && !c.parentId && !c.orchestrationPlan && !c.workRoute?.planId &&
+        const writer = sharedWriterRoute(c) && nativeLead(c);
+        const team = (executionMode === 'team' || writer) && !c.parentId && !c.orchestrationPlan && !c.workRoute?.planId &&
           toolAllowed('submit_plan', c) && !sessions.children(c.id).some(child => !child.archived &&
             db.closedTeamPlans?.[child.plan?.planId]?.plan.owner !== c.id);
         if (team && nativeLead(c)) {
           const { phase } = native.state(c);
           const nextAction = phase === 'preparing' ? 'workflow_prepare' : phase === 'implementing' ? 'submit_plan' : null;
-          return { hasPlan: false, executionMode, ...(nextAction && { nextAction }), hint: teamPlanGuide(c, true) };
+          return { hasPlan: false, executionMode, ...(nextAction && { nextAction }), hint: writer ? sharedWriterGuide(phase) : teamPlanGuide(c, true) };
         }
         return { hasPlan: false, ...(executionMode && { executionMode }),
           ...(team && { nextAction: 'submit_plan', hint: 'Сверь workspace_list. Для независимых результатов передай один submit_plan с узлами и точными путями. План GigaCode сам по себе исполнителей не запускает.' }) };

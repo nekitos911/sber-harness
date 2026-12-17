@@ -966,8 +966,6 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ctx-ring { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; flex-shrink: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; }
 .ctx-ring:hover { background: var(--deck-2); }
 .ctx-anchor { display: inline-flex; position: relative; flex: none; }
-.ctx-preview { position: absolute; z-index: 4; inset-inline-end: 0; bottom: 100%; display: grid; gap: 7px; width: min(230px, 60vw); padding: 10px 12px; border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--deck); color: var(--ink); box-shadow: var(--shadow-pop); font-size: 12px; }
-.ctx-preview small { color: var(--ink-2); }
 .ctx-ring:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .ctx-track { fill: none; stroke: color-mix(in srgb, var(--ink-3) 68%, var(--deck-2)); stroke-width: 2; }
 .ctx-fill { fill: none; stroke: var(--ink-3); stroke-width: 2; stroke-linecap: round; transition: stroke-dashoffset 400ms var(--ease-out), stroke 200ms ease; }

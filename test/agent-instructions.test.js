@@ -78,6 +78,7 @@ test('routed instructions distinguish direct tools from deciding whether indepen
     const text = buildAgentInstructions(lead, { ...context, ...grants });
     assert.equal(text.includes('локальную правку выполни сам'), !!grants.rootEditors?.length);
     assert.equal(text.includes('Простые команды выполни сам'), !!grants.rootShell && !grants.rootEditors);
+    assert.equal(text.includes('Не ищи shell через tool_search'), !grants.rootShell);
     assert.match(text, /При выборе связанной локальной правки.*Для подтверждённой команды/);
     assert.doesNotMatch(text, /Оценка поручения|Оцени объём через assess_work/);
     assert.match(text, /workspaceId, результат, критерии и зависимости/);

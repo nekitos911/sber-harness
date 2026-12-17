@@ -1,12 +1,20 @@
 import { useState } from 'react'
-import { CircleCheck, TriangleAlert } from 'lucide-react'
+import { CircleCheck, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api'
-import { useFeature } from '../store'
-import { loadAgentMeta, useAgentMeta } from '../lib/agents'
+import { useFeature, useStore } from '../store'
+import { loadAgentMeta, useAgentMeta, useOrchestrationSkillAgent } from '../lib/agents'
 import { runAction, useActionJob } from '../lib/jobs'
-import { Button } from './ui'
+import { Button, IconButton } from './ui'
 
-export function HarnessSkillInstall({ id }: { id: string }) {
+export function MissingOrchestrationSkill() {
+  const agent = useOrchestrationSkillAgent()
+  const connected = useStore(s => s.loaded && s.conn === 'open' && !s.authExpired)
+  const [dismissed, setDismissed] = useState<string[]>([])
+  if (!connected || !agent || dismissed.includes(agent)) return null
+  return <HarnessSkillInstall key={agent} id={agent} dismiss={() => setDismissed(ids => [...ids, agent])} />
+}
+
+export function HarnessSkillInstall({ id, dismiss }: { id: string; dismiss?: () => void }) {
   const meta = useAgentMeta(id)
   const state = meta?.skills?.['harness-orchestration']
   const supported = useFeature('skills-install')
@@ -24,6 +32,16 @@ export function HarnessSkillInstall({ id }: { id: string }) {
     setConfirm(false)
     loadAgentMeta(id, true)
   }, { inline: true, onError: message => { setError(message); loadAgentMeta(id, true) } })
+  if (dismiss) return state === 'missing' ? <section className="missing-orchestration" aria-label="Навык оркестрации">
+    <TriangleAlert aria-hidden />
+    <div role="status">
+      <strong>Не установлен навык оркестрации</strong>
+      <span>Он подсказывает агенту {id}, как назначать исполнителей и проверять их работу.</span>
+      {error && <span className="field-error" role="alert">{error}</span>}
+    </div>
+    {supported && <Button size="sm" busy={busy} onClick={() => void install()}>Установить навык</Button>}
+    <IconButton label="Скрыть до следующего запуска" icon={<X />} onClick={dismiss} />
+  </section> : null
   return <section className="install-cmd" aria-label="Навык Harness">
     <div className="skill-heading">
       <strong data-tip="harness-orchestration">Оркестрация Harness</strong>

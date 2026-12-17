@@ -74,9 +74,19 @@ export function fileEdit(input: unknown): FileEdit | null {
   }
 }
 
-/** The body of an agent's send_message to the person (to: «user»), else null. */
-export function toPerson(tool: { name: string; input?: unknown; status?: string }): string | null {
-  if (!/(^|__|\.)send_message$/.test(tool.name) || tool.status === 'error') return null
-  const input = (tool.input && typeof tool.input === 'object' ? tool.input : {}) as Record<string, unknown>
-  return input.to === 'user' && typeof input.body === 'string' && input.body.trim() ? input.body : null
+/** A top-level coordinator's parent is the user. Prefer the actual delivery receipt. */
+export function mailTarget(to: string, output?: string | null) {
+  if (to !== 'parent' || !output || output.length > 65536) return to
+  try {
+    const receipt = JSON.parse(output)
+    if (receipt?.accepted === true && typeof receipt.target === 'string' && receipt.target) return receipt.target
+  } catch { /* Older calls can have plain-text output. */ }
+  return to
+}
+
+export function toPerson(tool: { name: string; input?: unknown; status?: string; output?: string | null }): string | null {
+  if (!/^(?:mcp__harness__|harness\.)?send_message$/i.test(tool.name) || tool.status !== 'ok') return null
+  const input = tool.input
+  if (!isObj(input) || typeof input.to !== 'string' || typeof input.body !== 'string') return null
+  return mailTarget(input.to, tool.output) === 'user' ? input.body.trim() || null : null
 }

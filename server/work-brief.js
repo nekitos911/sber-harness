@@ -370,8 +370,12 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
   };
   function bind(ref, quote = false) {
     const source = sources.get(ref?.messageId);
-    if (!source || !Number.isSafeInteger(ref.fromLine) || !Number.isSafeInteger(ref.toLine) ||
-      ref.fromLine < 1 || ref.fromLine > ref.toLine || ref.toLine > source.text.split('\n').length) fail(400, 'Нужны строки исходного сообщения пользователя');
+    if (!source) fail(400, 'В coverage нужен messageId исходного сообщения пользователя. Сверь briefSources в inspect_context и read_chat_history(scope="requirements").');
+    const lines = source.text.split('\n').length;
+    if (!Number.isSafeInteger(ref.fromLine) || !Number.isSafeInteger(ref.toLine) ||
+      ref.fromLine < 1 || ref.fromLine > ref.toLine || ref.toLine > lines) {
+      fail(400, `В coverage для ${source.id} укажи целые числа 1 ≤ fromLine ≤ toLine ≤ ${lines}. Обе границы включены.`);
+    }
     const { messageId, fromLine, toLine } = ref;
     if (!bound.has(messageId)) bound.set(messageId, new Set());
     for (let line = fromLine; line <= toLine; line++) bound.get(messageId).add(line);
@@ -436,7 +440,9 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
   }
   const decision = input.compatibility ?? previous?.compatibility;
   if ((workspaces.length > 1 || decision) && (!decision || !['required', 'independent'].includes(decision.mode) || !safe(decision.reason) ||
-    decision.mode === 'required' && !workspaces.includes(decision.workspaceId))) fail(409, 'Укажите необходимость проверки совместимости, причину и ответственный workspace');
+    decision.mode === 'required' && !workspaces.includes(decision.workspaceId))) {
+    fail(409, 'Укажите coverage.compatibility с mode="required" для совместной проверки или "independent" для независимых проектов. Нужна причина в reason, для required также workspaceId из workspaceIds.');
+  }
   if (previous?.compatibility?.mode === 'required' && decision?.mode !== 'required') fail(409, 'Сохраните ранее назначенную проверку совместимости');
   const comparisons = list(decision?.comparisons, 16).map((item) => {
     if (decision.mode !== 'required' || !requirements.has(item?.requirementId) || item.left?.workspaceId === item.right?.workspaceId) {

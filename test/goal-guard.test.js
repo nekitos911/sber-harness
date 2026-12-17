@@ -7,6 +7,30 @@ import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { createScheduler } from '../server/orchestration-plan.js';
 
 const user = (text, at = 100) => ({ kind: 'user', from: 'user', sessionId: 'owner', text, id: 'm_' + at, at });
+
+test('coverage distinguishes missing user messages from incorrect line ranges without quoting their text', () => {
+  const message = user('first private line\nsecond private line');
+  const cover = ref => prepareCoverage([message], [], null, {
+    requirements: [{ id: 'goal', criterion: 'Keep both lines', sourceRefs: [ref] }],
+  });
+  assert.throws(() => cover({ messageId: 'unknown', fromLine: 1, toLine: 1 }), { status: 400, message: /briefSources.*read_chat_history/ });
+  for (const [fromLine, toLine] of [[0, 1], [1, 3], [2, 1], ['1', 2], [1, undefined]]) {
+    assert.throws(() => cover({ messageId: message.id, fromLine, toLine }), err =>
+      err.status === 400 && /m_100.*fromLine.*toLine.*2/.test(err.message) && !err.message.includes('private'));
+  }
+  assert.equal(cover({ messageId: message.id, fromLine: 1, toLine: 2 }).requirements.length, 1);
+});
+
+test('multi-project coverage names the two compatibility modes and the responsible workspace field', () => {
+  const message = user('Validate the client and service');
+  const requirements = [{ id: 'api', criterion: 'Validate both', sourceRefs: [{ messageId: message.id, fromLine: 1, toLine: 1 }] }];
+  const prepare = compatibility => prepareCoverage([message], [], null, { requirements, compatibility }, ['client', 'service']);
+  for (const bad of [undefined, { mode: 'required', reason: 'Shared API' }, { mode: 'auto', reason: 'Shared API' }]) {
+    assert.throws(() => prepare(bad), { status: 409, message: /coverage\.compatibility.*required.*independent.*workspaceId/ });
+  }
+  const decision = { mode: 'required', workspaceId: 'client', reason: 'Shared API' };
+  assert.deepEqual(prepare(decision).compatibility, decision);
+});
 const node = (id, fields = {}) => ({ id, workspaceId: 'ws', goal: id, acceptance: ['tested'], access: 'write', dependencies: [], ...fields });
 const requirement = { server: 'validator', tool: 'validate', expect: { path: ['valid'], op: 'equals', value: true } };
 const gate = node('verify', { requiredMcp: [requirement] });

@@ -478,7 +478,10 @@ export function PermissionCard({ m }: { m: Message }) {
       <ShieldAlert className="ask-history-icon" aria-hidden />
       <span className="ellipsis">{who}{text}</span><span className="step-meta">{resolvedText(o, choice)}</span>
       {rejected && <span className="sr-only">Действие отклонено</span>}
-    </>}><PermissionDetails permission={p} cwd={here?.cwd} /></Disclosure>
+    </>}>
+      {headless && o && !rejected && <p className="muted">CLI отклонил исходный вызов. Разрешение действует при повторной попытке. Результат смотрите в следующем вызове инструмента.</p>}
+      <PermissionDetails permission={p} cwd={here?.cwd} />
+    </Disclosure>
   }
   if (p.delegated && here?.delegatedPermissionId === p.id) {
     return <div className="perm-card perm-done" role="note"><ShieldAlert aria-hidden /><span>Разрешение на чтение ждёт координатора</span></div>

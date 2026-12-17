@@ -2,7 +2,7 @@ import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
 import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { isChatTechnicalNote, isSubagentTool, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
+import { isChatTechnicalNote, isSubagentTool, safeToolText, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
@@ -24,7 +24,7 @@ export type Item =
   | { kind: 'new'; key: string }
   | { kind: 'compacted'; key: string; id: string; result: ContextCommandResult }
 
-const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool) && !toPerson(m.tool)
+const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool)
   && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
@@ -57,8 +57,29 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   }
   const notices = new Map<Message, ContextCommandResult>()
   const seenNotices = new Set<string>()
+  const sent = new Map<Message, string>()
+  const byTurn = new Map<string, Set<string>>()
+  if (mode !== 'diagnostic') {
+    for (const m of messages) {
+      const body = m.outgoingMessage?.targets.includes('user') ? m.text.trim() : m.tool && toPerson(m.tool)
+      if (!body) continue
+      sent.set(m, safeToolText(body))
+      const turn = turnFilesKey(m.sessionId, m.turn)
+      if (!byTurn.has(turn)) byTurn.set(turn, new Set())
+    }
+    if (sent.size) for (const m of messages) {
+      if (m.kind === 'assistant') byTurn.get(turnFilesKey(m.sessionId, m.turn))?.add(m.text.trim())
+    }
+  }
   const list: Message[] = []
   for (const m of messages) {
+    const body = sent.get(m)
+    if (body) {
+      const shown = byTurn.get(turnFilesKey(m.sessionId, m.turn))!
+      if (!shown.has(body)) list.push({ ...m, kind: 'assistant', text: body, tool: null, outgoingMessage: undefined })
+      shown.add(body)
+      continue
+    }
     if (m.kind === 'system' && m.recoveryInfo?.status === 'completed') {
       list.push(m)
       continue

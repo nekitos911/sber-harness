@@ -8,6 +8,7 @@ import { reconnectNow } from './ws'
 import { TopBar } from './components/TopBar'
 import { Sidebar } from './components/Sidebar'
 import { StatusBar } from './components/StatusBar'
+import { MissingOrchestrationSkill } from './components/HarnessSkillInstall'
 import { WorkspacePanel } from './components/WorkspacePanel'
 import { DesktopCloseDialog } from './components/DesktopCloseDialog'
 import { Dialogs } from './components/Dialogs'
@@ -160,6 +161,7 @@ export function App() {
       <main className="main" ref={mainRef} inert={!!drawer}>
         {pageFind > 0 && <FindBar root={mainRef} focusKey={pageFind} label="Найти на странице" mark="page-find" className="page-find-anchor" onClose={() => setPageFind(0)} />}
         <ConnectionBanner />
+          <MissingOrchestrationSkill />
         <div className="panels">
           {view.kind === 'screen' && (
             <section className="tabpanel" key={view.screen}>

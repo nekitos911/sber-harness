@@ -8,7 +8,7 @@ import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
 import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, toolStatus, webQuery } from '../../lib/toolRun'
-import { emptyInput, summarizeInput } from '../../lib/toolcall'
+import { emptyInput, mailTarget, summarizeInput } from '../../lib/toolcall'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import type { Message, ToolCall } from '../../types'
@@ -247,7 +247,8 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const sub = subChat(t)
   const input = obj(t.input)
   if (/^(?:mcp__harness__|harness\.)?send_message$/i.test(t.name) && typeof input.body === 'string' && typeof input.to === 'string' && mode !== 'diagnostic') {
-    return <ChatMail text={input.body} targets={[input.to]} source={m.sessionId}
+    const target = mailTarget(input.to, t.output)
+    if (target !== 'user') return <ChatMail text={input.body} targets={[target]} source={m.sessionId}
       label={unknown ? 'Отправка не подтверждена' : running ? 'Отправка' : status === 'ok' ? 'Исходящее сообщение' : 'Не отправлено'}
       receipt={detail.output} />
   }

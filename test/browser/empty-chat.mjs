@@ -511,6 +511,7 @@ try {
       await verifyOutboxWindows(app, evaluate, evaluateIn, call);
       await verifyOutboxSubmit(app, evaluate, call);
       await verifyLiveSend(app, evaluate, call);
+      await verifyMailNavigation(app, evaluate);
       await verifyToolTranscript(app, evaluate, call);
       await verifyIdleTranscript(app, evaluate, call);
       await verifyCommandScroll(app, evaluate, call);
@@ -523,6 +524,7 @@ try {
       await verifyResourceRefresh(app, evaluate);
       await verifyResourceSettings(app, evaluate, until);
       await verifyPreviousMessage(app, evaluate, call);
+      await verifySkillNotice(evaluate);
       await evaluate(async () => (await import('/src/store.ts')).setState({ conn: 'closed', authExpired: true }));
       await until('reload is focused in the restart warning', () => evaluate(() =>
         document.activeElement?.matches('dialog.auth-card:modal button')));
@@ -968,7 +970,7 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
     const model = 'fixture-selected';
     const tick = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     try {
-      for (const test of ['missing', 'known', 'configured', 'legacy', 'zero', 'estimated', 'stale', 'other', 'absent', 'busy', 'expired']) {
+      for (const test of ['missing', 'known', 'configured', 'legacy', 'fallback', 'zero', 'estimated', 'stale', 'other', 'absent', 'busy', 'expired']) {
         const now = Date.now();
         const limit = test === 'configured' ? { model, limit: 262144, source: 'configured', precision: 'exact' }
           : ['known', 'stale'].includes(test)
@@ -976,6 +978,9 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
         const load = ['busy', 'expired'].includes(test)
           ? { level: 'high', at: now - 120000, expiresAt: test === 'expired' ? now - 1 : now + 150000, source: 'catalogue' } : null;
         setState(s => ({
+          settings: { ...before.settings, agents: { ...before.settings.agents, mock: {
+            ...before.settings.agents.mock, contextFallbackTokens: test === 'fallback' ? 262144 : null,
+          } } },
           agents: s.agents.map(a => a.id === 'mock' ? { ...a, models: [{ id: model, available: true, contextWindow: limit, load }] } : a),
           sessions: s.sessions.map(c => c.id !== id ? c : { ...c, status: 'idle', turnCount: 1, model, cliModel: model,
             context: test === 'absent' ? null : { model: test === 'other' ? 'earlier' : model, tokens: test === 'zero' ? 0 : 154862, at: now, turn: 1 },
@@ -986,7 +991,13 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
         const button = document.querySelector('.tabpanel:not([hidden]) .ctx-ring');
         button.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
         await tick();
-        const preview = button.parentElement.querySelector('.ctx-preview');
+        if (button.parentElement.querySelector('.ctx-preview') || button.getAttribute('aria-expanded') === 'true') {
+          throw new Error('Hover should not cover the conversation');
+        }
+        button.click();
+        await tick();
+        const panel = document.querySelector('.ctx-pop:popover-open');
+        if (!panel) throw new Error('Context details must open on click');
         const track = button.querySelector('svg .ctx-track');
         observations[test] = {
           text: button.innerText.replace(/\s+/gu, ''),
@@ -997,30 +1008,32 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
           fill: !!button.querySelector('.ctx-fill'),
           fraction: button.querySelector('.ctx-fill') ? 1 - Number(button.querySelector('.ctx-fill').getAttribute('stroke-dashoffset')) /
             Number(button.querySelector('.ctx-fill').getAttribute('stroke-dasharray')) : null,
-          preview: preview?.innerText || '',
+          details: panel.innerText,
           fits: button.scrollWidth <= button.clientWidth + 1,
         };
-        button.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+        panel.querySelector('button[aria-label="Закрыть сведения о контексте"]').click();
+        await tick();
       }
     } finally {
-      setState(s => ({ agents: s.agents.map(a => a.id === 'mock' ? agent : a), sessions: s.sessions.map(c => c.id === id ? chat : c) }));
+      setState(s => ({ settings: before.settings, agents: s.agents.map(a => a.id === 'mock' ? agent : a), sessions: s.sessions.map(c => c.id === id ? chat : c) }));
     }
     return observations;
   }, id);
   assert.ok(result.missing.ring, 'keep the ring when usage is known but the window size is missing');
   assert.match(result.missing.hint, /размер окна неизвестен/i);
-  assert.match(result.missing.preview, /154\s*862 токенов/);
-  assert.match(result.missing.preview, /нет данных/i);
-  assert.match(result.zero.preview, /0 токенов/);
+  assert.match(result.missing.details, /154\s*862 токенов/);
+  assert.match(result.missing.details, /не передал данные о загрузке/i);
+  assert.match(result.zero.details, /0 токенов/);
   assert.match(result.estimated.hint, /оценка.*4\s*000 токенов/i);
   assert.equal(result.known.fill, true);
   assert.match(result.known.hint, /77,4%/);
-  assert.match(result.stale.preview, /154\s*862 токенов/);
+  assert.match(result.fallback.hint, /≈59,1%.*предварительный/);
+  assert.match(result.stale.details, /154\s*862 токенов/);
   assert.match(result.stale.hint, /устарел/);
   assert.equal(result.other.text, '');
   assert.equal(result.absent.text, '');
-  assert.match(result.busy.preview, /высокая/i);
-  assert.match(result.expired.preview, /устарели/i);
+  assert.match(result.busy.details, /высокая/i);
+  assert.match(result.expired.details, /устарели/i);
   const controls = await evaluate(async id => {
     const { getState, setState, setDraft } = await import('/src/store.ts');
     const saved = getState();
@@ -1120,7 +1133,7 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
     assert.ok(sample.ring, name);
     assert.equal(sample.text, '', name);
     assert.equal(sample.width, result.known.width, name);
-    const known = ['known', 'configured', 'legacy'].includes(name);
+    const known = ['known', 'configured', 'legacy', 'fallback'].includes(name);
     assert.equal(sample.dashed, !known, name);
     if (known) {
       assert.ok(Math.abs(sample.fraction - 154862 / (name === 'known' ? 200000 : 262144)) < 0.00001, name);
@@ -2445,6 +2458,85 @@ async function verifyLiveSend(server, evaluate, call) {
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].deliveryVia, 'mcp');
   assert.match(delivered[0].text, /\[Изображение №1\][\s\S]*Вложения:\n1\. .*Снимок\.png$/);
+}
+
+async function verifySkillNotice(evaluate) {
+  const result = await evaluate(async () => {
+    const { getState, setState } = await import('/src/store.ts');
+    const before = getState(), original = window.fetch;
+    const id = 'notice-fixture';
+    const tick = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const notice = () => document.querySelector('.missing-orchestration');
+    let installs = 0;
+    let state = 'installed';
+    const meta = () => ({ skills: { 'harness-orchestration': state }, models: [] });
+    const change = async value => {
+      state = value;
+      setState(s => ({ agentMeta: { ...s.agentMeta, [id]: meta() } }));
+      await tick();
+    };
+    window.fetch = (input, init) => {
+      const url = String(input);
+      if (url.includes('/agents/' + id + '/info')) return Promise.resolve(Response.json(meta()));
+      if (url.includes('/agents/' + id + '/skills/install')) { installs++; return Promise.resolve(Response.json({})); }
+      return original(input, init);
+    };
+    try {
+      setState({ agents: [...before.agents, { id, launcher: 'gigacode', enabled: true }],
+        settings: { ...before.settings, defaultAgent: id }, agentMeta: { ...before.agentMeta, [id]: meta() } });
+      await tick();
+      const hidden = !notice();
+      await change('different');
+      const different = !notice();
+      await change('missing');
+      const offered = !!notice()?.innerText.includes('Установить навык');
+      notice()?.querySelector('button[aria-label="Скрыть до следующего запуска"]')?.click();
+      await tick();
+      return { hidden, different, offered, dismissed: !notice(), installs };
+    } finally {
+      window.fetch = original;
+      setState({ agents: before.agents, settings: before.settings, agentMeta: before.agentMeta });
+    }
+  });
+  assert.deepEqual(result, { hidden: true, different: true, offered: true, dismissed: true, installs: 0 });
+}
+
+async function verifyMailNavigation(server, evaluate) {
+  const create = async () => (await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] })).body.id;
+  const id = await create(), other = await create();
+  await until('mail sessions', () => evaluate(async ids => {
+    const state = (await import('/src/store.ts')).getState();
+    return ids.every(id => state.sessions.some(s => s.id === id));
+  }, [id, other]));
+  await evaluate(async id => (await import('/src/store.ts')).openSession(id), id);
+  await until('mail transcript', () => evaluate(async id => !!(await import('/src/store.ts')).getState().messages[id], id));
+  await evaluate(async (id, other) => {
+    const { setState } = await import('/src/store.ts');
+    const message = (key, to, target, body) => ({
+      sessionId: id, id: key, turn: 1, at: Date.now(), kind: 'tool', text: '',
+      tool: { name: 'mcp__harness__send_message', id: key, input: { to, body }, status: 'ok',
+        output: JSON.stringify({ accepted: true, target, receipt: { state: 'published' } }) },
+    });
+    setState(s => ({ messages: { ...s.messages, [id]: [
+      message('human', 'parent', 'user', 'Сообщение для человека'),
+      message('peer', other, other, 'Сообщение для исполнителя'),
+    ] } }));
+  }, id, other);
+  await until('one message and a clickable recipient', () => evaluate(() => {
+    const panel = document.querySelector('.tabpanel:not([hidden])');
+    return panel?.querySelector('[data-mid="human"] .msg-assistant')?.innerText.includes('Сообщение для человека') &&
+      panel.querySelectorAll('.chat-mail').length === 1 && !!panel.querySelector('.chat-mail-peer');
+  }));
+  assert.ok(await evaluate(async other => {
+    const { getState, activeTabOfView, tabKey } = await import('/src/store.ts');
+    const button = document.querySelector('.tabpanel:not([hidden]) .chat-mail-peer');
+    button.scrollIntoView({ block: 'center' });
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const box = button.getBoundingClientRect();
+    if (button.parentElement.closest('button') || document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) !== button) return false;
+    button.click();
+    return activeTabOfView(getState()) === tabKey({ kind: 'session', id: other });
+  }, other));
 }
 
 async function verifyToolTranscript(server, evaluate, call) {

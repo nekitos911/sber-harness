@@ -14,11 +14,12 @@ import './ExtensionSources.css'
 type Scope = { workspaceId?: string; sessionId?: string; cwd?: string; treePath?: string }
 type Tab = 'skills' | 'commands' | 'profiles' | 'hooks' | 'mcp'
 type Resource = { kind: 'command' | 'skill'; name: string; file: string }
+type HookHandler = { name?: string; disabled?: boolean; fileState?: 'present' | 'missing' }
 type SkillInvocationReason = 'disabled' | 'scoped' | 'manual' | 'paths' | 'hidden' | 'delivery'
 type Item = { name?: string; file?: string; id?: string; description?: string; source?: string; scope?: string | null; catalogScope?: McpCatalogScope; connectionRef?: string;
   observed?: boolean; enabled?: boolean; available?: boolean; workerAvailable?: boolean;
   userInvocable?: boolean; modelInvocable?: boolean; pathGated?: boolean; invocationReason?: SkillInvocationReason | null;
-  shadowed?: Item[]; disabledBy?: Item;
+  shadowed?: Item[]; disabledBy?: Item; handlers?: HookHandler[];
   model?: string; role?: string; approvalMode?: string; tools?: string[]; event?: string; state?: string; extension?: string;
   transport?: string | null; reported?: string; reason?: string | null; roles?: ('tasks' | 'pr')[];
   verified?: { state: 'unknown' | 'ready' | 'unavailable'; checkedAt: number | null } | null }
@@ -64,8 +65,40 @@ function itemSource(item: Item) {
 
 function itemSearchText(item: Item) {
   return [item.name, item.event, item.description, item.source, itemSource(item), item.file, item.scope, item.reason,
+    item.handlers?.map(handler => handler.name).join(' '),
     item.source === 'user' && 'Глобальные настройки', item.model, item.role, item.tools?.join(' '),
     item.shadowed?.map(other => [itemSource(other), other.file].join(' ')).join(' ')].filter(Boolean).join(' ')
+}
+
+function hookSummary(entry: Item) {
+  const handlers = entry.handlers
+  const state = entry.state === 'disabled' ? 'Отключено' : entry.extension ? 'Объявлено расширением' : 'Настроено'
+  if (!handlers) return state
+  if (!handlers.length) return 'Нет обработчиков с командой'
+  const names = handlers.map(h => h.name).filter(Boolean)
+  const extra = handlers.length - Math.min(2, names.length)
+  const faults = handlers.filter(h => !h.disabled && h.fileState === 'missing').length
+  const disabled = handlers.filter(h => h.disabled).length
+  return [names.slice(0, 2).join(', '), extra > 0 && (names.length ? '+' + extra : 'Обработчиков ' + extra),
+    entry.state === 'disabled' ? state : disabled > 0 && 'Отключено ' + disabled,
+    faults > 0 && 'Нет файлов ' + faults].filter(Boolean).join(' · ')
+}
+
+function HookDetails({ entry }: { entry: Item }) {
+  const off = entry.state === 'disabled'
+  return <>
+    {entry.handlers?.map((handler, i) => <div key={i} className="hook-handler">
+      <code>{handler.name || 'Обработчик ' + (i + 1)}</code>
+      <small data-missing={handler.fileState === 'missing' || undefined}>
+        {[off || handler.disabled ? 'Отключён' : entry.extension ? 'Объявлен расширением' : 'Настроен',
+          handler.fileState === 'present' ? 'Файл найден' : handler.fileState === 'missing' ? 'Файл не найден' : null]
+          .filter(Boolean).join(' · ')}
+      </small>
+    </div>)}
+    <small>{off ? ['Отключено', entry.disabledBy && (entry.disabledBy.scope || itemSource(entry.disabledBy))].filter(Boolean).join(' · ')
+      : entry.extension ? 'Расширение объявило событие. Запуск не подтверждён.'
+      : 'Показаны настройки. Сведений о выполнении обработчиков нет.'}</small>
+  </>
 }
 
 function skillInvocation(item: Item): { status?: string; detail?: string } {
@@ -187,7 +220,7 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
   const rows = catalog?.[tab] ?? []
   const TabIcon = icons[tab]
   const scoped = !!scope?.workspaceId
-  const showSource = scoped || new Set(rows.map(itemSource)).size > 1
+  const showSource = tab === 'hooks' || scoped || new Set(rows.map(itemSource)).size > 1
   const orchestration = catalog?.skills.find(skill => skill.name === 'harness-orchestration')
   const orchestrationUse = orchestration && skillInvocation(orchestration)
   const refresh = () => setGeneration(value => value + 1)
@@ -198,7 +231,7 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
           render={(entry) => {
             const skill = tab === 'skills' ? skillInvocation(entry) : null
             const description = skill ? [skill.status, entry.description].filter(Boolean).join(' · ') :
-              tab === 'hooks' ? entry.state === 'disabled' ? 'Отключён' : entry.extension ? 'Объявлен расширением' : 'Настроен' :
+              tab === 'hooks' ? hookSummary(entry) :
               entry.description || (tab === 'profiles' ? [entry.role, entry.model].filter(Boolean).join(' · ') : entry.reason)
             const showEntrySource = showSource || !!entry.extension || !!entry.shadowed?.length || (!skill && entry.enabled === false)
             return <details className="extension-catalog-item" key={entry.id ?? entry.file ?? (entry.extension ?? entry.source ?? '') + ':' + (entry.name ?? entry.event)}>
@@ -222,10 +255,7 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
                     entry.model && 'модель: ' + entry.model, entry.role && 'роль: ' + entry.role, entry.approvalMode && 'режим: ' + entry.approvalMode,
                     !!entry.tools?.length && 'инструменты: ' + entry.tools.join(', '),
                   ].filter(Boolean).join(' · ')}</small>}
-                {tab === 'hooks' && <small>{entry.extension ?
-                  'Объявлен расширением. Активацию и запуск проверяет GigaCode.' : entry.state === 'disabled' ?
-                  ['Отключён', entry.disabledBy && (entry.disabledBy.scope || itemSource(entry.disabledBy))].filter(Boolean).join(' · ') :
-                  'Настроен. Выполнение не проверялось.'}</small>}
+                {tab === 'hooks' && <HookDetails entry={entry} />}
                 {entry.observed && <small>Обнаружен при запуске CLI</small>}
                 {skill && (skill.status || skill.detail) && <small>{skill.detail ?? skill.status}</small>}
                 {!skill && tab !== 'mcp' && entry.reason && <small>{entry.reason}</small>}

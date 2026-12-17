@@ -7,7 +7,7 @@ import { planRole, workerPlan } from '../../lib/workerName'
 import { Markdown } from '../Markdown'
 import './ChatMail.css'
 
-function Peer({ id, source, link, single }: { id: string; source?: string; link?: boolean; single?: boolean }) {
+function Peer({ id, source, link }: { id: string; source?: string; link?: boolean }) {
   const peer = useStore(st => {
     const key = id === 'parent' ? st.sessions.find(s => s.id === source)?.parentId : id
     return st.sessions.find(s => s.id === key)
@@ -19,8 +19,8 @@ function Peer({ id, source, link, single }: { id: string; source?: string; link?
   })
   const title = role || (id === 'user' ? 'Пользователь' : id === 'parent' || peer?.role === 'coordinator' ? 'Координатор'
     : peer?.title || safeToolText(id))
-  if (link && peer) return <button type="button" className="link ellipsis" data-tip={'Открыть чат · ' + peer.title}
-    aria-label={'Открыть чат · ' + title} onClick={() => openSession(peer.id)}>{single ? 'Открыть чат' : title}</button>
+  if (link && peer && peer.id !== source) return <button type="button" className="link ellipsis chat-mail-peer" data-tip={'Открыть чат · ' + peer.title}
+    aria-label={'Открыть чат · ' + title} onClick={() => openSession(peer.id)}>{title}</button>
   return <span className="ellipsis" data-tip={title} data-tip-trunc>{title}</span>
 }
 
@@ -36,11 +36,11 @@ export function ChatMail({ text, targets, label, incoming, source, receipt }: {
   const question = label.endsWith('Вопрос')
   const Icon = warning ? TriangleAlert : question ? MessageCircleQuestion : label.endsWith('Отчёт') ? ClipboardList : Bot
   const excerpt = plainInline(body.slice(0, 360)).replace(/\n\s*\n/g, '\n')
-  const other = targets[0] && <><Peer id={targets[0]} source={source} />{targets.length > 1 && <span className="num">+{targets.length - 1}</span>}</>
+  const other = targets[0] && <><Peer id={targets[0]} source={source} link />{targets.length > 1 && <span className="num">+{targets.length - 1}</span>}</>
   const here = source && <Peer id={source} />
   return <section className="chat-mail" data-kind={warning ? 'alert' : question ? 'question' : undefined}
     aria-label={incoming ? 'Входящее сообщение' : 'Исходящее сообщение'}>
-    <button className="chat-mail-toggle" type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+    <div className="chat-mail-head">
       <span className="chat-mail-icon"><Icon aria-hidden /></span>
       <span className="chat-mail-meta">
         {incoming ? other : here}
@@ -49,14 +49,17 @@ export function ChatMail({ text, targets, label, incoming, source, receipt }: {
         <span className="chat-mail-kind">{label}</span>
       </span>
       {!open && <span className="chat-mail-preview ellipsis">{excerpt}</span>}
-      <ChevronRight className="chev" aria-hidden />
-    </button>
+      <button className="chat-mail-toggle" type="button" aria-expanded={open} aria-controls={id}
+        aria-label={open ? 'Свернуть сообщение' : 'Развернуть сообщение'} onClick={() => setOpen(!open)}>
+        <ChevronRight className="chev" aria-hidden />
+      </button>
+    </div>
     <div id={id} className="chat-mail-text" hidden={!open}>
       {open && <>
         {long && !full ? <span className="chat-mail-excerpt">{excerpt}</span> : <Markdown text={body} />}
         {long && <button type="button" className="link" aria-expanded={full} onClick={() => setFull(!full)}>{full ? 'Свернуть' : 'Развернуть'}</button>}
-        {!targets.includes('user') && <div className="chat-mail-peers">
-          {targets.map(target => <Peer key={target} id={target} source={source} link single={targets.length === 1} />)}
+        {targets.length > 1 && <div className="chat-mail-peers">
+          {targets.map(target => <Peer key={target} id={target} source={source} link />)}
         </div>}
         {receipt && <details><summary>Ответ инструмента</summary><pre>{safeToolText(receipt)}</pre></details>}
       </>}

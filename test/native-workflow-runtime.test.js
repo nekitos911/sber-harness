@@ -487,6 +487,53 @@ test('project-folder task links are native even with legacy default templates; e
   assert.equal(conflict.status, 409);
 });
 
+test('a shared-folder lead without shell gets a single-writer route for an existing SDD', async t => {
+  const s = await setup(t, { probeFixture: 'manual' });
+  const alpha = (await s.state()).workspaces.find(w => w.name === 'alpha');
+  const { body: { id } } = await s.open('Реализуй код для задачи ' + link +
+    ' по существующему SDD из карточки. Начни с нуля в новой локальной рабочей копии без прежней реализации. Без публикации.', s.projects);
+  const prompt = await s.prompt(id);
+  const tool = (name, args = {}) => s.tool(id, name, args);
+  assert.equal((await s.session(id)).workRoute.executionMode, 'solo');
+  assert.equal((await tool('whoami')).body.shell.available, false);
+  assert.match(prompt, /workflow_prepare.*submit_plan.*одним исполнителем/);
+  const { messageId } = (await tool('inspect_context')).body.briefSources[0];
+  const assessment = await tool('assess_work', { source_message_id: messageId, finding: 'local_edit', action: 'new' });
+  assert.equal(assessment.status, 200);
+  const next = await tool('plan_status');
+  assert.equal(next.body.nextAction, 'workflow_prepare');
+  assert.match(next.body.hint, /workspaceIds/);
+  const prepared = await tool('workflow_prepare', { workspaceIds: [alpha.id], criteria: ['Keep TTL'],
+    sources: [{ kind: 'sdd', workspaceId: alpha.id, path: 'openspec/changes/chosen/tasks.md' }] });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  assert.equal((await tool('plan_status')).body.nextAction, 'submit_plan');
+  const plan = await tool('submit_plan', { nodes: [
+    { id: 'dev', workspaceId: alpha.id, access: 'write', goal: 'Implement and test the cache', acceptance: ['Keep TTL'] },
+  ] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const writer = await waitFor(async () => (await s.state()).sessions.find(c => c.parentId === id && c.plan?.nodeId === 'dev'));
+  assert.equal(writer.plan.access, 'write');
+  assert.ok(writer.worktreePath && writer.cwd === writer.worktreePath);
+  assert.notEqual(writer.cwd, s.a);
+  assert.notEqual(writer.cwd, s.projects);
+});
+
+test('workflow preparation identifies malformed sources and shows where the requirement budget went', async t => {
+  const s = await setup(t);
+  fs.writeFileSync(path.join(s.a, 'analysis.md'), Array.from({ length: 120 }, (_, i) => '- Requirement ' + i).join('\n'));
+  const { body: { id } } = await s.open(implementation);
+  await s.prompt(id);
+  const prepare = entry => s.tool(id, 'workflow_prepare', { sources: [entry], criteria: ['Keep TTL'] });
+  const missing = await prepare({ path: 'analysis.md' });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.execution, 'not_executed');
+  assert.ok(missing.body.missing.includes('sources[0].kind'));
+  const many = await prepare({ path: 'analysis.md', kind: 'sa' });
+  assert.equal(many.status, 409);
+  assert.match(many.body.error, /121.*120.*критерии 1.*документы 120.*покрытие 0/);
+  assert.doesNotMatch(many.body.error, /Requirement 1/);
+});
+
 test('STRICT description does not invent an SDD or separate SA, but an explicitly named source is required', async t => {
   const s = await setup(t);
   const a = (await s.open('Почини гонку, SDD нет.')).body.id;
@@ -1355,6 +1402,15 @@ for (const restartAfterVerify of [false, true]) test(restartAfterVerify
   const owner = opened.body.id;
   await s.prompt(owner);
   const original = (await s.messages(owner)).find((message) => message.kind === 'user');
+  const brief = await s.tool(owner, 'inspect_context', {});
+  const source = brief.body.briefSources?.find(row => row.messageId === original.id);
+  assert.equal(source?.lines, 1, JSON.stringify(brief.body.briefSources));
+  const history = await s.tool(owner, 'read_chat_history', { scope: 'requirements' });
+  assert.equal(history.status, 200);
+  assert.deepEqual(history.body.entries.map(({ id, text }) => [id, text]), [[original.id, implementation]]);
+  const prior = await s.tool(owner, 'read_chat_history', { scope: 'all' });
+  assert.equal(prior.status, 200);
+  assert.ok(!prior.body.entries.some(entry => entry.id === original.id));
   const before = await s.tool(owner, 'plan_status', {});
   assert.equal(before.status, 200);
   assert.equal(before.body.nextAction, 'workflow_prepare', JSON.stringify(before.body));
@@ -1365,8 +1421,15 @@ for (const restartAfterVerify of [false, true]) test(restartAfterVerify
   assert.equal(premature.status, 409);
   assert.match(JSON.stringify(premature.body), /workflow_prepare/);
   assert.ok(!(await s.state()).sessions.some(session => session.parentId === owner));
-  const coverage = { requirements: [{ id: 'keep-ttl', criterion: 'Keep TTL', sourceRefs: [{ messageId: original.id, fromLine: 1, toLine: 1 }] }],
+  const coverage = { requirements: [{ id: 'keep-ttl', criterion: 'Keep TTL', sourceRefs: [{ messageId: source.messageId, fromLine: 1, toLine: source.lines }] }],
     compatibility: { mode: 'independent', reason: 'Read-only inventory of the other repo is separate' } };
+  const invalid = await s.tool(owner, 'workflow_prepare', { sources: [], criteria: ['Implement cache'], workspaceIds,
+    coverage: { ...coverage, context: [{ ref: 'private tracker title', reason: 'task' }] } });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.execution, 'not_executed');
+  assert.equal(invalid.body.retry, 'after_correction');
+  assert.match(invalid.body.hint, /coverage\.context\[0\]\.ref.*messageId.*fromLine.*toLine/);
+  assert.doesNotMatch(JSON.stringify(invalid.body), /private tracker title/);
   const prepared = await s.tool(owner, 'workflow_prepare', { sources: [], criteria: ['Implement cache'], workspaceIds, coverage });
   assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
   assert.equal((await s.tool(owner, 'plan_status', {})).body.nextAction, 'submit_plan');

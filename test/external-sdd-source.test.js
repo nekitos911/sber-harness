@@ -57,6 +57,7 @@ async function fixture(t) {
 
 test('external intent requires a literal single registered name and a SHA-shaped argument', () => {
   assert.deepEqual(originalExternalSdd(prompt('aBcD123')), { change, external: true, repository, commitPrefix: 'abcd123' });
+  assert.deepEqual(originalExternalSdd(prompt('aBcD123', 'sample-sdd')), { change, external: true, repository: 'sample-sdd', commitPrefix: 'abcd123' });
   for (const text of [
     prompt('abcdef'), prompt('main'), prompt('abcdef1~1'), prompt('abcdef1 or 123abcd'),
     prompt('abcdef1 «или 123abcd»'), prompt('abcdef1', '../fixture-specs'),
@@ -129,6 +130,35 @@ test('source rejects incomplete, extra and over-limit historical content', async
   f.git('add', '.');
   f.git('commit', '-qm', 'oversized design');
   await assert.rejects(f.read(f.git('rev-parse', 'HEAD')), /лимит/);
+});
+
+test('a shared-folder implementation can read a registered branch without checkout or changing the approved revision', async t => {
+  const f = await fixture(t);
+  f.git('branch', 'feature/request-1', f.commit);
+  await f.advance();
+  const current = f.git('rev-parse', 'HEAD');
+  const request = 'Реализуй код по существующему SDD из карточки';
+  const owner = { id: 'lead', agent: 'fixture', role: 'coordinator', atRoot: true, cwd: f.tmp,
+    workflow: { harness: true, intent: 'implement-sdd' } };
+  const messages = [{ id: 'request', kind: 'user', from: 'user', text: request, queueId: 'original' }];
+  const target = { id: 'app', name: 'app', path: path.join(f.tmp, 'app'), isGit: true };
+  await fs.mkdir(target.path);
+  const config = { agents: { fixture: { launcher: 'gigacode', userSettingsPath: path.join(f.tmp, 'absent') } } };
+  const flow = createNativeWorkflow({ store: { db: {}, commitDb() {} }, config, workspaces: () => [target, f.project],
+    sessions: { messages: () => messages, update: (_, patch) => Object.assign(owner, patch) }, taskFor: () => null, checkFor: () => null });
+  await flow.beginTurn(owner, [{ id: 'original', from: 'user', text: request }]);
+  const prepare = revision => flow.prepare(owner, { workspaceIds: [target.id], criteria: ['Preserve order'],
+    sources: [{ kind: 'sdd', workspaceId: f.project.id, path: base + '/tasks.md', revision }] });
+  for (const bad of ['--help', 'HEAD~1', 'refs/heads/../HEAD', 'refs/heads/not-present']) {
+    await assert.rejects(prepare(bad), { status: 409 });
+  }
+  const prepared = await prepare('refs/heads/feature/request-1');
+  assert.equal(prepared.externalSdd.commit, f.commit);
+  assert.equal(prepared.externalSddArtifacts.length, 4);
+  assert.equal(f.git('rev-parse', 'HEAD'), current);
+  assert.equal(f.git('status', '--porcelain'), '');
+  f.git('branch', '-f', 'feature/request-1', current);
+  await assert.rejects(flow.readExternalSdd(owner), /изменил/);
 });
 
 test('workflow pins the initial external claim and runs installed verification on the implementation tree', async t => {

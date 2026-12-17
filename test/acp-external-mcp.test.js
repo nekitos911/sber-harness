@@ -617,6 +617,18 @@ test('the coordinator can recover a completed tool response from its failed step
   assert.equal((await history()).filter(m => m.tool?.name === name).length, 1);
 });
 
+test('a shared-folder SDD lead can execute a command under explicit full access', async t => {
+  const { h, lead } = await routedFixture(t, {
+    prompt: 'Реализуй код по существующему SDD в отдельной копии. #local-permission #end-turn',
+  });
+  const messages = (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body;
+  assert.equal(lead.workflow?.intent, 'implement-sdd');
+  const run = messages.find(m => m.kind === 'user').runInfo;
+  assert.equal(run.rootShell, true);
+  assert.ok(run.rootEditors.includes('write_file') && run.rootEditors.includes('edit'));
+  assert.ok(messages.some(m => m.tool?.name === 'run_shell_command' && m.tool.status === 'ok' && m.tool.autoApproved));
+});
+
 test('a blocked team does not take the full-access lead terminal or editors away', async t => {
   const { h, ws, state, call, lead } = await routedFixture(t, { mcpDisabled: ['fixture'] });
   const node = { id: 'check', goal: 'Inspect', workspaceId: ws.id, access: 'write', writePaths: ['result.md'],

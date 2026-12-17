@@ -49,6 +49,27 @@ function fixture(t) {
   return { root, cwd, agentCfg, write, userSettingsPath, projectSettings, pack, document, hookFile, install, catalog };
 }
 
+test('settings show the registered handler names, local files and disabled entries without exposing commands', t => {
+  const { write, userSettingsPath, catalog, install } = fixture(t);
+  const file = path.join(path.dirname(userSettingsPath), 'hooks', 'example-start.cjs');
+  write(file, 'throw Error("must never execute")');
+  write(userSettingsPath, { hooks: { SessionStart: [{ matcher: 'private pattern', hooks: [
+    { type: 'command', name: 'first', command: 'node "' + file + '" --token=secret' },
+    { type: 'command', name: 'second', command: 'node "' + file.replace('example-start', 'missing') + '"' },
+    { type: 'command', name: 'BAD=token', command: 'private value', enabled: false },
+  ] }] } });
+  install('arbitrary-pack', { hooks: { SessionStart: [{ matcher: 'startup', hooks: [
+    { type: 'command', name: 'plugin-start', command: 'private value' },
+  ] }] } });
+  const rows = catalog();
+  assert.deepEqual(rows[0].handlers, [
+    { name: 'first', fileState: 'present' }, { name: 'second', fileState: 'missing' }, { disabled: true },
+  ]);
+  assert.deepEqual(rows[1].handlers, [{ name: 'plugin-start' }]);
+  assert.doesNotMatch(JSON.stringify(rows), /BAD|token|secret|private|must never|example-start|matcher/);
+  assert.equal(catalog({ trusted: false })[0].state, 'disabled');
+});
+
 test('only approved extension events appear, deduplicated and without nested data', t => {
   const { agentCfg, write, document, install, catalog, hookFile } = fixture(t);
   install('arbitrary-pack');

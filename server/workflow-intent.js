@@ -102,7 +102,8 @@ function conditionalSddImplementation(text) {
 }
 
 function externalSddReference(prose, lead) {
-  if ([...prose.matchAll(/\bSDD\b/giu)].length !== 1) return null;
+  // A repository or change named "project-sdd" is part of the address.
+  if ([...prose.matchAll(/(?<![\w.-])SDD(?![\w-])/giu)].length !== 1) return null;
   const match = /(?:^|\s)SDD\s+([a-z0-9][a-z0-9_-]{0,79})\s+(?:из|from)\s+([a-z0-9][a-z0-9._-]{0,99})\s+(?:на|at)\s+([0-9a-f]{7,64})$/iu.exec(lead);
   if (!match || match[1].toLowerCase() === 'archive' || match[2].includes('..') || match[2].endsWith('.')) return null;
   return { repository: match[2], commitPrefix: match[3].toLowerCase() };

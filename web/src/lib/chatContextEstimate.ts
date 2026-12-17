@@ -35,6 +35,19 @@ export function profileBusy(sessions: Session[], agent: string) {
   return sessions.some(other => other.agent === agent && (other.status === 'running' || other.turnClosing || other.stopping))
 }
 
+// A settings change can arrive before either the next session frame or a new catalogue.
+// This fallback is for display only. It never feeds the server's compaction policy.
+export function displayWindow(session: ContextWindow | null, catalog: ContextWindow | null | undefined,
+  fallback: number | null | undefined): ContextWindow | null {
+  const windows = [session, catalog]
+  const confirmed = windows.find(w => w && !w.stale && w.source !== 'global-fallback' && w.source !== 'catalogue-label')
+  if (confirmed) return confirmed
+  if (fallback != null && Number.isSafeInteger(fallback) && fallback > 0) {
+    return { limit: fallback, source: 'global-fallback', precision: 'approximate' }
+  }
+  return windows.find(w => w && (w.source !== 'global-fallback' || fallback === undefined)) ?? null
+}
+
 export function contextWindowRequest(window: Pick<ContextWindow, 'source' | 'stale'> | null | undefined, limit: number | null | undefined) {
   if (!window) return limit ? null : 'missing'
   if (window.source === 'configured') return null

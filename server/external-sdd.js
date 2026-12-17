@@ -154,10 +154,16 @@ async function physical(git, root, commit, change, { contents, dirs }) {
 }
 
 export async function resolveExternalSdd(reference, projects, sourceMessageId) {
-  const { repository, change, commitPrefix } = reference;
+  const { repository, change, branch } = reference;
+  let { commitPrefix } = reference;
+  if (branch != null && (commitPrefix != null || typeof branch !== 'string' || branch.length > 240 ||
+      !/^refs\/(?:heads|remotes)\/[a-z0-9_][a-z0-9_.\/-]*$/i.test(branch) ||
+      branch.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock') || part.includes('..')))) {
+    invalid('Для локальной ветки укажите полный refs/heads/... или refs/remotes/... без выражений Git');
+  }
   if (typeof repository !== 'string' || !repoName.test(repository) || repository.includes('..') || repository.endsWith('.') ||
     typeof change !== 'string' || !safeName(change) || change.toLowerCase() === 'archive' ||
-    typeof commitPrefix !== 'string' || !/^[0-9a-f]{7,64}$/.test(commitPrefix) || !sourceMessageId) {
+    (!branch && (typeof commitPrefix !== 'string' || !/^[0-9a-f]{7,64}$/.test(commitPrefix))) || !sourceMessageId) {
     invalid('Укажите один внешний репозиторий, OpenSpec change и однозначный SHA коммита длиной от 7 знаков');
   }
   const matches = projects.filter(project => !project.kind && project.isGit &&
@@ -183,6 +189,10 @@ export async function resolveExternalSdd(reference, projects, sourceMessageId) {
     return null;
   });
   if (alternate) invalid('Внешние базы Git-объектов не разрешены для чтения OpenSpec');
+  if (branch) {
+    commitPrefix = utf8(await git('show-ref', '--verify', '--hash', branch)).trim();
+    if (!objectId.test(commitPrefix)) invalid('Ветка не указывает на один локальный объект');
+  }
   const candidates = utf8(await git('rev-parse', '--disambiguate=' + commitPrefix)).trim().split(/\s+/u);
   const [commit] = candidates;
   if (candidates.length !== 1 || !objectId.test(commit) || !commit.startsWith(commitPrefix) ||

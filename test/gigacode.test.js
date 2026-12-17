@@ -308,6 +308,17 @@ test('approval modes: auto -> auto-edit for headless GigaCode; autoSandbox keeps
   assert.equal(allowed({}, 'default', { allowedTools: ['run_shell_command(git)', 'run_shell_command(kubectl)'] }).filter((x) => x === 'run_shell_command(git)').length, 1, 'deduplicated');
   assert.ok(allowed({}, 'plan', { grantsOnce: ['write_file'] }).includes('write_file'), 'a grant also in plan');
   const harnessMcp = { command: 'node', args: [], env: {} };
+  const reads = ['whoami', 'inspect_context', 'plan_status'].map(name => 'mcp__harness__' + name);
+  const full = { launcher: 'gigacode', autoSandbox: null, userSettingsPath: path.join(root, 'missing-harness-test-profile.json') };
+  const session = { kind: 'chat', approvalMode: 'auto', role: 'solo', includeDirs: [] };
+  const checkReads = (profile, chat = session) => gl.buildArgs({ prompt: 'test', session: chat, agentCfg: profile, harnessMcp })
+    .filter(value => value.startsWith('mcp__harness__'));
+  assert.deepEqual(checkReads(full), reads);
+  assert.deepEqual(checkReads({ ...full, allowedTools: [] }), []);
+  assert.deepEqual(checkReads({ ...full, settings: { permissions: { ask: ['mcp__harness__whoami'] } } }), reads.slice(1));
+  assert.deepEqual(checkReads({ ...full, settings: { tools: { exclude: ['mcp__harness__*'] } } }), []);
+  for (const patch of [{ approvalMode: 'auto-edit' }, { approvalMode: 'default' }, { readOnly: true },
+    { workspaceFence: true }, { parentId: 'owner' }, { workflowVerifier: {} }]) assert.deepEqual(checkReads(full, { ...session, ...patch }), []);
   assert.deepEqual(sessionSettings({ agentCfg: { autoSandbox: 'workspace-offline', settings: {} }, harnessMcp, agentMcpServers: {} }).tools, { sandbox: 'workspace-offline' });
   assert.equal(sessionSettings({ agentCfg: { settings: {} }, harnessMcp, agentMcpServers: {} }).tools, undefined);
 });

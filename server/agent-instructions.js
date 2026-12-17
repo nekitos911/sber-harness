@@ -85,6 +85,20 @@ export const TEAM_PLAN = 'Распределение уже выбрано. Св
 
 export const PREPARE_TEAM = 'Сначала вызови workflow_prepare. В этом вызове передай workspaceIds, источники, критерии, границы workScope при необходимости и coverage для нескольких узлов, даже в одном проекте. После перехода к реализации вызови submit_plan, привяжи требования через requirementIds и дословные критерии acceptance. Сверь запуск через plan_status.';
 
+export function sharedWriterRoute(s) {
+  return !!s?.atRoot && !s.parentId && s.role === 'coordinator' && s.workRoute?.executionMode === 'solo' &&
+    s.workRoute.state === 'ready' && !s.investigationOnly && !s.workAssessment?.solo && s.approvalMode !== 'plan';
+}
+
+export function sharedWriterGuide(phase = 'preparing') {
+  if (phase !== 'preparing' && phase !== 'implementing') return nativeStageInstructions(phase);
+  const setup = phase === 'preparing'
+    ? 'После оценки вызови workflow_prepare с workspaceIds, sources, criteria и при необходимости workScope. '
+    : '';
+  return setup + 'Для правки в одном проекте вызови submit_plan с одним исполнителем (workspaceId, access="write", goal, acceptance). ' +
+    'Harness назначит ему дерево. Проверь запуск через plan_status. Ты ведущий, parent доставляет уведомление пользователю и не создаёт исполнителя.';
+}
+
 export function teamPlanGuide(s, native) {
   if (!native) return TEAM_PLAN;
   return !s.nativeWorkflow?.phase || s.nativeWorkflow.phase === 'preparing' ? PREPARE_TEAM
@@ -99,6 +113,7 @@ function routedWork(s, ctx) {
     : ctx.rootShell ? 'Простые команды выполни сам. Не обходи запреты на правку.'
       : 'Поручи правки назначенным исполнителям.';
   if (ctx.canPlan === false) return local;
+  if (ctx.canPlan && ctx.native && sharedWriterRoute(s)) return sharedWriterGuide(s.nativeWorkflow?.phase);
   const strategy = ctx.strategy ?? ctx.route.preference;
   if (strategy === 'solo') return local + ' ' + executionPreference.solo;
   if (ctx.route.executionMode === 'team') return (ctx.assess ? 'При подтверждении командной работы следуй этому порядку. ' : '') + teamPlanGuide(s, ctx.native);
@@ -130,6 +145,8 @@ export function buildAgentInstructions(s, ctx) {
     scopeHint(ctx), ASSIGN, ctx.procedures && PROCEDURES,
     ctx.suggestChecks && CHECKS, ctx.canPrepareGit && GIT, ctx.skillSelection && SKILLS,
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
+    s.atRoot && !ctx.rootShell && 'В этом ходе общей папки нет shell и назначенного дерева проекта. Не ищи shell через tool_search. Сверь доступ через inspect_context с include_facilities:true и workspace_id.',
+    s.atRoot && ctx.native && s.workflow?.intent === 'implement-sdd' && 'Если SDD есть в другом локальном Git-проекте, укажи в workflow_prepare.sources один объект {kind:"sdd",workspaceId,path:"openspec/changes/<change>",revision:"<SHA>"}. Возьми SHA из подтверждённого источника. В workspaceIds включай проекты реализации. Переключение ветки не нужно.',
     'Сверь workspace_list и границы допуска. ' + routedWork(s, ctx),
     'Сверь уже запущенное, не повторяй фоновые команды. Если известен ID карточки Harness, сразу вызови task_get(id). Для обзора используй task_list(brief:true), затем task_get по нужному ID. Собери краткие сводки и доказательства. Читай нужные фрагменты, не копируй целые файлы, Base64 и журналы в чат. При блокере заверши доступные шаги.',
     TEAM, REUSE, SUPERVISE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,

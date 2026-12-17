@@ -1,7 +1,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { contextBlocked, contextBusy, contextCommandBlock, contextPresentation, contextWindowRequest, estimateChatContext, profileBusy } from './chatContextEstimate.ts'
+import { contextBlocked, contextBusy, contextCommandBlock, contextPresentation, contextWindowRequest, displayWindow, estimateChatContext, profileBusy } from './chatContextEstimate.ts'
 import type { Message, Session } from '../types.ts'
+
+test('an open chat reads the profile fallback without waiting for another turn or a catalogue revision', () => {
+  const exact = { limit: 32768, source: 'context-command', precision: 'exact' } as const
+  const old = { ...exact, stale: true }
+  const fallback = { limit: 262144, source: 'global-fallback', precision: 'approximate' } as const
+  assert.deepEqual(displayWindow(null, undefined, 262144), fallback)
+  assert.deepEqual(displayWindow(old, undefined, 262144), fallback)
+  assert.equal(displayWindow(old, exact, 262144), exact)
+  assert.equal(displayWindow(fallback, exact, 262144), exact)
+  assert.equal(displayWindow(exact, null, 262144), exact)
+  assert.equal(displayWindow(fallback, null, 8192)?.limit, 8192)
+  assert.equal(displayWindow(fallback, null, null), null)
+  assert.equal(displayWindow(null, null, -1), null)
+  assert.equal(displayWindow(null, fallback, undefined), fallback)
+  assert.equal(displayWindow(old, undefined, null), old)
+})
 
 const message = (id: string, extra: Partial<Message> = {}): Message => ({
   id, sessionId: 's1', at: 1, turn: 1, kind: 'user', text: 'тест', from: 'user', tool: null, ...extra,

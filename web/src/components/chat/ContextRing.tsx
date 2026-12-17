@@ -3,7 +3,7 @@ import { Minimize2, X } from 'lucide-react'
 import { getState, sessionContinuityId, useStore, type State } from '../../store'
 import { catalogModel } from '../../lib/models'
 import { modelLoad } from '../../lib/modelLoad'
-import { contextBlocked, contextBusy, contextCommandBlock, contextWindowRequest, profileBusy } from '../../lib/chatContextEstimate'
+import { contextBlocked, contextBusy, contextCommandBlock, contextWindowRequest, displayWindow, profileBusy } from '../../lib/chatContextEstimate'
 import { useNow } from '../../lib/useNow'
 import { deliver, deliveryCancelled, outboxSessionId, useOutbox } from '../../lib/outbox'
 import { tokens } from '../../lib/format'
@@ -66,10 +66,10 @@ export function ContextRing({ session, running }: { session: Session; running: b
   }, [])
   const [windowSending, setWindowSending] = useState(false)
   const windowHelpId = useId()
-  const [preview, setPreview] = useState(false)
   const [busy, setBusy] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
-  const grades = useSettings()?.agents?.[session.agent]?.modelGrades ?? {}
+  const settings = useSettings()?.agents?.[session.agent]
+  const grades = settings?.modelGrades ?? {}
   const compress = agent?.compressCommand?.trim()
   const compression = session.compression
   const cannotSend = blocked || waiting || windowSending || estimateRefreshing
@@ -89,7 +89,8 @@ export function ContextRing({ session, running }: { session: Session; running: b
     ? null : session.context
   const used = ctx?.tokens
   const sessionWindow = session.contextWindow?.model === (model?.id ?? modelId) ? session.contextWindow : null
-  const window = model?.available !== false ? sessionWindow ?? model?.contextWindow : null
+  const window = model?.available !== false
+    ? displayWindow(sessionWindow, model?.contextWindow, settings?.contextFallbackTokens) : null
   const gauge = session.contextGauge
   const measured = gauge?.used ?? used
   const needEstimate = !running && measured == null && gauge?.percent == null && !session.context
@@ -183,19 +184,15 @@ export function ContextRing({ session, running }: { session: Session; running: b
   </>
   return (
     <>
-      <div className="ctx-anchor" onMouseEnter={() => setPreview(!open)} onMouseLeave={() => setPreview(false)}
-        onFocus={() => setPreview(!open)} onBlur={() => setPreview(false)} onKeyDown={e => { if (e.key === 'Escape') setPreview(false) }}>
+      <div className="ctx-anchor">
       <button ref={btn} type="button" className="ctx-ring" data-level={level} data-compressed={!!compressed || undefined} aria-label={hint} aria-expanded={open} aria-haspopup="dialog"
         aria-description={loadText}
-        onClick={() => { setPreview(false); setOpen(!open) }}>
+        onClick={() => setOpen(!open)}>
         <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden>
           <circle cx="9" cy="9" r={R} className="ctx-track" />
           {share != null && share > 0 && <circle cx="9" cy="9" r={R} className="ctx-fill" strokeDasharray={C} strokeDashoffset={C * (1 - share)} transform="rotate(-90 9 9)" />}
         </svg>
       </button>
-      {preview && !open && <div className="ctx-preview" aria-hidden="true">{summary}
-        {pct == null && !limitNote && shownWindow && <small>Окно {shownWindow}</small>}
-      </div>}
       </div>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Контекст" className="ctx-pop">
         {summary}

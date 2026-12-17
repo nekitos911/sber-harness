@@ -476,6 +476,14 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   }
 
   async function externalSource(s, record) {
+    if (record.externalSdd?.revision) {
+      const { repository, change, revision, sourceMessageId, digest, workspaceId } = record.externalSdd;
+      const result = await readGitChange({ repository, change, revision, sourceMessageId });
+      if (result.externalSdd.digest !== digest || result.externalSdd.workspaceId !== workspaceId) {
+        fail(409, 'Источник или версия внешнего комплекта OpenSpec изменились после подготовки');
+      }
+      return result;
+    }
     const expected = s.workflow.automaticSdd;
     const claims = sessions.messages(s.id).flatMap(message => {
       if (message.kind !== 'user' || message.from !== 'user' || !message.queueId ||
@@ -493,6 +501,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     if (pinned && (result.externalSdd.digest !== pinned.digest || result.externalSdd.sourceMessageId !== pinned.sourceMessageId)) {
       fail(409, 'Источник или версия внешнего комплекта OpenSpec изменились после подготовки');
     }
+    return result;
+  }
+
+  async function readGitChange({ repository, change, revision, sourceMessageId }) {
+    const ref = revision.startsWith('refs/') ? { branch: revision } : { commitPrefix: revision.toLowerCase() };
+    const result = await resolveExternalSdd({ repository, change, ...ref }, projects(), sourceMessageId);
+    result.externalSdd.revision = revision;
     return result;
   }
 
@@ -1065,7 +1080,28 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, reason);
       }
       if (args.sources.some((entry) => !entry || typeof entry.path !== 'string')) fail(400, 'Источник должен содержать путь');
-      const requested = new Map([...args.sources.map((entry) => {
+      const gitSources = args.sources.filter(entry => entry.revision != null);
+      if (gitSources.length) {
+        const entry = gitSources[0];
+        const repo = projects().find(ws => ws.id === entry.workspaceId && ws.isGit);
+        const changePath = /^openspec\/changes\/([a-z0-9_-]+)(?:\/(?:proposal\.md|design\.md|tasks\.md|specs\/[a-z0-9_-]+\/spec\.md))?$/;
+        const changeId = changePath.exec(entry.path)?.[1];
+        const request = sessions.messages(s.id).find(m => m.kind === 'user' && m.from === 'user' &&
+          !m.answerTo && !m.agentMessage && !m.imported && record.user?.includes(m.queueId));
+        if (historical || !s.atRoot || !nativeLead(s) || s.parentId || !repo || !request || !changeId ||
+            typeof entry.revision !== 'string' || gitSources.some(e => e.workspaceId !== entry.workspaceId ||
+              e.kind !== 'sdd' || e.required === false || e.revision !== entry.revision ||
+              changePath.exec(e.path)?.[1] !== changeId)) {
+          fail(409, 'Укажите один внешний SDD из зарегистрированного проекта с точной ревизией и путём openspec/changes/<change>');
+        }
+        historical = await readGitChange({ repository: repo.name, change: changeId, revision: entry.revision, sourceMessageId: request.id });
+        if (gitSources.some(e => e.path !== 'openspec/changes/' + changeId && !historical.artifacts.some(a => a.path === e.path))) {
+          fail(409, 'Указанный файл отсутствует в комплекте SDD на этой ревизии');
+        }
+        if (historical.externalSdd.workspaceId !== entry.workspaceId ||
+            record.externalSdd && record.externalSdd.digest !== historical.externalSdd.digest) fail(409, 'Источник SDD изменился');
+      }
+      const requested = new Map([...args.sources.filter(entry => entry.revision == null).map((entry) => {
         const classification = references.find(({ path }) => path === entry.path)?.classification;
         if (classification === 'not-applicable' || classification === 'reference' && entry.required !== true) return { ...entry, required: false };
         return entry;
@@ -1142,7 +1178,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (automaticSdd?.change && change && automaticSdd.change !== change) {
         fail(409, 'Подтвердите именно указанный пользователем OpenSpec change');
       }
-      const automaticVerify = !!automaticSdd && (!!change || !!automaticSdd.change || named.size > 0 || args.change != null);
+      const automaticVerify = !!externalSdd || !!automaticSdd && (!!change || !!automaticSdd.change || named.size > 0 || args.change != null);
       let wholeChange;
       if (changeDirectory && (automaticVerify || directories.length || !targets.length)) {
         const proof = await changeArtifacts({ change, changeDirectory });
@@ -1193,7 +1229,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (coverage) for (const item of coverage.requirements) {
         required.push({ id: 'coverage:' + item.id, text: item.criterion, sourceRefs: item.sourceRefs });
       }
-      if (required.length > 120) fail(409, 'Разделите большую постановку на проверяемые узлы');
+      if (required.length > 120) {
+        const covered = coverage ? coverage.requirements.length : 0;
+        const documents = required.length - criteria.length - covered;
+        fail(409, `Получено ${required.length} пунктов при лимите 120 (критерии ${criteria.length}, документы ${documents}, покрытие ${covered}). Уберите дубли или разделите работу на проверяемые этапы без потери требований.`);
+      }
       if (args.workScope != null && !nativeLead(s)) fail(403, 'Границы команды задаёт только ведущий чат');
       const priorScope = record.workScope ?? (nativeLead(s) ? planFor(s.id)?.workScope : undefined);
       const scopedTeam = nativeLead(s) && !s.investigationOnly && s.approvalMode !== 'plan' && workAreaFor(s, ids).length > 0;

@@ -371,6 +371,42 @@ const hookEventName = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const extensionFolderName = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
 const extensionHookBytes = 64 * 1024;
 
+// Never run a command, expand variables or probe arbitrary paths from settings.
+// Only inspect direct children of the declaring profile's own hooks directory.
+function hookHandlers(groups, root) {
+  const handlers = [];
+  const identifier = value => typeof value === 'string' && /^[a-z][a-z0-9._:-]{0,79}$/i.test(value) &&
+    !/^(?:gh[pousr]_|github_pat_|sk-|AKIA|Bearer|Basic)/i.test(value);
+  for (const group of groups) {
+    for (const entry of Array.isArray(group?.hooks) ? group.hooks : [group]) {
+      if (typeof entry?.command !== 'string' || !entry.command.trim()) continue;
+      const info = {};
+      const label = [entry.name, entry.id, group.name, group.id].find(identifier);
+      if (label) info.name = label;
+      if (entry.enabled === false || entry.disabled === true || group.enabled === false || group.disabled === true) info.disabled = true;
+      const script = /^(?:node(?:\.exe)?\s+)?(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/i.exec(entry.command.trim());
+      const file = script && (script[1] || script[2] || script[3]);
+      if (root && file && path.isAbsolute(file) && !/^[\\/]{2}/.test(file) &&
+          /^[a-z][\w.-]{0,70}\.(?:[cm]?js|ps1|py|sh)$/i.test(path.basename(file)) &&
+          samePath(path.dirname(file), path.join(root, 'hooks'))) {
+        try {
+          if (samePath(root, fs.realpathSync.native(root)) && fs.lstatSync(path.join(root, 'hooks')).isDirectory()) {
+            const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+            if (!stat || stat.isFile()) {
+              info.fileState = stat ? 'present' : 'missing';
+              const stem = path.parse(file).name;
+              if (!label && identifier(stem)) info.name = stem;
+            }
+          }
+        } catch { /* An inaccessible file is not proof of a missing hook. */ }
+      }
+      handlers.push(info);
+      if (handlers.length === 64) return handlers;
+    }
+  }
+  return handlers;
+}
+
 function unlinkedExtensionFile(home, parts) {
   let file = home;
   for (const [index, part] of parts.entries()) {
@@ -406,7 +442,10 @@ function extensionHookEvents(home, root) {
         typeof group?.matcher === 'string' && Array.isArray(group.hooks) && group.hooks.some(handler =>
           typeof handler?.type === 'string' && !!handler.type.trim() &&
           typeof handler.command === 'string' && !!handler.command.trim())))
-      .slice(0, 64).map(([event]) => event);
+      .slice(0, 64).map(([event, groups]) => {
+        const handlers = hookHandlers(groups.filter(g => typeof g?.matcher === 'string' && Array.isArray(g.hooks)), path.join(home, ...root));
+        return { event, ...(handlers.some(h => h.name || h.disabled) && { handlers }) };
+      });
   } finally { fs.closeSync(fd); }
 }
 
@@ -427,8 +466,8 @@ function declaredExtensionHooks(agentCfg, skills, disabled) {
       if (!unlinkedExtensionFile(home, [...root, 'skills', name, 'SKILL.md']) ||
           !unlinkedExtensionFile(home, [...root, 'gigacode-extension.json'])) continue;
       seen.add(pack);
-      for (const event of extensionHookEvents(home, root)) {
-        declarations.push({ extension: pack, event, state: disabled ? 'disabled' : 'declared' });
+      for (const row of extensionHookEvents(home, root)) {
+        declarations.push({ extension: pack, ...row, state: disabled ? 'disabled' : 'declared' });
       }
     } catch { /* Missing, malformed or replaced optional declaration. */ }
   }
@@ -447,7 +486,10 @@ export function gigacodeFacilities({ agentCfg, session, cwd = session?.cwd, proj
     for (const [event, handlers] of Object.entries(settings.hooks ?? {})) {
       if (hookEventName.test(event) && Array.isArray(handlers) && handlers.length) {
         const id = (extensions && scope ? scope : source) + '/' + event;
-        hooks.set(id, extensions ? { id, source, scope: scope ?? null, event } : { source, event });
+        const root = source === 'user' ? path.dirname(agentCfg.userSettingsPath || userSettingsFile())
+          : scope && path.join(scope, '.gigacode');
+        hooks.set(id, extensions ? { id, source, scope: scope ?? null, event, handlers: hookHandlers(handlers, root) }
+          : { source, event });
       }
     }
   }
@@ -622,25 +664,37 @@ export function editorTargets(name, input) {
   return [...targets];
 }
 
+export function implementationWorkflow(session) {
+  return session?.workflow?.harness === true &&
+    ['implement-sdd', 'implement-description'].includes(session.workflow.intent) &&
+    !session.workflowVerifier && !session.sddParticipant && !session.targetRepair &&
+    !session.blindReview && !session.independentReview && !session.reconciliation &&
+    !session.archived && !session.interrupted && !session.startBlocked && !session.continuedTo;
+}
+
 // The shell and the editors have independent user and project rules.
 export function rootNativeTools(session, agentCfg) {
+  const implementation = implementationWorkflow(session);
+  if (session?.workflow && !implementation) return [];
+  // A shell at the common root cannot be confined to an explicit subset of projects.
+  if (implementation && session.atRoot && session.workRoute?.workspaceIds?.length) return [];
   if (session?.fullProjectLead && session.role === 'coordinator' && !session.parentId &&
       session.workRoute?.executionMode === 'team' && !session.readOnly && !session.stopping && !session.investigationOnly &&
-      !session.acpRecovery && !session.workflow && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' &&
+      !session.acpRecovery && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' &&
       agentCfg.enabled !== false && (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
   if (session?.fullTeamWriter && session.role === 'worker' && session.plan?.access === 'write' &&
       session.parentId && !session.readOnly && !session.acpRecovery && !session.investigationOnly &&
-      !session.workflow && !session.stopping && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' &&
+      !session.stopping && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' && agentCfg.enabled !== false &&
       (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
   if (!routedCoordinator(session) || !session.atRoot || session.kind !== 'chat' || session.parentId ||
       agentCfg?.launcher !== 'gigacode' || agentCfg.enabled === false || (session.transport ?? agentCfg.transport) !== 'acp' ||
-      session.virtual || session.archived || session.origin || session.profile || session.taskId ||
+      session.virtual || session.archived || session.origin || session.profile || (session.taskId && !implementation) ||
       session.plan || session.orchestrationPlan || session.workRoute?.state !== 'ready' ||
       session.workRoute.planId || session.workRoute.targets?.length || session.workRoute.executionMode === 'plan' ||
-      session.approvalMode === 'plan' || session.workflow || session.investigationOnly || session.workflowVerifier ||
+      session.approvalMode === 'plan' || session.investigationOnly || session.workflowVerifier ||
       session.sddParticipant || session.sddImplementationOwner || session.targetRepair || session.blindReview ||
       session.acpRecovery || session.interrupted || session.startBlocked || session.stopping || session.continuedTo ||
-      session.continuityRootId || session.reconciliation || session.workRoute.taskId ||
+      session.continuityRootId || session.reconciliation || (session.workRoute.taskId && !implementation) ||
       (session.workAssessment?.turn === session.turnCount && session.workAssessment?.result?.state && session.workAssessment.result.state !== 'ready')) return [];
   return nativeFileTools(session, agentCfg);
 }
@@ -1338,7 +1392,7 @@ export function routedApprovalMode(mode) {
 }
 
 /** The turn's allow-list: the agent's list (auto-edit/default turns) + the chat's + one-turn grants, deduplicated. */
-function allowedList(defaults, { session, agentCfg }) {
+function allowedList(defaults, { session, agentCfg, harnessMcp }) {
   if (session.readOnly) return READ_ONLY_ALLOWED_TOOLS;
   if (session.workspaceFence || session.investigationOnly || routedCoordinator(session) || session.sddParticipant || session.workflow?.intent === 'draft-sdd' || (session.workflow?.harness && (session.atRoot || session.role === 'coordinator'))) return [];
   const mode = cliApprovalMode(defaults, agentCfg, session.approvalMode || agentCfg.approvalMode);
@@ -1346,7 +1400,22 @@ function allowedList(defaults, { session, agentCfg }) {
   // auto+sandbox needs none (the CLI asks nobody there), plan only reads. No `*` shorthand: whether GigaCode takes it is
   // unverified (docs/GIGACODE-FACTS.md, п. 13), and a list is what the CLI is known to accept.
   const base = ['auto-edit', 'default'].includes(mode) ? agentList : [];
-  return [...new Set([...base, ...(session.allowedTools || []), ...(session.grantsOnce || [])])];
+  const allowed = new Set([...base, ...(session.allowedTools || []), ...(session.grantsOnce || [])]);
+  // Headless GigaCode cannot ask mid-call. Only the default full-access profile
+  // gets these read-only Harness tools when the CLI maps auto to auto-edit.
+  if (harnessMcp?.command && agentCfg.launcher === 'gigacode' && agentCfg.transport !== 'acp' &&
+      agentCfg.allowedTools == null && mode === 'auto-edit' && (session.approvalMode || agentCfg.approvalMode) === 'auto' &&
+      session.kind === 'chat' && session.role === 'solo' && !session.parentId && !session.profile &&
+      !session.workflowVerifier && !session.blindReview && !session.acpRecovery && !session.reconciliation) {
+    const keys = new Set(['permissions.deny', 'permissions.ask', 'tools.exclude', 'excludeTools', agentCfg.toolsExcludeKey].filter(Boolean));
+    const denied = [agentCfg.settings, ...inheritedMcpSettings({ agentCfg, cwd: session.cwd })]
+      .flatMap(layer => [...keys].flatMap(key => listAt(layer, key))).map(rule => rule.trim().toLowerCase().split(/[\s(:]/, 1)[0]);
+    for (const name of ['whoami', 'inspect_context', 'plan_status']) {
+      const tool = 'mcp__harness__' + name;
+      if (!denied.some(rule => rule.includes('*') || [name, tool, 'harness', 'mcp__harness', 'harness.' + name].includes(rule))) allowed.add(tool);
+    }
+  }
+  return [...allowed];
 }
 
 export function cliApprovalMode(defaults, agentCfg, mode) {
@@ -1397,7 +1466,7 @@ function geminiFamily(id, defaults, resolve) {
     expandCommand: (prompt, { cwd, agentCfg }) => expandCommand(prompt, { cwd, home: defaults.commandsHome ?? null,
       commandsDir: agentCfg.commandsDir ?? null, locations: id === 'gigacode' ? facilityDirs(agentCfg, cwd, 'commands') : undefined }),
     resolve: resolve || ((agentCfg) => ({ ...resolveCommand(agentCfg.command || defaults.command), env: {} })),
-    buildArgs({ prompt, session, agentCfg, extraArgs = [] }) {
+    buildArgs({ prompt, session, agentCfg, harnessMcp, extraArgs = [] }) {
       const args = [...extraArgs]; // a one-off helper run's quickArgs (e.g. --safe-mode)
       if (session.externalSessionId) args.push('--resume', session.externalSessionId);
       args.push('-p', argPrompt(prompt));
@@ -1411,7 +1480,7 @@ function geminiFamily(id, defaults, resolve) {
       if (model) args.push('--model', model);
       for (const dir of session.includeDirs || []) args.push(INCLUDE_FLAG, dir); // every turn: a new process
       // headless cannot ask: what the user allowed goes in as an allow-list (VERIFY flag/pattern syntax)
-      const allowed = allowedList(defaults, { session, agentCfg });
+      const allowed = allowedList(defaults, { session, agentCfg, harnessMcp });
       const flag = agentCfg.allowedToolsFlag ?? defaults.allowedToolsFlag;
       if (allowed.length && flag) {
         if ((agentCfg.allowedToolsJoin ?? 'repeat') === 'comma') args.push(flag, allowed.join(','));

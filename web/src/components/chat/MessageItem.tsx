@@ -12,7 +12,6 @@ import { Markdown } from '../Markdown'
 import { ChatMail } from './ChatMail'
 import { showPastes } from '../../lib/pastedText'
 import { PastedTextChip } from './PastedTextChip'
-import { toPerson } from '../../lib/toolcall'
 import { ChatDiff } from './ChatDiff'
 import { Button, Disclosure, IconButton, PointMenu } from '../ui'
 import { fileMenuItems } from './Turn'
@@ -310,9 +309,6 @@ function SystemNote({ text, count, contextCompactions = false }: { text: string;
 
 function ToolCard({ tool, sessionId, m }: { tool: ToolCall; sessionId: string; m: Message }) {
   if (isSubagentTool(tool)) return <SubagentCard tool={tool} sessionId={sessionId} at={m?.at} />
-  // the agent writing to the person (send_message to: user): a message in the chat, not a tool step to unfold
-  const sent = toPerson(tool)
-  if (sent) return <TechnicalMessage source="Агент пишет вам" text={sent} />
   if (tool.bgShell) return <BackgroundShellStep message={m} />
   const edit = chatDiff(tool)
   if (edit) return <EditBlock message={m} edit={edit} />

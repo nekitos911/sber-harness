@@ -75,6 +75,30 @@ test('a trailing technical group without turn stops at the end of the page', () 
   assert.deepEqual(row.msgs, [note])
 })
 
+test('a parent receipt addressed to the user becomes ordinary chat text once per turn', () => {
+  const text = 'Проверка завершена'
+  const sent: Message = { id: 'm1', sessionId: 'lead', turn: 1, at: 1, kind: 'tool', text: '',
+    tool: { id: 't', name: 'mcp__harness__send_message', input: { to: 'parent', body: text }, status: 'ok',
+      output: JSON.stringify({ accepted: true, target: 'user', receipt: { state: 'published' } }) } }
+  const answer: Message = { id: 'm2', sessionId: 'lead', turn: 1, at: 2, kind: 'assistant', text }
+  const recorded: Message = { ...answer, kind: 'system', id: 'saved', outgoingMessage: { to: 'parent', targets: ['user'], subtype: 'info' } }
+  for (const msg of [sent, recorded, { ...sent, tool: { ...sent.tool!, input: { to: 'user', body: text }, output: undefined } }]) {
+    const [item] = buildItems([msg], null, null)
+    assert.ok(item.kind === 'msg' && item.m.kind === 'assistant' && item.m.text === text && !item.m.outgoingMessage)
+    assert.deepEqual(buildItems([msg, answer], null, null).map(row => row.key), ['m2'])
+    assert.equal(buildItems([msg, { ...answer, turn: 2 }], null, null).length, 2)
+    assert.equal(buildItems([msg, { ...answer, sessionId: 'other' }], null, null).length, 2)
+    assert.equal(buildItems([msg, { ...answer, text: 'Другой ответ' }], null, null).length, 2)
+  }
+  assert.equal(buildItems([sent, recorded], null, null).length, 1)
+  assert.equal(buildItems([sent, answer], null, null, 0, undefined, undefined, 'diagnostic').length, 2)
+  for (const tool of [{ ...sent.tool!, status: 'error' as const }, { ...sent.tool!, output: 'invalid' },
+    { ...sent.tool!, output: '{"accepted":true,"target":"lead"}' }, { ...sent.tool!, output: '{"accepted":false,"target":"user"}' }]) {
+    const [item] = buildItems([{ ...sent, tool }], null, null)
+    assert.ok(item.kind === 'msg' && item.m.kind === 'tool')
+  }
+})
+
 test('inter-chat mail stays visible between grouped calls and outside technical messages', () => {
   const call = history.at(-1)
   const mail = { ...call, id: 'send', tool: { ...call.tool, name: 'mcp__harness__send_message' } }

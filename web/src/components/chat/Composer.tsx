@@ -1,6 +1,6 @@
 import { memo, useMemo, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { approvalOption, questionModes, questionOptions } from '../AgentModes'
-import { ArrowUp, Image, Plus, ShieldCheck, Square, X } from 'lucide-react'
+import { ArrowUp, Image, Plus, ShieldAlert, ShieldCheck, Square, X } from 'lucide-react'
 import { api, errorText, tryApi } from '../../api'
 import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
 import { ChatAttachment } from './ChatAttachment'
@@ -380,6 +380,10 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const rootFull = policy?.scope === 'delegated' && (FULL_ACCESS.has(mode) || mode === 'auto-full')
     const rootShell = rootFull && lastLaunch?.runInfo?.rootShell
     const rootEdit = rootFull && !!lastLaunch?.runInfo?.rootEditors?.length
+    const limitedHeadless = session.launcherId === 'gigacode' && session.transport === 'headless' &&
+      !!cliMode && !FULL_ACCESS.has(cliMode)
+    const partialAccess = FULL_ACCESS.has(mode) && (limitedHeadless ||
+      (policy?.scope === 'delegated' || session.readOnly) && !(rootShell && rootEdit))
     const policyNotice = rootEdit && rootShell ? 'В общей папке координатор может менять файлы и запускать команды с правами процесса'
       : rootEdit ? 'Координатор может менять файлы в общей папке'
       : rootShell ? 'Координатор может запускать команды с правами процесса в общей папке'
@@ -392,6 +396,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
       session.readOnly && !rootShell && !rootEdit && 'Доступ к рабочей области: только чтение.',
       autonomy && `Самостоятельность: ${autonomy.toLowerCase()}.`,
       policyNotice ? `${policyNotice}.` : `Выбрано для следующих сообщений: ${modeShort(mode)}.`,
+      limitedHeadless && 'В неинтерактивном режиме CLI может отклонить команду до подтверждения. Для согласования во время работы используйте ACP.',
       cliMode ? `${onThisTurn ? 'Текущий ход CLI' : 'Параметры последней попытки запуска CLI'}: ${modeShort(cliMode)}.` : 'Режим запуска CLI ещё не зафиксирован.',
       lastLaunch?.runInfo ? `Песочница этого запуска: ${lastLaunch.runInfo.sandbox ?? 'выключена'}.` : null,
     ].filter(Boolean).join(' ')
@@ -404,14 +409,14 @@ export const Composer = memo(function Composer({ session, active, force = false,
           label={policy?.scope === 'delegated' ? 'Подтверждения исполнителей' : 'Режим подтверждений'}
           description={modeDescription}
           compactHints
-          className={'composer-mode-icon' + (FULL_ACCESS.has(mode) ? ' mode-access' : '')}
-          triggerIcon={<ShieldCheck aria-hidden />}
+          className={'composer-mode-icon' + (FULL_ACCESS.has(mode) && !partialAccess ? ' mode-access' : '')}
+          triggerIcon={partialAccess ? <ShieldAlert aria-hidden /> : <ShieldCheck aria-hidden />}
           placement="top-start"
           value={mode}
           busy={modePending}
           invalid={!!modeError}
           onChange={(m) => void setMode(m)}
-          display={session.readOnly ? 'Только чтение · ' + modeShort(mode) : modeShort(mode)}
+          display={partialAccess ? 'Ограниченный доступ · ' + modeShort(mode) : session.readOnly && !rootShell && !rootEdit ? 'Только чтение' : modeShort(mode)}
           options={modes.map((m) => {
             const option = approvalOption(m, modeLabels)
             const disabled = !!policy && !policy.options.includes(m)

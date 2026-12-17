@@ -15,6 +15,34 @@ const rootLead = cwd => ({ id: 'root', cwd, kind: 'chat', agent: 'fixture', role
   approvalMode: 'default', delegatedApprovalMode: 'auto', transport: 'acp' });
 const profile = cwd => ({ launcher: 'gigacode', transport: 'acp', approvalMode: 'auto', userSettingsPath: path.join(cwd, 'profile.json') });
 
+test('trusted full-access implementation roles can use shell without opening review and planning roles', t => {
+  const cwd = tmpDir();
+  t.after(() => rmrf(cwd));
+  const cfg = profile(cwd);
+  for (const intent of ['implement-sdd', 'implement-description']) {
+    const workflow = { harness: true, intent };
+    const lead = { ...rootLead(cwd), workflow };
+    assert.equal(rootShellAllowed(lead, cfg), true);
+    const exclusions = sessionSettings({ session: lead, agentCfg: cfg, rootShell: true, rootEditors: editors,
+      harnessMcp: { command: process.execPath }, agentMcpServers: {} }).tools.exclude;
+    for (const tool of [shell, ...editors]) assert.ok(!exclusions.includes(tool), tool);
+    assert.equal(rootShellAllowed({ ...lead, workRoute: { ...lead.workRoute, workspaceIds: ['selected'] } }, cfg), false);
+    assert.equal(rootShellAllowed({ ...lead, taskId: 'task', workRoute: { ...lead.workRoute, taskId: 'task' } }, cfg), true);
+    const writer = { ...lead, parentId: 'owner', role: 'worker', readOnly: false, fullTeamWriter: true, plan: { access: 'write' } };
+    assert.equal(rootShellAllowed(writer, cfg), true);
+    for (const patch of [{ fullTeamWriter: false }, { plan: { access: 'read' } }, { role: 'reviewer' }, { readOnly: true }]) {
+      assert.equal(rootShellAllowed({ ...writer, ...patch }, cfg), false);
+    }
+    for (const role of [lead, writer]) {
+      for (const patch of [{ approvalMode: 'plan' }, { delegatedApprovalMode: 'auto-edit' }, { investigationOnly: true },
+        { acpRecovery: {} }, { workflowVerifier: {} }, { independentReview: true }, { blindReview: true }, { stopping: true }]) {
+        assert.equal(rootShellAllowed({ ...role, ...patch }, cfg), false);
+      }
+      assert.equal(rootShellAllowed(role, { ...cfg, settings: { tools: { exclude: [shell] } } }), false);
+    }
+  }
+});
+
 test('full access exposes shell and file tools together for the ordinary lead only', t => {
   const cwd = tmpDir();
   t.after(() => rmrf(cwd));

@@ -81,6 +81,17 @@
 .extension-empty strong { font-weight: 500; }
 .extension-empty p { margin: 0; color: var(--ink-2); }
 .extension-catalog-list { min-width: 0; }
+.hook-handler {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-3);
+  justify-content: space-between;
+  width: 100%;
+  padding-block: var(--sp-1);
+  border-bottom: 1px solid var(--rule-soft);
+}
+.hook-handler code { overflow-wrap: anywhere; color: var(--ink); }
+.hook-handler small[data-missing] { color: var(--lamp-fail); }
 .extension-catalog-list > .ov-search { min-height: 34px; margin-block: 0 var(--sp-2); }
 /* The settings page scrolls the catalogue, including when it sits between search results. */
 .extension-catalog .extension-catalog-list > .ov-list {

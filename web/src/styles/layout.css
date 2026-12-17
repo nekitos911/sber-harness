@@ -182,6 +182,16 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .statusbar .conn[data-state="connecting"]::after, .sb-mcp-head .conn[data-state="connecting"]::after { background: var(--lamp-run); }
 
 .main { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--canvas); }
+.missing-orchestration {
+  display: flex; align-items: center; flex: none; flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3); padding: 10px 16px;
+  background: color-mix(in srgb, var(--lamp-ask) 8%, var(--canvas));
+  border-bottom: 1px solid color-mix(in srgb, var(--lamp-ask) 36%, var(--rule));
+}
+.missing-orchestration > svg { width: 18px; height: 18px; color: var(--lamp-ask); }
+.missing-orchestration > div { flex: 1 1 240px; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.missing-orchestration > div > span:not(.field-error) { color: var(--ink-2); font-size: var(--fs-sm); }
+.missing-orchestration > .icon-btn { margin-inline-start: auto; }
 
 .banner {
   display: flex; align-items: center; gap: 10px; padding: 6px 12px; flex-shrink: 0;

@@ -18,11 +18,11 @@ import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedPushRetry } from './turn-mutations.js';
 import { pullRequestKeys, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
-import { gigaBackgroundFlag, gigaShellReceipt } from './launchers.js';
+import { gigaBackgroundFlag, gigaShellReceipt, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills, startupSkillPrompt } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
-import { turnWorkBrief } from './work-brief.js';
+import { briefMessages, turnWorkBrief } from './work-brief.js';
 import { asksForDecision, notePlan, markPlanForReview, planReviewHint } from './agent-plan.js';
 import { NO_TESTS, TESTS_SKIPPED, TEST_POLICY_HINT, directPolicyEvidence, testCommand } from './check-policy.js';
 import { projectBatchHint, recordProjectAction } from './project-batch.js';
@@ -952,18 +952,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (item) s.skipTests = item.skipTests;
   }
 
-  function fullTeamAccess(s) {
+  function fullTeamAccess(s, forLocalTools = false) {
     const owner = s?.parentId ? find(s.parentId) : s;
     if (!owner || planning() || !(routedCoordinator(owner) && owner.atRoot || projectTeam(owner)) ||
         !FULL_ACCESS_MODES.includes(owner.delegatedApprovalMode ?? owner.approvalMode) || owner.workRoute?.state !== 'ready' ||
         owner.workRoute.executionMode === 'plan' || owner.approvalMode === 'plan' || owner.archived ||
         owner.interrupted || owner.startBlocked || owner.acpRecovery || owner.stopping || owner.status === 'stopped' ||
-        owner.workflow || owner.investigationOnly || owner.parentId || !chatAccess(owner).trusted) return false;
+      (owner.workflow && !(forLocalTools && implementationWorkflow(owner))) ||
+      owner.investigationOnly || owner.parentId || !chatAccess(owner).trusted) return false;
     if (s === owner) return true;
     const node = s.plan && owner.orchestrationPlan?.nodes.find(n => n.id === s.plan.nodeId);
     return !!(node && !['reviewer', 'auditor'].includes(node.teamRole) && s.role === 'worker' && !s.archived && !s.stopping && !s.interrupted && !s.startBlocked &&
       !s.acpRecovery && !s.investigationOnly && !s.sddParticipant && !s.blindReview && !s.workflowVerifier &&
-      !s.independentReview && !s.workflow && !s.profile && s.approvalMode !== 'plan' && s.agent === owner.agent &&
+      !s.independentReview && (!s.workflow || forLocalTools && implementationWorkflow(s)) &&
+      !s.profile && s.approvalMode !== 'plan' && s.agent === owner.agent &&
       s.plan.planId === owner.orchestrationPlan?.id && hooks.delegationOwner?.(s) && chatAccess(s).trusted);
   }
 
@@ -989,10 +991,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   // Recheck the live plan on each grant, including turns after answers.
   function rootToolSession(s) {
-    if (s.plan?.access === 'write' && !s.readOnly && FULL_ACCESS_MODES.includes(s.approvalMode) && fullTeamAccess(s)) {
+    if (s.plan?.access === 'write' && !s.readOnly && FULL_ACCESS_MODES.includes(s.approvalMode) && fullTeamAccess(s, true)) {
       return { ...s, fullTeamWriter: true, delegatedApprovalMode: s.approvalMode };
     }
-    if (projectTeam(s) && fullTeamAccess(s) && !api.peerTurn(s.id)) {
+    if (projectTeam(s) && fullTeamAccess(s, true) && !api.peerTurn(s.id)) {
       return { ...s, fullProjectLead: true, delegatedApprovalMode: s.approvalMode };
     }
     if (!s.orchestrationPlan) return s;
@@ -6624,11 +6626,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
     messages: (sid) => (get(sid), store.messages(continuityId(sid))),
     stopBackgroundShell,
-    historyForRecovery(sid) {
+    historyForRecovery(sid, scope) {
       const s = get(continuityId(sid));
       const r = runtime(s.id);
       const cutoff = s.acpRecovery?.turn ?? (r.turn - Number(r.running));
-      const own = store.messages(s.id).filter((m) => !m.turn || m.turn <= cutoff || m.provenance);
+      const messages = store.messages(s.id);
+      // The coordinator must be able to cite this turn's brief before workflow_prepare.
+      // Keep draft replies, queued input and recovery history outside that exception.
+      const current = scope === 'requirements' && r.running && !s.acpRecovery && !s.parentId && s.id === sid
+        ? new Set(briefMessages(s, messages).filter(m => m.kind === 'user' && m.turn === r.turn &&
+          r.lastItems?.some(item => item.from === 'user' && item.id === m.queueId))) : null;
+      const own = messages.filter((m) => !m.turn || m.turn <= cutoff || m.provenance || current?.has(m));
       const inherited = (s.pendingContinuityIds || []).flatMap((id) => {
         const predecessor = find(id);
         return predecessor?.continuation?.sourceSessionId && continuityId(predecessor.continuation.sourceSessionId) === s.id &&
