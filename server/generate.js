@@ -41,11 +41,11 @@ const gitDiff = (cwd, args) => git.git(cwd,
   .catch(() => ({ code: 1, stdout: '' }));
 const cost = value => value.length + (value.match(/["\\]/g)?.length ?? 0);
 
-async function changes(cwd, st, exclude, base) {
+async function changes(cwd, st, exclude, base, autoFetch) {
   let ref = 'HEAD';
   let files = st.files.filter(f => !f.service).map(f => f.path);
   if (base) {
-    const target = await git.refExists(cwd, base) ? base : 'origin/' + base;
+    const target = await git.startPoint(cwd, base, true, autoFetch) ?? base;
     const range = target + '...HEAD';
     const names = await gitDiff(cwd, ['--name-only', '-z', range, '--']);
     if (!names.code && names.stdout) {
@@ -119,7 +119,7 @@ export async function generateMessage({ config, store, getUrl, tasks, suggest, c
   const rules = s.rules ?? {};
   const st = await git.status(cwd, config.git.excludeFromCommit);
   const target = s.base || base;
-  const input = await changes(cwd, st, config.git.excludeFromCommit, kind === 'pr' ? target : null);
+  const input = await changes(cwd, st, config.git.excludeFromCommit, kind === 'pr' ? target : null, config.git.autoFetch);
   if (kind === 'commit' && !input.paths.length) fail(400, 'нет изменений для коммита');
 
   const limits = config.integrations?.pr?.limits ?? {};

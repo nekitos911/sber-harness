@@ -8,7 +8,7 @@ export const ASSESS = id => `[harness] Оценка поручения. source_m
 const GIT = 'Для порученного коммита, push или PR проверь снимок, владельцев и правила через inspect_context(include_git:true). После сбоя или таймаута сверь исход. Не публикуй без права или при незакрытой проверке. Если пользователь запретил тесты, пропусти их и явно сообщи об этом.';
 const PROCEDURES = 'OpenSpec: inspect_context(include_procedures:true) → workflow_procedure(stage,kind,name,change,source_message_id). Выполни invocation или text. Уважай needs_user и blocked. Загрузка не доказывает результат. Sync и архив только по поручению.';
 const CHECKS = 'Выбери проверки с учётом указаний пользователя и правил проекта. Подбор: inspect_context(include_checks:true,check_paths). Подтверди, какие тесты реально прошли.';
-export const SKILLS = 'До правок сверь правила проекта и навыки через inspect_context(skill_query), обзор — skill_query:"*". Выбери подходящие по описанию, загрузи через workflow_skill(name,phase,reason). Пропусти disabled и manualOnly. При смене этапа пересмотри выбор.';
+export const SKILLS = 'До правок учти выбор пользователя и сверь описания через inspect_context(skill_query), обзор — skill_query:"*". Загрузи подходящие через workflow_skill(name,phase,reason), phase бери из skillPhase. Пропусти disabled и manualOnly. Советы команде — suggestedSkills.';
 
 export function capabilityHint(access) {
   const allowed = access.declaredNames.some(name => /^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(name)
@@ -83,7 +83,7 @@ export const TEAM_PLAN = 'Распределение уже выбрано. Св
   'В requiredMcp задай server и tool. Только для аудита текущего состояния добавь purpose:"report". ' +
   'В send_message нужны to и body. Действуй без повторного согласования. После ошибки сверь plan_status.';
 
-export const PREPARE_TEAM = 'Сначала вызови workflow_prepare. В этом вызове передай workspaceIds, источники, критерии, границы workScope при необходимости и coverage для нескольких узлов, даже в одном проекте. После перехода к реализации вызови submit_plan, привяжи требования через requirementIds и дословные критерии acceptance. Сверь запуск через plan_status.';
+export const PREPARE_TEAM = 'Сначала вызови workflow_prepare. Передай workspaceIds, источники, критерии, workScope при необходимости и coverage для нескольких узлов даже в одном проекте. После перехода к реализации вызови submit_plan с requirementIds и дословными критериями acceptance. Явно заданный пользователем стартовый SHA кода передай писателю в baseRevision. Версия SDD задаётся отдельно. Сверь запуск через plan_status.';
 
 export function sharedWriterRoute(s) {
   return !!s?.atRoot && !s.parentId && s.role === 'coordinator' && s.workRoute?.executionMode === 'solo' &&

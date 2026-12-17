@@ -856,6 +856,7 @@ export interface Settings {
   mcpSecretNames?: string[] // names of the secrets those servers use (never the values)
   git: {
     defaultBase?: string
+    autoFetch?: 'off' | 'create' | 'active'
     baseByWorkspace?: Record<string, string | null>
     conventionsByWorkspace?: Record<string, GitConventions>
     branchTemplate?: string

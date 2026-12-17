@@ -37,12 +37,14 @@ type ReloadState = Pick<State, 'conn' | 'loaded' | 'connectionAttempt' | 'authEx
     sessions?: readonly Pick<State['sessions'][number], 'id' | 'kind'>[]
   }
 
-export function reloadBlock(state: ReloadState, online: boolean, pending: boolean, editing: boolean) {
+export function reloadBlock(state: ReloadState, online: boolean, pending: boolean | string, editing: boolean) {
   if (!online || state.conn !== 'open' || !state.loaded || state.connectionAttempt || state.authExpired) {
     return 'Дождитесь восстановления связи.'
   }
   if (Object.values(state.dirty).some(Boolean)) return 'Сохраните изменения в файлах.'
-  if (pending || state.jobs.some(job => !job.error || job.acknowledge)) return 'Проверьте незавершённые операции и отправки.'
+  if (pending) return typeof pending === 'string' ? pending : 'Дождитесь отправки сообщений.'
+  const job = state.jobs.find(job => !job.error || job.acknowledge)
+  if (job) return job.error ? 'Проверьте результат операции «' + job.label + '».' : 'Ещё выполняется «' + job.label + '».'
   if (editing || Object.values(state.drafts).some(Boolean)) return 'Завершите ввод и проверьте черновики.'
   // A chat is held by the Runtime, including the current turn. Keep any unsubmitted
   // input in this document. Never assume an unknown session is a reconnectable chat.

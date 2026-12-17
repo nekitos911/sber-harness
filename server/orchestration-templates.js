@@ -130,7 +130,7 @@ export function createTaskTemplates({ config, tasks, sessions, db, projectSettin
     // Only the current task's branch changes belong in a PR. Never pass log messages to the agent.
     let commits = [];
     if (!purpose && !rules.prBodyTemplate && key) {
-      const ref = (await git.refExists(dir, base)) ? base : `origin/${base}`;
+      const ref = await git.startPoint(dir, base, true, config.git?.autoFetch) ?? base;
       const log = await git.git(dir, ['--no-lazy-fetch', '-c', 'log.showSignature=false', 'log', '-12', '--format=%s', '--end-of-options', `${ref}..HEAD`, '--'],
         { maxBuffer: 16384 }).catch(() => null);
       commits = (log?.stdout ?? '').split('\n').filter(line => line.startsWith(key + ' ') && !line.includes('@') &&

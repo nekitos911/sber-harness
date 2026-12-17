@@ -53,8 +53,18 @@ const fixture = `
     check(notice()?.textContent.includes('Интерфейс 0.1.59 · Сервер 0.1.58'), 'version difference')
     check(notice()?.textContent.includes('Активные задачи продолжаются'), 'active tasks')
     publish('0.1.60')
-    const offer = button('Обновить до 0.1.60')
+    const updateVersion = () => document.querySelector('.sb-ui-versions button[aria-label="Обновить до 0.1.60"]')
+    const offer = updateVersion()
+    check(offer?.textContent === 'v0.1.59' && offer.querySelector('svg') && !document.querySelector('.statusbar > .sb-version'), 'one version control')
     check(offer && offer.getBoundingClientRect().right <= width, 'offer fits')
+    const bar = document.querySelector('.statusbar')
+    const setup = document.querySelector('.sb-setup').getBoundingClientRect()
+    check(Math.abs(offer.getBoundingClientRect().top - setup.top) < 3 && bar.scrollWidth <= width, 'update stays in the same row')
+    const service = bar.querySelector('[data-health]')
+    for (const tone of ['warning', 'ready', 'error']) {
+      service.dataset.health = tone
+      check((getComputedStyle(service, '::after').content !== 'none') === (tone === 'error'), 'alarm dots only for errors')
+    }
     check(notice().scrollWidth <= width, 'notice fits')
     flushSync(() => offer.click())
     check(document.querySelector('.sb-ui-update:popover-open') && button('Обновить это окно'), 'explicit confirmation')
@@ -62,6 +72,10 @@ const fixture = `
     update({ dirty: { file: true } })
     flushSync(() => button('Обновить это окно').click())
     check(!button('Обновить это окно') && document.body.textContent.includes('Можно открыть новое окно'), 'dirty after opening')
+    check(!!button('Открыть обновлённое окно') && !!button('Проверить снова'), 'dirty update offers a safe new window and retry')
+    update({ dirty: {} })
+    flushSync(() => button('Проверить снова').click())
+    check(!!button('Обновить это окно'), 'recheck restores reload')
     flushSync(() => button('Оставить текущее окно').click())
     update({ dirty: {} })
     document.querySelector('textarea').value = 'Черновик'
@@ -90,7 +104,7 @@ const fixture = `
     name.remove()
 
     update({ conn: 'closed', connectionAttempt: 1 })
-    check(button('Обновить до 0.1.60') === offer, 'offer retained while disconnected')
+    check(updateVersion() === offer, 'offer retained while disconnected')
     flushSync(() => offer.click())
     check(!button('Обновить это окно') && document.body.textContent.includes('восстановления связи'), 'offline')
     update({ conn: 'open', connectionAttempt: 0, version: server('0.1.59') })
@@ -99,7 +113,7 @@ const fixture = `
     publish('0.1.59')
     check(!notice() && !document.querySelector('.sb-ui-update:popover-open'), 'reconnect clears stale offer')
     publish('0.1.60')
-    flushSync(() => button('Обновить до 0.1.60').click())
+    flushSync(() => updateVersion().click())
     frameElement.dataset.confirmed = 'yes'
     button('Обновить это окно').click()
   }

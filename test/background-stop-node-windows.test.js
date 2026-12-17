@@ -97,8 +97,53 @@ for (const changed of [false, true]) test('Windows stops only a verified local b
   assert.equal(await proof.stop(), false);
 });
 
-async function startMaven(t, { log, fork, wrapper, foreign, acp } = {}) {
-  const cwd = tmpDir('local maven ');
+for (const language of ['node', 'java']) {
+  test('Windows native background ownership follows a plain ' + language + ' process without guessing by executable', windows, async t => {
+    const cwd = tmpDir('local background ');
+    const java = language === 'java';
+    const file = java ? 'Waiter.java' : 'waiter.cjs';
+    const command = language + ' ' + file;
+    if (java) {
+      try { execFileSync('java', ['--version'], { cwd, windowsHide: true, stdio: 'ignore' }); }
+      catch { rmrf(cwd); t.skip('A local JDK is required'); return; }
+    }
+    fs.writeFileSync(path.join(cwd, file), java ? [
+      'import java.nio.file.*;',
+      'class Waiter { public static void main(String[] args) throws Exception {',
+      '  Files.writeString(Path.of("child"), Long.toString(ProcessHandle.current().pid()));',
+      '  for(int n = 0; n < 800 && !Files.exists(Path.of("finish")); n++) Thread.sleep(40);',
+      '} }',
+    ].join('\n') : [
+      'const fs = require("node:fs");',
+      'fs.writeFileSync("child", String(process.pid));',
+      'const loop = setInterval(() => { if(fs.existsSync("finish")) clearInterval(loop) }, 50);',
+      'setTimeout(() => clearInterval(loop), 32000).unref();',
+    ].join('\n'));
+    const at = Date.now();
+    const parent = spawn(process.execPath, ['-e', [
+      "const proc = require('node:child_process').spawn(process.env.ComSpec, ['/d','/s','/c',process.argv[1]],",
+      "{ windowsHide:true, windowsVerbatimArguments:true, stdio:'ignore' });",
+      "console.log(proc.pid);proc.on('exit',()=>process.exit(0));",
+    ].join('\n'), command], { cwd, windowsHide: true });
+    const ended = once(parent, 'exit');
+    t.after(async () => { fs.writeFileSync(path.join(cwd, 'finish'), ''); await ended; rmrf(cwd); });
+    const [line] = await once(parent.stdout, 'data');
+    const shell = { pid: Number(line), command, id: 'bg_plain', startedAt: Date.now() };
+    const child = await waitFor(() => fs.existsSync(path.join(cwd, 'child')) && Number(fs.readFileSync(path.join(cwd, 'child'))));
+    let reason;
+    const request = { parent, shell, at, cwd, nativeLaunch: true, rejected: r => { reason = r; } };
+    assert.equal(await proveShellChild({ ...request, nativeLaunch: false }), null);
+    assert.equal(await proveShellChild({ ...request, shell: { ...shell, command: command + ' another' } }), null);
+    const proof = await proveShellChild(request);
+    assert.ok(proof, reason);
+    assert.equal(await proof.stop(), true);
+    await waitPidGone(child);
+    await waitPidGone(shell.pid);
+  });
+}
+
+async function startMaven(t, { log, fork, wrapper, foreign, acp, shared } = {}) {
+  const cwd = tmpDir(shared === 'short' ? 'maven-' : 'local maven ');
   const home = path.join(cwd, 'maven');
   const java = path.join(cwd, 'jdk', 'bin', 'java.exe');
   const mvn = path.join(home, 'bin', 'mvn.cmd');
@@ -154,8 +199,13 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp } = {}) {
   ].join(' '), ''].join('\r\n'));
   if (acp) fs.mkdirSync(path.join(cwd, 'target'));
   const logfile = acp ? path.join(cwd, 'target', 'test.log') : path.join(cwd, 'test.log');
-  const command = quote(mvn) + ' -o -Dexample.flag=value ' + (log ? 'test > ' + quote(logfile) +
-    ' 2>&1 & findstr /i "BUILD ERROR FAIL"' + (log === 2 ? ' | findstr /v "jacoco instrument"' : '') : 'clean verify');
+  const pom = path.join(cwd, 'pom.xml');
+  if (shared) fs.writeFileSync(pom, '<project/>');
+  const command = shared ? (shared === 'short' ? 'mvn' : quote(mvn.slice(0, -4))) + ' -o -f ' + quote(pom) +
+    ' -pl example -am -Dtest="SampleTest" -Dsurefire.failIfNoSpecifiedTests=false ' + (shared === 'short'
+      ? 'test > ' + (/\s/.test(cwd) ? '"%TEMP%\\build.log"' : '%TEMP%\\build.log') + ' 2>&1' : 'install > "%TEMP%\\build.log" 2>&1')
+    : quote(mvn) + ' -o -Dexample.flag=value ' + (log ? 'test > ' + quote(logfile) +
+      ' 2>&1 & findstr /i "BUILD ERROR FAIL"' + (log === 2 ? ' | findstr /v "jacoco instrument"' : '') : 'clean verify');
   if (acp) return { cwd, command };
   const script = [
     "const child = require('node:child_process').spawn(process.env.ComSpec, ['/d','/s','/c', '\"'+process.argv[1]+'\"'],",
@@ -163,14 +213,20 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp } = {}) {
     "console.log(child.pid);child.once('exit',()=>process.exit(0));",
   ].join('\n');
   const at = Date.now();
-  const parent = spawn(process.execPath, ['-e', script, command], { cwd, windowsHide: true });
+  const env = { ...process.env };
+  if (shared) {
+    const key = Object.keys(env).find(k => k.toLowerCase() === 'path') ?? 'Path';
+    env[key] = path.dirname(mvn) + ';' + env[key];
+    env.TEMP = cwd;
+  }
+  const parent = spawn(process.execPath, ['-e', script, command], { cwd, windowsHide: true, env });
   const ended = once(parent, 'exit');
   t.after(async () => { fs.writeFileSync(path.join(cwd, 'finish'), ''); await ended; rmrf(cwd); });
   const [line] = await once(parent.stdout, 'data');
   const shell = { pid: Number(line), command, id: 'bg_maven', startedAt: Date.now() };
   const pidFrom = file => waitFor(() => fs.existsSync(path.join(cwd, file)) && Number(fs.readFileSync(path.join(cwd, file))));
   const launcher = await pidFrom('launcher-pid');
-  return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true };
+  return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true, ...(shared && { temp: cwd }) };
 }
 
 test('Windows native ACP is_background exposes Maven progress even with an empty provider output', windows, async t => {
@@ -238,6 +294,24 @@ test('Windows native ACP is_background exposes Maven progress even with an empty
   assert.equal((await h.api('POST', base + '/background/' + initial.id + '/stop', {})).status, 200);
   await waitPidGone(shell.pid);
 });
+
+for (const shared of ['short', 'absolute']) {
+  test('Windows shared folder validates Maven ' + shared + ' with an explicit project POM before stopping', windows, async t => {
+    const run = await startMaven(t, { shared });
+    const cwd = path.dirname(run.cwd);
+    let reason;
+    const rejected = value => { reason = value; };
+    const check = command => proveShellChild({ ...run, cwd, shell: { ...run.shell, command }, rejected });
+    for (const command of [run.shell.command.replace('pom.xml', '..\\pom.xml'), run.shell.command + ' & echo extra',
+      run.shell.command.replace('pom.xml', 'config.txt'), run.shell.command.replace('SampleTest', 'OtherTest')]) {
+      assert.equal(await check(command), null);
+    }
+    const proof = await check(run.shell.command);
+    assert.ok(proof, reason);
+    assert.equal(await proof.stop(rejected), true, reason);
+    await waitPidGone(run.launcher);
+  });
+}
 
 for (const options of [{ log: 2, fork: true, wrapper: true }, { log: 1, fork: true }, {}]) {
   test('Windows stops only the verified native Maven chain ' + JSON.stringify(options), windows, async t => {

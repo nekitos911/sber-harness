@@ -170,6 +170,20 @@ test('a mention of a limit in a normal answer is not a provider turn limit', asy
   assert.ok(!state.lastAcpLimit);
 });
 
+test('a silent missing native shell prompts discovery without replaying the command or the user request', async t => {
+  const { prompts, messages } = await exercise(t, '#missing-shell', {}, { project: true });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[1].text, /run_shell_command.*workspace_ops/);
+  assert.doesNotMatch(prompts[1].text, /Собери контракты|work\.zip|git status|#missing-shell/);
+  assert.equal(messages.filter(m => m.tool?.name === 'run_shell_command').length, 1);
+});
+
+test('a registry string from a different tool never wakes a session', async t => {
+  const { prompts } = await exercise(t, '#missing-shell #foreign-message');
+  assert.equal(prompts.length, 1);
+});
+
 test('отключённый Code Mode направляет к доступному терминалу и чтению ZIP без нового вопроса', async t => {
   const { prompts, messages, state } = await exercise(t, '#code-off');
   assert.equal(prompts.length, 2);

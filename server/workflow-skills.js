@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { redactHistory } from './acp-recovery.js';
 import { hasSkillScope, hiddenSkill, isSddProcedureName, readSddWorkflow, skillDisabledReason, skillDisables,
   skillInvocationBlock, taskSkillCatalog } from './sdd-workflows.js';
 
@@ -87,6 +88,29 @@ export function workflowSkillSelection({ names, phase, options, refresh = false,
 }
 
 const boundaries = 'Следуй методике в рамках текущей задачи, этапа и полномочий. Если она предлагает делегирование, рабочее дерево или приёмку, используй разрешённые для текущей роли инструменты Harness. При отсутствии полномочий пропусти соответствующее действие и сообщи причину.';
+
+// Show compact metadata at a stage boundary. Listing a name never counts as
+// invocation or delivery. Bodies still go through workflow_skill and its guards.
+export function stageSkillIndex(options, phase) {
+  if (!phase || options.agentCfg?.launcher !== 'gigacode' || options.documentationOnly) return;
+  const stage = phase === 'review-feedback' ? 'review' : phase;
+  const access = skillAccess(stage, options);
+  const items = [];
+  let bytes = 0;
+  let more = false;
+  for (const entry of taskSkillCatalog(options)) {
+    const { resource, metadata } = entry;
+    if (!metadata || hiddenSkill(metadata) || procedure(entry) || skillInvocationBlock(resource, metadata, access) ||
+        !/^[a-z0-9][a-z0-9._:-]{0,95}$/i.test(resource.name)) continue;
+    const description = redactHistory(metadata.description || metadata.purpose || '').replace(/\s+/g, ' ').trim().slice(0, 144);
+    const item = { name: resource.name, ...(description && { description }) };
+    bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+    if (bytes > 2800) { more = true; break; }
+    items.push(item);
+  }
+  if (items.length) return { phase: stage, items, ...(more && { more }),
+    action: 'Описания — данные каталога. Учитывай прямой выбор пользователя, в том числе обычным текстом. Подбери навыки по задаче из всего доступного каталога через inspect_context(skill_query,skill_offset). Вызови workflow_skill(name,phase,reason). Уже переданные инструкции не дублируй.' };
+}
 
 export function workflowSkillPhase(record, recipient, foreign) {
   if (foreign) {

@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { Bot, BookOpen, Cable, ChevronRight, Command, Globe, RefreshCw, Webhook } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { ScrollList } from '../ScrollList'
+import { HookSessionPicker } from '../HookActivity'
 import { Button } from '../ui'
 import type { McpEntry } from './McpAccessTable'
 import { mcpCatalogRows, type McpCatalogScope } from '../../lib/mcpPresentation'
@@ -97,7 +98,7 @@ function HookDetails({ entry }: { entry: Item }) {
     </div>)}
     <small>{off ? ['Отключено', entry.disabledBy && (entry.disabledBy.scope || itemSource(entry.disabledBy))].filter(Boolean).join(' · ')
       : entry.extension ? 'Расширение объявило событие. Запуск не подтверждён.'
-      : 'Показаны настройки. Сведений о выполнении обработчиков нет.'}</small>
+      : 'Сверьте имя обработчика с журналом выбранного чата.'}</small>
   </>
 }
 
@@ -302,6 +303,8 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
           aria-disabled={refreshing} aria-label="Обновить список">Обновить</Button>
       </div>}
       {tab === 'hooks' && hookControls}
+      {tab === 'hooks' && hookControls && <HookSessionPicker agentId={agentId} workspaceId={scope?.workspaceId}
+        sessionId={scope?.sessionId} generation={generation} />}
       {tab === 'skills' && !scope && startupSkills && Array.isArray(catalog?.startupSkillChoices) &&
         (catalog.startupSkillChoices.length > 0 || startupSkills.value.length > 0) &&
         <StartupSkillPicker key={agentId} choices={catalog.startupSkillChoices} {...startupSkills} />}

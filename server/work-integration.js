@@ -108,7 +108,12 @@ async function scopedIndex(cwd) {
 
 export async function verifyIntegrationSources({ repo, base, baseRef, sources, exclude, allowCommits }) {
   const identity = await gitIdentity(repo);
-  const anchor = baseRef ? (await git(repo, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + baseRef + '^{commit}'])).stdout.trim()
+  // A separately fetched plan is pinned to one immutable commit per target. The
+  // primary checkout and the cached remote ref can both move while workers run.
+  const anchor = baseRef?.kind === 'git'
+    ? baseRef.repo === identity.repo && baseRef.tree === identity.tree && baseRef.tips.some(t => t.head === base) &&
+      (await git(repo, ['rev-parse', '--verify', '--end-of-options', base + '^{commit}'])).stdout.trim()
+    : baseRef ? (await git(repo, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + baseRef + '^{commit}'])).stdout.trim()
     : await parentBaseline(repo);
   if (anchor !== base) fail('HEAD репозитория изменился после допуска плана');
   for (const source of sources) {
@@ -377,7 +382,7 @@ export async function completedRepair(cwd, integration) {
 export async function recoverPreparedIntegration({ repo, integration, exclude, allowCommits }) {
   const { base, sources, cwd, outcome, initialCheck, phase } = integration;
   if (!['prepared', 'checked'].includes(phase)) return false;
-  await verifyIntegrationSources({ repo, base, sources, exclude, allowCommits });
+  await verifyIntegrationSources({ repo, base, baseRef: integration.baseRef, sources, exclude, allowCommits });
   if ((await gitIdentity(cwd)).repo !== (await gitIdentity(repo)).repo || await parentBaseline(cwd) !== outcome.head ||
     (await git(cwd, ['symbolic-ref', '-q', 'HEAD'], { ok: [0, 1] })).code !== 1) return false;
   return phase === 'prepared' || initialCheck?.head === outcome.head &&

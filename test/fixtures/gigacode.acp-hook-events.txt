@@ -1,0 +1,5 @@
+2026-01-02T09:52:38.659Z [DEBUG] [TRUSTED_HOOKS] Hook superpowers-session-start started for event SessionStart (1/3)
+2026-01-02T09:52:38.691Z [DEBUG] [TRUSTED_HOOKS] Hook superpowers-session-start ended for event SessionStart: success
+2026-01-02T09:52:38.701Z [DEBUG] [TRUSTED_HOOKS] Hook ponytail-session-start started for event SessionStart (2/3)
+2026-01-02T09:52:38.731Z [DEBUG] [TRUSTED_HOOKS] Hook ponytail-session-start ended for event SessionStart: success
+2026-01-02T09:52:38.740Z [DEBUG] [TRUSTED_HOOKS] Hook always-on started for event SessionStart (3/3)

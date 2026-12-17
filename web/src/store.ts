@@ -146,6 +146,7 @@ export interface DesktopBridge {
   minimize: () => void
   toggleMaximize: () => void
   close: () => void
+  newWindow?: () => Promise<boolean>
   preferences?: (patch?: { close?: string; notifications?: boolean }) => Promise<{ close: string; notifications: boolean }>
   keepAwake?: (mode?: KeepAwakeState['mode']) => Promise<KeepAwakeState>
   onKeepAwake?: (callback: (state: KeepAwakeState) => void) => () => void

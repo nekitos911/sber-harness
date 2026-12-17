@@ -66,6 +66,7 @@ export function ContextRing({ session, running }: { session: Session; running: b
   }, [])
   const [windowSending, setWindowSending] = useState(false)
   const windowHelpId = useId()
+  const [preview, setPreview] = useState(false)
   const [busy, setBusy] = useState(false)
   const btn = useRef<HTMLButtonElement>(null)
   const settings = useSettings()?.agents?.[session.agent]
@@ -184,15 +185,19 @@ export function ContextRing({ session, running }: { session: Session; running: b
   </>
   return (
     <>
-      <div className="ctx-anchor">
+      <div className="ctx-anchor" onMouseEnter={() => setPreview(!open)} onMouseLeave={() => setPreview(false)}
+        onFocus={() => setPreview(!open)} onBlur={() => setPreview(false)} onKeyDown={e => { if (e.key === 'Escape') setPreview(false) }}>
       <button ref={btn} type="button" className="ctx-ring" data-level={level} data-compressed={!!compressed || undefined} aria-label={hint} aria-expanded={open} aria-haspopup="dialog"
-        aria-description={loadText}
-        onClick={() => setOpen(!open)}>
+        aria-description={loadText} data-tip-off
+        onClick={() => { setPreview(false); setOpen(!open) }}>
         <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden>
           <circle cx="9" cy="9" r={R} className="ctx-track" />
           {share != null && share > 0 && <circle cx="9" cy="9" r={R} className="ctx-fill" strokeDasharray={C} strokeDashoffset={C * (1 - share)} transform="rotate(-90 9 9)" />}
         </svg>
       </button>
+      {preview && !open && <div className="ctx-preview" aria-hidden="true">{summary}
+        {pct == null && !limitNote && shownWindow && <small>Окно {shownWindow}</small>}
+      </div>}
       </div>
       <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Контекст" className="ctx-pop">
         {summary}

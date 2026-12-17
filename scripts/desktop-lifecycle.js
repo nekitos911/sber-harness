@@ -224,6 +224,11 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
         return fn(arg);
       });
     }
+    handle('new-window', () => {
+      if (quitting) return false;
+      open(undefined, true);
+      return true;
+    });
     handle('preferences', patch => {
       if (patch !== undefined) {
         if (!patch || (patch.close !== undefined && !closeModes.includes(patch.close)) || (patch.notifications !== undefined && typeof patch.notifications !== 'boolean')) throw new Error('Неизвестная настройка.');

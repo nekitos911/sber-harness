@@ -24,12 +24,13 @@ function localAbsolute(value) {
   return typeof value === 'string' && (process.platform === 'win32' ? /^[a-z]:[/\\]/i.test(value) : /^\/(?!\/)/.test(value));
 }
 
-function logPath(command, cwd, home) {
-  if (typeof command !== 'string' || command.length > 4096 || /[\x00-\x08\x0a-\x1f\x60\x7f%^!]/.test(command)) return null;
+function logPath(command, cwd, home, temp) {
+  if (typeof command !== 'string' || command.length > 4096 || /[\x00-\x08\x0a-\x1f\x60\x7f^!]/.test(command)) return null;
   const redirect = /^[ \t]*([^<>|&]+?)>[ \t]*(?:"([^"]+)"|([^ \t"<>&|]+))(?=[ \t]|$)(?:[ \t]+2>&1)?(.*)$/.exec(command);
   if (!redirect) return null;
   const [, invocation, quoted, bare, suffix] = redirect;
-  const prefix = invocation.trim();
+  const prefix = invocation.trim().replace(/([ \t])(-D[\w.-]+=)"([^"]+)"/gu, '$1"$2$3"');
+  if (prefix.includes('%')) return null;
   const words = prefix.match(/"[^"]+"|[^" \t]+/g) ?? [];
   const executable = unquote(words[0] ?? '');
   const installed = localAbsolute(executable) && path.normalize(executable) === executable &&
@@ -39,7 +40,7 @@ function logPath(command, cwd, home) {
       !installed && !MAVEN.test(executable)) return null;
   const args = words.slice(1).map(unquote);
   const goal = args.pop();
-  if (goal === 'verify' && args.pop() !== 'clean' || goal !== 'test' && goal !== 'verify') return null;
+  if (goal === 'verify' && args.pop() !== 'clean' || !['test', 'verify', 'install'].includes(goal)) return null;
   for (let i = 0; i < args.length; i++) {
     if (OPTION.test(args[i]) || PROPERTY.test(args[i])) continue;
     if (!OPTION_VALUE.test(args[i]) || !/^[\p{L}\p{N}_.:/\\,+ -]+$/u.test(args[++i] ?? '')) return null;
@@ -52,6 +53,12 @@ function logPath(command, cwd, home) {
   if (filterFile && filterFile !== raw) return null;
   if (!localAbsolute(cwd) || !localAbsolute(home) || /[<>"|&*?$;']/u.test(raw) ||
       /(?:^|[/\\])\.\.(?:[/\\]|$)/.test(raw)) return null;
+  const temporary = /^%TEMP%\\([^\\/]+)$/iu.exec(raw);
+  if (temporary) {
+    const name = temporary[1];
+    return localAbsolute(temp) && LOG_NAME.test(name) && !DEVICE_NAME.test(name) ? path.join(temp, name) : null;
+  }
+  if (raw.includes('%')) return null;
   const absolute = localAbsolute(raw);
   if (!absolute && (/^[/\\]/.test(raw) || raw.includes(':'))) return null;
   const file = path.resolve(cwd, raw);
@@ -151,8 +158,8 @@ function summarize(progress, raw) {
 }
 
 /** For a confirmed live process. Keep the returned cursor in memory for that process only. */
-export function observeBuildLog(command, { cwd, home, startedAt, now }, prior) {
-  const file = logPath(command, cwd, home);
+export function observeBuildLog(command, { cwd, home, temp, startedAt, now }, prior) {
+  const file = logPath(command, cwd, home, temp);
   if (!file || !Number.isFinite(startedAt) || !Number.isFinite(now) || now < startedAt) return null;
   const previous = prior?.startedAt === startedAt ? prior : null;
   if (previous?.lost) return { progress: previous.progress, cursor: previous };

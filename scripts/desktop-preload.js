@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   minimize: () => ipcRenderer.send('desktop:minimize'),
   toggleMaximize: () => ipcRenderer.send('desktop:toggle-maximize'),
   close: () => ipcRenderer.send('desktop:close'),
+  newWindow: () => ipcRenderer.invoke('desktop:new-window'),
   preferences: (patch) => ipcRenderer.invoke('desktop:preferences', patch),
   keepAwake: (mode) => ipcRenderer.invoke('desktop:keep-awake', mode),
   onKeepAwake: (callback) => {

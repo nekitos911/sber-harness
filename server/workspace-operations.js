@@ -432,7 +432,7 @@ export function verifyOutputFiles(area, expected) {
   }
 }
 
-export function createWorkspaceOperations({ store, sessions, authorize, acceptedProducer, resultProducer, configuredCheck, outputFolders }) {
+export function createWorkspaceOperations({ store, sessions, authorize, acceptedProducer, resultProducer, configuredCheck, outputFolders, prepareBase }) {
   const activeChecks = new Map();
   function record(actor, key, value) {
     actor.workspaceArtifacts ||= {};
@@ -444,6 +444,9 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
   return async function operate(actor, args, stillAuthorized) {
     const context = authorize(actor);
     if (args.if_read !== undefined && args.action !== 'read') fail(400, 'if_read доступен только для read');
+    if (args.prepare_branch && (args.action !== 'git_status' || !actor.atRoot || !sessions.rootShellAllowed?.(actor) || actor.approvalMode === 'plan')) {
+      fail(400, 'prepare_branch работает только в git_status для выбранного проекта общей папки');
+    }
     const zone = args.zone ?? 'workspace';
     const scopedGitWriter = !!(actor.plan && context.git && context.write && context.writePaths?.length);
     if (args.action === 'replace' && zone !== 'output') fail(400, 'Для точечной правки результата укажите zone="output".');
@@ -644,12 +647,13 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
           'Сверьте workspace_list и укажите в path путь доступного проекта. Общая папка не является его рабочим деревом.');
         if (stillAuthorized && !stillAuthorized()) fail(409, 'Область чтения изменилась');
         const dir = locate(root, input);
+        const branchBase = args.prepare_branch ? await prepareBase?.(actor, dir.abs) : undefined;
         const status = await actualStatus(dir.abs);
         const now = authorize(actor);
         if (!selected(now) || context.turn !== now.turn || workspaceAttempt(actor) !== attempt || stillAuthorized && !stillAuthorized()) {
           fail(409, 'Область чтения изменилась');
         }
-        return { stdout: redactHistory(status.slice(0, 20000)) };
+        return { stdout: redactHistory(status.slice(0, 20000)), ...(branchBase && { branchBase }) };
       }
       if (!['list', 'stat', 'read', 'search', 'keep'].includes(action)) {
         fail(403, 'Для результатов используйте zone="temp". Сборки запускайте из соответствующего проекта через run_shell_command.');

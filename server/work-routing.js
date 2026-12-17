@@ -944,7 +944,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       (!s.worktreePath || samePath(s.worktreePath, actual.root));
   }
 
-  function assessmentSource(s, active = true) {
+  function assessmentSource(s, active = true, inspectTeam = false) {
     if (active && !smartEnabled(config, 'context')) fail(403, 'Контекстная оценка отключена');
     const run = s.routingId && records[s.routingId];
     const pinned = s.taskId && s.workRoute?.taskId === s.taskId && db.tasks.some(task =>
@@ -952,7 +952,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     if (sessions.find(s.id) !== s || s.parentId || s.virtual || s.archived || s.continuedTo || s.continuityRootId ||
         s.stopping || s.status === 'stopped' || s.interrupted || s.acpRecovery || s.startBlocked || s.investigationOnly ||
         s.plan || s.orchestrationPlan || plans().some(plan => plan.owner === s.id) || s.approvalMode === 'plan' ||
-        config.orchestration?.strategy !== 'adaptive' || s.workRoute?.state !== 'ready' || s.workRoute.preference !== 'adaptive' ||
+        s.workRoute?.state !== 'ready' || !inspectTeam && (config.orchestration?.strategy !== 'adaptive' || s.workRoute.preference !== 'adaptive') ||
         s.workRoute.executionMode === 'plan' || !belongsToWorkspace(s) ||
         (s.routingId ? !run || run.owner !== s.id || run.state !== 'ready' || !s.atRoot || !s.readOnly || s.role !== 'coordinator'
           : !workspace(s.workspaceId) || s.atRoot || s.readOnly || s.taskId && !pinned || s.origin ||
@@ -994,7 +994,13 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
   }
 
   function assessmentContext(session) {
-    const source = assessmentSource(session);
+    // A user-selected team needs the same original message for the plan. This
+    // is a read, not permission to change the route with assess_work.
+    const team = session.workRoute?.executionMode === 'team' && !session.workRoute.assessmentPending &&
+      session.workRoute.preference === 'team' && config.orchestration?.strategy === 'team';
+    const source = assessmentSource(session, true, team);
+    if (team) return { sourceMessageId: source.id, sessionId: session.id, candidates: [], executionMode: 'team',
+      next: session.workflow?.harness && session.nativeWorkflow?.phase !== 'implementing' ? 'workflow_prepare' : 'submit_plan' };
     if (session.routingId && session.workRoute.executionMode === 'team' && !session.workRoute.assessmentPending) {
       return { sourceMessageId: source.id, sessionId: session.id, candidates: [], executionMode: 'team', next: 'submit_plan' };
     }

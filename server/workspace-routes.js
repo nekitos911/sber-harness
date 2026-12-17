@@ -67,7 +67,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     const counts = new Map();
     return async (wt, target) => {
       const base = wt.head ? target || await (defaultBase ??= projectSettings.baseForAsync(ws.id)) : null;
-      if (base && !refs.has(base)) refs.set(base, git.startPoint(ws.path, base, true).catch(() => null));
+      if (base && !refs.has(base)) refs.set(base, git.startPoint(ws.path, base, true, config.git?.autoFetch).catch(() => null));
       if (wt.head && !commits.has(wt.head)) {
         commits.set(wt.head, git.git(ws.path, ['log', '-1', '--format=%ct', wt.head, '--'])
           .then(r => Number(r.stdout.trim()) * 1000 || null, () => null));
@@ -355,6 +355,8 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
         branch: git.sanitizeBranch(body.name),
         start: body.base?.trim() || null,
         projectBase: projectSettings.baseFor(ws.id),
+        autoFetch: config.git?.autoFetch,
+        networkTimeoutSec: config.git?.networkTimeoutSec,
         worktreeRoot: config.worktreeRoot,
       });
       if (wt.main || wt.locked || cleanup.reservedPath(wt.path)) fail(409, 'Ветка занята основным, заблокированным или удаляемым деревом');
@@ -677,5 +679,5 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     emitWorkspaces();
   }
 
-  return { addWorkspace, reloadWorkspaces, defaultProjectsDir, rememberFolder, sessionsIn, openableRoot, reservedPath: cleanup.reservedPath };
+  return { addWorkspace, reloadWorkspaces, defaultProjectsDir, rememberFolder, sessionsIn, registeredFolder, openableRoot, reservedPath: cleanup.reservedPath };
 }

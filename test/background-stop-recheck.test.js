@@ -18,7 +18,9 @@ test('a live launch can recover from one early check and a late status file', {
     isAlive: candidate => candidate === pid || runner.isAlive(candidate),
     processStartTime: (candidate, options) => candidate === pid ? measuredBirth : runner.processStartTime(candidate, options),
   } });
+  const background = await import('../server/background-stop.js');
   t.mock.module('../server/background-stop.js', { namedExports: {
+    ...background,
     proveShellChild: async ({ shell }) => {
       assert.match(shell.id, /^mock_[a-f0-9]{32}$/);
       assert.equal(shell.command, 'demo-test --seconds 20');

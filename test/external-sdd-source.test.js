@@ -88,6 +88,32 @@ test('historical bytes are pinned independently of the current same-name folder 
   assert.equal(f.git('status', '--porcelain'), status);
 });
 
+test('external SDD reading ignores project schema and custom settings without loading them as instructions', async t => {
+  const f = await fixture(t);
+  f.git('rm', '-q', base + '/.openspec.yaml');
+  const readWith = async text => {
+    await f.write(f.root, 'openspec/config.yaml', text);
+    f.git('add', '.');
+    f.git('commit', '-qm', 'configuration');
+    return f.read(f.git('rev-parse', 'HEAD'));
+  };
+  const valid = ['schema: spec-driven # standard', 'context: |', '  Project overview.', '  schema: literal text',
+    'rules:', '  proposal:', '    - Include a reference.', '  tasks:', '    - Verify the result.', ''].join('\r\n');
+  const result = await readWith(valid);
+  assert.equal(result.artifacts.length, 4);
+  assert.doesNotMatch(JSON.stringify(result), /Project overview|Include a reference/);
+  await f.write(f.root, 'openspec/schemas/project/schema.yaml', 'name: project\n');
+  await f.write(f.root, 'openspec/config.yml', 'extension: extra\n');
+  const project = await readWith('schema: project\ncustom: true\nx-team: ' + 'x'.repeat(90_000));
+  assert.deepEqual(project.artifacts, result.artifacts);
+  assert.notEqual(project.externalSdd.commit, result.externalSdd.commit);
+  assert.notEqual(project.externalSdd.digest, result.externalSdd.digest);
+  await f.writeChange('.openspec.yaml', 'schema: project\nx-team: local metadata\n');
+  const custom = await readWith('unrelated: true\n');
+  assert.deepEqual(custom.artifacts, result.artifacts);
+  assert.doesNotMatch(JSON.stringify(custom), /local metadata/);
+});
+
 test('source rejects aliases, replacement objects, non-commits and out-of-scope artifact types', async t => {
   const f = await fixture(t);
   await assert.rejects(f.read(f.commit, [f.project, { ...f.project, id: 'duplicate', name: repository.toUpperCase() }]), /уникальное/);
@@ -107,10 +133,6 @@ test('source rejects aliases, replacement objects, non-commits and out-of-scope 
   f.git('replace', f.commit, f.git('rev-parse', 'HEAD'));
   assert.ok((await f.read()).artifacts.some(item => item.text.includes('historical order')));
   await f.writeChange('.openspec.yaml', 'schema: custom\n');
-  f.git('add', '.');
-  f.git('commit', '-qm', 'unrecognized schema');
-  await assert.rejects(f.read(f.git('rev-parse', 'HEAD')), /spec-driven/);
-  await f.writeChange('.openspec.yaml', 'schema: spec-driven\n');
   f.git('add', '.');
   f.git('update-index', '--cacheinfo', '120000,' + blob + ',' + base + '/tasks.md');
   f.git('commit', '-qm', 'symlink data');

@@ -15,11 +15,13 @@ test('общая папка принимает чтение по полному 
   const dataDir = path.join(root, 'runtime');
   fs.mkdirSync(dataDir);
   const workspaces = [project, other].map(dir => ({ path: dir, isGit: true }));
-  const actor = { id: 's_lead', atRoot: true, turnCount: 1 };
+  const actor = { id: 's_lead', atRoot: true, readOnly: true, turnCount: 1 };
   let allowed = true;
+  const prepared = [];
   const run = createWorkspaceOperations({
     store: { dataDir, db: { workspaces } },
     sessions: { rootShellAllowed: () => allowed },
+    prepareBase: async (who, cwd) => { prepared.push([who.id, cwd]); return { head: 'base' }; },
     authorize: () => allowed ? { root, readableProjects: [project], turn: 1 } : { root: null },
   });
   const file = path.join(project, 'README.md');
@@ -29,6 +31,10 @@ test('общая папка принимает чтение по полному 
   for (const dir of ['project', project]) {
     assert.match((await run(actor, { action: 'git_status', path: dir })).stdout, /^## develop/);
   }
+  assert.equal(prepared.length, 0);
+  assert.equal((await run(actor, { action: 'git_status', path: project, prepare_branch: true })).branchBase.head, 'base');
+  await assert.rejects(run(actor, { action: 'git_status', path: other, prepare_branch: true }), { status: 403 });
+  assert.deepEqual(prepared, [[actor.id, project]]);
   await assert.rejects(run(actor, { action: 'git_status', path: project }, () => false), { status: 409 });
   await assert.rejects(run(actor, { action: 'git_status' }), e =>
     e.status === 403 && e.details?.execution === 'not_executed' && e.details.hint.includes('workspace_list'));

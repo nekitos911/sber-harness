@@ -484,6 +484,30 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .chat-meta .chat-branch-picker:hover { color: var(--ink); }
 .chat-meta > .chat-base { flex-shrink: 0; max-width: 32%; }
 .chat-meta > .chat-base:focus-visible { outline-offset: -2px; }
+.chat-meta > .chat-branch-pair { display: inline-flex; align-items: center; flex-shrink: 1; }
+.chat-branch-pair .chat-branch-picker { min-width: 0; border: 0; padding: 0; font: inherit; color: inherit; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chat-branch-pair .chat-branch-status { position: relative; display: grid; place-items: center; flex: none; width: 23px; height: 19px; margin-inline: -4px 2px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
+.chat-branch-pair .chat-branch-status:is(:hover, [aria-expanded="true"]) { color: var(--ink); background: var(--deck-3); }
+.chat-branch-pair .chat-branch-status[data-changed] { color: var(--lamp-wait); }
+.chat-branch-pair .chat-branch-status svg { width: 14px; height: 14px; margin: 0; }
+.chat-branch-pair .chat-branch-status .branch-mark { position: absolute; right: 0; bottom: 0; background: var(--canvas); border-radius: 50%; width: 11px; height: 11px; stroke-width: 3px; }
+.chat-branch-pair button:focus-visible { outline-offset: -2px; }
+.popover.branch-status-panel { display: grid; width: min(328px, calc(100vw - 24px)); gap: 12px; padding: 14px 16px; border-radius: 12px; font-size: var(--fs-md); }
+.branch-status-panel header, .branch-status-panel footer, .branch-ref { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.branch-status-panel header { margin: -2px -3px -3px 0; }
+.branch-status-panel header strong { font-size: 14px; color: var(--ink); font-weight: 600; }
+.branch-status-panel footer { flex-wrap: wrap; border-top: 1px solid var(--rule-strong); padding-top: 12px; }
+.branch-status-panel footer .btn { padding-inline: 12px; min-height: 30px; border-radius: 7px; }
+.branch-status-panel p { margin: 0; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.branch-status-panel p[role="alert"] { color: var(--lamp-fail); }
+.branch-status-panel small { font-size: var(--fs-sm); color: var(--ink-3); }
+.branch-refs { display: grid; min-width: 0; gap: 8px; }
+.branch-ref { position: relative; min-width: 0; line-height: 20px; padding-inline-start: 20px; }
+.branch-ref::before { content: ''; position: absolute; inset-inline-start: 2px; top: 6px; width: 8px; height: 8px; background: var(--deck); border-radius: 50%; border: 1.5px solid var(--ink-3); }
+.branch-ref:not(:last-child)::after { content: ''; position: absolute; inset-inline-start: 5.5px; top: 14px; height: 20px; border-inline-start: 1px solid var(--rule-strong); }
+.branch-ref:last-child:not(:first-child)::before { border-color: var(--lamp-wait); background: var(--lamp-wait); }
+.branch-ref code { color: var(--ink-2); font-variant-numeric: tabular-nums; background: none; user-select: text; font-size: var(--fs-sm); }
+.branch-ref small { flex: none; }
 .chat-meta svg { display: inline-block; width: 1em; height: 1em; margin-inline-end: 4px; vertical-align: -0.12em; }
 .picker-tree-origin { padding: 8px 12px; border-bottom: 1px solid var(--rule); font-size: var(--fs-sm); color: var(--ink-2); overflow-wrap: anywhere; }
 .step-details .step-target { overflow-wrap: anywhere; user-select: text; }
@@ -496,6 +520,16 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .chat-tech-info summary { cursor: pointer; }
 .chat-skill-activity li + li { margin-top: 6px; }
 .chat-skill-activity .muted { font-size: var(--fs-sm); }
+.hook-session { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-block: 10px 16px; }
+.hook-history { margin-block: 5px 10px; }
+.hook-history summary { cursor: pointer; font-weight: 500; }
+.hook-history small { display: block; color: var(--ink-2); font-size: var(--fs-sm); }
+.hook-history ul { list-style: none; max-height: 190px; overflow: auto; margin: 6px 0; padding: 0; }
+.hook-history li { display: grid; align-items: center; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 8px; padding-block: 5px; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.hook-history li > :last-child { font-size: var(--fs-sm); }
+.hook-history li[data-result="success"] svg { color: var(--lamp-done); }
+.hook-history li[data-result="failed"] svg { color: var(--lamp-fail); }
+.hook-history li[data-result="started"] svg { color: var(--lamp-run); }
 .chat-tech-info ul { margin: 5px 0 0; padding-inline-start: 16px; max-height: 150px; overflow: auto; overflow-wrap: anywhere; }
 .chat-bottom .chat-meta { min-height: 20px; }
 
@@ -966,6 +1000,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ctx-ring { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; flex-shrink: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; }
 .ctx-ring:hover { background: var(--deck-2); }
 .ctx-anchor { display: inline-flex; position: relative; flex: none; }
+.ctx-preview { position: absolute; z-index: 4; inset-inline-end: 0; bottom: 100%; display: grid; gap: 7px; width: min(260px, 60vw); grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; padding: 10px 12px; border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--deck); color: var(--ink); box-shadow: var(--shadow-pop); font-size: 12px; }
+.ctx-preview small { color: var(--ink-2); }
 .ctx-ring:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .ctx-track { fill: none; stroke: color-mix(in srgb, var(--ink-3) 68%, var(--deck-2)); stroke-width: 2; }
 .ctx-fill { fill: none; stroke: var(--ink-3); stroke-width: 2; stroke-linecap: round; transition: stroke-dashoffset 400ms var(--ease-out), stroke 200ms ease; }

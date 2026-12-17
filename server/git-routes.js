@@ -9,7 +9,7 @@ import { jobStep, holdJob } from './jobs.js';
 import { assertPrBranches, fillTemplate, createPullRequest, findOpenPr, prEnabled } from './integrations/pr.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
-export function registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, openableRoot, getUrl }) {
+export function registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, registeredFolder, openableRoot, getUrl }) {
   const { db } = store;
 
   function refreshBranch(cwd, branch) {
@@ -87,7 +87,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined);
       if (query.scope === 'base') {
         const { base } = await orch.gitSuggest(cwd, undefined, 'base');
-        return git.branchDiff(cwd, base, query.path || undefined);
+        return git.branchDiff(cwd, base, query.path || undefined, config.git.autoFetch);
       }
       if (query.scope !== undefined) fail(400, 'scope: staged или base');
       return git.diff(cwd, query.path || undefined);
@@ -99,6 +99,26 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
   route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));
   route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query), query.base, query.view === 'base' ? 'base' : undefined));
   route('GET', '/api/git/branches', ({ query }) => git.branches(cwdOf(query), { allRemotes: query.allRemotes === '1' }));
+  async function checkCheckout(cwd) {
+    const project = await registeredFolder(cwd);
+    const tree = project?.isGit && git.localWorktree(cwd);
+    if (!tree || !samePath(tree.root, cwd)) fail(400, 'Выберите зарегистрированную рабочую копию Git');
+  }
+  route('POST', '/api/git/freshness', async ({ body }) => {
+    const { cwd, branch, automatic } = check(body, { cwd: 'string', branch: 'string', automatic: 'boolean?' });
+    await checkCheckout(cwd);
+    const { base } = await orch.gitSuggest(cwd, undefined, 'base');
+    if (automatic && config.git.autoFetch !== 'active') fail(409, 'Фоновое обновление выключено');
+    return git.branchFreshness(cwd, { branch, base, timeout: config.git.networkTimeoutSec });
+  });
+  route('POST', '/api/git/fast-forward', async ({ body }) => {
+    const { cwd, branch, head, target } = check(body, { cwd: 'string', branch: 'string', head: 'string', target: 'string' });
+    await checkCheckout(cwd);
+    return git.fastForward(cwd, { branch, head, target, timeout: config.git.networkTimeoutSec }, () => {
+      if (sessionsIn(cwd).some(s => s.status === 'running' || s.bgShells?.length || s.executionQueued))
+        fail(409, 'В этой копии идёт работа. Дождитесь её завершения.');
+    });
+  });
   route('POST', '/api/git/checkout', async ({ body }) => {
     check(body, { cwd: 'string', branch: 'string', create: 'boolean?', from: 'string?' });
     const top = (await git.git(body.cwd, ['rev-parse', '--show-toplevel'], { ok: [0, 128] })).stdout.trim();

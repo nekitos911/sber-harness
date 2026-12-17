@@ -216,6 +216,12 @@ test('development receives complete stage material without granting orchestratio
   const { id } = task.body;
   const first = await waitFor(() => frames(id)[0]);
   assert.equal(first.fullTask, undefined);
+  const menu = await method(id, 'inspect_context', { skill_query: '*' });
+  assert.equal(menu.body.skillPhase, 'requirements');
+  const early = await method(id, 'workflow_skill', { name: 'signal-map', phase: 'implementation', reason: 'Проверить правило' });
+  assert.equal(early.status, 200);
+  assert.equal(early.body.phase, 'requirements');
+  assert.match(early.body.text, /CACHE-SIGNAL-729/);
   const prepare = { sources: [], criteria: ['TTL сохранён'], paths: ['README.md'] };
   const result = await method(id, 'workflow_prepare', prepare);
   assert.equal(result.status, 200, JSON.stringify(result.body));
@@ -241,7 +247,7 @@ test('development receives complete stage material without granting orchestratio
   assert.equal(repeat.body.state, 'full');
   assert.equal(repeat.body.text, undefined);
   const rows = (await details(id)).skills;
-  const loaded = rows.find(row => row.name === 'signal-map');
+  const loaded = rows.find(row => row.name === 'signal-map' && row.phase === 'implementation');
   assert.equal(loaded.state, 'full');
   assert.equal(loaded.channel, 'workflow-skill');
   assert.equal(loaded.source, path.join(projectSkills, 'signal-map', 'SKILL.md'));

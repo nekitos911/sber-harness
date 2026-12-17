@@ -11,6 +11,7 @@ import { isHistoryAsk, mergePages, WINDOW_SIZE, pageCapacity, PAGE_SIZE, pending
 import { ago, fullTime, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
 import { describeSkillActivity, mergeSkillActivity, skillActivity, skillActivityKey, type SkillActivityPage } from '../lib/skillActivity'
+import { HookActivity } from '../components/HookActivity'
 import { modeShort } from '../lib/agents'
 import { useGit } from '../lib/git'
 import { useCliLive, useElapsed } from '../lib/live'
@@ -1465,6 +1466,7 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
     <dl>{rows.filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     {(!skillHistory || skillSnapshot?.failed) && <small className="muted" role="status">{skillSnapshot?.failed
       ? 'Не удалось обновить историю навыков.' : 'Загружается история навыков…'}</small>}
+    <HookActivity session={session} />
     {!!skills.items.length && <details className="chat-skill-activity" open>
       <summary>Навыки{skillHistory ? '' : ' в загруженной истории'} · {skills.items.length}
         {skills.total > skills.items.length ? ' из ' + skills.total : ''}</summary>

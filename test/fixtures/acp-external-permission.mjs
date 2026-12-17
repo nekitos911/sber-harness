@@ -1,6 +1,6 @@
 // Synthetic ACP peer. Only explicit fixture directions use the local Harness MCP bridge.
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -54,6 +54,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params, result, error } = JSON.parse(line);
   if (!method) return pending.get(id)?.(result, error);
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  if (method === 'session/set_model' && process.env.MOCK_TEAM_GATE) return send({ id, result: {} });
   if (method === 'session/new' && retryMode === 'work-exhausted-stop' && attempts.size) {
     // Hold the replacement until Stop, then deliver a late success.
     replacement = { id, result: { sessionId: randomUUID() } };
@@ -69,7 +70,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
     const sessionId = method === 'session/new' ? randomUUID() : params.sessionId;
     bridges.set(sessionId, params.mcpServers?.find(server => server.name === 'harness'));
     return send({ id, result: { ...(method === 'session/new' && { sessionId }), ...(process.env.MOCK_PERMISSION_MODEL && {
-      models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL }] },
+      models: { currentModelId: process.env.MOCK_PERMISSION_MODEL, availableModels: [{ modelId: process.env.MOCK_PERMISSION_MODEL },
+        ...(process.env.MOCK_TEAM_GATE ? [{ modelId: 'GLM-5.3-Flash' }] : [])] },
     }) } });
   }
   if (method !== 'session/prompt') return;
@@ -312,13 +314,14 @@ createInterface({ input: process.stdin }).on('line', async line => {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Часть отчётов готова. Упоминаю лимит вызовов.' } });
     return send({ id, result: { stopReason: text.includes('#actual-turn-limit') || process.env.MOCK_LIMIT_AFTER_PROGRESS === '1' ? 'max_turn_requests' : 'end_turn' } });
   }
-  if (attempt === 1 && /#(?:code-off|guard-no-write)/.test(text)) {
+  if (attempt === 1 && /#(?:code-off|guard-no-write|missing-shell)/.test(text)) {
     const editor = text.includes('#guard-no-write');
-    const toolName = editor ? 'write_file' : text.includes('#foreign-message') ? 'read_file' : 'exec';
-    const rawInput = editor ? { file_path: 'reports/final.md', content: 'report' } : { code: 'readArchive()' };
+    const shell = text.includes('#missing-shell');
+    const toolName = editor ? 'write_file' : text.includes('#foreign-message') ? 'read_file' : shell ? 'run_shell_command' : 'exec';
+    const rawInput = editor ? { file_path: 'reports/final.md', content: 'report' } : shell ? { command: 'git status' } : { code: 'readArchive()' };
     update({ sessionUpdate: 'tool_call', toolCallId: 'native-failed', title: toolName, status: 'pending', rawInput,
       _meta: { toolName, provenance: 'builtin' } });
-    const sample = editor ? './gigacode.workspace-escape.txt' : './gigacode.code-mode-disabled.txt';
+    const sample = editor ? './gigacode.workspace-escape.txt' : shell ? './gigacode.shell-not-registered.txt' : './gigacode.code-mode-disabled.txt';
     update({ sessionUpdate: 'tool_call_update', toolCallId: 'native-failed', status: 'failed',
       content: [{ type: 'content', content: { type: 'text', text: fs.readFileSync(new URL(sample, import.meta.url), 'utf8').trim() } }] });
     if (!text.includes('#end-turn')) return send({ id, result: { stopReason: 'end_turn' } });
@@ -364,7 +367,22 @@ createInterface({ input: process.stdin }).on('line', async line => {
       if (!ok && (repeat || !text.includes('#end-turn'))) return send({ id, result: { stopReason: 'cancelled' } });
     }
   }
-  if (text.includes('#hold-result')) await pause(5000);
+  if (process.env.MOCK_TEAM_GATE) {
+    const gate = process.env.MOCK_TEAM_GATE + '/' + process.env.HARNESS_SESSION_ID;
+    let tested = false;
+    for (let n = 0; n < 1800 && !fs.existsSync(gate); n++) {
+      if (!tested && fs.existsSync(gate + '.check')) {
+        tested = true;
+        const toolName = 'test_behavior', toolCallId = 'order-test';
+        update({ sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput: { target: 'order' },
+          _meta: { toolName, provenance: 'builtin' } });
+        const result = spawnSync(process.execPath, ['--test', 'order.test.mjs'], { windowsHide: true });
+        update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.status === 0 ? 'completed' : 'failed',
+          content: [{ type: 'content', content: { type: 'text', text: JSON.stringify({ ordered: result.status === 0 }) } }] });
+      }
+      await pause(50);
+    }
+  } else if (text.includes('#hold-result')) await pause(5000);
   update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: exercise ? JSON.stringify(outcomes) : 'Mock response' } });
   send({ id, result: { stopReason: requests.stopReason ?? 'end_turn' } });
 });

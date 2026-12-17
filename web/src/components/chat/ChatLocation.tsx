@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ClipboardCopy, Copy, Files, Folder, FolderOpen, GitBranch, GitCompare, House, ListChecks, MessagesSquare, SquareTerminal } from 'lucide-react'
 import type { GitSuggest, Session, Task } from '../../types'
 import { api, qs } from '../../api'
@@ -9,6 +9,7 @@ import { newTerminal } from '../../lib/actions'
 import { chatLocation, worktreeCaption } from '../../lib/workContext'
 import { Menu } from '../ui/Menu'
 import { BranchPicker } from '../pickers/BranchPicker'
+import { BranchStatus } from './BranchStatus'
 import { copy, openFolder, REVEAL } from '../WorktreeMenu'
 import { useSbPrefs } from '../WorkspaceParams'
 
@@ -17,13 +18,13 @@ const kindNames = { main: 'Основная рабочая копия', linked: 
 // A change of task ownership or session activity can change the PR target without a checkout.
 const recentBase = new WeakMap<Session[], { key: string; tasks: Task[]; base: string; until: number }>()
 
-function BranchBase({ cwd, branch, workspaceId }: { cwd: string; branch: string; workspaceId?: string }) {
+function BranchBase({ cwd, branch, workspaceId, children }: { cwd: string; branch: string; workspaceId?: string; children: ReactNode }) {
   const active = useContext(TabVisible)
   const override = useStore(st => workspaceId && st.settings?.git.baseByWorkspace?.[workspaceId])
   const fallback = useStore(st => st.settings?.git.defaultBase)
   const [base, setBase] = useState('')
   useEffect(() => {
-    if (!active) return
+    if (!active || !branch) return
     const key = JSON.stringify([cwd, branch, workspaceId, override, fallback])
     const { sessions, tasks } = getState()
     const cached = recentBase.get(sessions)
@@ -45,8 +46,13 @@ function BranchBase({ cwd, branch, workspaceId }: { cwd: string; branch: string;
     }, 350)
     return () => { clearTimeout(timer); request.abort() }
   }, [active, cwd, branch, workspaceId, override, fallback])
-  if (!base || base === branch) return null
-  return <span className="chat-base" data-tip={`Базовая ветка: ${base}`} data-tip-trunc tabIndex={0}>База · {base}</span>
+  return <>
+    <span className="chat-branch-pair">
+      {base ? <BranchStatus key={base} cwd={cwd} branch={branch} base={base} /> : <GitBranch aria-hidden />}
+      {children}
+    </span>
+    {base && base !== branch && <span className="chat-base" data-tip={`Базовая ветка: ${base}`} data-tip-trunc tabIndex={0}>База · {base}</span>}
+  </>
 }
 
 export function ChatLocation({ session }: { session: Session }) {
@@ -93,11 +99,12 @@ export function ChatLocation({ session }: { session: Session }) {
         { label: 'Копировать путь', divider: true, icon: <Copy />, tip: cwd, onSelect: () => void copy(cwd, 'путь') },
         { label: 'Копировать окружение', icon: <ClipboardCopy />, tip: details, onSelect: () => void copy(details, 'сведения об окружении') },
       ]} />
-    {git && (branch || detached) && <BranchPicker cwd={root} branch={branch} label="Сменить текущую ветку"
-      className="chat-branch-picker" origin={tree && !tree.main ? tree.meta?.createdFrom ?? null : undefined}>
-      <GitBranch aria-hidden />{branch ?? ('HEAD ' + (tree?.head?.slice(0, 7) ?? '')).trim()}
-    </BranchPicker>}
-    {git && branch && <BranchBase key={root + '\n' + branch} cwd={root} branch={branch} workspaceId={workspace?.id} />}
+    {git && (branch || detached) && <BranchBase key={root + '\n' + branch} cwd={root} branch={branch || ''} workspaceId={workspace?.id}>
+      <BranchPicker cwd={root} branch={branch} label="Сменить текущую ветку"
+        className="chat-branch-picker" origin={tree && !tree.main ? tree.meta?.createdFrom ?? null : undefined}>
+        {branch ?? ('HEAD ' + (tree?.head?.slice(0, 7) ?? '')).trim()}
+      </BranchPicker>
+    </BranchBase>}
     {session.origin === 'cli' && <span title={session.ownership?.lastSyncAt ? 'Синхронизация: ' + new Date(session.ownership.lastSyncAt).toLocaleString('ru-RU') : undefined}>
       Внешний CLI · {session.ownership?.state === 'external_active' ? 'процесс активен' : session.ownership?.state === 'external_idle' ? 'простаивает' : 'активность неизвестна'}
     </span>}

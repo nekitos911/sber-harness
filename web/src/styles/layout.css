@@ -52,12 +52,16 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
   border-top: 1px solid var(--rule); background: var(--ground); color: var(--ink-2); font-size: var(--fs-sm);
 }
 .statusbar > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.app:has(> .statusbar > .sb-ui-versions) { --statusbar-row: auto; }
-.statusbar:has(> .sb-ui-versions) { flex-wrap: wrap; row-gap: 0; }
-.sb-ui-versions { flex: 1 0 100%; min-width: 0; order: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; border-top: 1px solid var(--rule); padding: 2px 0; }
-.sb-ui-versions small { display: inline-block; margin-inline-start: 8px; color: var(--ink-3); }
-.sb-ui-versions .sb-mcp { text-decoration: underline; }
-.popover.sb-ui-update { width: min(335px, calc(100vw - 24px)); padding: 10px; }
+.sb-ui-versions { order: 1; position: relative; min-width: 0; display: flex; align-items: center; white-space: nowrap; }
+.sb-ui-versions::before { content: ""; height: 12px; position: absolute; inset-inline-start: -4px; border-inline-start: 1px solid var(--rule-strong); }
+.sb-ui-versions:has(button) { flex: none; }
+.sb-ui-versions > span { overflow: hidden; text-overflow: ellipsis; }
+.sb-ui-versions .sb-mcp { gap: 4px; color: var(--ink); }
+.sb-ui-versions .sb-mcp > svg { color: var(--signal); }
+.sb-ui-versions small, .sb-ui-versions .sb-update-detail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.popover.sb-ui-update { width: min(355px, calc(100vw - 24px)); padding: 10px; }
+.sb-ui-update:popover-open { display: grid; gap: 4px; }
+.sb-ui-update p { overflow-wrap: anywhere; }
 .sb-ui-update p { margin: 0 0 8px; }
 .statusbar .end { margin-inline-start: auto; }
 .statusbar .sleep-trigger + .resource-trigger { margin-inline-start: 0; }
@@ -80,7 +84,7 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .resource-pop dd { text-align: end; margin: 0; }
 /* Overlay the icon corner so the status bar keeps the same width. */
 .statusbar > .sb-mcp[data-health] { position: relative; }
-.statusbar > .sb-mcp[data-health]::after {
+.statusbar > .sb-mcp[data-health="error"]::after {
   content: ""; position: absolute; inset-block-start: 2px; inset-inline-start: 16px;
   width: 6px; height: 6px; border-radius: 50%; background: var(--health-ink, var(--ink-3));
   box-shadow: 0 0 0 1px var(--ground); pointer-events: none;

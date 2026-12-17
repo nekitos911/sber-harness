@@ -258,6 +258,8 @@ test('the preload only allows the picker invocation supplied by the bridge', asy
   });
   assert.equal(await bridge.pickFolder(os.homedir()), null);
   assert.deepEqual(calls, [['desktop:pick-folder', os.homedir()]]);
+  await bridge.newWindow('https://invalid.example');
+  assert.deepEqual(calls.at(-1), ['desktop:new-window']);
   assert.equal(bridge.invoke, undefined);
 });
 
@@ -286,7 +288,10 @@ test('режим сна общий для окон, зависит от акти
       return win;
     } };
   const desktop = desktopLifecycle(options);
-  const first = desktop.open(), second = desktop.open(undefined, true);
+  const first = desktop.open();
+  assert.equal(first.call('new-window'), true);
+  assert.equal(windows.length, 2);
+  const second = windows[1];
   const set = mode => first.call('keep-awake', mode);
   assert.equal((await set()).mode, 'off');
   assert.equal((await set('always')).active, true);

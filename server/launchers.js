@@ -317,6 +317,63 @@ const exists = (p) => !!p && fs.existsSync(p);
 // HARNESS_USER_SETTINGS: another file (tests: never the machine's own ~/.gigacode, whose mcp.excluded would leak in)
 const userSettingsFile = () => process.env.HARNESS_USER_SETTINGS || path.join(os.homedir(), '.gigacode', 'settings.json');
 
+// Diagnostic evidence only. Never feed debug text into prompts, grant an
+// approval, or count an installed handler as a completed skill invocation.
+export async function gigaHookActivity(session, profile) {
+  const empty = { items: [] };
+  const id = session.externalSessionId;
+  if (profile?.launcher !== 'gigacode' || session.launcherId !== 'gigacode' ||
+      (session.transport ?? profile.transport) !== 'acp' || session.origin || session.virtual ||
+      !Number.isFinite(session.createdAt) || typeof id !== 'string' ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return empty;
+  const root = path.dirname(profile.userSettingsPath || userSettingsFile());
+  if (!path.isAbsolute(root) || /^[\\/]{2}/.test(root)) return empty;
+  const dir = path.join(root, 'debug');
+  const file = path.join(dir, id + '.txt');
+  const cap = 128 * 1024;
+  let handle;
+  try {
+    if (!(await fs.promises.lstat(dir)).isDirectory() || !samePath(await fs.promises.realpath(dir), dir)) return empty;
+    const stat = await fs.promises.lstat(file, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) return empty;
+    handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const opened = await handle.stat({ bigint: true });
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1n ||
+        !samePath(await fs.promises.realpath(file), file)) return empty;
+    const size = Number(stat.size);
+    const partial = size > cap * 2;
+    const rows = new Map();
+    const now = Date.now();
+    for (const offset of partial ? [0, size - cap] : [0]) {
+      const buffer = Buffer.alloc(partial ? cap : size);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+      const lines = buffer.toString('utf8', 0, bytesRead).split(/\r?\n/);
+      if (offset > 0) lines.shift();
+      if (offset + bytesRead < size) lines.pop();
+      const pending = new Set();
+      for (const line of lines) {
+        if (line.length > 320) continue;
+        const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) \[DEBUG\] \[TRUSTED_HOOKS\] Hook ([\w.:@-]{1,96}) (started|ended) for event ([A-Za-z]{1,48})(?: \(\d{1,4}\/\d{1,4}\)|: (success|failed|failure))$/.exec(line);
+        if (!match) continue;
+        const [, time, name, action, event, outcome] = match;
+        const at = Date.parse(time);
+        if (!(at >= session.createdAt && at <= now)) continue;
+        const key = name + '/' + event;
+        if (action === 'started' && !outcome) {
+          pending.add(key);
+          const previous = rows.get(key);
+          rows.set(key, { name, event, at, status: 'started', count: (previous?.count ?? 0) + 1 });
+        } else if (action === 'ended' && outcome && pending.delete(key)) {
+          const row = rows.get(key);
+          if (at >= row.at) row.status = outcome === 'success' ? 'success' : 'failed';
+        }
+      }
+    }
+    return { items: [...rows.values()].slice(0, 64), partial: partial || rows.size > 64 };
+  } catch { return empty; }
+  finally { await handle?.close().catch(() => {}); }
+}
+
 /** A GigaCode settings file as an object ({} when it is missing or broken: the CLI goes on without it too). */
 function readSettings(file, fallback = {}) {
   try {
@@ -1342,7 +1399,8 @@ export function gigaFileArgumentsRejected(output) {
 }
 
 export function gigaNativeRefusal(tool, output) {
-  if (!tool || tool.mcpCall || typeof output !== 'string') return null;
+  if (!tool || tool.mcpCall || tool.mcpIdentityConflict || typeof output !== 'string') return null;
+  if (tool.name === 'run_shell_command' && output.trim() === 'Tool "run_shell_command" not found in registry.') return 'shell_missing';
   if (tool.name === 'exec' && output.trim() === 'Code Mode is no longer enabled.') return 'code_mode';
   if (tool.name === 'write_file' && output.trim() === 'Filesystem Guard denied write_file: workspace_escape') return 'editor';
   return null;

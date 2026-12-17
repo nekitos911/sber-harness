@@ -991,13 +991,14 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
         const button = document.querySelector('.tabpanel:not([hidden]) .ctx-ring');
         button.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
         await tick();
-        if (button.parentElement.querySelector('.ctx-preview') || button.getAttribute('aria-expanded') === 'true') {
-          throw new Error('Hover should not cover the conversation');
+        if (!button.parentElement.querySelector('.ctx-preview .ctx-head') || button.getAttribute('aria-expanded') === 'true' ||
+            !button.hasAttribute('data-tip-off') || button.hasAttribute('title')) {
+          throw new Error('Hover must show only the styled context preview');
         }
         button.click();
         await tick();
         const panel = document.querySelector('.ctx-pop:popover-open');
-        if (!panel) throw new Error('Context details must open on click');
+        if (!panel || button.parentElement.querySelector('.ctx-preview')) throw new Error('Click must replace the preview with context details');
         const track = button.querySelector('svg .ctx-track');
         observations[test] = {
           text: button.innerText.replace(/\s+/gu, ''),

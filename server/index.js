@@ -336,7 +336,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       mcpSecretNames: [...new Set([...(config.secretNames || []), ...[...loadSecrets(config).values()].map((s) => s.name)])].sort(),
       // the first-run setup was finished or skipped (it is not shown again)
       user: { setupDone: !!config.user?.setupDone },
-      git: { ...pick(config.git, GIT_KEYS), baseByWorkspace: db.prefs?.baseByWorkspace || {},
+      git: { ...pick(config.git, GIT_KEYS), autoFetch: git.autoFetchEnabled(config.git.autoFetch) ? config.git.autoFetch : 'off',
+        baseByWorkspace: db.prefs?.baseByWorkspace || {},
         conventionsByWorkspace: db.prefs?.conventionsByWorkspace || {},
         generateMessages: config.git.generateMessages !== false, generateTimeoutSec: config.git.generateTimeoutSec, via: config.git.via === 'harness' ? 'harness' : 'agent' },
       tasks: { refreshSec: t.refreshSec ?? 0 },
@@ -885,6 +886,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         || (k === 'baseByWorkspace' && isObj(v) && Object.entries(v).every(([id, branch]) =>
           db.workspaces.some((w) => w.id === id && w.isGit && !w.kind) && (branch === null || validBranch(branch))))
         || (k === 'generateMessages' && typeof v === 'boolean')
+        || (k === 'autoFetch' && ['off', 'create', 'active'].includes(v))
         || (k === 'generateTimeoutSec' && Number.isInteger(v) && v >= 10 && v <= 600)
         || (k === 'via' && ['agent', 'harness'].includes(v));
       if (!isObj(body.git) || !Object.entries(body.git).every(okKey)) {
@@ -1342,14 +1344,14 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   });
   route('PUT', '/api/settings', ({ body }) => saveSettings(body));
 
-  const { addWorkspace, reloadWorkspaces, defaultProjectsDir, rememberFolder, sessionsIn, openableRoot, reservedPath } =
+  const { addWorkspace, reloadWorkspaces, defaultProjectsDir, rememberFolder, sessionsIn, registeredFolder, openableRoot, reservedPath } =
     await registerWorkspaceRoutes({ route, config, store, bus, tasks, sessions, orch, projectSettings, getWs, physicalPath, openSpawner: opts.openSpawner });
   const tracker = registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch, wss });
   const intake = registerHandoffRoutes({
     route, config, store, tasks, sessions, routing, orch, projectSettings, getWs, mcp, tracker, usesOneWork, refreshTaskSources,
   });
   registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake });
-  registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, openableRoot, getUrl: () => url });
+  registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, registeredFolder, openableRoot, getUrl: () => url });
   const prs = registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions });
   const closeHistory = registerHistoryRoutes({ route, config, store, sessions, wss });
   const closeFiles = registerFileRoutes({ route, config, store, sessions, tasks, bus, wss, projectSettings, reservedPath });

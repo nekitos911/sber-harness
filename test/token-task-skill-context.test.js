@@ -151,6 +151,12 @@ test('a mixed work and skill query retains the latest source message and matchin
   assert.equal(mixed.workAssessment.sourceMessageId, 'lead-followup');
   assert.deepEqual(mixed.matchingSkills, (await inspect(lead, { skill_query: 'exact-lookup' })).matchingSkills);
   assert.equal(mixed.fullContext, undefined);
+  const combined = await inspect(lead, { include_work: true, include_procedures: true, skill_query: '*' });
+  assert.equal(combined.workAssessment.sourceMessageId, 'lead-followup');
+  assert.deepEqual(combined.matchingSkills, (await inspect(lead, { skill_query: '*' })).matchingSkills);
+  assert.deepEqual(combined.procedures, (await inspect(lead, { include_procedures: true })).procedures);
+  assert.equal(combined.sessions, undefined);
+  assert.equal(combined.plan, undefined);
   config.orchestration.smartFeatures = { context: false };
   const staleSchema = await inspect(lead, query);
   assert.deepEqual(staleSchema.matchingSkills, mixed.matchingSkills);

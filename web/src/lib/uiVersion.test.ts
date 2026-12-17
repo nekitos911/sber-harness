@@ -65,6 +65,8 @@ test('reload safety rejects drafts, risky tabs, unresolved work and interrupted 
   assert.ok(reloadBlock({ ...state, drafts: { chat: ' ' } }, true, false, false))
   assert.ok(reloadBlock(state, true, false, true))
   assert.ok(reloadBlock(state, true, true, false))
+  assert.match(reloadBlock({ ...state, jobs: [{ id: 'check', label: 'Сборка', step: null, started: 0, error: null }] },
+    true, false, false)!, /Сборка/)
   const term = { kind: 'session', id: 'terminal' } as const
   assert.ok(reloadBlock({ ...state, wt: { work: { cwd: 'work', active: null, tabs: [term] } } }, true, false, false))
   assert.ok(reloadBlock({ ...state, closedTabs: { work: term } }, true, false, false))

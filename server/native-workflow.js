@@ -10,7 +10,7 @@ import { redactHistory } from './acp-recovery.js';
 import { reviewForChanges, taskIntakeMethod, taskMethod } from './task-method.js';
 import { discoverSddWorkflows, readSddWorkflow, startupSkillPage } from './sdd-workflows.js';
 import { smartEnabled } from './smart-features.js';
-import { createWorkflowSkillDelivery, presentMethod, workflowSkillPhase } from './workflow-skills.js';
+import { createWorkflowSkillDelivery, presentMethod, stageSkillIndex, workflowSkillPhase } from './workflow-skills.js';
 import { runCheck, suggestCheck } from './checks.js';
 import { TESTS_REQUIRED } from './check-policy.js';
 import { locate } from './runner.js';
@@ -876,10 +876,21 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (!nativeRole) return undefined;
       return { role: skillRole(s), phase: scope.phase === 'review-feedback' ? 'review' : scope.phase };
     },
+    skillSelection(s, phase) {
+      if (!smartEnabled(config, 'skills') || !nativeWork(s) || s.investigationOnly || s.acpRecovery ||
+          s.blindReview || s.workflowVerifier || s.sddParticipant || s.workflow?.intent === 'draft-sdd' ||
+          sessions.hooks?.workspaceToolAllowed?.(s, 'workflow_skill') === false) return;
+      return stageSkillIndex(skillOptions(s), phase);
+    },
     methodPrompt(s) {
       if (!smartEnabled(config, 'skills')) return null;
       const scope = methodScope(s);
-      return scope && offerMethod(scope.owner, s, scope.phase, 'prompt');
+      const offered = scope && offerMethod(scope.owner, s, scope.phase, 'prompt');
+      if (offered || !scope?.phase || s.externalSessionId && s.turnCount > 1) return offered;
+      const selection = this.skillSelection(s, scope.phase);
+      if (!selection) return offered;
+      return { text: '[harness] ' + selection.action + '\n' + JSON.stringify({
+        skillPhase: selection.phase, catalogPreview: selection.items, more: !!selection.more }) };
     },
     methodObserved(s, tool) {
       if (!smartEnabled(config, 'skills')) return;
@@ -1088,13 +1099,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         const changeId = changePath.exec(entry.path)?.[1];
         const request = sessions.messages(s.id).find(m => m.kind === 'user' && m.from === 'user' &&
           !m.answerTo && !m.agentMessage && !m.imported && record.user?.includes(m.queueId));
-        if (historical || !s.atRoot || !nativeLead(s) || s.parentId || !repo || !request || !changeId ||
+        if (!s.atRoot || !nativeLead(s) || s.parentId || !repo || !request || !changeId ||
             typeof entry.revision !== 'string' || gitSources.some(e => e.workspaceId !== entry.workspaceId ||
               e.kind !== 'sdd' || e.required === false || e.revision !== entry.revision ||
               changePath.exec(e.path)?.[1] !== changeId)) {
           fail(409, 'Укажите один внешний SDD из зарегистрированного проекта с точной ревизией и путём openspec/changes/<change>');
         }
-        historical = await readGitChange({ repository: repo.name, change: changeId, revision: entry.revision, sourceMessageId: request.id });
+        const selected = await readGitChange({ repository: repo.name, change: changeId, revision: entry.revision,
+          sourceMessageId: historical?.externalSdd.sourceMessageId ?? request.id });
+        if (historical && historical.externalSdd.digest !== selected.externalSdd.digest)
+          fail(409, 'Переданная ревизия SDD не совпадает с исходным поручением. Сверьте проект, изменение и коммит.');
+        historical ??= selected;
         if (gitSources.some(e => e.path !== 'openspec/changes/' + changeId && !historical.artifacts.some(a => a.path === e.path))) {
           fail(409, 'Указанный файл отсутствует в комплекте SDD на этой ревизии');
         }
@@ -1412,12 +1427,19 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         return { available: true, ...read };
       }
       const scope = methodScope(s);
-      const request = smartEnabled(config, 'skills') ? args : { ...args, reason: undefined };
+      let request = smartEnabled(config, 'skills') ? args : { ...args, reason: undefined };
+      // The workflow owns the current phase. A fresh exact selection is checked
+      // against that scope even if the agent guessed the label of a later stage.
+      const phase = scope?.phase === 'review-feedback' ? 'review' : scope?.phase;
+      if (scope?.owner === s && phase && request.reason?.trim() && !args.digest && !args.offset &&
+          !s.sddParticipant && !s.blindReview && !s.workflowVerifier && args.phase !== phase) {
+        request = { ...args, phase };
+      }
       const found = scope && offerMethod(scope.owner, s, scope.phase, 'workflow-skill', request);
       if (!found) fail(403, 'Навык не относится к выбранному этапу задачи');
       const { confirm, release, ...result } = found;
       confirm?.();
-      return result;
+      return request.phase !== args.phase ? { ...result, phase: request.phase } : result;
     },
     async beginReview(s, { requested = false, retry = false } = {}) {
       let record = current(s);

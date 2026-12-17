@@ -29,6 +29,18 @@ const firstReport = '[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 1, Ti
 const secondReport = '[ERROR] Tests run: 4, Failures: 1, Errors: 1, Skipped: 0, Time elapsed: 0.004 s <<< FAILURE! - in demo.SecondTest';
 const cleared = updatedAt => ({ updatedAt, tests: null, failed: null, errors: null, skipped: null, reports: null, partial: true, lines: [] });
 
+test('a verified Maven redirect reads one fresh log below TEMP, never an arbitrary variable or nested file', t => {
+  const { cwd, home, root, startedAt } = fixture(t);
+  fs.writeFileSync(path.join(root, 'build.log'), firstReport + '\n');
+  const read = (file, temp = root, goal = 'test') => observeBuildLog(
+    'mvn -o -f "' + path.join(cwd, 'pom.xml') + '" -pl module -am -Dtest="SampleTest" ' + goal + ' > ' + file + ' 2>&1',
+    { cwd, home, startedAt, now: Date.now(), temp });
+  assert.equal(read('%TEMP%\\build.log')?.progress.tests, 3);
+  assert.equal(read('"%TEMP%\\build.log"', root, 'install')?.progress.tests, 3);
+  for (const file of ['%USERPROFILE%\\build.log', '%TEMP%\\..\\build.log', '%TEMP%\\folder\\build.log', '%TEMP%\\build.log:stream',
+    '"' + path.join(root, 'build.log') + '"']) assert.equal(read(file), null);
+});
+
 test('empty ACP output, growing Maven log and a report split across polls', t => {
   const { file, tmp, startedAt, poll } = fixture(t);
   const output = path.join(tmp, 'shell-synthetic.output');

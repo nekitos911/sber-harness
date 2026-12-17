@@ -352,10 +352,10 @@ export async function stagedDiff(cwd, file) {
   return { diff: (await git(cwd, ['diff', '--cached', ...spec])).stdout };
 }
 
-export async function branchDiff(cwd, base, file) {
+export async function branchDiff(cwd, base, file, autoFetch) {
   const spec = file ? ['--', ':(literal)' + file] : ['--'];
-  let baseRef = 'refs/heads/' + base;
-  if (!await refExists(cwd, baseRef)) baseRef = 'refs/remotes/origin/' + base;
+  const baseRef = await startPoint(cwd, base, true, autoFetch);
+  if (!baseRef) fail(404, 'Не удалось определить базовую ветку ' + base);
   const mergeBase = await git(cwd, ['merge-base', 'HEAD', baseRef], { ok: [0, 1, 128] });
   if (mergeBase.code) fail(404, 'Не удалось определить общую историю с базовой веткой ' + base);
   return { base, diff: (await git(cwd, ['diff', mergeBase.stdout.trim(), 'HEAD', ...spec])).stdout };
@@ -610,14 +610,113 @@ export async function clone(url, dir, { timeoutSec = 600 } = {}) {
 export const refExists = async (cwd, ref) => (await git(cwd, ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { ok: [0, 1, 128] })).code === 0;
 export const branchExists = async (cwd, b) => (await git(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${b}`], { ok: [0, 1] })).code === 0;
 
-/** Local branch if present, else origin/<b>, else null (caller falls back to HEAD). */
-export async function startPoint(cwd, b, qualified = false) {
+/** Local comparison only. With auto-fetch use the same tracking ref that seeded new branches. */
+export async function startPoint(cwd, b, qualified = false, autoFetch) {
   if (!b) return null;
+  if (autoFetchEnabled(autoFetch) && await refExists(cwd, 'refs/remotes/origin/' + b))
+    return (qualified ? 'refs/remotes/origin/' : 'origin/') + b;
   if (await branchExists(cwd, b)) return qualified ? `refs/heads/${b}` : b;
   const remote = qualified ? `refs/remotes/origin/${b}` : `origin/${b}`;
   if (await refExists(cwd, remote)) return remote;
   return null;
 }
+
+export const autoFetchEnabled = mode => mode === 'create' || mode === 'active';
+
+// Only an explicit Git preference or a user's refresh action reaches this code.
+// One advertisement for the selected refs. Never replace FETCH_HEAD, prune or follow tags.
+async function originTips(cwd, names, timeout) {
+  const refs = [...new Set(names)].map(name => 'refs/heads/' + name);
+  for (const ref of refs) {
+    if (ref === 'refs/heads/HEAD' || ref.startsWith('refs/heads/-') ||
+        (await git(cwd, ['check-ref-format', ref], { ok: [0, 1, 128] })).code) fail(400, 'Недопустимое имя ветки');
+  }
+  const origin = await git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] });
+  const timeoutSec = Math.min(12, Math.max(1, Number(timeout) || 12));
+  const advertised = new Map();
+  let state = origin.code ? 'local' : 'verified';
+  if (!origin.code) {
+    try {
+      const { stdout } = await git(cwd, ['ls-remote', '--refs', 'origin', ...refs], { timeoutSec });
+      for (const line of stdout.trim().split(/\r?\n/)) {
+        const [head, ref] = line.split('\t');
+        if (refs.includes(ref) && isCommitId(head)) advertised.set(ref, head);
+      }
+      const changes = [];
+      for (const [ref, head] of advertised) {
+        const tracking = 'refs/remotes/origin/' + ref.slice(11);
+        if (await resolveCommit(cwd, tracking) !== head) changes.push(ref + ':' + tracking);
+      }
+      if (changes.length) await git(cwd, ['fetch', '--no-tags', '--no-prune', '--no-recurse-submodules',
+        '--no-write-fetch-head', '--no-auto-maintenance', '--refmap=', 'origin', ...changes], { timeoutSec });
+    } catch (error) {
+      // Transport failures are advisory. Never expose a remote URL, token or raw stderr.
+      state = error.status === 401 ? 'auth' : 'offline';
+    }
+  }
+  const tips = new Map();
+  const checkedAt = Date.now();
+  for (const ref of refs) {
+    const branch = ref.slice(11);
+    const tracking = 'refs/remotes/origin/' + branch;
+    const head = await resolveCommit(cwd, tracking);
+    const status = state !== 'verified' ? state : !advertised.has(ref) ? 'missing'
+      : advertised.get(ref) === head ? 'verified' : 'changed';
+    tips.set(branch, { branch, ref: tracking, head, state: status, checkedAt });
+  }
+  return tips;
+}
+
+async function readFreshBase(cwd, name, timeout) {
+  const tip = (await originTips(cwd, [name], timeout)).get(name);
+  if (tip.state === 'verified') return tip;
+  const ref = 'refs/heads/' + name;
+  const local = await resolveCommit(cwd, ref);
+  if (local && (!tip.head || tip.state === 'local' || await isAncestor(cwd, tip.head, local))) {
+    return { ...tip, ref, head: local };
+  }
+  if (tip.head) return tip;
+  fail(409, 'Ветка ' + name + ' недоступна на сервере и локально. Выберите существующую базу или HEAD.');
+}
+
+export const freshBase = serialized(readFreshBase);
+
+async function currentTracking(cwd, branch) {
+  const [upstream] = (await out(cwd, ['for-each-ref', '--format=%(upstream)', 'refs/heads/' + branch])).split('\n');
+  return upstream ? (upstream.startsWith('refs/remotes/origin/') ? upstream.slice(20) : null) : branch;
+}
+
+export const branchFreshness = serialized(async (cwd, { branch, base, timeout }) => {
+  const head = await resolveCommit(cwd, 'HEAD');
+  if (!head || await currentBranch(cwd) !== branch) fail(409, 'Текущая ветка изменилась');
+  const tracking = await currentTracking(cwd, branch);
+  const tips = await originTips(cwd, [tracking, base].filter(Boolean), timeout);
+  for (const tip of tips.values()) {
+    if (!tip.head || tip.state === 'missing' || tip.state === 'local') continue;
+    const counts = await out(cwd, ['rev-list', '--left-right', '--count', head + '...' + tip.head]);
+    [tip.ahead, tip.behind] = counts.split(/\s+/).map(Number);
+  }
+  if (await currentBranch(cwd) !== branch || await resolveCommit(cwd, 'HEAD') !== head) fail(409, 'Ветка изменилась во время проверки');
+  return { branch, head, current: tips.get(tracking) ?? null, base: tips.get(base) ?? null };
+});
+
+export const fastForward = serialized(async (cwd, { branch, head, target, timeout }, ensureIdle) => {
+  ensureIdle();
+  if (!isCommitId(head) || !isCommitId(target) || head === target || await currentBranch(cwd) !== branch ||
+      await resolveCommit(cwd, 'HEAD') !== head) fail(409, 'Текущая ветка изменилась. Проверьте её ещё раз.');
+  const tracking = await currentTracking(cwd, branch);
+  if (!tracking || tracking !== branch) fail(409, 'Обновление доступно только из одноимённой ветки origin.');
+  const tip = await readFreshBase(cwd, tracking, timeout);
+  if (tip.state !== 'verified' || tip.head !== target || !await isAncestor(cwd, head, target))
+    fail(409, 'Ветка на сервере изменилась или недоступна. Проверьте её ещё раз.');
+  await assertPortIdle(cwd);
+  const current = await status(cwd);
+  if (current.files.length || current.branch !== branch || await resolveCommit(cwd, 'HEAD') !== head)
+    fail(409, 'Для обновления нужна та же ветка без локальных изменений.');
+  ensureIdle();
+  await git(cwd, ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', target]);
+  return { branch, head: await resolveCommit(cwd, 'HEAD') };
+});
 
 export function sanitizeBranch(name) {
   return String(name)
@@ -791,7 +890,7 @@ export const worktreeRootFor = (mainRepo, worktreeRoot) => (worktreeRoot
  * Creates a worktree for `branch` in <worktreeRoot>/<dirName> (dirName defaults to the branch's last segment).
  * Existing branch: its existing worktree is reused, else it is checked out; new branch: created from `start`.
  */
-async function createWorktree(cwd, { branch, start = null, startRef = '', projectBase, worktreeRoot = null, dirName = null, requireNew = false }) {
+async function createWorktree(cwd, { branch, start = null, startRef = '', projectBase, worktreeRoot = null, dirName = null, requireNew = false, autoFetch, networkTimeoutSec }) {
   const list = await worktrees(cwd);
   const existing = list.find((w) => w.branch === branch);
   if (existing) {
@@ -809,11 +908,15 @@ async function createWorktree(cwd, { branch, start = null, startRef = '', projec
   let from = start;
   let originRef = startRef;
   let originCommit = null;
+  let freshness;
   if (!taken && projectBase !== undefined) {
     const ref = start ?? projectBase;
     if (ref === 'HEAD') {
       const { stdout } = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], { ok: [0, 1] });
       from = stdout.trim() || 'HEAD';
+    } else if (autoFetchEnabled(autoFetch) && !ref.startsWith('refs/') && !/^[a-f0-9]{7,64}$/i.test(ref)) {
+      freshness = await readFreshBase(cwd, ref.replace(/^origin\//, ''), networkTimeoutSec);
+      from = freshness.head;
     } else {
       from = await startPoint(cwd, ref, true) ?? ref;
     }
@@ -832,9 +935,9 @@ async function createWorktree(cwd, { branch, start = null, startRef = '', projec
   await git(cwd, args);
   const head = await out(dir, ['rev-parse', 'HEAD']).catch(() => '');
   const createdFrom = projectBase !== undefined
-    ? head && { ref: taken ? `refs/heads/${branch}` : from, commit: head }
+    ? head && { ref: taken ? 'refs/heads/' + branch : freshness?.ref ?? from, commit: head }
     : (originCommit || head) && { ref: originCommit ? originRef : '', commit: originCommit || head };
-  return { path: dir, branch, head, main: false, ...(createdFrom ? { createdFrom } : {}) };
+  return { path: dir, branch, head, main: false, ...(createdFrom ? { createdFrom } : {}), ...(freshness && { freshness }) };
 }
 
 /**

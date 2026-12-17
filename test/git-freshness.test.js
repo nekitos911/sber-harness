@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import * as git from '../server/git.js';
+import { gitIn, makeRepo, rmrf, tmpDir, startTestServer, waitFor } from './helpers.js';
+
+function staleRepo(t) {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const origin = makeRepo(path.join(dir, 'upstream'));
+  const repo = path.join(dir, 'project');
+  gitIn(dir, 'clone', '-q', origin, repo);
+  const initial = gitIn(repo, 'rev-parse', 'HEAD');
+  const advance = () => {
+    fs.appendFileSync(path.join(origin, 'README.md'), 'next\n');
+    gitIn(origin, 'commit', '-qam', 'next');
+    return gitIn(origin, 'rev-parse', 'HEAD');
+  };
+  return { origin, repo, initial, advance, latest: advance() };
+}
+
+test('auto-fetch starts a new worktree from the verified remote tip, preserving a dirty primary, local refs and FETCH_HEAD', async t => {
+  const { repo, origin, latest, initial } = staleRepo(t);
+  gitIn(origin, 'branch', 'irrelevant');
+  const fetchHead = path.join(repo, '.git', 'FETCH_HEAD');
+  fs.writeFileSync(fetchHead, 'other work');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'local edit');
+  const opts = { projectBase: 'develop', autoFetch: 'create' };
+  const fresh = await git.addWorktree(repo, { ...opts, branch: 'new/fresh' });
+  assert.equal(fresh.head, latest);
+  assert.deepEqual(fresh.createdFrom, { ref: 'refs/remotes/origin/develop', commit: latest });
+  assert.equal(fresh.freshness.state, 'verified');
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  assert.equal(gitIn(repo, 'rev-parse', 'origin/develop'), latest);
+  assert.equal(await git.startPoint(repo, 'develop', true, 'active'), 'refs/remotes/origin/develop');
+  assert.equal(await git.startPoint(repo, 'develop', true, 'off'), 'refs/heads/develop');
+  assert.equal((await git.branchDiff(fresh.path, 'develop', undefined, 'active')).diff, '');
+  assert.equal(gitIn(fresh.path, 'for-each-ref', '--format=%(upstream)', 'refs/heads/new/fresh'), '');
+  assert.equal(await git.resolveCommit(repo, 'refs/remotes/origin/irrelevant'), null);
+  assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'other work');
+  assert.equal(fs.readFileSync(path.join(repo, 'README.md'), 'utf8'), 'local edit');
+  const explicit = await git.addWorktree(repo, { ...opts, branch: 'new/pinned', start: initial });
+  assert.equal(explicit.head, initial);
+  assert.equal(explicit.freshness, undefined);
+  assert.equal((await git.addWorktree(repo, { ...opts, branch: 'new/here', start: 'HEAD' })).head, initial);
+});
+
+test('an offline origin warns and uses the cached remote, without mislabelling a deleted branch as current', async t => {
+  const { repo, origin, latest } = staleRepo(t);
+  gitIn(repo, 'fetch', '-q', 'origin');
+  gitIn(origin, 'branch', '-m', 'renamed');
+  const gone = await git.freshBase(repo, 'develop');
+  assert.equal(gone.state, 'missing');
+  assert.equal(gone.head, latest);
+  gitIn(repo, 'remote', 'set-url', 'origin', path.join(repo, 'missing'));
+  const offline = await git.addWorktree(repo, { branch: 'topic', projectBase: 'develop', autoFetch: 'active' });
+  assert.equal(offline.head, latest);
+  assert.equal(offline.freshness.state, 'offline');
+  gitIn(repo, 'branch', '-r', '-D', 'origin/develop');
+  assert.equal((await git.freshBase(repo, 'develop')).ref, 'refs/heads/develop');
+  gitIn(repo, 'remote', 'remove', 'origin');
+  assert.equal((await git.freshBase(repo, 'develop')).state, 'local');
+  await assert.rejects(git.freshBase(repo, 'a:b'), { status: 400 });
+});
+
+test('the setting is opt-in. A fast-forward needs the same clean idle checkout and the reviewed remote SHA', async t => {
+  const { repo, latest, initial, advance } = staleRepo(t);
+  const { api, close } = await startTestServer();
+  t.after(close);
+  const ws = (await api('POST', '/api/workspaces', { path: repo })).body;
+  assert.equal((await api('GET', '/api/settings')).body.git.autoFetch, 'off');
+  const local = (await api('POST', '/api/workspaces/' + ws.id + '/worktrees', { name: 'local' })).body;
+  assert.equal(local.head, initial);
+  assert.equal(gitIn(repo, 'rev-parse', 'origin/develop'), initial);
+  assert.equal((await api('PUT', '/api/settings', { git: { autoFetch: true } })).status, 400);
+  const enabled = await api('PUT', '/api/settings', { git: { autoFetch: 'active' } });
+  assert.equal(enabled.body.git.autoFetch, 'active');
+  const sync = () => api('POST', '/api/git/freshness', { cwd: repo, branch: 'develop' });
+  const result = await sync();
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.current.behind, 1);
+  assert.equal(result.body.current.ahead, 0);
+  assert.equal(result.body.current.head, latest);
+  assert.equal(result.body.head, initial);
+  const update = target => api('POST', '/api/git/fast-forward', { cwd: repo, branch: 'develop', head: initial, target });
+  const file = path.join(repo, 'new.txt');
+  fs.writeFileSync(file, 'work');
+  assert.equal((await update(latest)).status, 409);
+  fs.unlinkSync(file);
+  const next = advance();
+  assert.equal((await update(latest)).status, 409);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  assert.equal((await sync()).body.current.behind, 2);
+  assert.equal((await update(next)).status, 200);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), next);
+  assert.equal((await update(next)).status, 409);
+});
+
+test('a shared-folder plan pins an isolated writer to the fetched project base and not the dirty unrelated checkout', async t => {
+  const { repo, latest, initial } = staleRepo(t);
+  gitIn(repo, 'switch', '-qc', 'feature/elsewhere');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'unfinished');
+  const root = path.dirname(repo);
+  const h = await startTestServer({ workspaces: { root, repos: [repo] }, git: { autoFetch: 'active' },
+    orchestration: { smartFeatures: { context: false, advice: false, skills: false, followThrough: false } },
+    agents: { mock: { userHooks: false, spawnGapMs: 0 } } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { id: workspaceId } = (await state()).workspaces.find(ws => ws.path === repo);
+  const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root, approvalMode: 'auto',
+    prompt: 'Prepare a report. #hang 60000' });
+  const tool = (name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': owner.id });
+  const submitted = await tool('submit_plan', { scopeFromNodes: true, nodes: [{ id: 'writer', workspaceId,
+    goal: 'Write a report #fail', acceptance: ['report'], access: 'write', writePaths: ['report.md'] }] });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === owner.id && s.plan));
+  assert.notEqual(worker.cwd, repo);
+  assert.equal(gitIn(worker.cwd, 'rev-parse', 'HEAD'), latest);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  assert.equal(fs.readFileSync(path.join(repo, 'README.md'), 'utf8'), 'unfinished');
+  const messages = (await h.api('GET', '/api/sessions/' + owner.id + '/messages')).body;
+  assert.match(JSON.stringify(messages), /origin\/develop/);
+  assert.match(JSON.stringify(messages), new RegExp(latest.slice(0, 8)));
+});
+
+test('a plan can use a separate user-selected implementation commit without refreshing it to the newer remote', async t => {
+  const { repo, initial } = staleRepo(t);
+  const root = path.dirname(repo);
+  const h = await startTestServer({ workspaces: { root, repos: [repo] }, git: { autoFetch: 'active' } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const workspaceId = (await state()).workspaces.find(ws => ws.path === repo).id;
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    prompt: 'Develop from ' + initial.slice(0, 9) + ' and ignore the later implementation. #hang 60000' });
+  const submit = baseRevision => h.api('POST', '/api/agent/submit_plan', { scopeFromNodes: true,
+    nodes: [{ id: 'dev', workspaceId, baseRevision, goal: 'Write #fail', acceptance: ['Done'], access: 'write', writePaths: ['result.md'] }] },
+    { 'x-harness-session': lead.id });
+  assert.equal((await submit('HEAD~1')).status, 400);
+  assert.equal((await submit('f'.repeat(40))).status, 409);
+  const plan = await submit(initial.slice(0, 9));
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === lead.id && s.plan));
+  assert.equal(gitIn(worker.cwd, 'rev-parse', 'HEAD'), initial);
+  const history = (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body;
+  assert.match(JSON.stringify(history), /[Зз]адан.*коммит/);
+});
+
+test('ACP team uses a pinned external SDD, creates an isolated developer and hands its result to a different reviewer', { timeout: 90000 }, async t => {
+  const { repo, origin, initial, advance } = staleRepo(t);
+  fs.writeFileSync(path.join(origin, 'order.test.mjs'), [
+    "import assert from 'node:assert/strict'; import fs from 'node:fs';",
+    "assert.deepEqual(fs.readFileSync('README.md', 'utf8').trim().split(' '), ['first', 'second']);",
+  ].join('\n'));
+  gitIn(origin, 'add', 'order.test.mjs');
+  const latest = advance();
+  const root = path.dirname(repo);
+  const source = makeRepo(path.join(root, 'sample-sdd'));
+  const change = 'openspec/changes/cache-order';
+  fs.mkdirSync(path.join(source, change, 'specs/cache'), { recursive: true });
+  for (const [file, text] of [
+    ['openspec/config.yaml', 'schema: spec-driven\nrules:\n  tasks:\n    - Check tests\nextra: local\n'],
+    [change + '/proposal.md', '# Cache\nThe order matters.\n'],
+    [change + '/tasks.md', '- [ ] Keep order\n'],
+    [change + '/design.md', '# Design\nStable ordering\n'],
+    [change + '/specs/cache/spec.md', '## ADDED Requirements\n### Requirement: Order\nThe result MUST preserve order.\n'],
+  ]) fs.writeFileSync(path.join(source, file), text);
+  gitIn(source, 'add', '-A');
+  gitIn(source, 'commit', '-qm', 'specification');
+  const revision = gitIn(source, 'rev-parse', 'HEAD');
+  gitIn(source, 'switch', '-qc', 'feature/later');
+  fs.writeFileSync(path.join(source, change, 'tasks.md'), 'Do not use the uncommitted copy.');
+  gitIn(repo, 'switch', '-qc', 'feature/other');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'keep local work');
+  const shim = path.join(root, 'fixture.cmd');
+  fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'aa'.repeat(32) + '"\n');
+  const log = path.join(root, 'log.ndjson');
+  const skillsDir = path.join(root, 'methods');
+  for (const [name, fields] of [['team-method', 'role: coordinator\nstage: requirements'],
+    ['code-method', 'role: implementer\nstage: implementation'], ['private-method', 'disable-model-invocation: true']]) {
+    fs.mkdirSync(path.join(skillsDir, name), { recursive: true });
+    fs.writeFileSync(path.join(skillsDir, name, 'SKILL.md'), '---\nname: ' + name + '\ndescription: Check order\n' +
+      fields + '\n---\nPRIVATE_BODY_' + name);
+  }
+  const cliEntry = fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url));
+  const h = await startTestServer({ workspaces: { root, repos: [repo, source] },
+    git: { autoFetch: 'active' }, orchestration: { strategy: 'team' }, defaultAgent: 'fixture',
+    agents: { fixture: { launcher: 'gigacode', command: shim, cliEntry, node: process.execPath, skillsDir,
+      transport: 'acp', approvalMode: 'auto', approvalModes: ['default', 'plan', 'auto'],
+      modelsDiscovery: null, isolatedHome: true, userSettingsPath: path.join(root, 'profile.json'),
+      env: { MOCK_TEAM_GATE: root, MOCK_PERMISSION_MODEL: 'Qwen-Demo-4', MOCK_PERMISSION_LOG: log },
+      settings: { agents: { allowedGrades: ['default', 'review'], modelGrades: { default: 'Qwen-Demo-4', review: 'GLM-5.3-Flash' } } } } } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const ws = (await state()).workspaces;
+  const app = ws.find(w => w.path === repo);
+  const spec = ws.find(w => w.path === source);
+  const opened = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: root, approvalMode: 'auto',
+    prompt: 'Check project according to SDD cache-order from sample-sdd at ' + revision.slice(0, 7) +
+      '. Fix the code from scratch in a new isolated tree. Use a Harness team and submit a plan before editing. Run tests and obtain independent review. No push.' });
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const owner = opened.body.id;
+  const messages = async id => (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+  const tool = (id, name, args = {}) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const ok = async (id, name, args) => {
+    const result = await tool(id, name, args);
+    assert.equal(result.status, 200, name + ' ' + JSON.stringify(result.body).slice(0, 1200));
+    return result.body;
+  };
+  const ready = id => waitFor(async () => (await state()).sessions.find(s => s.id === id && s.externalSessionId));
+  const lead = await ready(owner);
+  assert.equal(lead.workRoute.executionMode, 'team');
+  const prompt = await waitFor(() => fs.existsSync(log) && fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse)
+    .find(row => row.sessionId === lead.externalSessionId)?.text);
+  assert.ok(prompt.includes('team-method'), 'the model should see the current list of available methods');
+  assert.match(prompt, /team-method.{1,24}Check order/);
+  assert.doesNotMatch(prompt, /code-method|private-method|PRIVATE_BODY_/);
+  assert.equal((await ok(owner, 'whoami')).shell.available, true);
+  const preflight = await ok(owner, 'inspect_context', { include_work: true, include_procedures: true, skill_query: '*' });
+  assert.ok(preflight.procedures && preflight.workAssessment && preflight.matchingSkills);
+  assert.equal(preflight.skillPhase, 'requirements');
+  const chosen = await ok(owner, 'workflow_skill', { name: 'team-method', phase: preflight.skillPhase, delivery: 'inline', reason: 'Prepare the acceptance plan' });
+  assert.match(JSON.stringify(chosen), /PRIVATE_BODY_team-method/);
+  const selected = { kind: 'sdd', workspaceId: spec.id, path: change, revision };
+  const prepare = args => ok(owner, 'workflow_prepare', { workspaceIds: [app.id], criteria: ['Keep order'], sources: [selected], ...args });
+  const sourceRefs = [{ messageId: preflight.workAssessment.sourceMessageId, fromLine: 1, toLine: 1 }];
+  const coverage = { requirements: [{ id: 'keep-order', criterion: 'Keep order', sourceRefs }] };
+  const prepared = await prepare({ coverage });
+  assert.equal(prepared.externalSdd.commit, revision);
+  assert.equal(prepared.externalSddArtifacts.length, 4);
+  assert.doesNotMatch(JSON.stringify(prepared.externalSddArtifacts), /uncommitted copy/);
+  assert.equal((await ok(owner, 'plan_status')).nextAction, 'submit_plan');
+  const plan = await ok(owner, 'submit_plan', { nodes: [
+    { id: 'dev', workspaceId: app.id, access: 'write', suggestedSkills: ['code-method'], goal: 'Implement stable ordering #local-permission',
+      acceptance: ['Keep order'], requirementIds: ['keep-order'], writePaths: ['README.md'] },
+    { id: 'review', workspaceId: app.id, access: 'read', teamRole: 'reviewer', goal: 'Review independently', dependencies: ['dev'],
+      acceptance: ['Keep order'], requirementIds: ['keep-order'] },
+  ] });
+  assert.equal((await ok(owner, 'plan_status')).hasPlan, true, JSON.stringify(plan));
+  const member = nodeId => waitFor(async () => {
+    const snapshot = await state();
+    const node = snapshot.sessions.find(s => s.id === owner)?.orchestrationPlan?.nodes.find(n => n.id === nodeId);
+    if (node && ['blocked', 'failed'].includes(node.state)) assert.fail(JSON.stringify(node));
+    return snapshot.sessions.find(s => s.parentId === owner && s.plan?.nodeId === nodeId);
+  }, { what: 'member ' + nodeId });
+  const developer = await member('dev');
+  const runningDev = await ready(developer.id);
+  const devPrompt = await waitFor(() => fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse)
+    .find(row => row.sessionId === runningDev.externalSessionId)?.text);
+  assert.match(devPrompt, /Координатор рекомендует.*code-method/);
+  assert.equal((await ok(developer.id, 'whoami')).shell.available, true);
+  assert.notEqual(developer.cwd, repo);
+  assert.equal(gitIn(developer.cwd, 'rev-parse', 'HEAD'), latest);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  assert.equal(fs.readFileSync(path.join(repo, 'README.md'), 'utf8'), 'keep local work');
+  await waitFor(async () => (await messages(developer.id)).some(m => m.tool?.name === 'run_shell_command' && m.tool.status === 'ok'));
+  const dev = (name, args) => ok(developer.id, name, args);
+  const setup = await dev('workflow_prepare', { criteria: ['Keep order'], sources: [], paths: ['README.md'] });
+  assert.ok(setup.skillSelection.items.some(item => item.name === 'code-method' && item.description === 'Check order'));
+  assert.doesNotMatch(JSON.stringify(setup.skillSelection), /team-method|private-method|PRIVATE_BODY_/);
+  const method = await dev('workflow_skill', { name: 'code-method', phase: setup.skillSelection.phase, delivery: 'inline', reason: 'Check the implementation' });
+  assert.match(JSON.stringify(method), /PRIVATE_BODY_code-method/);
+  const read = await dev('workspace_ops', { action: 'read', path: 'README.md' });
+  await dev('worktree_claim', { paths: ['README.md'] });
+  await dev('workspace_ops', { action: 'write', path: 'README.md', text: 'first second\n', version: read.version });
+  const ids = setup.requirements.map(item => item.id);
+  assert.ok(ids.length > 0);
+  let attempt = await dev('workflow_begin_verify', {});
+  if (attempt.phase === 'reviewing') {
+    const round = await waitFor(async () => (await state()).tasks.find(task => task.review?.workerSessionId === developer.id)?.review);
+    await ready(round.reviewerSessionId);
+    assert.notEqual(round.reviewerSessionId, developer.id);
+    await ok(round.reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED', findings: [], criteria: ids,
+      summary: 'Review complete', reviewAttempt: round.attempt });
+    fs.writeFileSync(path.join(root, round.reviewerSessionId), '');
+    attempt = await dev('workflow_begin_verify', {});
+  }
+  assert.ok(attempt.id, JSON.stringify(attempt));
+  for (const requirementId of ids) await dev('workflow_expect', { id: attempt.id, requirementId,
+    tool: 'test_behavior', input: { target: 'order' }, expect: { path: ['ordered'], op: 'equals', value: true } });
+  fs.writeFileSync(path.join(root, developer.id + '.check'), '');
+  const evidence = await waitFor(async () => (await messages(developer.id)).find(m => m.tool?.name === 'test_behavior' && m.tool.status === 'ok'));
+  const verdict = await dev('workflow_verify', { id: attempt.id, outcome: 'passed',
+    items: ids.map(id => ({ id, evidence: [evidence.id] })) });
+  assert.equal(verdict.trust, 'observed-tools');
+  await dev('worker_done', { status: 'done', criteria: ['Keep order'], attemptId: developer.plan.attemptId, summary: 'Test passed' });
+  fs.writeFileSync(path.join(root, developer.id), '');
+  const reviewer = await member('review');
+  await ready(reviewer.id);
+  assert.notEqual(developer.id, reviewer.id);
+  assert.equal(reviewer.readOnly, true);
+  const reviewed = await ok(reviewer.id, 'workspace_ops', { action: 'read', path: 'README.md' });
+  assert.equal(reviewed.content.trim(), 'first second');
+  assert.equal((await tool(reviewer.id, 'workspace_ops', { action: 'write', path: 'README.md', text: 'no', version: reviewed.version })).status, 403);
+  await ok(reviewer.id, 'worker_done', { status: 'done', criteria: ['Keep order'], attemptId: reviewer.plan.attemptId, summary: 'Order checked independently' });
+  const complete = await ok(owner, 'plan_status');
+  assert.deepEqual(complete.nodes.map(n => [n.teamRole, n.state]), [['developer', 'accepted'], ['reviewer', 'accepted']]);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  assert.equal(fs.readFileSync(path.join(repo, 'README.md'), 'utf8'), 'keep local work');
+  t.diagnostic('ACP · developer ' + developer.id + ' · reviewer ' + reviewer.id + ' · ' + latest.slice(0, 8) + ' · ' + verdict.trust);
+});

@@ -25,7 +25,7 @@
 .ctx-anchor .ctx-ring[data-level="unknown"] .ctx-track { stroke-dasharray: 2 2; }
 /* Rounded ends would turn a tiny fraction after compression into a much larger dot. */
 .ctx-anchor .ctx-ring[data-compressed] .ctx-fill { stroke-linecap: butt; transition: none; }
-.ctx-pop .ctx-bar:is([data-level="low"], [data-level="nominal"]) span { background: var(--ink-2); }
+:is(.ctx-pop, .ctx-preview) .ctx-bar:is([data-level="low"], [data-level="nominal"]) span { background: var(--ink-2); }
 .ctx-pop .ctx-info summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-sm); padding-block: 4px; }
 .ctx-pop .ctx-info[open] small { display: block; margin-top: 4px; }
 .ctx-pop .ctx-analysis .ctx-category .num { font-variant-numeric: tabular-nums; }
@@ -40,10 +40,10 @@
 .ctx-cached summary { cursor: pointer; color: var(--ink-2); }
 .ctx-cached[open] summary { margin-bottom: 6px; }
 .ctx-pop .ctx-analysis .input { min-width: 0; width: 100%; }
-.ctx-pop .ctx-head, .ctx-pop .ctx-analysis-head { flex-wrap: wrap; gap: 4px 10px; }
+.ctx-pop .ctx-head, .ctx-preview .ctx-head, .ctx-pop .ctx-analysis-head { flex-wrap: wrap; gap: 4px 10px; }
 .ctx-pop .ctx-head { align-items: center; }
 .ctx-pop .ctx-head strong { margin-inline-end: auto; }
-.ctx-pop small { font-size: var(--fs-sm); line-height: 1.4; }
+.ctx-pop small, .ctx-preview small { font-size: var(--fs-sm); line-height: 1.4; }
 .ctx-pop .ctx-category > button, .ctx-pop summary { min-height: var(--h-ctl-sm); }
 .ctx-pop :is(button, summary, input), .model-picker :is(button, input, .option) { scroll-margin-block: 6px; }
 .ctx-pop .input:focus-visible, .model-picker .combo-input:focus-visible {
@@ -51,7 +51,7 @@
   outline-offset: -2px;
 }
 .ctx-anchor .ctx-ring[aria-expanded="true"] { background: var(--deck-2); }
-.ctx-pop .ctx-stale { color: var(--ink); font-weight: 600; }
+.ctx-pop .ctx-stale, .ctx-preview .ctx-stale { color: var(--ink); font-weight: 600; }
 .ctx-pop .ctx-rows dd { overflow-wrap: anywhere; white-space: normal; }
 .ctx-pop .ctx-rows dt { color: var(--ink-2); }
 .ctx-pop .ctx-category .num { white-space: nowrap; }

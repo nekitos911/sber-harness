@@ -161,6 +161,10 @@ export function validatePlan(nodes, workspaceExists, baselines) {
       fail(400, 'Неизвестная роль исполнителя или служебный шаг интеграции');
     }
     if (node.access !== 'read' && ['reviewer', 'auditor'].includes(node.teamRole)) fail(400, 'Независимое ревью и аудит требуют доступа только для чтения');
+    if (node.baseRevision != null && (node.access !== 'write' || node.kind || typeof node.baseRevision !== 'string' ||
+        !/^[a-f0-9]{7,64}$/i.test(node.baseRevision))) fail(400, 'baseRevision требует SHA исходного коммита для записи');
+    const suggestions = Array.isArray(node.suggestedSkills) ? node.suggestedSkills.filter(name =>
+      typeof name === 'string' && /^[a-z0-9][\w.-]{0,79}(?::[a-z0-9][\w.-]{0,79})?$/i.test(name)) : [];
     if (node.kind != null && (node.kind !== 'integration' || node.access !== 'write' || node.profile || node.taskId)) {
       fail(400, 'Узел integration требует access: write, без профиля и карточки');
     }
@@ -188,6 +192,8 @@ export function validatePlan(nodes, workspaceExists, baselines) {
     ids.add(node.id);
     return {
       id: node.id, goal: node.goal.trim(),
+      ...(node.baseRevision && { baseRevision: node.baseRevision.toLowerCase() }),
+      ...(suggestions.length && { suggestedSkills: [...new Set(suggestions)].slice(0, 16) }),
       ...(node.teamRole && { teamRole: node.teamRole }),
       ...(optionalMcp.length ? { optionalMcp } : {}),
       ...(requiredMcp.length ? { requiredMcp } : {}),

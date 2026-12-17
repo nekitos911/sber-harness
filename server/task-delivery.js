@@ -56,7 +56,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
   async function localState(row) {
     const [snapshot, tree, refs, st] = await Promise.all([
       candidateEvidence(row.cwd, config.git?.excludeFromCommit), gitIdentity(row.cwd),
-      row.baseRef ?? startPoint(row.cwd, row.target, true), status(row.cwd, config.git?.excludeFromCommit),
+      row.baseRef ?? startPoint(row.cwd, row.target, true, config.git?.autoFetch), status(row.cwd, config.git?.excludeFromCommit),
     ]);
     if (tree.repo !== row.repoId || !samePath(tree.tree, row.cwd) || snapshot.head !== row.head ||
         st.branch !== row.branch || st.files.some((f) => !f.service) || !refs ||
@@ -402,7 +402,7 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
         }
         for (const source of sources) {
           const target = run.targets[0];
-          const ref = await startPoint(source.cwd, target, true);
+          const ref = await startPoint(source.cwd, target, true, config.git?.autoFetch);
           if (!ref) fail('Не найдена основная база ' + target);
           const [targetBase, branch] = await Promise.all([refHead(source.cwd, ref), git(source.cwd, ['symbolic-ref', '--short', 'HEAD']).then((r) => r.stdout.trim())]);
           const row = { ...rowFor(task, source, target), target, targetBase, branch, cwd: source.cwd, head: source.head,

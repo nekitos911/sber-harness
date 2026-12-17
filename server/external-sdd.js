@@ -73,25 +73,11 @@ async function blob(git, entry, max = maxFile) {
   return { path: entry.path, sha256: digest(bytes), size, text };
 }
 
-function standardSchema(text, changeMetadata) {
-  const lines = text.split(/\r?\n/u).filter(line => !/^\s*(?:#.*)?$/u.test(line));
-  const schema = /^schema:[ \t]+(?:spec-driven|"spec-driven"|'spec-driven')(?:[ \t]+#.*)?[ \t]*$/u;
-  const created = /^created:[ \t]+\d{4}-\d{2}-\d{2}(?:[ \t]+#.*)?[ \t]*$/u;
-  if (lines.filter(line => schema.test(line)).length !== 1 ||
-    lines.filter(line => created.test(line)).length > Number(changeMetadata) ||
-    lines.some(line => !schema.test(line) && !(changeMetadata && created.test(line)))) {
-    invalid('Внешний OpenSpec change требует стандартную схему spec-driven');
-  }
-}
-
 async function inventory(git, commit, change) {
+  // Read only the pinned change. Project configuration and schema selection belong
+  // to the installed OpenSpec procedure, never to the source transport.
   const [openspec] = await tree(git, commit, ['openspec']);
-  const open = await tree(git, directory(openspec), ['changes', 'config.yaml', 'config.yml', 'schemas']);
-  if (open.some(entry => ['schemas', 'config.yml'].includes(entry.path))) {
-    invalid('Для внешнего OpenSpec change допускается стандартная конфигурация spec-driven');
-  }
-  const config = open.find(entry => entry.path === 'config.yaml');
-  if (config) standardSchema((await blob(git, config, 8192)).text, false);
+  const open = await tree(git, directory(openspec), ['changes']);
   const changes = directory(open.find(entry => entry.path === 'changes'));
   const [selected] = await tree(git, changes, [change]);
   const entries = await tree(git, directory(selected), [], true);
@@ -108,8 +94,7 @@ async function inventory(git, commit, change) {
   const contents = [];
   let total = 0;
   for (const entry of files) {
-    const item = await blob(git, entry, Math.min(entry.path === metadata ? 8192 : maxFile, maxTotal - total));
-    if (item.path === metadata) standardSchema(item.text, true);
+    const item = await blob(git, entry, Math.min(maxFile, maxTotal - total));
     contents.push(item);
     total += item.size;
   }

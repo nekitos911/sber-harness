@@ -58,7 +58,7 @@ import * as git from './git.js';
 import { recordGitWrite } from './commit-scope.js';
 import { projectCliHistory } from './cli-history-agents.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
-import { proveShellChild } from './background-stop.js';
+import { mavenInvocation, proveShellChild } from './background-stop.js';
 import { observeBuildLog } from './background-output.js';
 
 import { behaviorRevision, checkCommands, confirmAdvice, observeBehavior, reserveAdvice, resetBehavior, successfulQuery, unfinishedChecks, verifyBuildAdvice } from './behavior-guard.js';
@@ -1779,6 +1779,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const sharedWriteHint = 'Редактор не записал файл. Для итогов сверь workspace_ops(action="areas"), используй zone="output" относительно output.path и проверь stat. Для временных файлов есть temp.';
   const reportAfterDenial = ' Проверь уже записанные результаты. Для готового ответа используй list_results и save_result, для файла из temp — export. Затем сдай отчёт через worker_done.';
 
+  function missingShellHint(s) {
+    const files = hooks.workspaceToolAllowed?.(s, 'workspace_ops');
+    return 'GigaCode не зарегистрировал run_shell_command. Команда не запускалась. Проверь доступные инструменты текущего хода.' +
+      (files ? ' Через workspace_ops(action="areas") проверь назначенную область. Для файлов используй read и search, для Git — git_status. Если настроена проверка проекта, используй check_start и check_status.' : '') +
+      ' Не повторяй недоступный вызов и не меняй разрешения. Продолжи доступные шаги и сообщи, что осталось непроверенным.';
+  }
+
   function codeModeHint(s, c) {
     const files = hooks.workspaceToolAllowed?.(s, 'workspace_ops');
     // areas reports a shell grant only for managed work. An ordinary project
@@ -2265,7 +2272,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         else if (nativeDenial && !c.unsettledStep && !s.bgShells?.length && !r.recoveringAcp && !r.compressing) {
           const code = nativeDenial === 'code_mode';
           const shared = fullTeamAccess(s) && (s.atRoot || s.plan && find(s.parentId)?.atRoot);
-          const hint = code ? codeModeHint(s, c) : shared ? sharedWriteHint : 'Редактор отклонил путь вне проекта. Сверь доступные области через workspace_ops(action="areas").';
+          const hint = nativeDenial === 'shell_missing' ? missingShellHint(s)
+            : code ? codeModeHint(s, c) : shared ? sharedWriteHint : 'Редактор отклонил путь вне проекта. Сверь доступные области через workspace_ops(action="areas").';
           c.refusal = nativeDenial;
           if (s.plan) c.reportCorrection = hint + (shared ? reportAfterDenial : ' Сверь результат и сдай отчёт через worker_done.');
           ev = { ...ev, output: hint + '\n' + ev.output };
@@ -2766,11 +2774,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const parent = r.handle?.resourceHandle ?? acp.processes().find(p => p.sid === s.id && p.pid === r.handle?.pid)?.handle;
     if (!parent || parent.pid !== r.handle?.pid) return explain('Нет подтверждённого процесса агента для этой команды.');
     const approvedBatch = approvedInput === input && s.launcherId === 'gigacode' && sessionTransport(s) === 'acp';
-    const nativeMaven = nativeLaunch && /(?:^|[\s\\/"'])mvn\.cmd(?:[\s"']|$)/i.test(shell.command);
+    const nativeMaven = nativeLaunch && mavenInvocation(shell.command);
+    const temp = nativeMaven ? os.tmpdir() : undefined;
     const directories = [launch.directory, launch.cwd, launch.dir_path, launch.working_directory].filter(v => v != null);
     const cwd = nativeMaven && directories.length ? path.resolve(s.cwd, directories[0]) : s.cwd;
     if (nativeMaven && directories.some(dir => !samePath(path.resolve(s.cwd, dir), cwd))) return explain('Папка запуска команды изменилась.');
-    const mayRetry = approvedInput === input || s.launcherId === 'mock' || nativeMaven;
+    const mayRetry = approvedInput === input || s.launcherId === 'mock' || nativeLaunch;
     const sameLaunch = () => r.running && r.turn === m.turn && r.handle?.pid === parent.pid &&
       parent.exitCode === null && parent.signalCode === null;
     (r.checkingShells ??= new Set()).add(m.id);
@@ -2788,7 +2797,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       let reason = defaultReason;
       let unavailable = true;
       const measure = () => proveShellChild({ parent, shell, at: m.at, cwd, mock: s.launcherId === 'mock',
-        approvedBatch, nativeMaven, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
+        approvedBatch, nativeMaven, nativeLaunch, temp, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
         .catch(() => { reason = measurementError; return null; });
       let proof = await measure();
       // Only a missing measurement can be retried. Keep the original PID, launch window and parent.
@@ -2803,7 +2812,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!current) return;
       if (!proof || proof.pid !== shell.pid || !Number.isFinite(proof.pidStartedAt) ||
           current.pidStartedAt != null && current.pidStartedAt !== proof.pidStartedAt) return explain(reason);
-      (r.shellStops ??= new Map()).set(m.id, { ...proof, shell, ...(nativeMaven && { build: { cwd, startedAt: m.at } }) });
+      (r.shellStops ??= new Map()).set(m.id, { ...proof, shell, ...(nativeMaven && { build: { cwd, temp, startedAt: m.at } }) });
       const canStop = shellStatus(readTail(shell.statusFile, 4096))?.status === 'running';
       m.tool = { ...m.tool, bgShell: { ...current, canStop, checkingStop: !canStop, pidStartedAt: proof.pidStartedAt, verifiedAt: canStop ? Date.now() : null,
         stopReason: canStop ? undefined : 'Проверяем, появился ли статус выполнения команды.' } };
@@ -2918,7 +2927,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       let buildProgress = sh.buildProgress;
       if (proof?.build && !reused && proof.pid === sh.pid && proof.shell.command === sh.command &&
           (verifiedAt && proof.pidStartedAt === birth || state && proof.build.cursor)) {
-        const observed = observeBuildLog(sh.command, { cwd: proof.build.cwd, home: os.homedir(),
+        const observed = observeBuildLog(sh.command, { cwd: proof.build.cwd, temp: proof.build.temp, home: os.homedir(),
           startedAt: proof.build.startedAt, now: Date.now() }, proof.build.cursor);
         if (observed) {
           proof.build.cursor = observed.cursor;
@@ -5850,6 +5859,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const text = paused ? 'Задача не завершена. Автоматические запуски на паузе. Отправьте уточнение в этот чат, чтобы продолжить без запуска остальных очередей.'
         : r.cur.refusal === 'editor' ? 'Запись не выполнена. Агент исчерпал попытки продолжения. Для временных файлов доступен workspace_ops в области temp.'
         : r.cur.refusal === 'code_mode' ? 'Инструмент exec недоступен. Контекст сохранён, повторов больше не будет.'
+        : r.cur.refusal === 'shell_missing' ? 'GigaCode не предоставил run_shell_command. Контекст сохранён. Проверьте доступные инструменты чата.'
         : r.cur.refusal === 'limit' ? 'Задача не завершена. Агент несколько раз исчерпал лимит действий. Сверьте выполненные шаги перед продолжением.'
         : r.cur.refusal === 'unfinished' ? 'Задача не завершена. После нескольких попыток агент закончил на вызове инструмента без итогового ответа.'
         : r.cur.refusal === 'execution_policy' ? 'Политика запуска сохранена. Команда с изменением политики отклонена.'
@@ -5865,6 +5875,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const hint = r.cur.refusal === 'missing_reply'
       ? 'Чтение файла не удалось из-за параметров. Заново сверь схему доступного инструмента. Укажи обязательный path, убери лишние поля. Если прочитать файл нельзя, объясни причину и назови непроверенные пункты.'
       : r.cur.refusal === 'code_mode' ? codeModeHint(s, r.cur)
+      : r.cur.refusal === 'shell_missing' ? missingShellHint(s)
       : r.cur.refusal === 'editor'
       ? 'Редактор не выполнил запись. Если нужен временный файл, узнай свою папку через workspace_ops({action:"areas"}), создай файл через workspace_ops({action:"write",zone:"temp",path:"<имя>",text:"<содержимое>"}). Для замены прочитай его через read и укажи version. В доступной области output для итогов используй write или replace и сверь stat. Не пытайся обойти запрет на запись в чужую область.'
       : r.cur.refusal === 'execution_policy' ? 'Не повторяй отклонённую команду и не пытайся обойти политику запуска. Продолжи независимые разрешённые шаги и сообщи, если что-то осталось недоступным.'

@@ -148,7 +148,7 @@ export function createTaskPorts({ config, store, tasks, sessions, gitCfg, isActi
     if (source && (source.branch !== undefined && source.branch !== branch || !git.isCommitId(source.anchor) || source.head !== head || !Array.isArray(source.commits) ||
       !source.commits.length || source.commits.length > 1024 || !source.commits.every(git.isCommitId) ||
       new Set(source.commits).size !== source.commits.length)) portError(`Некорректный список SHA или исходный HEAD изменился (${head}).`);
-    const baseRef = await git.startPoint(ws.path, primary, true);
+    const baseRef = await git.startPoint(ws.path, primary, true, config.git?.autoFetch);
     const base = baseRef && await git.resolveCommit(ws.path, baseRef);
     if (!base) portError(`Основная целевая ветка ${primary} недоступна.`);
     const anchor = saved?.anchor || source?.anchor;

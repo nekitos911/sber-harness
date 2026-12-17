@@ -1,4 +1,5 @@
 import { redactHistory } from './acp-recovery.js';
+import { gigaHookActivity } from './launchers.js';
 import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch, transcriptSkillActivity } from './transcript-view.js';
 import { transcriptTurnEdits, transcriptTurnEditPreview, turnEditDiffReader } from './turn-edits.js';
@@ -136,6 +137,10 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
   route('GET', '/api/sessions/:id/skill-activity', ({ params, query }) =>
     transcriptSkillActivity(sessions.messages(params.id), query.limit));
+  route('GET', '/api/sessions/:id/hook-activity', ({ params }) => {
+    const session = sessions.get(params.id);
+    return gigaHookActivity(session, config.agents[session.agent]);
+  });
   route('GET', '/api/sessions/:id/turn-edits', async ({ params, query }) => {
     const session = sessions.get(params.id);
     const reader = await turnEditDiffReader();

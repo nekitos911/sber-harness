@@ -1,4 +1,5 @@
 import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
+import { fetchHint, fetchModes } from '../lib/branchFreshness'
 import { approvalOption, questionOptions } from '../components/AgentModes'
 import { ModelCatalog } from '../components/settings/ModelCatalog'
 import { ModelLoadDot } from '../components/pickers/ModelLoadDot'
@@ -1146,13 +1147,16 @@ function GitSection({ form, update, fieldError }: SectionProps) {
   const set = (patch: Partial<Settings['git']>) => update({ ...form, git: { ...g, ...patch } })
   const checks = form.checks
   return (
-    <section className="settings-section git-scope" id="set-git" data-search="глобальные параметры Git шаблоны названия веток ветка портирования коммит push PR проверки попыток исправить">
+    <section className="settings-section git-scope" id="set-git" data-search="глобальные параметры Git шаблоны названия веток ветка портирования коммит push PR проверки попыток исправить автофетч auto fetch origin">
       <h2>Общие правила Git для всех проектов</h2>
       <p className="settings-section-note">Если в проекте заданы свои шаблоны или базовая ветка, они имеют приоритет.</p>
       <div className="set-rows">
         <Row label="Резервная ветка" hint="Используется, если Git не определил базовую ветку и вы не выбрали её в проекте." error={fieldError('base')}>
           <Input mono aria-label="Резервная базовая ветка" value={g.defaultBase ?? ''} onChange={e => set({ defaultBase: e.target.value })} />
         </Row>
+        {g.autoFetch != null && <Row label="Автофетч Git" hint={fetchHint}>
+          <Select label="Автофетч Git" value={g.autoFetch} options={[...fetchModes]} onChange={autoFetch => set({ autoFetch })} />
+        </Row>}
         {viaOn && <Row label="Коммиты, отправка и PR" hint="В обоих режимах работают проверки Git. Агент дополнительно применяет свои навыки и правила GigaCode.">
           <Segmented label="Коммит, push и PR" value={g.via ?? 'agent'} onChange={v => set({ via: v })}
             options={[{ value: 'agent', label: 'Через агента' }, { value: 'harness', label: 'Напрямую' }]} />

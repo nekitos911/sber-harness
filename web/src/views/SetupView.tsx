@@ -8,6 +8,7 @@ import { FolderPicker } from '../components/FolderPicker'
 import { Button, Select, Switch } from '../components/ui'
 import { HarnessSkillInstall } from '../components/HarnessSkillInstall'
 import { opsxStages as stages } from '../lib/opsx'
+import { fetchHint, fetchModes, type FetchMode } from '../lib/branchFreshness'
 import { workerCounts } from '../components/settings/ResourcePreferences'
 import { MemoryBudgetPicker } from '../components/MemoryBudgetPicker'
 import { SmartFeatureOptions } from '../components/settings/SmartFeatures'
@@ -32,7 +33,7 @@ const steps = ['Агент и папка', 'Порядок работы', 'Пр�
 const strategies = [{ value: 'adaptive', label: 'По сложности задачи' }, { value: 'solo', label: 'Один агент' }, { value: 'team', label: 'Команда' }, { value: 'plan', label: 'Только план' }] as const
 
 type Options = NonNullable<Settings['orchestration']>
-type Profile = Pick<Partial<Settings['agents'][string]>, 'approvalMode' | 'model' | 'transport'>
+type Profile = Pick<Partial<Settings['agents'][string]>, 'approvalMode' | 'model' | 'transport' | 'contextFallbackTokens' | 'userHooks'>
 
 function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return <div className="setup-field"><div><strong>{label}</strong>{hint && <p>{hint}</p>}</div>{children}</div>
@@ -94,7 +95,12 @@ export function SetupView() {
   const [demoDraft, setDemoDraft] = useState<{ id: string; profile: Profile }>()
   const [options, setOptions] = useState<Options>({})
   const [resume, setResume] = useState<boolean>()
+  const [fetchMode, setFetchMode] = useState<FetchMode>()
+  const autoFetch = fetchMode ?? settings?.git.autoFetch
   const a = settings?.agents[id]
+  const fallback = profile.contextFallbackTokens === undefined ? a?.contextFallbackTokens : profile.contextFallbackTokens
+  const sizes = [131072, 262144, 524288, 1048576]
+  if (fallback && !sizes.includes(fallback)) sizes.push(fallback)
   const transport = profile.transport ?? a?.transport ?? 'headless'
   const auth = meta?.connection?.transports?.[transport]?.auth ?? meta?.auth
   const mode = profile.approvalMode ?? a?.approvalMode ?? agent?.approvalMode ?? ''
@@ -130,7 +136,7 @@ export function SetupView() {
     : 'После перезапуска вы решаете, когда продолжить работу.'}>
     <Switch label="Продолжать после сбоя" checked={autoResume} onChange={setResume} />
   </Field>
-  const save = async (action: 'finish' | 'skip' | 'settings', category?: 'MCP' | 'tasks-connection' | 'Агенты' | 'Субагенты') => {
+  const save = async (action: 'finish' | 'skip' | 'settings', category?: 'MCP' | 'tasks-connection' | 'Агенты' | 'Субагенты' | 'Задачи и Git') => {
     if (busy) return
     setBusy(true)
     try {
@@ -141,6 +147,7 @@ export function SetupView() {
           ...(Object.keys(profile).length > 0 && { agents: { [id]: profile } }),
           ...(Object.keys(options).length > 0 && { orchestration: options }),
           ...(resume != null && { recovery: { autoResume: resume } }),
+          ...(fetchMode && { git: { autoFetch: fetchMode } }),
         }),
       }
       const saved = Object.keys(patch).length ? await api<Settings>('PUT', '/settings', patch) : settings
@@ -232,6 +239,14 @@ export function SetupView() {
             <Switch label="Делегировать через Harness" checked={(options.subagents ?? settings?.orchestration?.subagents) !== 'builtin'} onChange={v => setOptions({ ...options, subagents: v ? 'harness' : 'builtin' })} />
           </Field>
           {recoveryField}
+          {autoFetch && <Field label="Автофетч Git" hint={fetchHint}>
+            <Select label="Автофетч Git" value={autoFetch} options={[...fetchModes]} onChange={setFetchMode} />
+          </Field>}
+          {agent?.launcher === 'gigacode' && a && <Field label="Резервный размер окна" hint="Для всех моделей профиля без известного лимита. Используется только для оценки заполнения контекста.">
+            <Select label="Общий резерв окна" value={String(fallback ?? 'auto')}
+              options={[{ value: 'auto', label: 'Авто' }, ...sizes.map(n => ({ value: String(n), label: n % 1024 ? String(n) : n / 1024 + 'k' }))]}
+              onChange={v => setProfile({ ...profile, contextFallbackTokens: v === 'auto' ? null : Number(v) })} />
+          </Field>}
         </div>
         <h2>Нагрузка на компьютер</h2>
         <div className="setup-block">
@@ -279,11 +294,23 @@ export function SetupView() {
           {teamHint && <Field label="Для работы в команде" hint={teamHint}>
             {link('Настроить модели', 'Субагенты')}
           </Field>}
+          {autoFetch && <Field label="Автофетч Git" hint={fetchModes.find(item => item.value === autoFetch)?.label}>
+            {link('Настроить Git', 'Задачи и Git')}
+          </Field>}
         </div>
         <h2>Навыки GigaCode</h2>
         <div className="setup-block">
           {agent?.launcher === 'gigacode' ? <>
             <HarnessSkillInstall key={id} id={id} />
+            {a && <Field label="Хуки GigaCode" hint="Наследовать обработчики профиля и проектов. Список настроенных хуков и расширений доступен в настройках инструментов.">
+              <Select label="Хуки GigaCode" value={(profile.userHooks ?? a.userHooks) === false ? 'off' : 'inherit'}
+                options={[{ value: 'inherit', label: 'Наследовать' }, { value: 'off', label: 'Выключить' }]}
+                onChange={v => setProfile({ ...profile, userHooks: v === 'inherit' })} />
+            </Field>}
+            <Field label="Общие правила для агентов" hint={[a?.startupInstructions?.trim() ? 'Правила заданы' : 'Правила не заданы',
+              a?.startupSkills?.length ? 'При старте — ' + a.startupSkills.join(', ') : 'Нет обязательных стартовых навыков'].join(' · ')}>
+              {link('Настроить правила', 'Агенты')}
+            </Field>
             <SpecAvailability key={'spec-' + id} id={id} />
           </> : <>
             <Field label="Оркестрация Harness" hint="Навык объясняет, как разделить работу между исполнителями и собрать их результаты.">

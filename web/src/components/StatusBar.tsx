@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ConnectionState } from './ConnectionState'
-import { Coffee, ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
+import { ArrowUpCircle, Coffee, ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api'
 import { getState, openScreen, setState, useFeature, useStore, type AppVersion, type KeepAwakeState } from '../store'
 import { runAction } from '../lib/jobs'
@@ -93,21 +93,41 @@ function VersionNotice({ loaded, offered, server }: { loaded: string | null; off
       document.removeEventListener('compositionend', end)
     }
   }, [])
-  const check = () => reloadBlock(getState(), navigator.onLine, getOutbox().length > 0 ||
-    settings.saving || settings.edits.length > 0, composing.current || hasUiInput(document))
+  const check = () => {
+    const count = getOutbox().length
+    const pending = count ? 'Отправка сообщений ещё не подтверждена (' + count + ').'
+      : settings.saving ? 'Сохраняются настройки.' : settings.edits.length ? 'Сохраните изменения в настройках.' : false
+    return reloadBlock(getState(), navigator.onLine, pending, composing.current || hasUiInput(document))
+  }
+  const openNew = async () => {
+    if (nextUiVersion(loaded, availableUiVersion()) !== offered) { close(); return }
+    const create = getState().desktop?.newWindow
+    if (!create) { window.open('/', '_blank', 'noopener'); close(); return }
+    try { if (await create()) { close(); return } } catch { /* keep this window */ }
+    setReason('Не удалось открыть второе окно. Повторите попытку.')
+  }
   const close = () => setDialogVersion(null)
   const open = !!offered && offered === dialogVersion
   const mismatch = loaded && server && loaded !== server
 
+  const detail = mismatch ? 'Интерфейс ' + loaded + ' · Сервер ' + server + '. Активные задачи продолжаются.' : ''
   return <div className="sb-ui-versions">
-    {mismatch && <span role="status">Интерфейс {loaded} · Сервер {server}<small>Активные задачи продолжаются</small></span>}
-    {offered && <button ref={anchor} type="button" className="sb-mcp" aria-haspopup="dialog" aria-expanded={open}
+    {mismatch && <span role="status" className="sb-update-detail">
+      Интерфейс {loaded} · Сервер {server}<small>Активные задачи продолжаются</small></span>}
+    {!offered && <span className="mono" data-tip={detail} tabIndex={0}>v{loaded}</span>}
+    {offered && <button ref={anchor} type="button" className="sb-mcp mono" aria-haspopup="dialog" aria-expanded={open}
+      aria-label={'Обновить до ' + offered} data-tip={'Обновить до ' + offered}
       onClick={() => { if (open) close(); else { setReason(check()); setDialogVersion(offered) } }}>
-      Обновить до {offered}
+      v{loaded}<ArrowUpCircle size={14} aria-hidden />
     </button>}
     <Popover anchor={anchor} open={open} onClose={close} initialFocus={cancel}
       placement="top-end" label="Обновление окна" className="sb-ui-update">
-      {reason ? <p role="status">{reason} Можно открыть новое окно и продолжить работу в текущем.</p>
+      <strong>Доступна версия {offered}</strong>
+      {mismatch && <small className="muted">{detail}</small>}
+      {reason ? <><p role="status">{reason} Можно открыть новое окно и продолжить работу в текущем.</p>
+        <Button size="sm" onClick={() => void openNew()}>Открыть обновлённое окно</Button>
+        <Button size="sm" variant="ghost" onClick={() => setReason(check())}>Проверить снова</Button>
+      </>
         : <p>Окно загрузит интерфейс {offered}. {server && server !== offered
           ? 'Сервер переключится после завершения активных задач.'
           : 'Активные задачи продолжаются.'}</p>}
@@ -130,7 +150,7 @@ function VersionStatus({ version }: { version: AppVersion | null }) {
   const offered = nextUiVersion(loaded, available)
   const mismatch = loaded && version && loaded !== version.version
   return <>
-    {!mismatch && version && <span className="sb-version mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия Harness'}>v{version.version}</span>}
+    {!mismatch && !offered && version && <span className="sb-version mono muted" title={version.builtAt ? `Сборка от ${new Date(version.builtAt).toLocaleString('ru-RU')}` : 'Версия Harness'}>v{version.version}</span>}
     {(mismatch || offered) && <VersionNotice key={offered} loaded={loaded} offered={offered} server={version?.version} />}
   </>
 }
@@ -249,7 +269,6 @@ export function StatusBar() {
 
   return (
     <footer className="statusbar">
-      <VersionStatus version={version} />
       <button type="button" className="sb-mcp sb-setup" data-tip="Мастер настройки" aria-label="Мастер настройки" onClick={() => openScreen('setup')}>
         <SlidersHorizontal size={13} aria-hidden /><span>Мастер настройки</span>
       </button>
@@ -263,6 +282,7 @@ export function StatusBar() {
         <Unplug size={13} aria-hidden />
         <span className="sb-service-text">Интеграции</span>
       </button>
+      <VersionStatus version={version} />
       <span className="conn" data-state={reconnecting ? 'connecting' : conn} title={connection} role="status"><span>{connection}</span></span>
       <Popover anchor={mcpBtn} open={open} onClose={() => setOpen(false)} placement="top-end" label="Интеграции приложения" role="dialog" className="sb-mcp-pop">
         <div className="sb-mcp-head">
