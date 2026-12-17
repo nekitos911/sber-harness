@@ -43,7 +43,8 @@ async function setup(t, check, localCommand = false) {
   const cwd = makeRepo(path.join(root, 'ledger'));
   const worktreeRoot = path.join(root, 'wts');
   const fixture = localCommand ? { command: [process.execPath, path.resolve('test/fixtures/mock-project-command.mjs')],
-    env: { MOCK_CHECK_WORKTREES: worktreeRoot, MOCK_FINAL_EDIT: localCommand === 'late-edit' ? '1' : '0' } } : {};
+    env: { MOCK_CHECK_WORKTREES: worktreeRoot, MOCK_FINAL_EDIT: localCommand === 'late-edit' ? '1' : '0',
+      MOCK_RECOVER_CRITERIA: localCommand === 'missing-criteria' ? '1' : '0' } } : {};
   const h = await startTestServer({ worktreeRoot, agents: { mock: { spawnGapMs: 0, ...fixture } },
     checks: { maxRounds: 1 }, orchestration: { review: { promptTemplate: '#reviewer round={round} approve-at=1' } } });
   t.after(async () => { await h.close(); rmrf(root); });
@@ -159,6 +160,28 @@ test('a late coordinator edit gets one fresh independent review in the same tree
   assert.equal(reviews.length, 2);
   assert.ok(reviews.every(s => s.readOnly && s.cwd === child.cwd));
   assert.match(fs.readFileSync(path.join(child.cwd, 'ledger.cjs'), 'utf8'), /last correction/);
+});
+
+test('M70: the assigned worker repairs its report through plan_status without restarting the task', async t => {
+  const { h, status, child, sessions } = await setup(t, null, 'missing-criteria');
+  const plan = await waitFor(async () => {
+    const result = await status();
+    assert.ok(!result.nodes.some(n => ['failed', 'blocked'].includes(n.state)), JSON.stringify(result.nodes));
+    return result.settledAt && result;
+  }, { timeout: 24000, what: 'corrected report and independent review' });
+  assert.equal(plan.revision, 1);
+  assert.deepEqual(plan.nodes.map(n => n.state), ['accepted', 'accepted']);
+  const actors = await sessions();
+  assert.equal(actors.filter(a => a.plan?.nodeId === 'dev').length, 1);
+  const reviewer = actors.find(a => a.role === 'reviewer' && a.parentId === child.id);
+  assert.equal(reviewer.cwd, child.cwd);
+  for (const actor of [child, reviewer]) {
+    const log = (await h.api('GET', '/api/sessions/' + actor.id + '/messages')).body;
+    const tests = log.filter(m => m.tool?.name === 'run_shell_command');
+    assert.equal(tests.length, 1);
+    assert.match(tests[0].tool.output, /pass 5/);
+    assert.equal(tests[0].tool.exitCode, 0);
+  }
 });
 
 test('a report alone cannot be accepted, and the block explains what is missing', async t => {

@@ -2,7 +2,7 @@ import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
 import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { isChatTechnicalNote, isSubagentTool, reservationOutcome, safeToolText, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
+import { isChatTechnicalNote, isSubagentTool, mcpFailure, obj, reservationOutcome, safeToolText, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
@@ -46,6 +46,64 @@ const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status
  */
 export const turnFilesKey = (sessionId: string, turn: number) => JSON.stringify([sessionId, turn])
 
+// Only collapse a known protocol refusal followed by an exact positive
+// receipt in this turn. Never guess from similar text, a later command or time.
+function recoveredAttempts(messages: Message[]) {
+  const resolved = new Set<Message>()
+  const receipts = new Set<string>()
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i], t = m.tool
+    if (m.kind !== 'tool' || !t?.output || t.outputTruncated || t.inputDeferred || m.action || m.link ||
+        m.question || m.permission || m.options?.length || t.output.length > 65536) continue
+    const name = /^(?:mcp__harness__|harness\.)(send_message|worker_done)$/.exec(t.name)?.[1]
+    if (!name || !['ok', 'error'].includes(t.status)) continue
+    const input = obj(t.input)
+    let response: Record<string, unknown> = {}
+    try { response = obj(JSON.parse(t.output)) } catch { /* wrapped MCP error below */ }
+    let key: string
+    if (name === 'send_message') {
+      if (!['info', 'requirements_clarification'].includes(String(input.subtype ?? 'info')) ||
+          typeof input.to !== 'string' || !input.to.startsWith('s_') || typeof input.body !== 'string' || !input.body.trim()) continue
+      key = JSON.stringify([m.sessionId, m.turn, name, input.to, input.body, input.subtype ?? 'info', input.plan_revision])
+      if (t.status === 'ok' && response.accepted === true && response.target === input.to &&
+          ['queued', 'completed', 'delivered'].includes(String(obj(response.receipt).state))) receipts.add(key)
+    } else {
+      if (input.status !== 'done' || typeof input.attemptId !== 'string' || !input.attemptId) continue
+      key = JSON.stringify([m.sessionId, m.turn, name, input.attemptId])
+      if (t.status === 'ok' && response.ok === true && !response.duplicate && !response.error &&
+          (response.state === 'accepted' || response.state == null && response.review === 'started')) receipts.add(key)
+    }
+    if (t.status !== 'error' || !receipts.has(key)) continue
+    const error = mcpFailure(t)
+    if ((error?.code ?? response.code) !== 'STATE_CONFLICT') continue
+    const reason = error?.reason ?? response.error
+    if (typeof reason === 'string' && (name === 'send_message' ? /^Поручение изменилось\./ : /^в отчёте отсутствуют обязательные критерии/i).test(reason)) resolved.add(m)
+  }
+  return resolved
+}
+
+function repeatedSkill(m: Message, seen: Set<string>) {
+  const tool = m.tool
+  if (m.kind !== 'tool' || !tool?.output || tool.status !== 'ok' || tool.inputDeferred || tool.outputTruncated ||
+      m.permission || m.question || m.action || m.link || m.options?.length ||
+      !/^(?:mcp__harness__|harness\.)workflow_skill$/.test(tool.name)) return false
+  try {
+    const result = obj(JSON.parse(tool.output))
+    const input = obj(tool.input)
+    if (result.available !== true || result.name !== input.name || typeof result.name !== 'string' ||
+        typeof result.source !== 'string' || typeof result.digest !== 'string' || !/^[a-f0-9]{64}$/.test(result.digest) ||
+        typeof input.phase !== 'string' || result.error || result.warning) return false
+    const key = JSON.stringify([m.sessionId, m.turn, input.phase, result.source, result.name, result.digest])
+    if (result.alreadyDelivered === true) return seen.has(key)
+    if (typeof result.text !== 'string' || !result.text || !Number.isSafeInteger(result.offset)) return false
+    const page = JSON.stringify([key, result.offset, result.nextOffset, result.text])
+    if (seen.has(page)) return true
+    seen.add(page)
+    if (result.state === 'full' && result.nextOffset === null) seen.add(key)
+  } catch { /* diagnostic and unrecognized payloads stay visible */ }
+  return false
+}
+
 export function groupRecordedTurnFiles(rows: readonly TurnEditRow[], cwd: string): TurnEditRow[][] {
   const files = new Map<string, TurnEditRow[]>()
   for (const row of rows) {
@@ -85,7 +143,11 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     }
   }
   const list: Message[] = []
+  const recovered = mode === 'diagnostic' ? null : recoveredAttempts(messages)
+  const seenSkills = new Set<string>()
   for (const m of messages) {
+    if (recovered?.has(m)) continue
+    if (mode !== 'diagnostic' && repeatedSkill(m, seenSkills)) continue
     if (m.kind === 'assistant' && m.toolSyntaxError && mode !== 'diagnostic') {
       list.push({ ...m, kind: 'system', text: 'Агент вывел служебную разметку. Инструмент не запускался.' })
       continue

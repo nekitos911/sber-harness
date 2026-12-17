@@ -3545,7 +3545,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !api.children(s.id).some(child => !child.archived && !db.closedTeamPlans?.[child.plan?.planId]);
     const record = db.nativeWorkflows?.[s.id];
     const mandatoryVerify = flow?.phase === 'implementing' && record?.automaticVerify && !s.parentId && !s.plan;
-    const report = (!r.flags.communicated || r.cur?.reportCorrection) && !s.workerMcpRequest && !r.lastItems?.some(item => item.agentMessage?.subtype === 'info') &&
+    const report = !s.planConversation && (!r.flags.communicated || r.cur?.reportCorrection) && !s.workerMcpRequest && !r.lastItems?.some(item => item.agentMessage?.subtype === 'info') &&
       (s.plan && s.autoReport || nativeWork(s) && flow?.required > 0 &&
       ['implementing', 'verified'].includes(flow.phase) && !mandatoryVerify && !s.workRoute?.assessmentPending);
     // Continue only the accepted human request, once per stage. The agent
@@ -4111,7 +4111,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function preserveUnreadPlanInputs(s) {
-    const inputs = s.queue.filter(item => item.from === 'user' && item.planUserInput);
+    // Frozen attempts cannot consume ordinary agent mail either. Answers and
+    // reports have separate delivery protocols and must not be reclassified.
+    const inputs = s.queue.filter(item => item.from === 'user' ? item.planUserInput :
+      item.agentMessage?.kind === 'message' && item.agentMessage.senderSessionId === item.from &&
+      !item.answerTo && !item.report && !item.recorded && !item.questionWake);
     if (!inputs.length) return;
     const records = deliveryRecords(s.id);
     const coordinatorSessionId = db.orchestrationPlans?.[s.plan.planId]?.owner ?? s.parentId;
@@ -4124,7 +4128,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const key = item.clientMessageId && deliveryKey(item.clientMessageId);
         const receipt = key && records[key];
         if (receipt && receipt.state !== 'queued') continue;
-        messages.push(writePlanInput(s, { kind: 'user', from: 'user', text: item.text, queueId: item.id, clientMessageId: item.clientMessageId,
+        messages.push(writePlanInput(s, { kind: 'user', from: item.from, text: item.text, queueId: item.id, clientMessageId: item.clientMessageId,
+          ...(item.agentMessage && { agentMessage: item.agentMessage, teamIntent: 'message', at: item.at }),
           ...(item.displayText && { displayText: item.displayText }), ...(item.reply && { reply: item.reply }),
           ...planDeliveryFields(receipt), ...fields, deliveryState: 'not_received' }));
         if (receipt) prior.set(key, receipt);

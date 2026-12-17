@@ -88,7 +88,35 @@ export function createAgentMail({
     return entry;
   }
 
+  function canConverse(session, membership) {
+    return !!membership?.node && !mailClosed(session) && !session.interrupted && !session.acpRecovery &&
+      !session.startBlocked && !session.independentReview && !session.workflowVerifier &&
+      membership.plan.nodes.every(n => n.state === 'accepted');
+  }
+
+  function conversationOpen(session, membership = teamMembership(session)) {
+    return !!session?.planConversation && !!membership?.node && membership.plan.revision === session.planConversation.revision &&
+      membership.node.attemptId === session.planConversation.attemptId && membership.plan.nodes.every(n => n.state === 'accepted');
+  }
+
+  function deliverConversation(session, membership, deliver) {
+    if (!canConverse(session, membership)) fail(409, 'Для продолжения нужен завершённый план и действующий чат исполнителя');
+    if (conversationOpen(session, membership)) return deliver();
+    sessions.closePlanReplies(session);
+    if (session.queue.length || sessions.isRunning(session.id)) fail(409, 'Дождитесь завершения предыдущего хода');
+    const previous = session.planConversation;
+    try {
+      session.planConversation = { revision: membership.plan.revision, attemptId: membership.node.attemptId };
+      return deliver();
+    } catch (error) {
+      session.planConversation = previous;
+      throw error;
+    }
+  }
+
   function teamMayMessage(session, membership) {
+    if (conversationOpen(session, membership) && !mailClosed(session) && !session.interrupted &&
+        !session.acpRecovery && !session.startBlocked) return true;
     return !mailClosed(session) && !session.report && !session.acpRecovery && session.interrupted?.reason !== 'unknown_result' &&
       (!membership.node || !membership.node.unknown && ['running', 'verifying'].includes(membership.node.state));
   }
@@ -159,7 +187,7 @@ export function createAgentMail({
     }
     const members = visible.slice(offset, offset + 12).map(({ session, entry }) => {
       const { node } = entry;
-      const canMessage = caller.id !== session.id && teamMayMessage(session, entry);
+      const canMessage = caller.id !== session.id && (teamMayMessage(session, entry) || canConverse(session, entry));
       const task = session.taskId && tasks.find(session.taskId);
       return { sessionId: session.id, role: session.role, model: session.cliModel ?? null,
         ...(node ? teamRole(node) : { teamRole: 'coordinator', teamRoleLabel: 'Координатор' }),
@@ -310,8 +338,8 @@ export function createAgentMail({
   function mailContacts(caller, offset = 0) {
     if (!Number.isSafeInteger(offset) || offset < 0) fail(400, 'Неверное смещение');
     const team = planTeam(caller, { offset });
-    if (team) return { contacts: team.members.filter(m => m.canMessage).map(({ sessionId, role, status }) =>
-      ({ sessionId, role, status })), nextOffset: team.nextOffset };
+    if (team) return { contacts: team.members.filter(m => m.canMessage).map(({ sessionId, role, status, nodeId, teamRole }) =>
+      ({ sessionId, role, status, nodeId, teamRole })), nextOffset: team.nextOffset };
     const eligible = branchContacts(caller);
     const contacts = [];
     let skipped = 0;
@@ -594,7 +622,7 @@ export function createAgentMail({
     description: 'Always pass both to and body, for example {"to":"parent","body":"Report ready"}. For a peer use worker_list(scope="contacts") and the exact session ID. Info follows FIFO. To correct a worker use requirements_clarification. Do not relay conversations or exchange acknowledgements. Use answer_question for addressed answers.',
     inputSchema: obj({ to: str('session id | "parent" | "user" | "affected" (confirmation) | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
       subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries'),
-      expected_turn: { type: 'number', description: 'Pin info or requirements_clarification to the live turn of a direct worker. Never reopen a finished assignment.' },
+      expected_turn: { type: 'number', description: 'For a live correction copy the complete clarification object from plan_status or worker_inspect, then add body. Do not guess the turn. Never reopen a finished assignment.' },
       plan_revision: { type: 'number', description: 'current plan revision from inspect_context.team' },
       issue_kind: str('contract issue', { enum: ['functional', 'api', 'semantic'] }), evidence: str('short observed evidence'),
       producer_ids: strArr('affected producer node IDs'), consumer_ids: strArr('affected consumer node IDs'),
@@ -603,6 +631,15 @@ export function createAgentMail({
       // The stdio request may get here before the file watcher sees the CLI's tool call.
       if (c) sessions.readPendingOutput(c.id);
       const member = teamMembership(c);
+      // Only the very first revision can be inferred without risking delivery
+      // to a revised assignment. Keep explicit turn and revision fences strict.
+      if (member && !member.node && member.plan.revision === 1 && a.plan_revision === undefined &&
+          a.subtype === 'requirements_clarification' && a.expected_turn > 0) {
+        const target = sessions.find(a.to);
+        const recipient = teamMembership(target);
+        if (recipient?.node && recipient.plan === member.plan && target.parentId === c.id &&
+            recipient.node.attemptRevision === 1 && target.turnCount === a.expected_turn) a = { ...a, plan_revision: 1 };
+      }
       if (c?.plan && (!member || !teamMayMessage(c, member))) fail(409, 'Попытка отправителя в плане больше не действует');
       if (a.plan_revision != null && a.plan_revision !== member?.plan.revision) fail(409, 'План уже изменился. Обновите состав команды');
       if (!a.body.trim() || Buffer.byteLength(a.body) > 16000) fail(400, 'Нужен текст сообщения до 16000 байт');
@@ -676,17 +713,19 @@ export function createAgentMail({
         if (a.expected_turn != null && (c.id !== target.parentId || target.role !== 'worker' || !sharesActivity(target) ||
             target.turnCount !== a.expected_turn || target.status !== 'running' || target.turnClosing || target.report ||
             target.interrupted || target.acpRecovery || a.plan_revision !== recipient?.plan.revision)) {
-          fail(409, 'Поручение изменилось. Сверьте ход и план исполнителя.');
+          fail(409, 'Поручение изменилось. Вызови plan_status и возьми clarification нужного узла целиком, добавив только body. Если clarification нет, не повторяй сообщение.');
         }
         const retask = !group && c?.id === target.parentId && target.report && !target.plan && !nativeWork(target) && target.role !== 'reviewer';
-        if (recipient && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует. Сверь canMessage и retry в plan_status. Для повторного поручения используй retry_plan_nodes.');
-        if (mailClosed(target) || target.report && !retask) fail(409, 'Адресат завершил работу или чат закрыт');
+        const chat = c && canConverse(target, recipient);
+        if (recipient && !chat && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует. Сверь canMessage и retry в plan_status. Для повторного поручения используй retry_plan_nodes.');
+        if (mailClosed(target) || target.report && !retask && !chat) fail(409, 'Адресат завершил работу или чат закрыт');
         if (retask && target.askedParent && target.report.handoff?.scope === reportScope(target, c) && !reportToAsker(target)) {
           fail(409, 'Сначала нужна квитанция сохранённого итога исполнителя');
         }
         if (c && target.queue?.filter((item) => item.from === sender && item.agentMessage?.kind === 'message').length >= 12) fail(429, 'Очередь сообщений адресату заполнена');
         if (c) countMail(sender);
-        const result = c ? queueAgentMail(target, c, a.body, metadata, id, { routeKey })
+        const deliver = () => queueAgentMail(target, c, a.body, metadata, id, { routeKey });
+        const result = chat ? deliverConversation(target, recipient, deliver) : c ? deliver()
           : sessions.deliver(target.id, { from: 'user', text: a.body, clientMessageId: id, routeKey, deliveryMode: 'queue' });
         if (retask) sessions.update(target.id, { report: null, askedParent: true, ...freshMcpAttempt(target) });
         if (metadata?.priority === 'important' && target.awaitedBy === c?.id) releaseCall(c, target.id);
@@ -700,7 +739,7 @@ export function createAgentMail({
           if (c && target.blindReview) return false;
           if (!member) return (!team || team.has(target.id)) && (!eligible || eligible(target));
           const recipient = teamMembership(target);
-          return recipient?.plan === member.plan && teamMayMessage(target, recipient);
+          return recipient?.plan === member.plan && (teamMayMessage(target, recipient) || canConverse(target, recipient));
         });
         const id = idFor(a.to);
         const batches = db.agentMailBatches ||= {};
@@ -732,7 +771,7 @@ export function createAgentMail({
     }
   };
 
-  return { teamMembership, teamMayMessage, planTeam, scopedPeers, workerMcpScope,
+  return { teamMembership, teamMayMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
     mailMetadata, countMail, queueAgentMail, relatedMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops };
 }

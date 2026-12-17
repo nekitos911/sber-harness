@@ -91,7 +91,13 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const showStop = activeTeam || running && !hasDraft
   const compacting = isContextCompacting(session)
   const slash = text.trimStart().startsWith('/')
+  const conversation = useStore(st => {
+    const plan = workerPlan(session, st.sessions)
+    return !!plan?.nodes.some(n => n.sessionId === session.id && n.id === session.plan?.nodeId) &&
+      plan.nodes.every(n => n.state === 'accepted')
+  })
   const savesPlanNote = useStore(st => {
+    if (conversation) return false
     if (!session.plan) return false
     const node = workerPlan(session, st.sessions)?.nodes.find(n => n.id === session.plan?.nodeId)
     if (node && node.sessionId !== session.id) return false
@@ -147,7 +153,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const queue = slashCommand || !!current && (isContextCompacting(current) || current.status === 'running' && queueFollowups !== alternate)
     try {
       void deliver(session.id, body, queue ? 'queue' : 'steer', force, false,
-        session.plan && clarification ? 'clarification' : undefined, reply)
+        session.plan && clarification ? 'clarification' : conversation ? 'conversation' : undefined, reply)
     } catch (error) {
       submitted.current = false
       if (!(error instanceof OutboxStorageError)) throw error

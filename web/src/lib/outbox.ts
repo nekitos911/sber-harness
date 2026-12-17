@@ -5,7 +5,7 @@ import type { Message, MessageReply, PlanDelivery, Session } from '../types'
 
 export type DeliveryMode = 'queue' | 'steer'
 
-export type UserMessageIntent = 'info' | 'clarification'
+export type UserMessageIntent = 'info' | 'clarification' | 'conversation'
 type State = NonNullable<Message['deliveryState']>
 interface Receipt extends PlanDelivery { id: string; clientMessageId: string; state: State; via?: 'mcp'; turnOutcome?: Message['turnOutcome'] }
 type RoutingStatus = 'pending' | 'interrupted' | 'selection_required' | 'routed' | 'unknown_delivery' | 'cancelled' | 'rejected'

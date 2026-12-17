@@ -868,6 +868,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (o.plan) store.commitDb?.();
         const promptTask = task && { ...task, ...patch };
         let text = o.spec ? `${inPlaceNote}${o.spec}` : o.reworkNotes ? reworkPrompt(promptTask, s, o.reworkNotes) : taskPrompt(promptTask, s, { notes: o.notes, exactRef: o.initial?.exactRef });
+        if (o.plan) text += '\n\n[harness] Назначенный каталог этого шага: ' + JSON.stringify(s.cwd) +
+          '. Пути из прошлых попыток и примеров не относятся к назначению. Сверяй критерии через plan_status({}).';
         if (s.requiredMcp) text += '\n\nОбязательная проверка MCP до worker_done: ' + s.requiredMcp.map(mcpRequirementLabel).join(', ');
         if (s.optionalMcp) text += '\nДополнительные ресурсы MCP: ' + s.optionalMcp.map((r) => r.server + '/' + (r.tool ?? '*')).join(', ');
         if (o.initial) o.initial.send(s, text);
@@ -1469,7 +1471,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       node.writePaths && `Ожидаемые файлы: ${node.writePaths.join(', ')}. Сверь базу через workspace_ops(action="areas"). Для общей папки результатов пиши в zone="output" относительно output.path. После скрипта проверь каждый результат через stat в этой зоне. Не создавай одноимённую копию внутри рабочего дерева. Пути правок проекта отсчитывай от его корня.`,
       'Сверь workspace_ops(action="areas"). Для передачи отдельного отчёта координатору используй write и keep с zone="temp" и тем же путём. Передай путь в worker_done. Не считай это записью в целевой проект.',
       node.checkpointPaths && 'Принятые файлы зависимости уже перенесены в это отдельное дерево. Не повторяй реализацию зависимости.',
-      `В worker_done передай attemptId: "${node.attemptId}" и criteria: массив выполненных критериев дословно. Если выполнить условие нельзя, используй status: "failed".`,
+      `Путь назначения и точные критерии доступны через plan_status({}) в assignment.cwd и assignment.criteria. Не бери каталог из старого чата. В worker_done передай attemptId: "${node.attemptId}" и criteria: массив выполненных критериев дословно. Если выполнить условие нельзя, используй status: "failed".`,
     ].filter(Boolean).join('\n\n');
     if (node.access === 'write' && owner.atRoot && !owner.taskId && !plan.targets) {
       const goal = tasks.assign({ title: owner.title, description: 'Цель работы из чата координатора', status: 'in_progress' }, owner.id, git.sanitizeBranch(ws.name));
@@ -1779,6 +1781,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   sessions.hooks.frozenPlanAttempt = (session) => {
+    if (conversationOpen(session)) return false;
     const node = scheduler.get(session.plan.planId, session.plan.nodeId)?.node;
     return !node || node.sessionId !== session.id || node.attemptId !== session.plan.attemptId ||
       ['accepted', 'blocked', 'cancelled', 'failed'].includes(node.state);
@@ -2079,7 +2082,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       key: authority.key, sources: evidence.sources };
   };
 
-  const { teamMembership, teamMayMessage, planTeam, scopedPeers, workerMcpScope,
+  const { teamMembership, teamMayMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
     mailMetadata, countMail, queueAgentMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops } = createAgentMail({
     config, store, tasks, sessions, scheduler, native, gitCfg, findWs, writeClaims,
@@ -2172,6 +2175,28 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       task.review?.state !== 'reviewing' && !['running', 'interrupted'].includes(task.checks?.state);
   }
 
+  function assignmentStatus(actor) {
+    const membership = teamMembership(actor);
+    if (!membership?.node || actor.archived || actor.stopping || actor.status === 'stopped' ||
+        actor.interrupted || actor.acpRecovery || actor.reconciliation || actor.investigationOnly) {
+      fail(409, 'Назначение неактуально. Уточните состояние у координатора.');
+    }
+    const { plan, node } = membership;
+    return { hasPlan: true, id: plan.id, revision: plan.revision, owner: plan.owner,
+      assignment: { nodeId: node.id, state: node.state, attemptId: node.attemptId, cwd: actor.cwd,
+        workspaceId: node.workspaceId, access: node.access, criteria: [...(node.acceptance ?? [])],
+        ...(node.writePaths && { writePaths: [...node.writePaths] }) },
+      hint: 'Работай в assignment.cwd. Для worker_done передай assignment.attemptId и дословные выполненные строки assignment.criteria. Если критерий не выполнен, сообщи о нём.' };
+  }
+
+  function clarificationFor(ownerId, worker) {
+    if (!worker || worker.parentId !== ownerId || worker.role !== 'worker' || !sharesActivity(worker) ||
+        worker.status !== 'running' || worker.turnClosing || worker.interrupted || worker.stopping || !worker.turnCount) return;
+    const member = teamMembership(worker);
+    if (!member?.node || !teamMayMessage(worker, member)) return;
+    return { to: worker.id, subtype: 'requirements_clarification', expected_turn: worker.turnCount, plan_revision: member.plan.revision };
+  }
+
   function planView(plan, forChat = false) {
     if (!plan) return null;
     const { id, revision, owner, settledAt, targets } = plan;
@@ -2185,7 +2210,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         ? truncateBytes(redactHistory(node.evidence.summary), 480) : null;
       const boundWorker = !forChat && node.requiredMcp?.some(req => req.artifactPath) && sessionId && sessions.find(sessionId);
       const facts = boundWorker ? readMcpFacts(node, boundWorker, true) : node.mcpRequirements;
+      const clarification = !forChat && !settledAt && state === 'running' && !recovery && !unknown && sessionId &&
+        clarificationFor(owner, sessions.find(sessionId));
       return {
+        ...(clarification && { clarification }),
         id, goal: truncateBytes(goal, 480), state, sessionId, reason: reason && truncateBytes(reason, 800),
         ...(!forChat && { canMessage: !!sessionId && state === 'running' && !unknown && !recovery &&
           !!sessions.find(sessionId) && teamMayMessage(sessions.find(sessionId), { plan, node }),
@@ -3884,6 +3912,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     // A held ask ends with its turn. Async questions and headless permission cards accept a reply on the next turn.
     dropAsk(s.id);
     settleGitRequests(s, stopped);
+    if (s.planConversation?.attemptId && s.planConversation.attemptId === s.plan?.attemptId) return;
     if (s.deferredQuestionCount && !stopped && !reported && s.status !== 'error') return;
     if (s.sddParticipant && !reviving && queueEmpty && !s.waitingFor) { sdd.ended(s); return; }
     if (documentCycle(s) && !stopped && queueEmpty && !s.waitingFor && s.status !== 'error') sdd.ownerEnded(s);
@@ -4281,6 +4310,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
   function resumeWaits() {
     workerStops.resume();
+    for (const s of db.sessions) {
+      if (s.plan && s.queue?.length && s.status !== 'running' && !s.inFlight &&
+          s.queue.some(item => item.agentMessage?.kind === 'message')) sessions.closePlanReplies(s);
+    }
     for (const plan of Object.values(db.orchestrationPlans)) {
       for (const event of Object.values(plan.clarifications ?? {})) forwardPlanClarification(plan, event);
     }
@@ -4336,6 +4369,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       return sessions.finishPlanNote(worker.id, clientMessageId);
     }
     const { plan, node } = scheduler.assert(meta);
+    if (intent === 'conversation') return deliverConversation(worker, teamMembership(worker), () =>
+      sessions.deliver(worker.id, { ...args, from: 'user', humanSteer: true }));
     const inProgress = ['running', 'verifying'].includes(node.state);
     const active = inProgress && !worker.report;
     if (!active && input.cut) fail(409, 'У завершённого узла нет хода для прерывания');
@@ -4479,6 +4514,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const stat = baseRef ? (await git.git(w.cwd, ['diff', '--stat', baseRef], { ok: [0, 1] }).catch(() => null))?.stdout.trim() : null;
       const untracked = st ? st.files.filter((f) => f.status === '?').length : 0;
       out.diffStat = [stat, untracked ? `untracked: ${untracked}` : null].filter(Boolean).join('\n') || null;
+    }
+    // Git reads can outlive a worker turn. Do not hand out an obsolete address.
+    if (caller && sessions.find(w.id) === w && w.turnCount === out.turn) {
+      const clarification = clarificationFor(caller.id, w);
+      if (clarification && out.planRevision === clarification.plan_revision) out.clarification = clarification;
     }
     return out;
   }
@@ -5040,6 +5080,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       run: async (a, c, scoped, stillAuthorized) => {
         const { full_context: fullContext, ...contextArgs } = a;
         a = contextArgs;
+        // Existing assignments need their own context, not a new work assessment.
+        if (a.include_work && (c?.plan || c?.orchestrationPlan) && !c.acpRecovery && !c.investigationOnly &&
+            !c.archived && !c.virtual && !c.blindReview && !c.workflowVerifier &&
+            Object.keys(a).every(k => k === 'include_work' || k === 'plan_revision')) {
+          const current = c.plan ? assignmentStatus(c) : planView(scheduler.ownerPlan(c.id));
+          if (!current || a.plan_revision != null && a.plan_revision !== current.revision) {
+            fail(409, 'Ревизия плана изменилась. Вызови plan_status без параметров.');
+          }
+          return current;
+        }
         const skillQuery = a.skill_query?.trim();
         const skillSearch = !fullContext && !!skillQuery && skillQuery !== '*' &&
           config.agents[c?.agent]?.launcher === 'gigacode' &&
@@ -5317,9 +5367,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'plan_status',
-      description: 'Inspect plan revision and node states. After final edits check needsReview: historical acceptance only covers the original snapshot. canMessage marks an active recipient. To resume retryable steps call retry_plan_nodes with revision and node_ids.',
+      description: 'Workers get assignment.cwd, attemptId and exact criteria for worker_done. Leads get current node states and clarification fields for send_message. After final edits check needsReview. To resume retryable steps call retry_plan_nodes with revision and node_ids.',
       inputSchema: obj({}),
       run: async (_, c) => {
+        if (c?.plan) return assignmentStatus(c);
         const plan = planView(scheduler.ownerPlan(c?.id));
         if (plan) {
           const request = sessions.activeUserRequest(c.id, { planContinuation: true });
@@ -5992,7 +6043,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           if (a.status === 'done' && node.clarification) fail(409, 'Нужен пересмотр требований координатором');
           if (duplicate) return { ok: true, duplicate: true };
           if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) return { ok: true, duplicate: true, state: node.state };
-          if (a.status === 'done' && !node.acceptance.every((rule) => a.criteria?.includes(rule))) fail(409, 'в отчёте отсутствуют обязательные критерии');
+          if (a.status === 'done' && !node.acceptance.every(rule => a.criteria?.includes(rule))) {
+            const missing = node.acceptance.flatMap((rule, index) => a.criteria?.includes(rule) ? [] : [index + 1]);
+            fail(409, 'В отчёте отсутствуют обязательные критерии № ' + missing.join(', ') +
+              '. Вызови plan_status({}) и сверь assignment.criteria. Если всё выполнено, повтори только worker_done с точными строками и assignment.attemptId. Не повторяй реализацию.');
+          }
           if (a.status === 'done') a = await reviewedMcpReport(c, node, a);
           if (a.status === 'failed') settlePlan(c, 'failed', null, a.summary);
           else if (node.access === 'read') {

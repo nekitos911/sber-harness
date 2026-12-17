@@ -160,6 +160,61 @@ test('protocol residue stays in diagnostics while ordinary examples remain visib
   assert.match(JSON.stringify(buildItems([{ ...fragment, toolSyntaxError: false }], null, null)), /DSML/)
 })
 
+test('skill receipts and identical pages are folded only after a matching page in this chat', () => {
+  const skill = (id: string, patch: object, phase = 'implementation'): Message => ({
+    id, sessionId: 'owner', turn: 1, at: 5, text: '', kind: 'tool',
+    tool: { id, name: 'mcp__harness__workflow_skill', input: { name: 'tdd', phase }, status: 'ok',
+      output: JSON.stringify({ available: true, name: 'tdd', source: 'plugin', digest: 'a'.repeat(64), ...patch }) },
+  })
+  const start = skill('start', { offset: 0, text: 'one', nextOffset: 3 })
+  const end = skill('end', { offset: 3, text: 'two', nextOffset: null, state: 'full' })
+  const duplicate = skill('again', { alreadyDelivered: true, state: 'full' })
+  const different = skill('different', { alreadyDelivered: true, state: 'full', digest: 'b'.repeat(64) })
+  const list = [start, { ...start, id: 'repeat' }, end, duplicate, different, skill('missing', { available: false })]
+  const shown = (rows: Message[], mode: 'diagnostic' | 'normal' | 'detailed') =>
+    buildItems(rows, null, null, 0, undefined, undefined, mode).flatMap(row => row.kind === 'tools' ? row.msgs.map(m => m.id) : [])
+  assert.deepEqual(shown(list, 'normal'), ['start', 'end', 'different', 'missing'])
+  assert.deepEqual(shown(list, 'detailed'), ['start', 'end', 'different', 'missing'])
+  assert.deepEqual(shown(list, 'diagnostic'), list.map(m => m.id))
+  assert.deepEqual(shown([duplicate], 'normal'), ['again'])
+  assert.deepEqual(shown([end, { ...duplicate, turn: 2 }], 'normal'), ['end', 'again'])
+})
+
+test('only proven recovered protocol errors disappear outside diagnostics', () => {
+  const mail = { to: 's_worker', subtype: 'requirements_clarification', body: 'Use assigned folder', plan_revision: 1 }
+  const attempt = (id: string, input: unknown, output: object, ok = false): Message => ({
+    id, sessionId: 'owner', turn: 1, at: Number(id), text: '', kind: 'tool',
+    tool: { id, name: 'mcp__harness__send_message', input, output: JSON.stringify(output), status: ok ? 'ok' : 'error' },
+  })
+  const stale = { code: 'STATE_CONFLICT', error: 'Поручение изменилось. Сверьте ход и план исполнителя.' }
+  const failed = attempt('1', { ...mail, expected_turn: 0 }, stale)
+  const receipt = { accepted: true, target: mail.to, receipt: { state: 'completed' } }
+  const fixed = attempt('2', { ...mail, expected_turn: 1 }, receipt, true)
+  for (const mode of ['normal', 'detailed', 'diagnostic'] as const) {
+    const show = (rows: Message[]) => buildItems(rows, null, null, 0, undefined, undefined, mode)
+      .flatMap(i => i.kind === 'tools' ? i.msgs.map(m => m.id) : [i.key])
+    assert.deepEqual(show([failed, fixed]), mode === 'diagnostic' ? ['1', '2'] : ['2'])
+    assert.deepEqual(show([failed]), ['1'])
+    for (const row of [attempt('2', { ...mail, body: 'Different' }, receipt, true),
+      attempt('2', mail, { ...receipt, target: 'other' }, true),
+      attempt('2', mail, { ...receipt, receipt: { state: 'unknown_delivery' } }, true),
+      attempt('2', { ...mail, plan_revision: 2 }, receipt, true), { ...fixed, turn: 2 }]) {
+      assert.deepEqual(show([failed, row]), ['1', '2'])
+    }
+    assert.deepEqual(show([attempt('1', mail, { code: 'ACCESS_DENIED' }), fixed]), ['1', '2'])
+    const report = (id: string, attemptId: string, response: object, ok: boolean) => {
+      const m = attempt(id, { status: 'done', attemptId }, response, ok)
+      m.tool!.name = 'mcp__harness__worker_done'
+      return m
+    }
+    const incomplete = report('1', 'a', { code: 'STATE_CONFLICT', error: 'В отчёте отсутствуют обязательные критерии' }, false)
+    const review = { ok: true, review: 'started' }
+    assert.deepEqual(show([incomplete, report('2', 'a', review, true)]), mode === 'diagnostic' ? ['1', '2'] : ['2'])
+    assert.deepEqual(show([incomplete, report('2', 'b', review, true)]), ['1', '2'])
+    assert.deepEqual(show([incomplete, report('2', 'a', { ...review, state: 'blocked' }, true)]), ['1', '2'])
+  }
+})
+
 test('auto permissions do not split adjacent calls, hide errors or repeat their shields', () => {
   const name = 'mcp__harness__inspect_context'
   const approval = { kind: 'system', id: 'notice', sessionId: history.at(-1)!.sessionId, systemInfo: 'auto-permission', turn: 1, at: 20,

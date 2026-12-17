@@ -72,7 +72,7 @@
   padding-inline-start: calc(var(--event-start) + 7px);
 }
 /* Keep icons in the gutter, including when off-screen rows have paint containment. */
-.chat-scroll > .chat-col > :is(.tool-run-wrap, .latest-turn-files, .turn-files, .msg-wrap[data-service]:has(.technical-message[data-plan]),
+.chat-scroll > .chat-col > :is(.tool-run-wrap, .latest-turn-files, .turn-files, .msg-wrap[data-service]:has(.technical-message[data-plan]), .msg-wrap:has(.ask-history, .perm-history, .technical-message),
     :has(> .tool-run, > .msg-thought, > .chat-mail, > .step, > .perm-history, > .technical-message[data-plan], > .tool-agent)) {
   margin-inline-start: calc(-1 * var(--event-start));
   align-self: stretch;
@@ -849,8 +849,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ask-unanswered, .ask-dock-sent { font-size: 12px; color: var(--ink-2); }
 .ask-history, .perm-history { color: var(--ink-2); font-size: var(--fs-sm); }
 :is(.ask-history, .perm-history) > .disclosure-head > .disclosure-toggle {
-  display: grid; width: 100%; gap: 7px; grid-template-columns: 14px minmax(0, 1fr) auto 12px; min-height: 34px;
-  padding: 5px 4px 5px 0; line-height: 1.5; color: var(--ink-2); text-align: left; border-radius: var(--r-1);
+  display: grid; width: 100%; gap: var(--event-gap); grid-template-columns: var(--event-icon) minmax(0, 1fr) fit-content(45%) var(--event-arrow); min-height: 34px;
+  padding: 5px var(--event-inset); line-height: 1.5; color: var(--ink-2); text-align: left; border-radius: var(--r-1);
 }
 :is(.ask-history, .perm-history) > .disclosure-head .chev { grid-column: 4; grid-row: 1; margin: 0; color: var(--ink-3); }
 :is(.ask-history, .perm-history) > .disclosure-head .disclosure-toggle:is(:hover, :focus-visible) { color: var(--ink); background: var(--deck-2); }
@@ -858,12 +858,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 :is(.ask-history, .perm-history) .attention-history-body { padding-inline-start: 21px; }
 .msg-wrap:has(.ask-history, .perm-history) { width: 100%; max-width: 100%; }
 .ask-history-icon { width: 14px; height: 14px; color: var(--lamp-ask); flex: none; }
-.msg-wrap .perm-history > .disclosure-head { padding-inline-start: var(--event-inset); }
-.perm-history > .disclosure-head > .disclosure-toggle {
-  grid-template-columns: var(--event-icon) minmax(0, 1fr) fit-content(45%) var(--event-arrow);
-  gap: var(--event-gap); padding-inline: 0;
-}
-.perm-history .ask-history-icon { justify-self: center; }
+.msg-wrap :is(.ask-history, .perm-history) > .disclosure-head { padding-inline: 0; }
+.ask-history-icon { justify-self: center; }
 .attention-history-body { display: grid; gap: var(--sp-2); min-width: 0; padding: var(--sp-2) var(--sp-4); overflow-wrap: anywhere; }
 .attention-history-body :is(p, ul) { margin-block: 0; }
 .attention-history-body [data-selected] { font-weight: 600; color: var(--ink); }
@@ -897,7 +893,7 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .ask-answer-text { white-space: pre-wrap; }
 @container chat (max-width: 520px) {
   :is(.ask-history, .perm-history) > .disclosure-head > .disclosure-toggle {
-    grid-template-columns: 14px minmax(0, 1fr) 12px; row-gap: 1px;
+    grid-template-columns: var(--event-icon) minmax(0, 1fr) var(--event-arrow); row-gap: 1px;
   }
   :is(.ask-history, .perm-history) > .disclosure-head .step-meta { grid-column: 2; grid-row: 2; justify-content: flex-start; }
   :is(.ask-history, .perm-history) > .disclosure-head .chev { grid-column: 3; }
@@ -968,6 +964,8 @@ button.result-step { cursor: pointer; }
 :root[data-motion="economy"] { .msg-wrap > .msg-actions { transition: opacity 140ms steps(3, end); } }
 .technical-message { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.5; }
 .technical-message > svg { width: 15px; height: 15px; margin-top: 2px; color: var(--ink-3); flex: none; }
+.msg-wrap .technical-message:not([data-plan]) { padding-inline-start: var(--event-inset); gap: var(--event-gap); }
+.msg-wrap .technical-message:not([data-plan]) > svg { width: var(--event-icon); }
 .technical-content { min-width: 0; max-width: 80ch; overflow-wrap: anywhere; }
 .technical-content .md { font: inherit; }
 .technical-content .md > :first-child { margin-top: 0; }

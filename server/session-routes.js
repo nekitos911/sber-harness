@@ -254,7 +254,7 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     const session = sessions.get(params.id);
     const restricted = sessions.userInputRestriction(session);
     if (restricted) fail(409, restricted);
-    if (intent != null && (!session.plan || !['info', 'clarification'].includes(intent))) fail(400, 'Укажите вид сообщения узлу плана');
+    if (intent != null && (!session.plan || !['info', 'clarification', 'conversation'].includes(intent))) fail(400, 'Укажите вид сообщения узлу плана');
     const { text, displayText } = expandClipboard(wireText, session.id, sessions.attachmentsDir(session.id));
     if (displayText && !clientMessageId) fail(400, 'Для вставленного текста нужен clientMessageId');
     notGarbled(wireText);

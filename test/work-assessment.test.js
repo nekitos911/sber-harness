@@ -137,13 +137,16 @@ test('a follow-up batch turns a shared-folder solo assessment into a team withou
   const before = await x.session(id);
   assert.equal(before.workRoute.executionMode, 'solo');
   const sent = await x.h.api('POST', url + '/messages', {
-    text: 'Проверь 8 сервисов и сохрани отчёт по каждому.', clientMessageId: 'batch-request-next' });
+    // Keep the mock turn and its MCP lease alive for both inspect_context and assess_work.
+    text: 'Проверь 8 сервисов и сохрани отчёт по каждому.\n#hang 12000', clientMessageId: 'batch-request-next' });
   assert.equal(sent.status, 200);
   const s = await waitFor(async () => { const s = await x.session(id); return s.turnCount > 1 && s; });
   assert.equal(s.workRoute.id, before.workRoute.id);
   assert.equal(s.workRoute.assessmentPending, true);
   const live = await x.agent(id);
-  assert.equal((await live.assess({ finding: 'independent_parts', action: 'new' })).body.executionMode, 'team');
+  const assessment = await live.assess({ finding: 'independent_parts', action: 'new' });
+  assert.equal(assessment.status, 200, JSON.stringify(assessment.body));
+  assert.equal(assessment.body.executionMode, 'team');
   assert.equal((await x.session(id)).workRoute.assessmentPending, false);
 });
 

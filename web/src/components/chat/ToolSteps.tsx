@@ -80,7 +80,8 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
       const [server, tool] = mcpParts(t.name)
       if (server === 'Harness' && tool === 'ask') return { icon: <CircleHelp />, text: 'Вопрос пользователю' }
       if (server === 'Harness' && tool === 'workflow_skill' && typeof input.name === 'string') {
-        return { icon: <Sparkles />, text: <>Навык · {safeToolText(input.name)}</> }
+        const offset = input.offset ?? input.nextOffset
+        return { icon: <Sparkles />, text: <>Навык · {safeToolText(input.name)}{typeof offset === 'number' && offset > 0 && ' · продолжение'}</> }
       }
       if (server === 'onework' && tool === 'sbertrack_getIssue') return { icon: <Plug />, text: 'OneWork · Получение задачи' }
       const target = [input.key, input.path, input.file_path].find((v) => typeof v === 'string') as string | undefined

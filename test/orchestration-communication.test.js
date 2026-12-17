@@ -131,6 +131,43 @@ test('a crashed plan worker does not keep a running badge or release uncertain w
   assert.equal(h.plan.settledAt, undefined);
 });
 
+test('a plan worker can recover only its own exact criteria, attempt and assigned directory', async t => {
+  const h = fixture(t);
+  const w = h.member('impl', { status: 'running' });
+  const criteria = ['Exact criterion A', 'Exact criterion B'];
+  h.plan.nodes[0].acceptance = criteria;
+  h.member('another-private-node');
+  const mine = await h.call(w.id, 'plan_status');
+  assert.equal(mine.hasPlan, true);
+  assert.deepEqual(mine.assignment.criteria, criteria);
+  assert.equal(mine.assignment.cwd, w.cwd);
+  assert.equal(mine.assignment.attemptId, w.plan.attemptId);
+  assert.doesNotMatch(JSON.stringify(mine), /another-private-node/);
+  const inspect = await h.call(w.id, 'inspect_context', { include_work: true, plan_revision: 1 });
+  assert.deepEqual(inspect.assignment, mine.assignment);
+  assert.equal(inspect.workAssessment, undefined);
+  const control = await h.call('lead', 'inspect_context', { include_work: true, plan_revision: 1 });
+  assert.equal(control.hasPlan, true);
+  assert.deepEqual(control.nodes[0].clarification, { to: w.id, expected_turn: 1, plan_revision: 1, subtype: 'requirements_clarification' });
+  await assert.rejects(h.call(w.id, 'worker_done', { status: 'done', summary: 'incomplete', attemptId: w.plan.attemptId,
+    criteria: [criteria[0]] }), e => e.status === 409 && e.message.includes('plan_status'));
+  assert.equal(h.plan.nodes[0].state, 'running');
+  w.plan.attemptId = 'outdated';
+  await assert.rejects(h.call(w.id, 'plan_status'), { status: 409 });
+});
+
+test('a live clarification can omit its revision only for a matching initial attempt', async t => {
+  const h = fixture(t);
+  const w = h.member('worker', { status: 'running' });
+  const message = { to: w.id, expected_turn: 1, subtype: 'requirements_clarification', body: 'Check the assigned path' };
+  await assert.rejects(h.call('lead', 'send_message', { ...message, expected_turn: 0 }), { status: 409 });
+  assert.equal((await h.call('lead', 'send_message', message)).accepted, true);
+  assert.equal(w.queue.length, 1);
+  h.plan.revision = 2;
+  await assert.rejects(h.call('lead', 'send_message', { ...message, body: 'late' }), { status: 409 });
+  assert.equal(w.queue.length, 1);
+});
+
 test('ordinary info can pin the active turn and revision without changing message priority or waking a closed worker', async t => {
   const h = fixture(t);
   const w = h.member('worker', { status: 'running' });

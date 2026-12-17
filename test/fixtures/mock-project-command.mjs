@@ -45,6 +45,15 @@ if (tree && process.env.HARNESS_TEST_NO_REAL_CLI === '1' && process.env.MOCK_FIN
     output: 'Command: ' + command + '\nDirectory: ' + current + '\nOutput: ' + result + '\nError: (none)\nExit Code: 0\nSignal: (none)\nProcess Group PGID: (none)' });
   const args = reviewer ? { status: 'done', reviewAttempt: prompt.match(/reviewAttempt: "([^"]+)"/)[1], verdict: 'APPROVED', findings: [], summary: 'VERDICT: APPROVED' }
     : { status: 'done', attemptId: prompt.match(/attemptId: "([^"]+)"/)[1], criteria: ['payments', 'immutable'], summary: 'implementation ready' };
+  if (writer && process.env.MOCK_RECOVER_CRITERIA === '1') {
+    const refusal = await api('POST', '/api/agent/worker_done', { ...args, criteria: ['payments'] })
+      .then(() => null, error => error);
+    if (!refusal?.message.includes('plan_status')) throw new Error('Missing correction instructions');
+    const { hasPlan, assignment } = await api('POST', '/api/agent/plan_status', {});
+    if (!hasPlan || assignment.cwd !== current || assignment.attemptId !== args.attemptId ||
+        JSON.stringify(assignment.criteria) !== JSON.stringify(args.criteria)) throw new Error('Wrong assignment');
+    args.criteria = assignment.criteria;
+  }
   const accepted = await api('POST', '/api/agent/worker_done', args);
   emit({ type: 'result', status: 'success', result: JSON.stringify(accepted) });
 } else {

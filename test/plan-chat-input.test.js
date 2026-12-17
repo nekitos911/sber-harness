@@ -40,12 +40,21 @@ test('a standalone plan chat receives user input and records accepted notes with
     return rows.some((message) => message.text === queuedText) && rows;
   });
   assert.ok(updated.some((message) => message.text === 'Уточни статус чтения' && message.turn > worker.turnCount));
+  const pendingAt = Date.now();
   const pending = { text: 'Queued immediately before acceptance', clientMessageId: 'queue-before-acceptance', deliveryMode: 'queue' };
   assert.equal((await post(pending)).body.receipt.state, 'queued');
+  const mail = await call(owner.id, 'send_message', { to: worker.id, subtype: 'info',
+    body: 'Review final files', expected_turn: (await chat(worker.id)).turnCount, plan_revision: 1 });
+  assert.equal(mail.body.receipt?.state, 'queued', JSON.stringify(mail.body));
   const reported = await call(worker.id, 'worker_done', { status: 'done', summary: 'Read evidence',
     attemptId: worker.plan.attemptId, criteria: ['read evidence'] });
   assert.equal(reported.body.state, 'accepted', JSON.stringify(reported.body));
   const accepted = await chat(worker.id);
+  assert.equal(accepted.queued, 0);
+  const unread = (await history(worker.id)).find(m => m.text === 'Review final files');
+  assert.equal(unread.from, owner.id);
+  assert.equal(unread.deliveryState, 'not_received');
+  assert.equal((await receipt(unread.clientMessageId)).body.receipt.state, 'not_received');
   const preserved = await waitFor(async () => (await history(worker.id)).find((message) => message.text === pending.text));
   assert.equal(preserved.deliveryState, 'not_received');
   assert.equal(preserved.planDelivery, 'not_received');
@@ -62,6 +71,17 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.equal((await history(worker.id)).filter((message) => message.text === note.text).length, 1);
   assert.equal((await post({ ...note, intent: 'clarification' })).status, 409);
   assert.equal((await call(owner.id, 'plan_status', {})).body.revision, plan.body.revision);
+  await waitFor(async () => (await chat(worker.id)).finishedAt >= pendingAt, { timeout: 15000 });
+  const follow = { text: 'Explain the evidence again', clientMessageId: 'follow-after-acceptance', intent: 'conversation' };
+  const next = await post(follow);
+  assert.equal(next.status, 200, JSON.stringify(next.body));
+  await waitFor(async () => (await receipt(follow.clientMessageId)).body.receipt?.state === 'completed');
+  assert.equal((await post(follow)).status, 200);
+  assert.equal((await chat(worker.id)).turnCount, accepted.turnCount + 1);
+  assert.equal((await call(owner.id, 'plan_status', {})).body.nodes[0].state, 'accepted');
+  const later = await call(owner.id, 'send_message', { to: worker.id, subtype: 'info', body: 'One more detail' });
+  assert.equal(later.status, 200, JSON.stringify(later.body));
+  await waitFor(async () => (await chat(worker.id)).turnCount === accepted.turnCount + 2 && !(await chat(worker.id)).queued);
   const revised = { text: 'Уточнение исходного требования', clientMessageId: 'accepted-worker-clarification', intent: 'clarification' };
   const rename = fs.renameSync;
   const dbPath = path.join(h.dataDir, 'db.json');
@@ -108,7 +128,7 @@ test('a standalone plan chat receives user input and records accepted notes with
   const after = (await call(owner.id, 'plan_status', {})).body;
   assert.equal(after.revision, plan.body.revision + 1);
   assert.equal(after.nodes[0].state, 'blocked');
-  assert.equal((await chat(worker.id)).turnCount, accepted.turnCount);
+  assert.equal((await chat(worker.id)).turnCount, accepted.turnCount + 2);
   await h.srv.close();
   reopened = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides: {
     defaultAgent: 'mock', workspaces: { repos: [repo] }, history: { adopt: false }, mcpServersFrom: null,
@@ -135,6 +155,44 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.equal((await response('POST', oldChat, { ...revised, text: 'Different content' })).status, 409);
   assert.equal((await response('POST', oldChat, { ...revised, clientMessageId: 'old-attempt-new-message' })).status, 409);
   assert.equal((await restored()).filter((message) => message.text.includes(revised.text)).length, 1);
+});
+
+test('after acceptance a user can ask one worker to contact a second and receive a reply without reopening the plan', async t => {
+  const tmp = tmpDir();
+  const repo = makeRepo(path.join(tmp, 'repo'));
+  const h = await startTestServer({ workspaces: { repos: [repo] } });
+  t.after(async () => { await h.close(); rmrf(tmp); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const call = async (id, name, args) => {
+    const r = await h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    return r.body;
+  };
+  const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  const workspaceId = (await state()).workspaces.find(w => w.path === repo).id;
+  await call(owner.id, 'submit_plan', { nodes: ['author', 'review'].map(id =>
+    ({ id, goal: '#hang 1800', access: 'read', workspaceId, acceptance: ['checked'] })) });
+  const child = async name => (await state()).sessions.find(s => s.parentId === owner.id && s.plan?.nodeId === name);
+  for (const name of ['author', 'review']) {
+    const s = await waitFor(async () => { const w = await child(name); return w?.pid && w; });
+    await call(s.id, 'worker_done', { status: 'done', summary: 'OK', attemptId: s.plan.attemptId, criteria: ['checked'] });
+  }
+  const a = await waitFor(async () => { const w = await child('author'); return w.finishedAt && w; });
+  const b = await waitFor(async () => { const w = await child('review'); return w.finishedAt && w; });
+  const post = (id, text) => h.api('POST', '/api/sessions/' + id + '/messages', { intent: 'conversation', text, clientMessageId: 'direct-' + id });
+  const received = (id, from, text) => waitFor(async () =>
+    (await h.api('GET', '/api/sessions/' + id + '/messages')).body.some(m => m.from === from && m.text === text && m.deliveryState !== 'not_received'));
+  assert.equal((await post(a.id, 'Спроси ревьюера')).status, 200);
+  await received(a.id, 'user', 'Спроси ревьюера');
+  const { contacts } = await call(a.id, 'worker_list', { scope: 'contacts' });
+  assert.equal(contacts.find(c => c.nodeId === 'review')?.sessionId, b.id);
+  await call(a.id, 'send_message', { to: b.id, body: 'Что проверено?' });
+  await received(b.id, a.id, 'Что проверено?');
+  await call(b.id, 'send_message', { to: a.id, body: 'Проверены оба файла' });
+  await received(a.id, b.id, 'Проверены оба файла');
+  assert.equal((await post(b.id, 'Покажи вывод')).status, 200);
+  await received(b.id, 'user', 'Покажи вывод');
+  assert.ok((await call(owner.id, 'plan_status', {})).nodes.every(n => n.state === 'accepted'));
 });
 
 test('cancellation preserves an active clarification already accepted for the coordinator', async (t) => {
