@@ -765,8 +765,11 @@ test('installed poison and absent full-task produce the same native provider pro
     const source = (await server.messages(id)).find(m => m.kind === 'user' && m.from === 'user');
     assert.ok(source?.id && (source.requestText ?? source.text) === implementation);
     const ref = `source_message_id="${source.id}"`;
-    assert.equal(prompt.split(ref).length, 2, 'assessment refers to this request exactly once');
-    return prompt.replaceAll(server.a, '<workspace>').replace(ref, 'source_message_id="<source>"');
+    const example = JSON.stringify({ finding: 'answer', source_message_id: source.id });
+    assert.equal(prompt.split(ref).length, 2, 'one assessment header for this request');
+    assert.equal(prompt.split(example).length, 2, 'one matching JSON example for this request');
+    return prompt.replaceAll(server.a, '<workspace>').replace(ref, 'source_message_id="<source>"')
+      .replace(example, JSON.stringify({ finding: 'answer', source_message_id: '<source>' }));
   };
   assert.equal(await canonical(absent, a.id, first), await canonical(installed, b.id, second));
   assert.doesNotMatch(first, /FULL_TASK_POISON/);
@@ -801,9 +804,8 @@ for (const request of ['Реализуй по SDD docs/target.md', 'Исправ
     const { id } = (await s.open(request)).body;
     await s.prompt(id);
     const prepare = sources => s.tool(id, 'workflow_prepare', { sources, criteria: ['Keep cache compatible'] });
-    assert.equal((await prepare([])).status, 409);
     assert.equal((await prepare([{ kind: 'sdd', path: 'docs/wrong.md' }])).status, 409);
-    const admitted = await prepare([{ kind: 'sdd', path: 'docs/target.md' }]);
+    const admitted = await prepare(request.includes('SDD:') ? [{ kind: 'sdd', path: 'docs/target.md' }] : []);
     assert.equal(admitted.status, 200, JSON.stringify(admitted.body));
     assert.ok(admitted.body.requirements.some(({ text }) => text === 'Keep TTL'));
   });
@@ -1447,7 +1449,7 @@ for (const restartAfterVerify of [false, true]) test(restartAfterVerify
   fs.appendFileSync(path.join(worker.cwd, 'README.md'), '\nCache behavior verified locally\n');
   assert.equal((await s.session(worker.id)).nativeWorkflow.reviewRequired, false);
   assert.equal((await s.tool(worker.id, 'workflow_begin_verify', { reviewOnly: true })).body.phase, 'reviewing');
-  const { reviewerSessionId, attempt } = await waitFor(async () => (await s.state()).tasks.find((task) => task.review?.workerSessionId === worker.id && task.review.reviewerSessionId)?.review);
+  const { reviewerSessionId, attempt } = await waitFor(async () => (await s.session(worker.id))?.assignmentReview);
   await s.prompt(reviewerSessionId);
   const ids = workerPrep.body.requirements.map(({ id }) => id);
   const review = await s.tool(reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED', findings: [], summary: 'Reviewed separately', criteria: ids, reviewAttempt: attempt });

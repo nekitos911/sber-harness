@@ -62,7 +62,7 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
     const shellAfter = canRetire && sessions.rootToolsFor({ ...owner, taskId: null, orchestrationPlan: null,
       workRoute: { ...owner.workRoute, planId: null } }).includes('run_shell_command');
     return { planId: plan.id, revision: plan.revision, turn: owner.turnCount, retryable, canRetire, shellAfter,
-      ...(canRetire && generated && { trackingTaskId: owner.taskId }),
+      ...(canRetire && generated && !tasks.find(owner.taskId)?.planAssignment && { trackingTaskId: owner.taskId }),
       ...(!ready && { reason: eligible ? 'Дождитесь окончания хода и обработки очереди.' : 'План связан с управляемой задачей.' }) };
   }
 
@@ -75,7 +75,7 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
       lastTeamPlan: owner.lastTeamPlan, workAssessment: owner.workAssessment };
     const priorRun = { ...run };
     const previousGoal = goal && { assigneeSessionId: goal.assigneeSessionId, agentState: goal.agentState };
-    const receipt = { id: plan.id, revision: plan.revision, at: Date.now(), taskId: owner.taskId ?? null,
+    const receipt = { id: plan.id, revision: plan.revision, at: Date.now(), taskId: goal?.planAssignment ? null : owner.taskId ?? null,
       accepted: plan.nodes.filter(n => n.state === 'accepted').length, total: plan.nodes.length };
     const archive = db.closedTeamPlans ??= {};
     if (archive[plan.id]) fail(409, 'Этот план уже закрыт.');
@@ -100,10 +100,10 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
       if (goal) Object.assign(goal, previousGoal);
       throw error;
     }
-    if (goal) bus.send({ t: 'task', task: goal });
+    if (goal && !goal.planAssignment) bus.send({ t: 'task', task: goal });
     sessions.update(owner.id, {});
     sessions.note(owner.id, 'План команды закрыт. Принято ' + receipt.accepted + ' из ' + receipt.total +
-      '. Сохранились карточки, история попыток и файлы. Следующий ход использует текущие настройки чата.');
+      '. Сохранены история попыток и файлы. Следующий ход использует текущие настройки чата.');
     return { state: 'retired', receipt };
   }
 

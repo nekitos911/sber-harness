@@ -27,6 +27,12 @@ export type Item =
 const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool)
   && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
 
+// Keep the event in the journal and detailed views. Actions, tool errors,
+// permissions and calls still in progress must stay visible in every mode.
+const routinePoll = (m: Message) => m.kind === 'tool' && m.tool?.status === 'ok' && !m.permission &&
+  !m.question && !m.action && !m.outgoingMessage && !m.link && !m.options?.length &&
+  /^(?:mcp__harness__|harness\.)(?:check_in|plan_status|inspect_context|whoami|read_chat_history|worker_list|worker_inspect|workspace_list)$/i.test(m.tool.name)
+
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
 const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
   m.deliveryState !== 'unknown_delivery' && !/[⚠✗×]|ошибк|не подтвержд|неизвест|недоступ|fail(?:ed|ure)?|unknown|unavailable|timeout/i.test(m.text)
@@ -73,6 +79,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   }
   const list: Message[] = []
   for (const m of messages) {
+    if (mode === 'normal' && routinePoll(m)) continue
     const body = sent.get(m)
     if (body) {
       const shown = byTurn.get(turnFilesKey(m.sessionId, m.turn))!

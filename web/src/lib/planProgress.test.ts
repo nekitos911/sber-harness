@@ -20,6 +20,8 @@ test('pending work has no implied slot, process or accepted result', () => {
   assert.equal(nodeStatus(node('pending', { waitReason: 'dependency' })), 'ожидает зависимости')
   assert.equal(nodeStatus(node('running'), {status:'stopped'} as Session), 'исполнитель остановлен')
   assert.equal(nodeStatus(node('running'), {report:{status:'done'}} as Session), 'отчёт получен')
+  assert.equal(nodeStatus(node('running'), { status: 'idle', nativeWorkflow: { phase: 'reviewing' } } as Session), 'на ревью')
+  assert.equal(nodeStatus(node('running'), { status: 'idle', nativeWorkflow: { phase: 'verifying' } } as Session), 'проверка требований')
   assert.equal(nodeStatus(node('verifying'), undefined, 'build'), 'ожидает слота проверки')
   assert.equal(nodeStatus(node('running'), undefined, 'memory'), 'ожидает свободной памяти')
   assert.deepEqual(nodeFacts(node('dispatching'), undefined, 'memory_sample'),

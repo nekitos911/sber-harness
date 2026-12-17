@@ -4,7 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { createNativeWorkflow } from '../server/native-workflow.js';
 import { nativeWorkflowSessions } from './fixtures/native-workflow-sessions.js';
-import { makeRepo, rmrf, tmpDir } from './helpers.js';
+import { gitIn, makeRepo, rmrf, tmpDir } from './helpers.js';
 
 function setup(t, { storage, includeDirs = [], authority = null } = {}) {
   const temp = tmpDir();
@@ -97,9 +97,8 @@ test('an explicit SDD path binds the physical file', async (t) => {
   h.put(h.cwd, target, '## Requirements\n1. Keep TTL');
   const alternate = h.put(h.sa, target, '## Requirements\n1. Different spec');
   await h.begin('Fix TTL. SDD: ' + target);
-  await assert.rejects(h.prepare([]), { status: 409 });
   await assert.rejects(h.prepare([{ kind: 'sdd', path: alternate }]), { status: 409 });
-  assert.equal((await h.prepare([{ kind: 'sdd', path: target }])).requirements[1].text, 'Keep TTL');
+  assert.equal((await h.prepare([])).requirements[1].text, 'Keep TTL');
 });
 
 test('a labeled SDD URL requires its own observed document read', async t => {
@@ -314,13 +313,41 @@ test('обнаруженные СА и SDD обязательны, свежий 
   await assert.rejects(h.flow.beginReview(h.s), /Содержимое удалённого СА или SDD изменилось/);
 });
 
+test('единственный явно указанный локальный документ подхватывается при пустом списке источников', async t => {
+  const h = setup(t);
+  h.put(h.cwd, 'SDD.md', '## Requirements\n1. Keep TTL\n');
+  Object.assign(h.s.workflow, { intent: 'implement-sdd', requiredSources: ['SDD.md'] });
+  await h.begin('Implement according to SDD.md');
+  const result = await h.prepare([]);
+  assert.ok(result.sources.some(row => row.path === 'SDD.md' && row.status === 'read'));
+  assert.equal(result.warning, undefined);
+});
+
+test('локальный Markdown с ревизией принимается только при совпадении файла с коммитом', async t => {
+  const h = setup(t);
+  h.put(h.cwd, 'SDD.md', '## Requirements\n1. Keep TTL\n');
+  gitIn(h.cwd, 'add', 'SDD.md');
+  gitIn(h.cwd, 'commit', '-qm', 'Fixture specification');
+  const revision = gitIn(h.cwd, 'rev-parse', 'HEAD').slice(0, 9);
+  await h.begin();
+  const prepare = () => h.prepare([{ kind: 'sdd', workspaceId: 'ws0', path: 'SDD.md', revision }]);
+  h.put(h.cwd, 'SDD.md', 'Different requirements');
+  await assert.rejects(prepare, /содержимое|отличается/i);
+  h.put(h.cwd, 'SDD.md', '## Requirements\n1. Keep TTL\n');
+  const result = await prepare();
+  assert.equal(result.warning, undefined);
+  assert.ok(result.sources.some(row => row.path === 'SDD.md' && row.status === 'read'));
+});
+
 test('обычный SDD во внешнем хранилище готовится без OpenSpec change', async (t) => {
   const h = setup(t, { storage: 'documentation' });
   const doc = h.put(path.join(h.temp, 'documentation'), 'design.md', '## Requirements\n1. Keep TTL\n');
   await h.begin();
   const prepared = await h.prepare([{ kind: 'sdd', path: doc }]);
   assert.equal(prepared.needsChange, undefined);
-  assert.match(prepared.warning, /OPSX не выполнены/);
+  assert.equal(prepared.warning, undefined);
+  assert.equal(h.s.nativeWorkflow?.missingResource, undefined);
+  assert.equal(h.s.nativeWorkflow?.warning, undefined);
   assert.equal(prepared.method.guidance.sddVerify, false);
   assert.equal(h.flow.state(h.s).verifyRequired, false);
   assert.ok(prepared.requirements.some(({ text }) => text === 'Keep TTL'));

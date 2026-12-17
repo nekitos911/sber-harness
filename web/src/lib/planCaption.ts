@@ -1,3 +1,12 @@
+/** First complete sentence or a short line. Dots within paths and versions stay intact. */
+export function planHeadline(text: string) {
+  const line = text.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, ' ')
+  const title = line.split(/(?<=[.!?])\s+|\s+(?:in worktree|в рабочем дереве)\s+plan-[\da-f]{6}-/i, 1)[0] || line
+  if (title.length <= 90) return title
+  const cut = title.lastIndexOf(' ', 89)
+  return title.slice(0, cut > 40 ? cut : 89).trimEnd() + '…'
+}
+
 /** The repository is already the primary label. Preserve other identifiers, filenames and paths. */
 export function planCaption(text: string, primary: string, repository?: string) {
   if (!repository || primary !== repository || !text) return text

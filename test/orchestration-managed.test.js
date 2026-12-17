@@ -190,9 +190,11 @@ test('projects-root handoff groups work in two registered repositories under one
     const final = await state();
     const parent = final.sessions.find((s) => s.id === sid);
     const children = parent.orchestrationPlan.nodes;
-    assert.ok(parent.taskId);
+    assert.ok(parent.assignmentId && !parent.taskId);
+    assert.equal(final.tasks.length, 0);
     assert.equal(children.length, 2);
-    assert.ok(children.every((n) => n.state === 'accepted' && final.tasks.find((t) => t.id === n.taskId)?.parentId === parent.taskId));
+    const records = JSON.parse(fs.readFileSync(path.join(h.dataDir, 'db.json'), 'utf8')).tasks;
+    assert.ok(children.every((n) => n.state === 'accepted' && records.find((t) => t.id === n.taskId)?.parentId === parent.assignmentId));
     for (const [i, child] of children.entries()) {
       const session = final.sessions.find((s) => s.id === child.sessionId);
       assert.equal(session.workspaceId, repos[i].id);

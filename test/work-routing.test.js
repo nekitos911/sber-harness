@@ -390,7 +390,7 @@ test('shared contracts address admitted producers and consumers across Git workt
   h.srv.config.integrations.scopedOperations = [{ enabled: true, server: name, id: 'read-contract', mode: 'read', tool: 'read_contract',
     roles: ['worker'], profiles: ['mock'], workspaces: [beta.id], urlPrefix: 'https://git.example.invalid/fixture/', urlArg: 'url',
     connection: { ...endpoint, transport: 'stdio', credentialScope: name } }];
-  assert.equal((await h.api('PATCH', '/api/tasks/' + coordinator.taskId, { pr: { url: address, index: 42 } })).status, 200);
+  assert.equal((await h.api('PATCH', '/api/tasks/' + coordinator.assignmentId, { pr: { url: address, index: 42 } })).status, 200);
   const facilities = (await http(writer, 'inspect_context', { mcp_query: 'read-contract' })).body.facilities;
   assert.deepEqual(facilities.peerReads.map(p => [p.id, p.sessionId]), [['read-contract', client.id]]);
   assert.deepEqual(facilities.scopedOperations, []);

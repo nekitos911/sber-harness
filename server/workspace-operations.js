@@ -82,7 +82,7 @@ export function workspaceAttempt(actor) {
   return hash(JSON.stringify([actor.id, actor.plan?.planId, actor.plan?.nodeId, actor.plan?.revision, actor.plan?.attemptId])).slice(0, 24);
 }
 
-export const workspaceFenced = (actor) => !!(actor?.plan || actor?.readOnly || actor?.workflowVerifier ||
+export const workspaceFenced = (actor) => !!(actor?.plan || actor?.readOnly || actor?.workflowVerifier || actor?.role === 'reviewer' ||
   actor?.role === 'coordinator' && actor.workRoute?.executionMode === 'team' ||
   actor?.investigationOnly || actor?.role === 'worker' && (actor.inWorktree || actor.plainRootId));
 export const autonomyModes = new Set(['consult', 'independent', 'no_questions']);
@@ -562,7 +562,10 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
       const output = outputFolders?.access(actor, context.write);
       const shellAvailable = sessions.rootShellAllowed?.(actor) === true;
       return { temporary: areas.temp, workspace: context.root ?? (output?.direct ? output.path : null), access: context.write || actor.atRoot && (output?.direct || output?.full) ? 'writer' : 'read-only',
-      ...((actor.atRoot || actor.plan || actor.workRoute?.executionMode === 'team') && { shellAvailable, ...(shellAvailable && { shellTool: 'run_shell_command' }) }),
+      ...((actor.atRoot || actor.plan || actor.role === 'reviewer' || actor.workRoute?.executionMode === 'team') && {
+        shellAvailable, ...(shellAvailable && { shellTool: 'run_shell_command' }),
+        checkAvailable: !!(context.check && configuredCheck(actor.workspaceId)),
+      }),
       ...(output ? { output: { path: output.path, zone: 'output', writePaths: output.writePaths, write: output.write !== false },
         handoff: output.evidence ? 'Проверь принятые результаты через list и read в зоне output. Доступны файлы прямых зависимостей.'
           : output.direct ? 'Полный доступ. Создавай файлы по абсолютному пути без request_output. Для общей папки используй zone="output" и относительный путь от output.path.'

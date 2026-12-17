@@ -1,12 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { planCaption } from './planCaption.ts'
-import { planRole, workerName } from './workerName.ts'
+import { planCaption, planHeadline } from './planCaption.ts'
+
+test('краткая цель оставляет расширения файлов и отбрасывает техническое имя рабочего дерева', () => {
+  assert.equal(planHeadline('Implement a feature according to SDD.md. Save a plan.'), 'Implement a feature according to SDD.md.')
+  assert.equal(planHeadline('Check engine.js in worktree plan-0f3017-implement: run all tests.'), 'Check engine.js')
+  assert.equal(planHeadline('Review v1.2.3 in a new branch'), 'Review v1.2.3 in a new branch')
+  assert.ok(planHeadline('Очень длинная строка '.repeat(15)).length <= 90)
+})
+import { attemptLabel, planRole, workerName } from './workerName.ts'
 import type { Session, SessionPlan } from '../types'
 
 const first = { id:'step-0', goal:'Проверить API', sessionId:'worker', workspaceId:'a', workspace:'Contracts', state:'running' as const }
 const plan: SessionPlan = { id:'p', revision:1, nodes:[first,{...first,id:'step-1',sessionId:undefined,workspaceId:'b',workspace:'Ledger'}] }
 const worker = {id:'worker',title:'Задание step-0: Проверить API',plan:{planId:'p',nodeId:'step-0'}} as Session
+
+test('заменённый чат отделён от действующего шага даже при одинаковом названии', () => {
+  const active = { ...worker, planTitleAuto: true, plan: { ...worker.plan!, revision: 1 } }
+  const current = { ...plan, revision: 3, nodes: [{ ...first, teamRoleLabel: 'Разработчик' }] }
+  assert.equal(attemptLabel(active, current)?.past, false, 'перенесённый без перезапуска шаг остаётся текущим')
+  assert.equal(attemptLabel({ ...active, id: 'old' }, current)?.past, true)
+  assert.equal(attemptLabel({ ...active, id: 'old' }, current)?.revision, 1)
+  assert.equal(attemptLabel({ ...active, id: 'old' }, { ...current, id: 'another' }), undefined)
+  assert.equal(attemptLabel({ ...active, plan: undefined }, current), undefined)
+})
 
 test('описание чата дополняет имя без повтора заголовка', () => {
   assert.equal(workerName(worker).description, '')

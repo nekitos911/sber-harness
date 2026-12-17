@@ -21,7 +21,8 @@ import { workerPlan } from '../../lib/workerName'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
-import { stopSession } from '../../lib/sessionActions'
+import { stopSession, stopTeam } from '../../lib/sessionActions'
+import { descendants } from '../../lib/overview'
 import { useActionJob } from '../../lib/jobs'
 import { QueueList } from './QueueList'
 import type { DraftFile as Att } from './composerHistory'
@@ -102,7 +103,10 @@ export const Composer = memo(function Composer({ session, active, force = false,
   }, [pendingFollowup, text, atts.length, uploads])
   const running = session.status === 'running'
   const hasDraft = !!(text.trim() || atts.length)
-  const showStop = running && !hasDraft
+  const activeTeam = useStore(st => !session.virtual && !session.archived && session.status !== 'stopped' &&
+    (!!session.orchestrationPlan?.nodes.some(n => ['pending', 'dispatching', 'running', 'verifying'].includes(n.state)) ||
+     descendants(st.sessions, session.id).some(({ s }) => !s.virtual && !s.archived && (s.status === 'running' || s.executionQueued || s.waitingFor))))
+  const showStop = activeTeam || running && !hasDraft
   const compacting = isContextCompacting(session)
   const slash = text.trimStart().startsWith('/')
   const savesPlanNote = useStore(st => {
@@ -410,7 +414,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
           description={modeDescription}
           compactHints
           className={'composer-mode-icon' + (FULL_ACCESS.has(mode) && !partialAccess ? ' mode-access' : '')}
-          triggerIcon={partialAccess ? <ShieldAlert aria-hidden /> : <ShieldCheck aria-hidden />}
+          triggerIcon={partialAccess ? <ShieldAlert aria-hidden /> : approvalOption(mode, modeLabels).icon}
           placement="top-start"
           value={mode}
           busy={modePending}
@@ -426,11 +430,14 @@ export const Composer = memo(function Composer({ session, active, force = false,
           })}
         />
       )}
-      {autonomy && (session.parentId || session.virtual
+      {autonomy && (session.virtual
         ? <span className={'composer-mode-icon inherited' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} role="img" tabIndex={0} aria-label={'Самостоятельность координатора · ' + autonomy} data-tip={'Самостоятельность координатора. ' + questionMode?.hint}><AutonomyIcon aria-hidden /></span>
         : <Select size="sm" label="Самостоятельность" className={'composer-mode-icon' + (session.autonomy === 'no_questions' ? ' mode-access' : '')} placement="top-start"
             compactHints description={'Когда агент задаёт вопросы. ' + questionMode?.hint} triggerIcon={<AutonomyIcon aria-hidden />}
-            value={session.autonomy!} options={questionOptions} onChange={async value => {
+            display={session.autonomyInherited ? 'Как у родителя · ' + autonomy : autonomy}
+            value={session.autonomyInherited ? 'inherit' : session.autonomy!}
+            options={session.parentId ? [{ value: 'inherit', label: 'Как у родителя', hint: 'Следовать выбору в родительском чате' }, ...questionOptions] : questionOptions}
+            onChange={async value => {
               const saved = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { autonomy: value })
               if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved) }))
             }} />)}
@@ -595,13 +602,14 @@ export const Composer = memo(function Composer({ session, active, force = false,
         <input ref={fileInput} type="file" multiple hidden onChange={(e) => { void attach([...(e.target.files ?? [])]); e.target.value = '' }} />
         {controls}
         <div className="composer-actions" data-split={hasDraft && (running || !!session.plan) || undefined}>
-          {showStop ? (
-            <button type="button" className="composer-stop" disabled={stopPending} onClick={() => void stopSession(session)}
-              aria-label={session.executionQueued ? 'Остановить ожидающий ход' : 'Остановить агента'}
-              data-tip={stopPending ? 'Останавливаем…' : 'Остановить'}>
+          {showStop && (
+            <button type="button" className="composer-stop" disabled={stopPending} onClick={() => void (activeTeam ? stopTeam(session) : stopSession(session))}
+              aria-label={activeTeam ? 'Остановить команду' : session.executionQueued ? 'Остановить ожидающий ход' : 'Остановить агента'}
+              data-tip={stopPending ? 'Останавливаем…' : activeTeam ? 'Остановить этот чат и исполнителей' : 'Остановить'}>
               <Square aria-hidden />
             </button>
-          ) : (
+          )}
+          {(!showStop || hasDraft) && (
             <button type="button" className="composer-send" onClick={() => void send()} disabled={!!uploads || sendingPasteFiles || !hasDraft || !!pendingModel}
               aria-label={sendLabel} aria-busy={sendingPasteFiles || undefined}
               data-tip={pendingModel ? 'Сохраняем выбор модели' : sendingPasteFiles ? 'Сохраняем вставленный текст' : keyboardTip}>

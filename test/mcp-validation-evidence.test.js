@@ -92,6 +92,27 @@ const probe = (condition) => makeEvidenceProbe({ requirementId: 'check', tool: c
 const message = (id, observation, args = input) => ({ id, kind: 'tool', at: 2, turn: 1, sessionId: 'w',
   tool: { name: call, status: 'ok', evidenceLease: 'l', input: args, observation } });
 
+test('workspace read can verify file contents, never its metadata, another zone or a stale result', () => {
+  const tool = 'mcp__harness__workspace_ops';
+  const input = { action: 'read', path: 'src/file.js' };
+  const expect = { path: ['content'], op: 'contains', value: 'stable order' };
+  const register = overrides => makeEvidenceProbe({ requirementId: 'order', tool, input, expect, ...overrides },
+    'key', actor, [], process.cwd());
+  for (const bad of [{ ...input, zone: 'temp' }, { ...input, action: 'write' }, { ...input, path: '../other.js' }]) {
+    assert.ok(!register({ input: bad }));
+  }
+  assert.ok(!register({ expect: { ...expect, path: ['status'] } }));
+  assert.ok(!register({ tool: 'mcp__harness__plan_status' }));
+  const check = register({});
+  assert.ok(check);
+  const row = message('read', { content: 'stable order' }, input);
+  row.tool.name = tool;
+  const result = () => outcomeOfProbes({ at: 1, probes: [check] }, actor, [row])[0].state;
+  assert.equal(result(), 'passed');
+  row.tool.evidenceLease = 'other';
+  assert.equal(result(), 'unknown');
+});
+
 test('a successful field or another file cannot mask a failed batch in workflow evidence', () => {
   const verification = { at: 1, probes: [probe(expect)] };
   const bad = message('bad', { status: 200, valid: true, results: [{ valid: true }, { errors: ['broken'] }] });

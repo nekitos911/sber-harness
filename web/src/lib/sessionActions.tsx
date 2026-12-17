@@ -156,6 +156,13 @@ export const stopSession = (s: Pick<Session, 'id'>) => runAction(`stop:${s.id}`,
   toast('Команда остановки принята', 'ok')
 })
 
+export const stopTeam = (s: Session) => runAction(`stop:${s.id}`, 'Останавливаем команду', async () => {
+  await api('POST', `/sessions/${encodeURIComponent(s.id)}/stop-team`, {
+    planId: s.orchestrationPlan?.id ?? '', revision: s.orchestrationPlan?.revision ?? 0,
+  })
+  toast('Команда получила запрос на остановку', 'ok')
+})
+
 export function StopSessionButton({ sessionId, danger }: { sessionId: string; danger?: boolean }) {
   const busy = !!useActionJob(`stop:${sessionId}`)
   return <Button size="sm" variant={danger ? 'danger' : 'secondary'} icon={<Square />} busy={busy} onClick={() => void stopSession({ id: sessionId })}>

@@ -4,11 +4,11 @@ import { StateIcon } from './bits'
 import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes, isSettledTeamPlan, type nodeFacts } from '../lib/planProgress'
 import { findingNotice, nativePlan, planAlert, planSummary, safePlanText } from '../lib/planSummary'
-import { planCaption } from '../lib/planCaption'
+import { planCaption, planHeadline } from '../lib/planCaption'
 import { basename } from '../lib/format'
 import { planRole, workerName } from '../lib/workerName'
 import { safeToolText, toolRunSummary } from '../lib/toolRun'
-import { firstLine, firstTask, plainInline, taskText } from '../lib/overview'
+import { firstTask, plainInline, taskText } from '../lib/overview'
 import { splitAttachments } from '../lib/attachments'
 import { showPastes } from '../lib/pastedText'
 import { openSession, openWorktreeOverview, showPanel, useStore } from '../store'
@@ -49,7 +49,8 @@ const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number, 
   const detail = node.evidence?.summary
   const [expanded, setExpanded] = useState(false)
   const title = safeToolText(node.goal).trim() || session?.title || `Шаг ${number}`
-  const displayTitle = popover ? displayPlanText(title) : { content: title, shortened: false }
+  const headline = planHeadline(plainInline(title))
+  const displayTitle = displayPlanText(headline)
   const role = node.sessionId && !session ? 'Чат удалён' : session?.archived ? 'Чат в архиве' : planRole(plan, node)
   const worker = expanded && session ? workerName(session, plan, node).primary : ''
   const note = node.reason || planCaption(activity, title, node.workspace)
@@ -60,13 +61,11 @@ const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number, 
         aria-expanded={session ? undefined : expanded} aria-description={session ? 'Открыть чат исполнителя' : undefined}>
         <span className="plan-number num">{number}{!popover && '.'}</span>
         <span className="plan-step-copy">
-          <span className="plan-step-name">{displayTitle.content}</span>
           <span className="plan-step-meta">
-            <span className="plan-state"><span className="plan-node-marker" aria-hidden>{popover && group === 'cancelled' ? <CircleMinus /> : marker}</span>{label}
-              {!popover && role && role !== title && <span className="plan-role">· {role}</span>}
-            </span>
-            {popover && role && role !== title && <span className="plan-role">{role}</span>}
+            {role && role !== title && <span className="plan-role">{role}</span>}
+            <span className="plan-state"><span className="plan-node-marker" aria-hidden>{popover && group === 'cancelled' ? <CircleMinus /> : marker}</span>{label}</span>
           </span>
+          <span className="plan-step-name">{displayTitle.content}</span>
           {note && <span className="plan-secondary">{note}</span>}
         </span>
         {!session && <ChevronRight className="chev" aria-hidden />}
@@ -75,14 +74,11 @@ const NodeRow = memo(function NodeRow({ node, plan, group, label, icon, number, 
         data-tip="Подробности шага" onClick={() => setExpanded(!expanded)}><ChevronRight className="chev" aria-hidden /></button>}
     </div>
     {expanded && <div className="plan-node-details">
-      {displayTitle.shortened && <details className="plan-full-text">
-        <summary>Полное название шага</summary>
-        <p>{title}</p>
-      </details>}
-      {session && worker !== title && worker !== node.workspace && <p>Исполнитель · {worker}</p>}
+      {(displayTitle.shortened || headline !== title) && <p className="plan-full-text">{title}</p>}
+      {session && worker !== title && worker !== headline && worker !== node.workspace && <p>Исполнитель · {worker}</p>}
       {(node.workspace || session?.branch) && <p>{[node.workspace, session?.branch].filter(Boolean).join(' · ')}</p>}
       {node.attemptRevision && <p>Попытка по редакции плана {node.attemptRevision}</p>}
-      {!!node.dependencies?.length && <p>Зависит от {node.dependencies.map(id => plan.nodes.find(n => n.id === id)?.goal.split('\n')[0] ?? id).join(', ')}</p>}
+      {!!node.dependencies?.length && <p>Зависит от шагов {node.dependencies.map(id => plan.nodes.findIndex(n => n.id === id) + 1).join(', ')}</p>}
       {node.integrationOutcome && <>
         <p>{integrationLabel[node.integrationOutcome.kind]}</p>
         {!!node.integrationOutcome.conflicts?.length && <p>{node.integrationOutcome.conflicts.join(', ')}</p>}
@@ -166,8 +162,9 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const label = primaryTeam ? teamLabel : 'План GigaCode'
   const pastCaption = groups.some(group => group.key === 'failed') || findings ? 'Прошлый план с ошибками' : 'Прошлый план'
   const preview = [status, current].filter(Boolean).join(' · ')
-  const goal = team && live && open ? safeToolText(task || (request && firstLine(taskText(request.displayText || request.text))) || owner?.title || '') : ''
-  const displayGoal = displayPlanText(goal)
+  const goal = team && live && open ? safeToolText(task || (request && taskText(splitAttachments(request.displayText || request.text).text)) || owner?.title || '') : ''
+  const goalHeadline = planHeadline(plainInline(goal))
+  const displayGoal = displayPlanText(goalHeadline)
   const heading = <strong>{label}{!primaryTeam && native?.revision && <span className="plan-revision">Версия {native.revision}</span>}</strong>
   const count = <span className="plan-count num" aria-live={live ? 'polite' : undefined}>{progress}</span>
   const meter = plan && groups.length > 0 && <progress className="plan-meter" aria-label="Принято шагов"
@@ -176,9 +173,9 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
     {native && !primaryTeam && <NativeSteps data={native} mixed={false} />}
     {team && !primaryTeam && <p className="plan-totals"><strong>{teamLabel}</strong> · {summary.progress}</p>}
     {goal && <div className="plan-goal"><span>Цель</span>
-      {displayGoal.shortened || goal.length > 80 ? <details>
+      {displayGoal.shortened || goalHeadline !== goal || goal.length > 80 ? <details>
         <summary><span>{displayGoal.content}</span><ChevronRight className="chev" aria-hidden /></summary>
-        {displayGoal.shortened && <p className="plan-goal-original">{goal}</p>}
+        {(displayGoal.shortened || goalHeadline !== goal) && <p className="plan-goal-original">{goal}</p>}
       </details> : displayGoal.content}
     </div>}
     {plan && groups.length > 0 && <>
@@ -198,7 +195,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   if (!live) return <Disclosure className="ov-plan plan-progress" open={open} onToggle={setOpen} summary={<>
     {heading}{count}{primaryTeam && meter}
     {!open && status && <span className="plan-preview">{status}</span>}
-    {!open && current && <span className="plan-current">{current}</span>}
+    {!open && current && <span className="plan-current">{planHeadline(current)}</span>}
   </>}>{open && content}</Disclosure>
   return <>
     <Button ref={anchor} size="sm" variant="ghost" className="chat-activity-toggle plan-trigger" data-alert={alert} data-native={!primaryTeam || undefined}
@@ -228,7 +225,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
 function PlanDependencies({ plan }: { plan: SessionPlan }) {
   const linked = plan.nodes.filter(n => n.dependencies?.length)
   if (!linked.length) return null
-  const goals = new Map(plan.nodes.map(n => [n.id, n.goal.split('\n')[0]]))
+  const goals = new Map(plan.nodes.map((n, i) => [n.id, `${i + 1}. ${planRole(plan, n) || planHeadline(n.goal)}`]))
   return <details className="plan-dependencies">
     <summary>Связи шагов</summary>
     <ul>{linked.map(n => <li key={n.id}>

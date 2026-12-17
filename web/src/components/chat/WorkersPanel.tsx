@@ -15,7 +15,7 @@ import { mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
 import type { Session, SubAgent } from '../../types'
 import { copy } from '../WorktreeMenu'
-import { StatusIcon, SubStateIcon, statusText, subStateLabel } from '../bits'
+import { StatusIcon, SubStateIcon, subStateLabel } from '../bits'
 import { Button, IconButton, Popover } from '../ui'
 
 const CURRENT_SUBAGENT = new Set(['queued', 'working', 'restarting', 'compacting', 'waiting', 'blocked', 'unverifiable'])
@@ -118,7 +118,6 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   }, [selected])
 
   const hasPlan = !!(plan?.nodes.length || owner?.planOpen?.some(step => step.trim()))
-  const onlyHelper = !hasPlan && !internal.length && family.length === 1 ? family[0] : undefined
   const workerStatus = [workerLabel, workerNotes].filter(Boolean).join(' · ')
   const commandStatus = [commandLabel, commandNotes].filter(Boolean).join(' · ')
   const buildCount = runningCommands && currentShell?.buildProgress ? commandOutput(currentShell, connected, activityNow).count : ''
@@ -127,7 +126,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const review = owner && !hasPlan ? changeReviewLabel(owner) : null
   const reviewer = review && family.find(m => m.id === owner?.changeReview?.reviewerId)
   const showReview = review && (!reviewer || !workers.some(w => w.id === reviewer.id))
-  if (!hasPlan && !commandCount && !workerCount && !summary && !onlyHelper && !showReview) return null
+  if (!hasPlan && !commandCount && !workerCount && !summary && !showReview) return null
   return (
     <div className="chat-activity" role="group" aria-label="Активность чата" data-plan={hasPlan || undefined}>
       {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={owner} live />}
@@ -135,18 +134,17 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
         ? <Button size="sm" variant="ghost" className="chat-activity-toggle" icon={<Clipboard aria-hidden />}
             onClick={() => openSession(reviewer.id)} tip="Открыть последнее ревью этой рабочей копии">{review}</Button>
         : <span className="muted">{review}</span>)}
-      {onlyHelper && (!showReview || !reviewer || onlyHelper.id !== reviewer.id) && <SingleHelper id={onlyHelper.id} />}
-      {!onlyHelper && workerCount > 0 && (
+      {workerCount > 0 && (
         <Button ref={workersButton} size="sm" variant="ghost" className="chat-activity-toggle"
-          icon={<WorkerIcon aria-hidden />} data-alert={workerAlert} aria-description={hasPlan ? workerStatus : undefined}
+          icon={<WorkerIcon aria-hidden />} data-alert={workerAlert} aria-description={workerStatus}
           aria-haspopup="dialog" aria-expanded={panel === 'workers'}
-          aria-controls={panel === 'workers' ? `${baseId}-workers` : undefined} tip={hasPlan ? workerStatus : workerNotes || undefined} onClick={() => toggle('workers')}>
+          aria-controls={panel === 'workers' ? `${baseId}-workers` : undefined} tip={workerStatus} onClick={() => toggle('workers')}>
           {!hasPlan && !workerAlert && runningWorkers > 0 && <span className="chat-activity-live" aria-hidden />}
-          {hasPlan ? <span>Агенты {workerCount}</span> : <><span>{workerLabel}</span>{workerNotes && <span className="chat-activity-counts">{workerNotes}</span>}</>}
+          <span>Агенты {workerCount}</span>
           <ChevronUp aria-hidden className="chat-activity-chevron" />
         </Button>
       )}
-      {!plan && !onlyHelper && !workerCount && !!summary && <Button size="sm" variant="ghost" className="chat-activity-toggle"
+      {!plan && !workerCount && !!summary && !showReview && <Button size="sm" variant="ghost" className="chat-activity-toggle"
         tip={workerNotes || undefined} icon={<Users aria-hidden />} onClick={() => showPanel('overview')}>
         <span>Команда</span><span className="chat-activity-counts">{workerNotes}</span>
       </Button>}
@@ -164,7 +162,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
       )}
       <Popover anchor={workersButton} open={panel === 'workers' && workerCount > 0} onClose={close}
         placement="top-center" preferAbove label="Исполнители" className="chat-activity-pop" initialFocus={workers.length ? undefined : workersList}>
-        {hasPlan && <p className="activity-summary">{workerStatus}</p>}
+        <p className="activity-summary">{workerStatus}</p>
         <ul className="chat-activity-list" ref={workersList} tabIndex={-1} id={`${baseId}-workers`}>
           {workers.map(({ id, indent }) => <AgentRow key={id} id={id} indent={indent} connected={connected} />)}
           {internal.map((agent) => <InternalRow key={agent.id} agent={agent} />)}
@@ -186,17 +184,6 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
     </div>
   )
 })
-
-function SingleHelper({ id }: { id: string }) {
-  const session = useStore(st => st.sessions.find(s => s.id === id))
-  const plan = useStore(st => workerPlan(session, st.sessions))
-  if (!session) return null
-  const name = workerName(session, plan)
-  return <><Button size="sm" variant="ghost" className="chat-activity-toggle" icon={<StatusIcon session={session} />}
-    aria-label={`Открыть чат «${name.primary}»`} onClick={() => openSession(id)} tip={session.worktreePath || session.cwd}>
-    <span>{name.primary}</span><span className="muted">{session.virtual ? 'Наблюдение' : ROLE[session.role]} · {statusText(session)}</span>
-  </Button><StopWorker session={session} /></>
-}
 
 function useCommandClock(commands: Owner[]) {
   const [, wake] = useState(0)

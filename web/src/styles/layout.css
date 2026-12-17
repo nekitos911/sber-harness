@@ -376,7 +376,7 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-project-list .wt + .wt { margin-block-start: 5px; }
 .wt[data-linked] + .wt { margin-block-start: 9px; }
 .wt[data-linked] > .tree-wt { margin-block-start: 3px; }
-.tree-wt .wt-text:has(.wt-commit) { display: flex; align-items: baseline; gap: 7px; }
+.tree-wt .wt-text:has(.wt-commit, .wt-attempt) { display: flex; align-items: baseline; gap: 7px; }
 .tree-wt .wt-text:has(.wt-commit) .label { flex: 0 1 auto; }
 .wt-commit { font: var(--fs-xs) var(--font-mono); color: var(--ink-3); }
 
@@ -457,6 +457,9 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-foot { display: flex; align-items: center; gap: 2px; padding: 4px 6px; flex-shrink: 0; border-top: 1px solid var(--rule-soft); }
 .sb-foot .icon-btn { width: 32px; height: 32px; }
 .sb-foot .icon-btn svg { width: 16px; height: 16px; }
+.sb-foot .sb-locate { margin-inline-start: auto; }
+.sb-foot .sb-locate:disabled { opacity: .38; }
+.app[data-rail] .sb-foot .sb-locate { margin-inline-start: 0; }
 
 /* ---------- worktree tabs (inside the top bar) ---------- */
 
@@ -655,9 +658,12 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
   .sess-time { display: none; }
 }
 .tree-sess .sess-link { width: 18px; height: 22px; min-width: 0; flex: none; }
-/* Keep the parent shortcut in the keyboard order without reserving title space. */
-.tree-sess > .actions { position: relative; }
-.tree-sess .sess-parent { position: absolute; inset-inline-end: 100%; background: var(--deck-2); }
+/* Parent navigation and the menu occupy separate slots after the timestamp. */
+.tree-sess > .actions { gap: 1px; }
+.tree-sess .sess-parent { width: 22px; height: 22px; display: inline-grid; place-items: center; padding: 0; }
+.tree-sess .sess-parent svg { width: 15px; height: 15px; }
+.tree-wt .wt-attempt { flex: none; font-size: var(--fs-xs); font-weight: 400; color: var(--ink-2); }
+.tree-wt .wt-attempt[data-previous] { color: var(--ink-3); }
 .tree-sess:not(:hover):not(:focus-within) .sess-parent { opacity: 0; pointer-events: none; }
 .tree-sess:focus-within .sess-parent, .tree-sess:hover .sess-parent { opacity: 1; }
 @container sidebar (max-width: 320px) {

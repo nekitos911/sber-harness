@@ -411,7 +411,8 @@ function apply(ev: Frame | UiAvailable) {
       setState((s) => {
         const previous = s.sessions.find((session) => session.id === ev.session.id)
         const sessions = upsert(s.sessions, ev.session)
-        return (previous && (previous.cwd !== ev.session.cwd || previous.worktreePath !== ev.session.worktreePath)) || ev.session.continuityRootId
+        return (previous && (previous.cwd !== ev.session.cwd || previous.worktreePath !== ev.session.worktreePath ||
+          !previous.archived && ev.session.archived)) || ev.session.continuityRootId
           ? { sessions, ...reconcileTabs(s, sessions) }
           : { sessions }
       })

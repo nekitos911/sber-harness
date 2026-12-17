@@ -731,6 +731,15 @@ export function implementationWorkflow(session) {
 
 // The shell and the editors have independent user and project rules.
 export function rootNativeTools(session, agentCfg) {
+  if (session?.fullReview && session.role === 'worker' && session.plan?.reviewChecks && session.plan.access === 'read' &&
+      session.readOnly && session.parentId && !session.workflowVerifier && !session.acpRecovery && !session.investigationOnly &&
+      agentCfg?.launcher === 'gigacode' && agentCfg.enabled !== false && (session.transport ?? agentCfg.transport) === 'acp') {
+    return nativeFileTools(session, agentCfg).filter(name => name === 'run_shell_command');
+  }
+  if (session?.fullReview && session.role === 'reviewer' && session.reviewAttempt && session.parentId &&
+      !session.readOnly && !session.workflowVerifier && !session.stopping && !session.acpRecovery &&
+      !session.investigationOnly && agentCfg?.launcher === 'gigacode' && agentCfg.enabled !== false &&
+      (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
   const implementation = implementationWorkflow(session);
   if (session?.workflow && !implementation) return [];
   // A shell at the common root cannot be confined to an explicit subset of projects.
@@ -774,9 +783,10 @@ export function rootShellAllowed(session, agentCfg) {
 
 export function restrictedMcp(session, agentCfg, server) {
   if (server && session?.plan?.access === 'read' && session.readOnly && session.parentId &&
-      session.role === 'worker' && !session.profile && !session.workflow && !session.acpRecovery &&
+      session.role === 'worker' && (!session.profile || session.plan.reviewChecks) && !session.workflow && !session.acpRecovery &&
       !session.investigationOnly && !session.workflowVerifier && !session.sddParticipant && !session.reconciliation &&
-      !session.blindReview && !session.independentReview && session.approvalMode === 'default' &&
+      !session.blindReview && !session.independentReview && (session.approvalMode === 'default' ||
+        session.plan.reviewChecks && FULL_ACCESS_MODES.includes(session.approvalMode)) &&
       agentCfg?.launcher === 'gigacode' && (session.transport ?? agentCfg.transport) === 'acp' &&
       session.plan.sharedMcp?.includes(server)) return false;
   // A routed lead cannot edit a non-repository root. That filesystem boundary
@@ -788,7 +798,7 @@ export function restrictedMcp(session, agentCfg, server) {
       session.approvalMode !== 'plan' && !session.investigationOnly && !session.acpRecovery &&
       !session.reconciliation && !session.workflowVerifier && !session.sddParticipant &&
       !session.plan && session.workflow?.intent !== 'draft-sdd') return false;
-  return !!(session?.readOnly || session?.role === 'reviewer' || session?.plan?.access === 'read' ||
+  return !!(session?.readOnly || session?.role === 'reviewer' && !session.reviewAttempt || session?.plan?.access === 'read' ||
     session?.investigationOnly || session?.workflowVerifier || session?.sddParticipant || session?.workflow?.intent === 'draft-sdd' ||
     (session?.workflow?.harness && (session.atRoot || session.role === 'coordinator')) ||
     (session && (session.approvalMode ?? agentCfg?.approvalMode) === 'plan'));

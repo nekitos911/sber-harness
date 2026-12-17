@@ -361,10 +361,16 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
     title = session.launcherId === 'gigacode' ? 'GigaCode не найден' : 'Не найдена программа агента'
     description = queued ? 'Сообщение в очереди. Укажите путь к программе и повторите запуск.' : 'Укажите путь к программе и повторите запуск.'
   }
-  return <section className="chat-failure" aria-label="Состояние работы агента">
+  const stopped = session.status === 'stopped' && unknown && !recovery && !retryAt && !sandbox &&
+    !transferred && !reconciliation && !unknownPr && !session.pushReviewRevision
+  if (stopped) {
+    title = 'Итог команды не подтверждён'
+    description = 'Работу остановили во время вызова. Перед повтором сверьте результат.'
+  }
+  return <section className="chat-failure" data-stopped={stopped || undefined} aria-label="Состояние работы агента">
     <div className="chat-failure-main">
       <div className="chat-failure-status" role="status">
-        {working || retryAt ? <RotateCcw aria-hidden /> : <CircleAlert aria-hidden />}
+        {stopped ? <CirclePause aria-hidden /> : working || retryAt ? <RotateCcw aria-hidden /> : <CircleAlert aria-hidden />}
         <div>
         {hook && !recovery && !transferred && !retryAt && !interrupted && !reconciliation ? <HookFailureHeading diagnostic={hook} /> : <>
           <strong>{title}</strong>

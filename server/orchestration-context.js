@@ -122,7 +122,7 @@ export function createContextInspection({
     const approved = routedWriter ? routing?.writerApproval(caller, workspaceId) : null;
     if (routedWriter && read_only === false && !approved) reject(409, 'Запись в этот репозиторий не подтверждена маршрутом',
       'Для исследования проекта запросите предпросмотр с read_only:true. Предпросмотр не даёт права на запись.');
-    const mode = current ? null : executionPolicy(config, { caller, agent: agentId, profile: !!selected,
+    const mode = current ? null : executionPolicy(config, { caller, agent: agentId, profile: !!selected, preset: !!selected,
       readOnly, requested: selected?.meta.approvalMode, delegatedMode: approved && (agentId === caller.agent ? approved : caller.approvalMode || 'default') });
     if (!current && read_only === false && mode.readOnly) reject(409, 'Политика ведущего чата допускает только чтение',
       'Для исследования проекта запросите предпросмотр с read_only:true.');

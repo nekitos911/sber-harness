@@ -77,10 +77,10 @@ test('direct dispatch reuses the accepted plan result only while its requirement
   fs.unlinkSync(extra);
   assert.equal((await request()).body.id, result.worker.id);
   const url = '/api/tasks/' + result.node.taskId;
-  const card = (await h.api('GET', '/api/state')).body.tasks.find(task => task.id === result.node.taskId);
+  assert.ok(!(await h.api('GET', '/api/state')).body.tasks.some(task => task.id === result.node.taskId));
   await h.api('PATCH', url, { description: 'Invoice sequence must now be unique per customer' });
   assert.equal((await request()).status, 409);
-  await h.api('PATCH', url, { description: card.description });
+  await h.api('PATCH', url, { description: nodes[0].goal });
   assert.equal((await request()).body.id, result.worker.id);
   gitIn(repo, 'commit', '--allow-empty', '-m', 'new release revision');
   assert.equal((await request()).status, 409);

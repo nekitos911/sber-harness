@@ -15,9 +15,10 @@ import * as git from './git.js';
 import { createAgentGit } from './agent-git.js';
 import { jobStep } from './jobs.js';
 import { newId, subagentTitle } from './sessions.js';
-import { canRequestMcp, launchers, mcpSessionRole, resolveMcpAccess, routedCoordinator } from './launchers.js';
+import { canRequestMcp, FULL_ACCESS_MODES, launchers, mcpSessionRole, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import { isDeepStrictEqual } from 'node:util';
+import { createToolGuidance } from './tool-guidance.js';
 import { GRADES, catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
 import { runCheck, suggestCheck } from './checks.js';
 import { TESTS_REQUIRED, TESTS_SKIPPED, testCommand } from './check-policy.js';
@@ -81,21 +82,23 @@ const workScopeSchema = { type: 'array', minItems: 1, maxItems: 50,
   ['workspaceId', 'access', 'criteria', 'reason']) };
 const planNodes = { type: 'array', minItems: 1, items: obj({
   id: str('unique node ID', { pattern: '^[a-zA-Z0-9_-]{1,48}$' }), goal: str('assignment', { maxLength: 12000 }),
-  workspaceId: str('admitted workspace ID'), access: str('node access', { enum: ['read', 'write'] }),
+  workspaceId: str('admitted workspace ID'), access: str('Project file ownership. Reviews check the unchanged snapshot with read access.', { enum: ['read', 'write'] }),
+  read_only: { type: 'boolean', description: 'Set true when the user explicitly requires a read-only agent without command execution. Omit for routine review and testing.' },
   baseRevision: str('Set on a writer only when the user explicitly named the starting commit for the implementation (not the SDD revision). All writers in that project use this same base.', { pattern: '^[a-fA-F0-9]{7,64}$' }),
   suggestedSkills: strArr('Optional skill names for this worker to consider. Respect explicit user choices. Recommendations do not restrict other methods or trigger a load.'),
   teamRole: str('Responsibility for this step. Repeat a role for independent assignments. Reviewer and auditor require read access. Omit for integration.', { enum: Object.keys(TEAM_ROLES) }),
   agent: str('allowed provider profile from the capability preview'),
   acceptance: { ...strArr('acceptance criteria'), minItems: 1, maxItems: 16 },
   dependencies: strArr('prerequisite node IDs'), requirementIds: strArr('requirement IDs'),
-  kind: str('integration node', { enum: ['integration'] }), profile: { type: ['string', 'null'] }, taskId: { type: ['string', 'null'] },
+  kind: str('integration node', { enum: ['integration'] }), profile: { type: ['string', 'null'],
+    description: 'Optional exact installed agent profile in the target workspace. Omit for inheritance. FAST, STANDARD and STRICT describe workflow quality, not an agent profile.' }, taskId: { type: ['string', 'null'] },
   writePaths: strArr('Exact relative files. Required on each writer when workScope applies. Use only a subset of its workspace row writePaths.'), checkpointPaths: strArr('inherited files'), hypotheses: strArr('hypotheses'),
   sourceRefs: { type: 'array', maxItems: 12, items: obj({ messageId: str('source message ID'),
     fromLine: { type: 'integer', minimum: 1 }, toLine: { type: 'integer', minimum: 1 }, digest: str('source digest') },
     ['messageId', 'fromLine', 'toLine']) }, requiredMcp: requiredMcpSchema, optionalMcp: requiredMcpSchema,
 }, ['id', 'goal', 'workspaceId', 'access', 'acceptance']) };
 const verificationItems = { type: 'array', items: obj({
-  id: str('current requirement ID'), evidence: strArr('fresh observation IDs'), projectCheck: { type: 'boolean' },
+  id: str('current requirement ID'), evidence: strArr('fresh tool message IDs or matching workflow_expect IDs after the tool ran'), projectCheck: { type: 'boolean' },
   note: str('explain any warnings and their impact; never counts as evidence'),
 }, ['id']) };
 
@@ -123,6 +126,15 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   sessions.hooks.delegationOwner = (s) => {
     if (!s.plan) return true;
     try { scheduler.assert({ ...s.plan, sessionId: s.id }); return true; } catch { return false; }
+  };
+  sessions.hooks.reviewOwner = s => {
+    if (!s?.reviewAttempt || s.role !== 'reviewer' || !s.taskId || !s.parentId) return null;
+    const task = tasks.find(s.taskId);
+    const review = task?.review;
+    const parent = sessions.find(s.parentId);
+    return parent && parent.taskId === task?.id && task.assigneeSessionId === parent.id &&
+      review?.state === 'reviewing' && review.attempt === s.reviewAttempt && review.workerSessionId === parent.id &&
+      review.reviewerSessionId === s.id && samePath(parent.cwd, s.cwd) && sessions.hooks.delegationOwner(parent) ? parent : null;
   };
 
   const isActive = (s) => !!s && s.kind === 'chat' && (s.status === 'idle' || s.status === 'running');
@@ -722,7 +734,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const delegatedMode = admittedMode && (agent === caller.agent ? admittedMode : caller.approvalMode || 'default');
     if (routedWriter && (delegatedMode ?? caller.approvalMode) === 'plan') fail(409, 'Режим plan допускает только узлы чтения');
     if (config.orchestration?.strategy === 'plan' && !o.readOnly) fail(409, 'Планирование не допускает запуск исполнителя с записью');
-    const policy = executionPolicy(config, { caller, agent, requested: o.approvalMode, readOnly: o.readOnly, delegatedMode: delegatedMode || null });
+    const policy = executionPolicy(config, { caller, agent, requested: o.approvalMode, readOnly: o.readOnly,
+      preset: !!o.plan && !!o.agentProfile, delegatedMode: delegatedMode || null });
+    if (o.plan?.reviewChecks) policy.mode = caller.delegatedApprovalMode ?? caller.approvalMode ?? config.agents[agent].approvalMode;
     const declarations = o.plan ?? o;
     const workerMcp = (cwd) => {
       if (!declarations.requiredMcp?.length && !declarations.optionalMcp?.length) return {};
@@ -788,7 +802,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const plain = isPlainProject(ws) && samePath(cwd, ws.path);
       const inWorktree = !!made || !plain && (await git.worktrees(cwd).catch(() => [])).some((w) => !w.main && samePath(w.path, cwd));
       const includeDirs = o.scopedTree || plain ? [] : [...new Set([...(task ? await siblingDirs(task) : []), ...(o.initial?.includeDirs || [])])];
-      const title = task ? `${tasks.key(task)}: ${task.title}` : (o.title || o.spec.split('\n').find((l) => l.trim()) || 'агент').trim().slice(0, 80);
+      const title = task?.planAssignment ? task.title : task ? `${tasks.key(task)}: ${task.title}` : (o.title || o.spec.split('\n').find((l) => l.trim()) || 'агент').trim().slice(0, 80);
       let s;
       let writerRoot;
       jobStep('Запуск сессии');
@@ -911,7 +925,20 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     records: db.orchestrationPlans ||= {},
     startPaused: true,
     save: (plan) => {
-      if (sessions.find(plan.owner)) sessions.update(plan.owner, { orchestrationPlan: planView(plan, true) });
+      const owner = sessions.find(plan.owner);
+      if (owner) {
+        const previous = owner.orchestrationPlan;
+        sessions.update(plan.owner, { orchestrationPlan: planView(plan, true) });
+        if (previous?.id === plan.id && previous.revision < plan.revision) {
+          const id = 'plan-summary-' + plan.id + '-' + previous.revision;
+          if (owner.queue?.some(item => item.from === 'harness' && item.report && item.clientMessageId === id)) {
+            try { sessions.cancelDelivery(owner.id, id); }
+            catch (err) {
+              if (err.status !== 409) sessions.note(owner.id, 'Не удалось убрать прежнюю сводку из очереди. ' + err.message);
+            }
+          }
+        }
+      }
       store.save();
       deliverIntegrationNotices(plan);
     },
@@ -1402,6 +1429,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (node.access === 'read') {
       const actor = assignmentActor(owner, node, profileCwd, node.agent ?? owner.agent, profile);
       if (actor.plan.sharedMcp) scope.sharedMcp = actor.plan.sharedMcp;
+      if (actor.plan.reviewChecks) scope.reviewChecks = true;
     }
     const responsibility = teamRole(node);
     const depResults = dependencies.map((dep) => `- ${dep.id} (${teamRole(dep).teamRoleLabel}): ${truncateBytes(dep.evidence?.summary ?? '', 2400)}`).join('\n');
@@ -1426,7 +1454,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       `В worker_done передай attemptId: "${node.attemptId}" и criteria: массив выполненных критериев дословно. Если выполнить условие нельзя, используй status: "failed".`,
     ].filter(Boolean).join('\n\n');
     if (node.access === 'write' && owner.atRoot && !owner.taskId && !plan.targets) {
-      const goal = tasks.create({ title: owner.title, description: 'Цель работы из чата координатора', status: 'in_progress' }, owner.id);
+      const goal = tasks.assign({ title: owner.title, description: 'Цель работы из чата координатора', status: 'in_progress' }, owner.id, git.sanitizeBranch(ws.name));
       tasks.update(goal.id, { assigneeSessionId: owner.id, location: 'root' }, owner.id);
       sessions.update(owner.id, { taskId: goal.id, role: 'coordinator' });
     }
@@ -1437,7 +1465,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (plain && task && (task.branch || managedDelivery(task))) fail(409, 'Папка без Git не поддерживает ветки и публикацию');
     if (node.access === 'write' && !task) {
       node.dispatchSource = sourceClaim(owner, node, null, ws.id);
-      task = tasks.create({ title: node.goal.split('\n')[0].slice(0, 100), description: node.goal, workspaceId: ws.id, parentId: owner.taskId ?? undefined }, owner.id);
+      task = tasks.assign({ title: node.goal.split('\n')[0].slice(0, 100), description: node.goal, workspaceId: ws.id,
+        parentId: owner.taskId ?? undefined }, owner.id, git.sanitizeBranch(ws.name + '-' + node.id));
       node.taskId = task.id;
       store.save();
     }
@@ -1654,8 +1683,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
         await snapshot.verifySources();
         const description = dependencies.map((dep) => `${dep.id}: ${dep.goal}\n${dep.acceptance.map((rule) => '- ' + rule).join('\n')}`).join('\n\n');
-        const task = tasks.create({ title: node.goal.split('\n')[0].slice(0, 100), description,
-          targets: [base], workspaceId: ws.id, parentId: owner.taskId ?? undefined }, owner.id);
+        const task = tasks.assign({ title: node.goal.split('\n')[0].slice(0, 100), description,
+          targets: [base], workspaceId: ws.id, parentId: owner.taskId ?? undefined }, owner.id, git.sanitizeBranch(ws.name + '-' + node.id));
         node.taskId = task.id;
         node.integration.phase = 'dispatching';
         store.commitDb();
@@ -2341,7 +2370,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const model = pick.model;
     // Inherit the caller when unspecified. Explicit narrower modes stay restrictive.
     const asked = profile?.meta.approvalMode === 'plan' ? 'plan' : a.approvalMode ?? profile?.meta.approvalMode ?? null;
-    const { mode, readOnly } = executionPolicy(config, { caller, agent, requested: asked, profile: true, readOnly: !!caller.readOnly });
+    const { mode, readOnly } = executionPolicy(config, { caller, agent, requested: asked, profile: true,
+      preset: !!profile && a.approvalMode == null, readOnly: !!caller.readOnly });
     if (!readOnly && needsScopedPlan(caller, [other?.id])) fail(409, 'Поручите запись через план с workScope');
     if (a.task_id && !readOnly) {
       const task = tasks.get(a.task_id);
@@ -2685,7 +2715,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       ...(shared && { readableProjects }),
       ...(isPlainProject(ws) && { excludeFromCommit: config.git?.excludeFromCommit ?? [] }),
       ...(plain && write && { plainWorkspace: ws, plainRootId: actor.plainRootId }),
-      check: write && (plain || !node?.writePaths), timeoutMs: checkCfg().timeoutMin * 60000 };
+      check: write && (plain || !node?.writePaths) || !!(ws?.isGit && root && sessions.rootShellAllowed(actor) &&
+        (write || actor.plan?.reviewChecks || sessions.hooks.reviewOwner(actor))), timeoutMs: checkCfg().timeoutMin * 60000 };
   } });
 
   async function commitDeliveryCandidates(task, worker, evidence, approved) {
@@ -3099,7 +3130,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (cross && !model) fail(409, strict
       ? 'Кросс-ревью требует две подтверждённые семьи моделей, отличные от наблюдавшейся модели исполнителя'
       : 'Для кросс-ревью нужны две разные подтверждённые семьи моделей ревьюеров');
-    const { mode } = executionPolicy(config, { caller: worker, agent, requested: rc.approvalMode, readOnly: true });
+    const reviewMode = executionPolicy(config, { caller: worker, agent,
+      requested: profile?.meta.approvalMode === 'plan' ? 'plan' : rc.approvalMode });
+    const inheritTools = !reviewMode.readOnly && FULL_ACCESS_MODES.includes(reviewMode.mode) &&
+      agent === worker.agent && config.agents[agent]?.launcher === 'gigacode' && config.agents[agent].transport === 'acp' &&
+      config.orchestration?.strategy !== 'plan' && !worker.investigationOnly && !worker.acpRecovery && !worker.atRoot &&
+      sessions.chatTrusted(worker) && (!worker.plan || sessions.fullTeamAccess(worker, true));
+    const { mode } = inheritTools ? reviewMode : executionPolicy(config, { caller: worker, agent, requested: rc.approvalMode, readOnly: true });
     const key = tasks.key(task);
     const plainReview = worker.plainRootId && (!rc.promptTemplate || rc.promptTemplate.includes('{branch}') || rc.promptTemplate.includes('{base}'));
     const text = render(plainReview
@@ -3121,7 +3158,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const request = [profile?.body, `${text}\n\nДеревья для проверки:\n${trees}${criteria?.length ? '\nКритерии результата:\n' + criteria.map((item) => '- ' + item).join('\n') : ''}\n\n[harness] Для worker_done передай reviewAttempt: "${attempt}". ${nativeWork(worker) ? ' Для APPROVED передай criteria: ID пунктов, чьё поведение подтверждено на этом снимке. Технической доступности инструмента недостаточно.' : ''} Если проверку завершить нельзя, передай status: "failed". Можно передать verdict и массив findings (severity, message) отдельными полями.`,
       externalSdd && externalSddBrief(externalSdd, attempt)].filter(Boolean).join('\n\n');
     if (reviewer) {
-      sessions.update(reviewer.id, { readOnly: true, approvalMode: mode, profile: profile ? rc.profile : null });
+      sessions.update(reviewer.id, { readOnly: !inheritTools, reviewAttempt: inheritTools ? attempt : null,
+        approvalMode: mode, profile: profile ? rc.profile : null });
       setReview(tasks.get(task.id), { reviewerTurn: (reviewer.turnCount ?? 0) + 1 });
       sessions.deliver(reviewer.id, { from: 'harness', text: `Повторное ревью после исправлений (раунд ${round}).\n\n${request}` });
     } else {
@@ -3130,8 +3168,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         ...(cross && writer ? { modelExcludedIds: [writer] } : {}),
         modelExcludedFamilies: [...new Set([...(strict ? [reviewModelFamily(writer)] : []),
           ...(cross ? completed.map(item => reviewModelFamily(item.model)) : [])].filter(Boolean))],
-        adaptiveModel: !cross, approvalMode: mode, includeDirs: candidates.map((candidate) => candidate.cwd), title: `Ревью ${key}`, branch: worker.branch });
-      sessions.update(reviewer.id, { readOnly: true, ...(blind ? { blindReview: true } : {}),
+        adaptiveModel: !cross, approvalMode: mode, includeDirs: candidates.map((candidate) => candidate.cwd),
+        title: task.planAssignment ? 'Ревью · ' + (findWs(worker.workspaceId)?.name || task.title) : `Ревью ${key}`, branch: worker.branch });
+      sessions.update(reviewer.id, { readOnly: !inheritTools, ...(inheritTools && { reviewAttempt: attempt }), ...(blind ? { blindReview: true } : {}),
         ...(externalSdd ? { externalSddRead: externalSddGrant(worker, workflow, reviewer, attempt, externalSdd) } : {}) });
       setReview(tasks.get(task.id), { reviewerSessionId: reviewer.id, reviewerTurn: (reviewer.turnCount ?? 0) + 1 });
       sessions.deliver(reviewer.id, { from: 'harness', text: request });
@@ -3159,16 +3198,29 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const worker = sessions.find(rv.workerSessionId);
     assertWorkUnblocked(worker);
     if (nativeWork(worker) && (native.state(worker).phase !== 'reviewing' || !rv.nativePolicy || native.state(worker).review?.policy !== rv.nativePolicy ||
-        reviewer.parentId !== worker.id || reviewer.role !== 'reviewer' || !reviewer.readOnly ||
+        reviewer.parentId !== worker.id || reviewer.role !== 'reviewer' || !reviewer.readOnly && sessions.hooks.reviewOwner(reviewer) !== worker ||
         !rv.reviewerTurn || (reviewer.turnCount ?? 0) < rv.reviewerTurn)) fail(409, 'Чужая или устаревшая попытка native review');
     sessions.flag(reviewer.id, 'reported');
     let verdict = reviewVerdict(report);
     let reason = 'ревьюер не предоставил согласованный вердикт';
     let nextReview = false;
     if (verdict === 'APPROVED') {
-      reason = 'снимок задачи изменился или его нельзя подтвердить';
-      const current = worker && await reviewCandidates(task, worker).catch(() => null);
-      if (!current || !rv.candidates || JSON.stringify(current) !== JSON.stringify(rv.candidates)) verdict = 'INCONCLUSIVE';
+      reason = 'Исходный снимок ревью недоступен. Запустите ревью заново.';
+      const current = worker && await reviewCandidates(task, worker).catch(error => {
+        reason = 'Не удалось повторно прочитать рабочую копию. ' + truncateBytes(redactHistory(error.message), 300);
+        return null;
+      });
+      if (!current || !rv.candidates || !isDeepStrictEqual(current, rv.candidates)) {
+        verdict = 'INCONCLUSIVE';
+        if (current && rv.candidates) {
+          const change = current.find((entry, i) => !isDeepStrictEqual(entry, rv.candidates[i]));
+          const prior = change && rv.candidates.find(entry => samePath(entry.cwd, change.cwd));
+          reason = !prior ? 'Изменился состав рабочих копий.' : prior.head !== change.head
+            ? `За время ревью изменился HEAD (${prior.head?.slice(0, 8)} → ${change.head?.slice(0, 8)}).`
+            : 'За время ревью изменились файлы или индекс рабочей копии.';
+          reason += ' Требуется повторное ревью текущего снимка.';
+        }
+      }
       else if (worker.plan && (worker.plainRootId || scheduler.get(worker.plan.planId, worker.plan.nodeId)?.node.writePaths)) {
         try {
           const { node } = scheduler.assert({ ...worker.plan, sessionId: worker.id });
@@ -3214,13 +3266,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const liveReview = tasks.find(task.id)?.review;
     if (liveReview !== rv || liveReview.state !== 'reviewing') fail(409, 'раунд ревью уже завершён');
     if (nativeWork(worker) && native.state(worker).review?.policy !== rv.nativePolicy) fail(409, 'Ревью для прежних требований');
-    sessions.update(reviewer.id, { report: { ...report, at: Date.now() } });
-    sessions.setStatus(reviewer.id, verdict === 'INCONCLUSIVE' ? 'failed' : 'done');
+    sessions.update(reviewer.id, { report: { ...report, verdict, ...(verdict === 'INCONCLUSIVE' && { reason }), at: Date.now() } });
+    sessions.setStatus(reviewer.id, report.status === 'done' ? 'done' : 'failed');
     if (verdict === 'INCONCLUSIVE') {
       stopReview(task, reason);
       if (nativeWork(worker)) holdNativeReview(worker, reason);
       else settlePlan(worker, 'blocked', null, reason);
-      return { ok: true, verdict };
+      return { ok: true, accepted: false, verdict, reason,
+        nextAction: 'Сообщи, что отчёт доставлен, но решение не принято. Приведи причину. Не объявляй результат одобренным.' };
     }
     const coordinator = worker?.parentId && sessions.find(worker.parentId);
     const key = tasks.key(task);
@@ -3592,7 +3645,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const t = s.taskId && tasks.find(s.taskId);
       return [
         `[harness] You are a REVIEWER session (${s.id}) in a local multi-agent harness${t ? ` for task ${tasks.key(t)}` : ''}; the worker you review is ${s.parentId}.`,
-        `Working directory: ${s.cwd}. Read only: do not change files, do not commit or push.`,
+        `Working directory: ${s.cwd}. ${s.reviewAttempt ? 'Run the relevant checks in this directory. Keep the reviewed snapshot unchanged.' : 'Read only: do not change files.'} Do not commit or push.`,
         'Проверь поведение по требованиям на текущем снимке. Отдели обязательные исправления от улучшений. Передай worker_done с reviewAttempt, verdict, findings и фактически проверенными criteria. APPROVED требует разрешения всех существенных замечаний.',
         tools,
       ].join('\n');
@@ -4430,6 +4483,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   // a request to switch profiles. A sole ordinary writer can also inherit its
   // own explicit project row. The same path and scope checks run afterwards.
   function routedPlanInput(caller, { nodes, workScope }) {
+    if (nativeLead(caller) && Array.isArray(nodes)) {
+      const quality = native.state(caller)?.profile;
+      return nodes.map(node => {
+        if (!quality || node?.profile !== quality || !['FAST', 'STANDARD', 'STRICT'].includes(quality)) return node;
+        const ws = findWs(node.workspaceId);
+        const agent = config.agents[node.agent ?? caller.agent];
+        if (!ws?.path || !agent || loadProfile(agent, ws.path, quality)) return node;
+        return { ...node, profile: null };
+      });
+    }
     if (!routedCoordinator(caller) || !caller.atRoot || nativeLead(caller) || !Array.isArray(nodes)) return nodes;
     const writers = new Map();
     for (const n of nodes) if (n?.access === 'write') writers.set(n.workspaceId, (writers.get(n.workspaceId) ?? 0) + 1);
@@ -4538,6 +4601,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
   }
 
+  const guidance = createToolGuidance(db);
   const TOOLS = [
     ...related.tools,
     management.actionTool,
@@ -4565,7 +4629,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         type: 'object', required: ['kind', 'path'], properties: {
           kind: { type: 'string', enum: ['sa', 'sdd'] }, path: str('Existing document path or observed URL'),
           workspaceId: str('Registered source project'), required: { type: 'boolean' },
-          revision: str('Shared-folder SDD only: local commit SHA or refs/heads/... or refs/remotes/... in workspaceId. Use path openspec/changes/<change> once. Reads the bundle without checkout.'),
+          revision: str('Omit for ordinary documents. For a pinned Git source give workspaceId and a local SHA or full branch ref. A Markdown file must match this revision. A historical OpenSpec bundle uses path openspec/changes/<change>.'),
         },
       } }, criteria: strArr('itemized requirements'), paths: strArr('actual files in scope'), risks: strArr('confirmed risk factors'), obvious: { type: 'boolean' }, estimatedLines: { type: 'number' }, coverage: { type: 'object', description: 'Use ref={messageId,fromLine,toLine}. requirements [{id,criterion,sourceRefs:[ref]}], optional context [{ref,reason}] for non-requirement message lines only, retire [{id,messageId}], for multiple projects include compatibility {mode:required|independent,reason,workspaceId (required for mode=required),comparisons?:[{requirementId,left:{workspaceId,path},right:{workspaceId,path}}]}' }, audit: { type: 'array', items: { type: 'object' }, description: 'For SA+SDD: {id,code,decision,reason} per requirement' }, workspaceIds: strArr('registered project IDs'),
         profile: str('FAST, STANDARD or STRICT', { enum: ['FAST', 'STANDARD', 'STRICT'] }), conflict: str('unresolved discrepancy'), change: str('confirmed OpenSpec change ID for the selected SDD'), validateRequired: { type: 'boolean' }, validateProcedure: str('exact validation procedure only when explicitly required, otherwise omit'), verifyRequired: { type: 'boolean' }, verifyProcedure: str('exact required procedure name, e.g. opsx-verify'), reviewRequired: { type: 'boolean', description: 'Require one independent review when required by the task' }, independentModel: { type: 'boolean', description: 'Requires two distinct reviewer families, both different from the observed implementer family' } }, ['sources', 'criteria']),
@@ -4660,12 +4724,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const methodContext = phase === 'verifying' && !result.verifierSessionId ? native.methodResponse(caller, 'completion') : undefined;
         const skillSelection = phase === 'verifying' && !result.verifierSessionId && !methodContext?.text
           ? native.skillSelection(caller, 'completion') : null;
-        return { ...result, methodContext, ...(skillSelection && { skillSelection }), nextAction: nativeStageInstructions(phase, result) };
+        return { ...result, ...(result.id && { ownerSessionId: caller.id }), methodContext,
+          ...(skillSelection && { skillSelection }), nextAction: nativeStageInstructions(phase, result) };
       },
     },
     {
       name: 'workflow_expect',
-      description: 'Before running a tool, bind its exact name and input to an observable assertion on one requirement in this verification attempt.',
+      description: 'Before running a tool, register its exact name, input and observable implementation result for one requirement. Check $text for shell output, content for mcp__harness__workspace_ops read. Then run the tool. Use the returned probe ID in evidence for this requirement.',
       inputSchema: obj({ id: str('verification attempt ID'), requirementId: str('requirement ID'), tool: str('exact tool name'),
         input: { type: 'object' }, expect: { ...obj({ path: { ...strArr('JSON keys or ["$text"]'), minItems: 1, maxItems: 8 },
           op: str('comparison', { enum: ['equals', 'contains'] }), value: { type: ['string', 'number', 'boolean', 'null'] } },
@@ -4698,6 +4763,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           if (Object.keys(args).length !== 1) fail(400, 'Передайте liveInput отдельным вызовом');
           return native.classifyLiveInput(caller, args.liveInput);
         }
+        const child = args.id && sessions.children(caller.id).find(s => !s.archived && s.plan && sessions.hooks.delegationOwner(s) &&
+          db.nativeWorkflows?.[s.id]?.verification?.id === args.id);
+        if (child) fail(409, `Попытка принадлежит исполнителю ${child.id} (шаг ${child.plan.nodeId}). Передайте ему уточнение через send_message. После приёмки шагов начните свою проверку через workflow_begin_verify.`);
         const prior = native.repair(caller);
         const result = await native.verify(caller, args);
         deliveryAfterVerification(caller, prior, result);
@@ -4998,7 +5066,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'assess_work',
-      description: 'Assess the latest request by intent, facts and prior work. Use inspect_context(include_work:true) for the exact source and candidate IDs. A different target requires user selection. No worker starts here. Stop after a proposal or unresolved ambiguity.',
+      description: 'Required field finding. Use answer for a read-only audit, local_edit for a related change, independent_parts for a team. Pass source_message_id from inspect_context(include_work:true). No free-form fields. A different target requires user selection. Stop after a proposal or unresolved ambiguity.',
       inputSchema: { ...obj({ finding: str('scope found after inspection', { enum: ['answer', 'local_edit', 'independent_parts'] }),
         source_message_id: str('exact current user message ID'), action: str('relationship to prior work', { enum: ['new', 'continue', 'rework', 'clarify'] }),
         target_session_id: str('For continue or rework omit to stay in this chat. A different exact candidate ID only proposes a user choice.'),
@@ -5139,7 +5207,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       description: 'Your harness session: id, role (coordinator/worker/solo), parent, task, cwd, branch.',
       inputSchema: obj({}),
       run: (_, c) => (c ? { ...sessionInfo(c), mcpAssignmentRevision: c.mcpAssignmentRevision ?? 0,
-        ...((routedCoordinator(c) && c.atRoot || c.plan || c.workRoute?.executionMode === 'team') &&
+        ...((routedCoordinator(c) && c.atRoot || c.plan || c.role === 'reviewer' || c.workRoute?.executionMode === 'team') &&
           { shell: { available: sessions.rootShellAllowed(c) } }),
         taskKey: c.taskId && tasks.find(c.taskId) ? tasks.key(tasks.find(c.taskId)) : null } : { id: null, role: 'user' }),
     },
@@ -5150,7 +5218,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       run: (_, c) => {
         if (!sessions.isRunning(c.id) || !sessions.mcpAttempt(c.id)?.id) fail(403, 'Нужна активная попытка MCP этого чата');
         // Only the stdio bridge can reserve a correction and attach it to the result.
-        const next = [sessions.currentPlanAdvice?.(c), sessions.projectBatchAdvice?.(c),
+        const next = [smartEnabled(config, 'advice') && guidance.current(c, TOOLS, name => toolAllowed(name, c)),
+          sessions.currentPlanAdvice?.(c), sessions.projectBatchAdvice?.(c),
           c.bgShells?.length && 'Harness отслеживает фоновую команду. Не опрашивай лог в цикле и не жди через ping или sleep. Если независимых дел не осталось, закончи ход словами «Жду фоновую команду». Harness сообщит результат.'].filter(Boolean).join(' ');
         return { ok: true, ...(next && { next }) };
       },
@@ -6170,6 +6239,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return name !== 'agent' || config.orchestration?.subagents !== 'builtin';
   }
   sessions.hooks.workspaceToolAllowed = (actor, name) => TOOLS.some((tool) => tool.name === name) && toolAllowed(name, actor);
+  sessions.hooks.observeTool = (actor, call) => {
+    const name = /^(?:mcp__harness__|harness\.)([\w-]+)$/.exec(call.name)?.[1];
+    if (name && smartEnabled(config, 'advice')) guidance.observe(actor, TOOLS.find(t => t.name === name), call);
+  };
 
   function taskInScope(actor, task, dispatch) {
     return !!task && (task.id === actor.taskId || task.assigneeSessionId === actor.id ||
@@ -6250,6 +6323,23 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     askWait,
     resumeWaits,
     userPlanMessage,
+    stopTeam(id, { planId, revision }) {
+      const owner = sessions.get(id);
+      const plan = scheduler.ownerPlan(id);
+      if (owner.virtual || owner.kind !== 'chat' || owner.archived ||
+          (plan?.id ?? '') !== planId || (plan?.revision ?? 0) !== revision) {
+        fail(409, 'План изменился. Проверьте текущий состав команды.');
+      }
+      const active = descendants(owner).filter(s => !s.archived && s.kind === 'chat' &&
+        (sessions.isRunning(s.id) || s.executionQueued || s.waitingFor || s.status === 'running' ||
+          s.bgShells?.length || s.plan && s.parentId === id && s.plan.planId === plan?.id &&
+          plan.nodes.some(n => n.sessionId === s.id && n.attemptId === s.plan.attemptId && ['running', 'verifying'].includes(n.state))));
+      // Stop the recipient first. Terminal reports must not wake it up again.
+      sessions.stop(id, { byUser: true });
+      if (plan && !plan.settledAt) scheduler.cancelPending(plan);
+      for (const child of active.reverse()) sessions.stop(child.id, { byUser: true });
+      return { stopped: active.map(s => s.id) };
+    },
     sessionFacilities(session, nodeId) {
       if (!nodeId) return inspectFacilities(session, {});
       const member = teamMembership(session);
@@ -6292,6 +6382,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           tool.description = 'Resolve a pending WorkRun strategy once before plan admission.';
           tool.inputSchema = obj({ finding: tool.inputSchema.properties.finding }, ['finding']);
         }
+      }
+      if (caller && smartEnabled(config, 'advice')) for (const tool of tools) {
+        const hint = guidance.forTool(tool);
+        if (hint) tool.description += ' ' + hint;
       }
       return tools;
     },
@@ -6564,6 +6658,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const key = tasks.key(task);
       const team = [s, ...descendants(s)];
       const ids = new Set(team.map(member => member.id));
+      const current = new Set(s.orchestrationPlan?.nodes.map(n => n.sessionId));
+      const assignedHere = t => t?.planAssignment && ids.has(t.assigneeSessionId);
+      const oldGoal = s.taskId && tasks.find(s.taskId);
+      if (oldGoal && oldGoal.id !== task.id && !oldGoal.planAssignment) fail(409, 'Чат уже связан с другой задачей.');
       const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const hasKey = branch => new RegExp(`(^|[^A-Za-z0-9])${esc}($|[^A-Za-z0-9])`, 'i').test(branch);
       const pairs = await Promise.all(db.workspaces.filter(w => w.isGit).map(async ws => [ws, await git.worktrees(ws.path).catch(() => [])]));
@@ -6572,20 +6670,37 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       for (const [ws, list] of pairs) for (const wt of list) {
         const createdHere = ids.has(worktreeMeta(wt.path)?.createdBySession);
         const selected = !s.atRoot && samePath(s.worktreePath || s.cwd, wt.path);
-        const assigned = team.some(member => member.role === 'worker' && member.inWorktree && samePath(member.worktreePath || member.cwd, wt.path));
+        const members = team.filter(member => samePath(member.worktreePath || member.cwd, wt.path));
+        const writers = members.filter(member => member.role === 'worker' && member.inWorktree);
+        const assigned = writers.length > 0;
+        if (!selected && assigned && writers.every(member => member.plan?.planId === s.orchestrationPlan?.id &&
+            member.plan && !current.has(member.id))) continue;
         if (!createdHere && !selected && !assigned) continue;
         let branch = wt.branch;
-        const otherTask = db.tasks.some(t => t.id !== task.id && t.worktrees?.some(row => samePath(row.path, wt.path))) ||
-          team.some(member => member.taskId && member.taskId !== task.id && samePath(member.worktreePath || member.cwd, wt.path));
-        if (rename && createdHere && !otherTask && !wt.main && branch && branch !== task.branch && !hasKey(branch)) {
+        const otherTask = db.tasks.some(t => t.id !== task.id && !assignedHere(t) && t.worktrees?.some(row => samePath(row.path, wt.path))) ||
+          members.some(member => member.taskId && member.taskId !== task.id && !assignedHere(tasks.find(member.taskId)));
+        const busy = () => db.sessions.some(chat => !chat.virtual && chat.cwd && samePath(chat.worktreePath || chat.cwd, wt.path) &&
+          (sessions.isRunning(chat.id) || chat.stopping || chat.waitingFor || chat.bgShells?.length));
+        if (rename && createdHere && !otherTask && !wt.main && branch && branch !== task.branch && !hasKey(branch) && !task.pr && !busy()) {
           const status = await git.status(wt.path).catch(() => null);
-          if (status?.branch === branch && !status.upstream && ids.has(worktreeMeta(wt.path)?.createdBySession)) {
+          const published = await git.git(wt.path, ['for-each-ref', '--format=%(refname)', 'refs/remotes'])
+            .then(r => r.stdout.trim().split('\n').some(ref => ref.trim().endsWith('/' + branch))).catch(() => true);
+          if (status?.branch === branch && !status.upstream && !published && ids.has(worktreeMeta(wt.path)?.createdBySession)) {
             const preferred = task.branch || await projectSettings?.gitRules?.branch(wt.path, task, key) ||
               render(gitCfg().branchTemplate, { key, id: task.id });
             const next = await git.uniqueBranch(wt.path, git.sanitizeBranch(preferred));
-            await git.git(wt.path, ['branch', '-m', branch, next]);
-            renamed.push(`${branch} → ${next}`);
-            branch = next;
+            if (!busy() && await git.currentBranch(wt.path) === branch && !busy()) {
+              await git.git(wt.path, ['branch', '-m', branch, next]);
+              renamed.push(`${branch} → ${next}`);
+              for (const member of members) if (member.branch === branch) sessions.update(member.id, { branch: next });
+              branch = next;
+            }
+          }
+        }
+        for (const writer of writers) {
+          const step = writer.taskId && tasks.find(writer.taskId);
+          if (assignedHere(step) && (!step.parentId || step.parentId === oldGoal?.id)) {
+            tasks.update(step.id, { parentId: task.id, branch }, 'harness');
           }
         }
         const index = worktrees.findIndex(row => samePath(row.path, wt.path));
@@ -6594,6 +6709,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         else worktrees[index] = { ...worktrees[index], ...entry };
       }
       tasks.update(task.id, { assigneeSessionId: s.id, worktrees, ...(task.branch || !worktrees[0]?.branch ? {} : { branch: worktrees[0].branch }), ...(task.workspaceId || !worktrees[0]?.workspaceId ? {} : { workspaceId: worktrees[0].workspaceId }), ...(s.atRoot ? { location: 'root' } : {}), ...(task.status === 'todo' || task.status === 'backlog' ? { status: 'in_progress' } : {}) }, 'harness');
+      if (oldGoal?.planAssignment && oldGoal.assigneeSessionId === s.id) tasks.update(oldGoal.id, { assigneeSessionId: null }, 'harness');
       sessions.update(s.id, { taskId: task.id });
       tasks.addLog(task.id, 'harness', `Задача привязана к чату «${s.title}»${worktrees.length ? `; рабочих деревьев: ${worktrees.length}` : ''}${renamed.length ? `; ветка: ${renamed.join(', ')}` : ''}`, 'bound', { sessionId: s.id, renamed });
       return { task: tasks.get(task.id), session: sessions.get(s.id), renamed, worktrees };

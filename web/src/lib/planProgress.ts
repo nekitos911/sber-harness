@@ -71,6 +71,11 @@ export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitR
   if (node.state === 'running' && s) {
     if (s.executionQueued || s.startWait) return fact('slot', 'queued', 'в очереди на запуск')
     if (s.phase === 'starting') return fact('starting', 'starting', 'запускается')
+    if (connected && s.status === 'idle' && !s.stalled && !s.interrupted) {
+      if (s.nativeWorkflow?.phase === 'reviewing') return fact('verifying', 'verifying', 'на ревью')
+      if (s.nativeWorkflow?.phase === 'verifying') return fact('verifying', 'verifying', 'проверка требований')
+      if (s.nativeWorkflow?.phase === 'blocked') return fact('blocked', 'blocked', 'требует внимания')
+    }
     if (connected && confirmedRunning(s)) return fact('running', 'running', 'в работе')
   }
   return fact('unknown', 'unknown', 'процесс не подтверждён')

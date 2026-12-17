@@ -117,12 +117,31 @@ test('a shared-folder plan pins an isolated writer to the fetched project base a
   assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
   const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === owner.id && s.plan));
   assert.notEqual(worker.cwd, repo);
+  const active = await state();
+  assert.equal(active.tasks.length, 0);
+  assert.equal(active.sessions.find(s => s.id === owner.id).taskId, null);
+  assert.equal(worker.taskId, null);
+  assert.match(worker.branch, /^feature\/project-writer/);
+  assert.doesNotMatch(worker.title, /\bT-\d+|assignment_/);
+  assert.equal((await h.api('POST', '/api/tasks', { title: 'First user card' })).body.id, 'T-1');
   assert.equal(gitIn(worker.cwd, 'rev-parse', 'HEAD'), latest);
   assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
   assert.equal(fs.readFileSync(path.join(repo, 'README.md'), 'utf8'), 'unfinished');
   const messages = (await h.api('GET', '/api/sessions/' + owner.id + '/messages')).body;
   assert.match(JSON.stringify(messages), /origin\/develop/);
   assert.match(JSON.stringify(messages), new RegExp(latest.slice(0, 8)));
+  await waitFor(async () => (await state()).sessions.find(s => s.id === owner.id)?.orchestrationPlan?.settledAt);
+  const saved = path.join(worker.cwd, 'report.md');
+  fs.writeFileSync(saved, 'user result');
+  const bound = await h.api('POST', '/api/sessions/' + owner.id + '/task', { ref: 'PROJ-960', rename: true });
+  assert.equal(bound.status, 200, JSON.stringify(bound.body));
+  assert.equal(bound.body.task.externalId, 'PROJ-960');
+  assert.equal(bound.body.task.branch, 'feature/PROJ-960');
+  assert.equal((await state()).sessions.find(s => s.id === worker.id).branch, 'feature/PROJ-960');
+  assert.equal(gitIn(worker.cwd, 'rev-parse', 'HEAD'), latest);
+  assert.equal(fs.readFileSync(saved, 'utf8'), 'user result');
+  const suggest = await h.api('GET', '/api/git/suggest?cwd=' + encodeURIComponent(worker.cwd));
+  assert.equal(suggest.body.key, 'PROJ-960');
 });
 
 test('a plan can use a separate user-selected implementation commit without refreshing it to the newer remote', async t => {
@@ -223,7 +242,7 @@ test('ACP team uses a pinned external SDD, creates an isolated developer and han
   const chosen = await ok(owner, 'workflow_skill', { name: 'team-method', phase: preflight.skillPhase, delivery: 'inline', reason: 'Prepare the acceptance plan' });
   assert.match(JSON.stringify(chosen), /PRIVATE_BODY_team-method/);
   const selected = { kind: 'sdd', workspaceId: spec.id, path: change, revision };
-  const prepare = args => ok(owner, 'workflow_prepare', { workspaceIds: [app.id], criteria: ['Keep order'], sources: [selected], ...args });
+  const prepare = args => ok(owner, 'workflow_prepare', { workspaceIds: [app.id], criteria: ['Keep order'], reviewRequired: true, sources: [selected], ...args });
   const sourceRefs = [{ messageId: preflight.workAssessment.sourceMessageId, fromLine: 1, toLine: 1 }];
   const coverage = { requirements: [{ id: 'keep-order', criterion: 'Keep order', sourceRefs }] };
   const prepared = await prepare({ coverage });
@@ -246,6 +265,7 @@ test('ACP team uses a pinned external SDD, creates an isolated developer and han
   }, { what: 'member ' + nodeId });
   const developer = await member('dev');
   const runningDev = await ready(developer.id);
+  assert.equal(runningDev.approvalMode, 'auto');
   const devPrompt = await waitFor(() => fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse)
     .find(row => row.sessionId === runningDev.externalSessionId)?.text);
   assert.match(devPrompt, /Координатор рекомендует.*code-method/);
@@ -264,12 +284,17 @@ test('ACP team uses a pinned external SDD, creates an isolated developer and han
   const read = await dev('workspace_ops', { action: 'read', path: 'README.md' });
   await dev('worktree_claim', { paths: ['README.md'] });
   await dev('workspace_ops', { action: 'write', path: 'README.md', text: 'first second\n', version: read.version });
+  const check = await tool(developer.id, 'workspace_ops', { action: 'check_start' });
+  assert.notEqual(check.status, 403, 'An assigned full-access writer can request the project check even with writePaths');
   const ids = setup.requirements.map(item => item.id);
   assert.ok(ids.length > 0);
   let attempt = await dev('workflow_begin_verify', {});
   if (attempt.phase === 'reviewing') {
-    const round = await waitFor(async () => (await state()).tasks.find(task => task.review?.workerSessionId === developer.id)?.review);
-    await ready(round.reviewerSessionId);
+    const round = await waitFor(async () => (await state()).sessions.find(s => s.id === developer.id)?.assignmentReview);
+    const assigned = await ready(round.reviewerSessionId);
+    assert.equal(assigned.approvalMode, 'auto');
+    assert.equal((await ok(assigned.id, 'whoami')).shell.available, true);
+    assert.notEqual((await tool(assigned.id, 'workspace_ops', { action: 'check_start' })).status, 403);
     assert.notEqual(round.reviewerSessionId, developer.id);
     await ok(round.reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED', findings: [], criteria: ids,
       summary: 'Review complete', reviewAttempt: round.attempt });
@@ -277,12 +302,17 @@ test('ACP team uses a pinned external SDD, creates an isolated developer and han
     attempt = await dev('workflow_begin_verify', {});
   }
   assert.ok(attempt.id, JSON.stringify(attempt));
-  for (const requirementId of ids) await dev('workflow_expect', { id: attempt.id, requirementId,
-    tool: 'test_behavior', input: { target: 'order' }, expect: { path: ['ordered'], op: 'equals', value: true } });
+  assert.equal(attempt.ownerSessionId, developer.id);
+  const probes = [];
+  for (const requirementId of ids) probes.push(await dev('workflow_expect', { id: attempt.id, requirementId,
+    tool: 'test_behavior', input: { target: 'order' }, expect: { path: ['ordered'], op: 'equals', value: true } }));
+  const claims = ids.map((id, i) => ({ id, evidence: [probes[i].id] }));
+  assert.equal((await tool(developer.id, 'workflow_verify', { id: attempt.id, outcome: 'passed', items: claims })).status, 409);
   fs.writeFileSync(path.join(root, developer.id + '.check'), '');
   const evidence = await waitFor(async () => (await messages(developer.id)).find(m => m.tool?.name === 'test_behavior' && m.tool.status === 'ok'));
   const verdict = await dev('workflow_verify', { id: attempt.id, outcome: 'passed',
-    items: ids.map(id => ({ id, evidence: [evidence.id] })) });
+    items: claims });
+  assert.ok(evidence.id);
   assert.equal(verdict.trust, 'observed-tools');
   await dev('worker_done', { status: 'done', criteria: ['Keep order'], attemptId: developer.plan.attemptId, summary: 'Test passed' });
   fs.writeFileSync(path.join(root, developer.id), '');
@@ -290,6 +320,9 @@ test('ACP team uses a pinned external SDD, creates an isolated developer and han
   await ready(reviewer.id);
   assert.notEqual(developer.id, reviewer.id);
   assert.equal(reviewer.readOnly, true);
+  assert.equal(reviewer.approvalMode, 'auto');
+  assert.equal((await ok(reviewer.id, 'whoami')).shell.available, true);
+  assert.notEqual((await tool(reviewer.id, 'workspace_ops', { action: 'check_start' })).status, 403);
   const reviewed = await ok(reviewer.id, 'workspace_ops', { action: 'read', path: 'README.md' });
   assert.equal(reviewed.content.trim(), 'first second');
   assert.equal((await tool(reviewer.id, 'workspace_ops', { action: 'write', path: 'README.md', text: 'no', version: reviewed.version })).status, 403);

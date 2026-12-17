@@ -138,7 +138,8 @@ test('a planned reader uses owned scratch and cannot mutate or follow a real jun
   assert.equal((await h.api('POST', `/api/sessions/${lead.id}/messages`, {
     text: 'Сделай задачу, не задавай вопросов, сам решай как лучше', clientMessageId: 'natural-no-questions',
   })).status, 200);
-  assert.equal((await h.api('PATCH', `/api/sessions/${reader.id}`, { autonomy: 'consult' })).status, 403);
+  assert.equal((await h.api('PATCH', `/api/sessions/${reader.id}`, { autonomy: 'consult' })).status, 200);
+  assert.equal((await h.api('PATCH', `/api/sessions/${reader.id}`, { autonomy: 'inherit' })).body.autonomy, 'no_questions');
   assert.equal((await call(reader.id, 'ask', { question: 'Which temporary file name?' })).body.state, 'blocked');
   assert.ok(!(await h.api('GET', `/api/sessions/${reader.id}/messages`)).body.some((item) => item.kind === 'question'));
   assert.equal((await h.api('POST', `/api/sessions/${lead.id}/messages`, {

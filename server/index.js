@@ -1198,7 +1198,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     cursor: bus.cursor,
     defaultProjectsDir: defaultProjectsDir(),
     executionBudget: sessions.executionStats(),
-    tasks: db.tasks,
+    tasks: db.tasks.filter(t => !t.planAssignment),
     workspaces: db.workspaces,
     sessions: sessions.views(),
     notifications: db.notifications,

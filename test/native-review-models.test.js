@@ -98,8 +98,11 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
   if (!planned) fs.appendFileSync(path.join(repo, 'README.md'), '\nKeep TTL\n');
   const begin = () => tool(id, 'workflow_begin_verify', {});
   const review = async (previous, criteria = ['task:1']) => {
-    const task = await waitFor(async () => (await state()).tasks.find(x => x.review?.state === 'reviewing' && x.review.reviewerSessionId && x.review.reviewerSessionId !== previous));
-    const { reviewerSessionId, attempt } = task.review;
+    const { reviewerSessionId, attempt } = await waitFor(async () => {
+      const current = await state();
+      return [...current.tasks.map(t => t.review), ...current.sessions.map(s => s.assignmentReview)]
+        .find(r => r?.state === 'reviewing' && r.reviewerSessionId && r.reviewerSessionId !== previous);
+    });
     const run = await waitFor(() => runs().find(x => x.id === reviewerSessionId));
     const seen = await waitFor(async () => {
       const own = (await state()).sessions.find(s => s.id === reviewerSessionId);
@@ -250,7 +253,7 @@ for (const [profile, risks, implementation] of [
   assert.equal(candidate.nativeWorkflow.profile, profile);
   const plan = await h.tool(h.id, 'submit_plan', { nodes: [
     { id: 'research', goal: 'Locate existing TTL entrypoint', access: 'read', workspaceId: h.workspaceIds[1], acceptance: ['Identify source'] },
-    { id: 'implement', goal: 'Implement fallback read', access: 'write', profile: 'file-worker', workspaceId: h.workspaceIds[0], acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
+    { id: 'implement', goal: 'Implement fallback read', access: 'write', profile: profile === 'STANDARD' ? profile : 'file-worker', workspaceId: h.workspaceIds[0], acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] },
   ] });
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const dispatched = await waitFor(async () => {
@@ -263,6 +266,21 @@ for (const [profile, risks, implementation] of [
   assert.equal(reader.readOnly, true);
   assert.equal(h.runs().find(run => run.id === dispatched.research).requested, alternative);
   assert.equal(h.runs().find(run => run.id === dispatched.implement).requested, implementation);
+});
+
+test('a revised plan withdraws its superseded queued summary but preserves user messages', async t => {
+  const h = await setup(t, { planned: 'single', risks: [] });
+  const writer = { id: 'write', goal: 'Preserve TTL', access: 'write', profile: 'no-such-profile',
+    workspaceId: h.workspaceIds[0], acceptance: ['Keep TTL'], requirementIds: ['keep-ttl'] };
+  const plan = await h.tool(h.id, 'submit_plan', { nodes: [writer] });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const receipt = 'plan-summary-' + plan.body.id + '-1';
+  const queue = async () => (await h.state()).sessions.find(s => s.id === h.id).queue;
+  await waitFor(async () => (await queue()).some(i => i.clientMessageId === receipt), { what: 'pending summary' });
+  const revision = await h.tool(h.id, 'revise_plan', { revision: 1, nodes: [{ ...writer, profile: 'file-worker' }] });
+  assert.equal(revision.status, 200, JSON.stringify(revision.body));
+  assert.ok(!(await queue()).some(i => i.clientMessageId === receipt));
+  assert.ok((await h.api('GET', '/api/sessions/' + h.id + '/messages')).body.some(i => i.from === 'user'));
 });
 
 test('target repository discovery and profile preflight keep independent nodes running', async t => {
@@ -365,7 +383,7 @@ for (const recovery of ['unchanged', 'automatic cross', 'strict cross']) test(re
   const criteria = prepared.body.requirements.map(({ id }) => id);
   const first = await h.review(undefined, criteria);
   assert.equal((await first.report(finding)).body.secondReviewPending, true);
-  await waitFor(async () => (await h.state()).tasks.some(task => task.review?.reviewerSessionId && task.review.reviewerSessionId !== first.id));
+  await waitFor(async () => (await h.state()).sessions.some(s => s.assignmentReview?.reviewerSessionId && s.assignmentReview.reviewerSessionId !== first.id));
   assert.equal((await h.api('POST', '/api/sessions/' + first.id + '/stop')).status, 200);
   const second = await h.review(first.id, criteria);
   const ids = [research.id, second.id];

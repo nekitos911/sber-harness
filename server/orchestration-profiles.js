@@ -63,17 +63,22 @@ export function createWorkerProfiles({ config, routing, mcp, sessions, tasks, fi
   function assignmentActor(owner, node, cwd, agent, profile = node.profile && loadProfile(config.agents[agent], cwd, node.profile)) {
     const write = node.access === 'write';
     const delegated = write && routedCoordinator(owner) && routing?.writerApproval(owner, node.workspaceId);
-    const policy = executionPolicy(config, { caller: owner, agent, requested: write ? profile?.meta.approvalMode : 'default',
+    const policy = executionPolicy(config, { caller: owner, agent, requested: write ? profile?.meta.approvalMode : 'default', preset: write && !!profile,
       readOnly: !write, delegatedMode: delegated && (agent === owner.agent ? delegated : owner.approvalMode || 'default') || null });
     const actor = { agent, role: 'worker', kind: 'chat', parentId: owner.id, cwd, workspaceId: node.workspaceId, profile: node.profile,
       approvalMode: policy.mode, readOnly: policy.readOnly, plan: { access: node.access } };
     const agentCfg = config.agents[agent];
     // requiredMcp describes evidence. The full-access parent's existing
     // connections determine which other operations the worker can call.
-    if (node.access === 'read' && !profile && !node.profile &&
-        !['reviewer', 'auditor'].includes(node.teamRole) && agent === owner.agent &&
+    const review = ['reviewer', 'auditor', 'tester'].includes(node.teamRole) && !node.read_only &&
+      profile?.meta.approvalMode !== 'plan' && !!findWs(node.workspaceId)?.isGit;
+    if (node.access === 'read' && !node.read_only && (review || !profile && !node.profile) && agent === owner.agent &&
         agentCfg?.launcher === 'gigacode' && agentCfg.transport === 'acp' && config.orchestration?.strategy !== 'plan' &&
-        sessions.fullTeamAccess(owner) && sessions.chatTrusted(actor)) {
+        sessions.fullTeamAccess(owner, review) && sessions.chatTrusted(actor)) {
+      if (review) {
+        actor.plan.reviewChecks = true;
+        actor.approvalMode = owner.delegatedApprovalMode ?? owner.approvalMode ?? agentCfg.approvalMode;
+      }
       const parent = resolveMcpAccess(config, { session: owner, agentCfg });
       const project = resolveMcpAccess(config, { session: actor, agentCfg });
       const servers = parent.declaredNames.filter(server => parent.permission(server).available && project.definitionOf(server) &&

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createAcp } from '../server/acp.js';
-import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 // Synthetic permission requests using the envelope of the existing reconstructed ACP fixture.
 const request = fs.readFileSync(new URL('./fixtures/gigacode.acp-toolcall.ndjson', import.meta.url), 'utf8')
@@ -348,6 +348,60 @@ test('a planned writer uses the same enabled MCP as the full-access lead even wi
   assert.ok(history.some(m => m.tool?.name === name && m.tool.status === 'ok' && m.tool.autoApproved),
     JSON.stringify(history.map(m => [m.kind, m.tool?.name, m.tool?.status, m.tool?.autoApproved])));
   assert.ok(!history.some(m => m.permission));
+});
+
+test('a project role preset does not silently downgrade a full-access assignment or pause its public MCP', async t => {
+  const { h, ws, state, call, lead, repo } = await routedFixture(t);
+  const profiles = path.join(repo, '.gigacode', 'agents');
+  fs.mkdirSync(profiles, { recursive: true });
+  fs.writeFileSync(path.join(profiles, 'builder.md'), '---\nname: builder\napprovalMode: default\n---\nBuild the assigned files.');
+  gitIn(repo, 'add', '.gigacode/agents/builder.md');
+  gitIn(repo, 'commit', '-qm', 'Fixture role');
+  const result = await call('submit_plan', { scopeFromNodes: true, nodes: [{ id: 'build', workspaceId: ws.id,
+    goal: 'Build #mcp-permission #end-turn', access: 'write', writePaths: ['result.md'], profile: 'builder', acceptance: ['build'] }] });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const writer = await waitFor(async () => (await state()).find(s => s.parentId === lead.id && s.turnCount));
+  assert.equal(writer.approvalMode, 'auto');
+  assert.equal(writer.profile, 'builder');
+  await waitFor(async () => {
+    const history = (await h.api('GET', '/api/sessions/' + writer.id + '/messages')).body;
+    assert.ok(!history.some(m => m.permission));
+    return history.some(m => m.tool?.name === name && m.tool.status === 'ok' && m.tool.autoApproved);
+  }, { what: 'automatic inherited permission' });
+});
+
+test('stop-team cancels the pending permission and dependent steps of this revision only', async t => {
+  const { h, ws, state, call, lead } = await routedFixture(t, { approvalMode: 'default' });
+  const node = { workspaceId: ws.id, access: 'write', acceptance: ['verified'] };
+  const result = await call('submit_plan', { scopeFromNodes: true, nodes: [
+    { ...node, id: 'build', writePaths: ['result.md'], goal: 'Inspect #mcp-permission #end-turn' },
+    { ...node, id: 'review', access: 'read', goal: 'Check the result', dependencies: ['build'] },
+  ] });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const writer = await waitFor(async () => (await state()).find(s => s.parentId === lead.id && s.waitingFor === 'permission'));
+  const owner = (await state()).find(s => s.id === lead.id);
+  const setAutonomy = (id, autonomy) => h.api('PATCH', '/api/sessions/' + id, { autonomy });
+  assert.equal(writer.autonomy, owner.autonomy);
+  assert.equal((await setAutonomy(writer.id, 'consult')).body.autonomy, 'consult');
+  assert.equal((await setAutonomy(lead.id, 'no_questions')).body.autonomy, 'no_questions');
+  assert.equal((await state()).find(s => s.id === writer.id).autonomy, 'consult');
+  const back = await setAutonomy(writer.id, 'inherit');
+  assert.equal(back.body.autonomy, 'no_questions');
+  assert.equal(back.body.autonomyInherited, true);
+  const { id: planId, revision } = owner.orchestrationPlan;
+  const url = '/api/sessions/' + lead.id + '/stop-team';
+  assert.equal((await h.api('POST', url, { planId, revision: revision + 1 })).status, 409);
+  assert.equal((await state()).find(s => s.id === writer.id).waitingFor, 'permission');
+  const stopped = await h.api('POST', url, { planId, revision });
+  assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
+  await waitFor(async () => {
+    const team = await state();
+    const current = team.find(s => s.id === lead.id);
+    const child = team.find(s => s.id === writer.id);
+    return current.status === 'stopped' && child.status === 'stopped' && !child.waitingFor &&
+      current.orchestrationPlan.nodes.every(n => n.state === 'cancelled') && current.orchestrationPlan.settledAt;
+  }, { what: 'stopped owner, worker and dependent step' });
+  assert.equal((await state()).filter(s => s.parentId === lead.id).length, 1);
 });
 
 test('a read-only project step can validate via the exact shared MCP without a repository write grant', async t => {

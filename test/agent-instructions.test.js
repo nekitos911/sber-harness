@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildAgentInstructions, capabilityHint, nativeStageInstructions } from '../server/agent-instructions.js';
+import { ASSESS, buildAgentInstructions, capabilityHint, nativeStageInstructions, SKILLS } from '../server/agent-instructions.js';
+
+test('assessment examples include real IDs and checking for relevant skills precedes a read-only audit', () => {
+  const prompt = ASSESS('m_real_42');
+  const example = JSON.parse(prompt.match(/\{"finding":"answer"[^}]*\}/)?.[0] ?? '{}');
+  assert.deepEqual(example, { finding: 'answer', source_message_id: 'm_real_42' });
+  assert.match(SKILLS, /аудит/);
+  assert.doesNotMatch(SKILLS, /superpowers|ponytail|full-task/i);
+});
 
 test('the capability hint depends only on access and publishes no connection names', () => {
   const allowed = new Set(['docs-local', 'code_index', 'unsafe\ntext']);

@@ -394,6 +394,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     return (await routing.open(root, 'Продолжи текущую работу', { agent: session.agent, model: session.model }, { workRunId: session.routingId }, session)).session;
   });
   route('POST', '/api/sessions/:id/stop', ({ params }) => sessions.stop(params.id, { byUser: true }));
+  route('POST', '/api/sessions/:id/stop-team', ({ params, body }) =>
+    orch.stopTeam(params.id, check(body, { planId: 'string', revision: 'number' })));
   route('GET', '/api/sessions/:id/turn-prs', async ({ params, query, req }) => {
     if (decodeURIComponent(req.url.split('/')[3]) !== params.id) fail(409, 'Чат изменился.');
     const session = sessions.get(params.id);

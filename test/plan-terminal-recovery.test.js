@@ -24,9 +24,10 @@ test('losing a current reviewer closes its plan attempt and only reports one pla
   const submitted = await tool('submit_plan', { nodes });
   assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
   const activeReview = async () => waitFor(async () => {
-    const { tasks, sessions } = await state();
-    const card = tasks.find(item => item.review?.state === 'reviewing');
-    return card && sessions.some(s => s.id === card.review.reviewerSessionId && s.pid) && card;
+    const { sessions } = await state();
+    const worker = sessions.find(item => item.assignmentReview?.state === 'reviewing');
+    return worker && sessions.some(s => s.id === worker.assignmentReview.reviewerSessionId && s.pid) &&
+      { id: worker.assignmentId, review: worker.assignmentReview };
   }, { what: 'a running reviewer' });
   const first = await activeReview();
   assert.deepEqual((await plan()).nodes.map(n => n.state), ['verifying', 'pending']);
@@ -37,7 +38,7 @@ test('losing a current reviewer closes its plan attempt and only reports one pla
     return current.nodes.every(n => n.state === 'blocked') && current;
   }, { timeout: 3000, what: 'the blocked author and its blocked dependent' });
   assert.equal(finished.nodes[1].sessionId, undefined);
-  const card = async () => (await state()).tasks.find(item => item.id === first.id);
+  const card = async () => ({ review: (await state()).sessions.find(item => item.assignmentId === first.id && item.assignmentReview)?.assignmentReview });
   assert.equal((await card()).review.state, 'review_stopped');
   const outcomes = async () => (await h.api('GET', '/api/sessions/' + owner + '/messages')).body
     .filter(m => m.clientMessageId === `plan-summary-${submitted.body.id}-1`);

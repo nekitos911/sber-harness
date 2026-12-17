@@ -20,7 +20,8 @@ import type { DiffLine } from '../../lib/diff'
 import { Markdown } from '../Markdown'
 import { editLines, SERVICE_FILE } from '../chat/Turn'
 import { TeamTreeList } from './TeamTrees'
-import { workerName, workerPlan } from '../../lib/workerName'
+import { planRole, workerName, workerPlan } from '../../lib/workerName'
+import { planHeadline } from '../../lib/planCaption'
 import { nodeStatus } from '../../lib/planProgress'
 import { PlanProgress } from '../PlanProgress'
 import { ScrollList } from '../ScrollList'
@@ -50,22 +51,29 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
   const ownNode = owner?.orchestrationPlan?.nodes.find(n => n.sessionId === session.id)
   const plan = session.orchestrationPlan
   const first = original ?? (list && firstTask(list))
-  const t = first ? chatTask(first, task) : null
+  const t = ownNode ? { head: planHeadline(ownNode.goal), full: ownNode.goal }
+    : session.role === 'reviewer' && session.parentId ? { head: session.title, full: session.title }
+    : first ? chatTask(first, task) : null
   const snapshot = workSnapshot(session, tail ?? list ?? [], nodes.map(n => n.s))
   const hasPlan = !!plan?.nodes.length || !!session.planOpen?.some(step => step.trim())
+  const step = session.status === 'done' || hasPlan && session.status === 'running' &&
+    !session.waitingFor && !session.stalled && !tail?.some(m => m.turn === session.turnCount && m.tool?.status === 'running') ? '' : snapshot.step
 
   return (
     <div className="ov">
       <section className="wpanel-section ov-goal">
         <h3 className="sr-only">Цель</h3>
-        {!list ? <Skeleton rows={2} label="Загрузка чата…" />
-          : t?.head ? <TaskFold overview head={t.head} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
+        {owner && ownNode && <div className="ov-assignment">
+          <strong>{planRole(owner.orchestrationPlan!, ownNode) || 'Исполнитель'}</strong>
+          <button type="button" className="link-file" onClick={() => openSession(owner.id)}>К координатору <ArrowRight aria-hidden /></button>
+        </div>}
+        {!list && !t ? <Skeleton rows={2} label="Загрузка чата…" />
+          : t?.head ? <TaskFold overview head={planHeadline(t.head)} full={t.full} onTop={() => first && gotoMessage(sessionId, first.id)} />
             : <p className="muted">{nodes.length ? session.title : 'У чата пока нет задачи.'}</p>}
         <Attention session={session} nodes={nodes} messages={list} />
         {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={session} />}
-        {(snapshot.step || snapshot.result || snapshot.totals) && <div className="ov-snapshot">
-          {snapshot.step && <div><strong>Текущий шаг</strong><span>{snapshot.step}</span></div>}
-          {snapshot.totals && <div><strong>Итоги команды</strong><span>{snapshot.totals}</span></div>}
+        {(step || snapshot.result) && <div className="ov-snapshot">
+          {step && <div><strong>Текущий шаг</strong><span>{step}</span></div>}
           {snapshot.result && <div><strong>{snapshot.label}</strong>
             {snapshot.messageId ? <button type="button" className="link-file" onClick={() => gotoMessage(sessionId, snapshot.messageId!)}>
               {snapshot.result}
@@ -88,11 +96,8 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
         {session.nativeWorkflow && <h3 className="ov-stage">{workflowStage(session.nativeWorkflow)}</h3>}
         {session.nativeWorkflow && <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />}
         {task?.review?.state === 'changes_requested' && <ReviewFindings review={task.review} />}
-        {owner && ownNode && <div className="panel-facts"><strong>{ownNode.goal.split('\n')[0]}</strong>
-          <span>{nodeStatus(ownNode, session)}</span>
-          {ownNode.evidence?.summary && <p>{ownNode.evidence.summary}</p>}
-          <button type="button" className="link-file" onClick={() => openSession(owner.id)}>К координатору</button>
-        </div>}
+        {ownNode && !snapshot.step && !snapshot.result && <p className="muted">{nodeStatus(ownNode, session)}</p>}
+        {session.report?.verdict === 'INCONCLUSIVE' && <p className="ov-stage-reason">{session.report.reason}</p>}
       </section>
       <WorkerSections nodes={nodes} session={session} registry={registry} />
       {work.workspaces.some((w) => w.kind === 'root' && wtKey(w.path) === wtKey(session.cwd))
@@ -185,7 +190,7 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
     </p>}
     <Disclosure className="ov-plan" open={open} onToggle={setOpen} summary={<>
       {!!workflow.openIssues && <strong>Открытые замечания · {workflow.openIssues}</strong>}
-      {required > 0 ? <span className={workflow.openIssues ? 'muted num' : 'num'}>Подтверждено требований {verified} из {required}</span>
+      {required > 0 ? <>{!workflow.openIssues && <strong>Требования</strong>}<span className="muted num">{verified} из {required}</span></>
         : !workflow.openIssues && <strong>Подробности проверки</strong>}
     </>}>
     {issues.length > 0 && <ScrollList size={5} items={issues} render={(issue) => {
@@ -300,9 +305,9 @@ function WorkerSections({ nodes, session, registry }: {
   return <section className="wpanel-section ov-workers">
     <Disclosure defaultOpen={!session.orchestrationPlan && (nodes.some(({ s }) => workerGroup(s, sessionVisualState(s)) !== 'done') ||
       items.some((s) => registryGroup(s.state) !== 'done'))} summary={<><strong>Команда</strong>
-      {summary && <span className="muted ov-section-end ellipsis" data-tip={summary}>{summary}</span>}
-      <span className="muted num">{total}</span>
+      <span className="muted ov-section-end num" data-tip={summary || undefined}>{total}</span>
     </>}>
+      {summary && <p className="ov-team-summary">{summary}</p>}
       {GROUPS.map(([group, label]) => {
         const chats = nodes.filter(({ s }) => workerGroup(s, sessionVisualState(s)) === group)
         const internal = items.filter((s) => registryGroup(s.state) === group)
@@ -335,7 +340,7 @@ export function TaskFold({ head, full, onTop, open: controlled, onToggle, overvi
   const toggle = () => { setOwn(!open); onToggle?.(!open) }
   return (
     <div className="task-fold" data-open={open || undefined}>
-      <button type="button" className="task-fold-head" aria-expanded={open} onClick={toggle} data-tip={overview ? head : open ? 'Свернуть' : 'Показать задачу целиком'}>
+      <button type="button" className="task-fold-head" aria-expanded={open} onClick={toggle} data-tip={overview ? undefined : open ? 'Свернуть' : 'Показать задачу целиком'}>
         <ChevronRight className="chev" aria-hidden />
         <span className="ellipsis">{head}</span>
       </button>

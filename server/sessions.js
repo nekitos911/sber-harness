@@ -381,7 +381,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (s.workflowVerifier || s.sddParticipant) return 'Независимая проверка принимает только назначенную постановку.';
     return null;
   }
-  const autonomy = (s) => leadOf(s, { includeArchived: true }).autonomy ?? 'independent';
+  // An unset child follows the nearest explicit choice, including after reload.
+  function autonomy(s) {
+    const seen = new Set();
+    while (s && !seen.has(s.id)) {
+      if (autonomyModes.has(s.autonomy)) return s.autonomy;
+      seen.add(s.id);
+      s = s.parentId && find(s.parentId);
+    }
+    return 'independent';
+  }
   const continuityId = (sid) => {
     const seen = new Set([sid]);
     let root = find(sid)?.continuityRootId;
@@ -730,7 +739,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     !s.virtual && !s.system && !s.investigationOnly && !s.blindReview && !s.workflowVerifier && !s.sddParticipant &&
     !s.sddImplementationOwner && !s.targetRepair && !s.reconciliation && !s.acpRecovery && !s.startBlocked;
   const approvalRestricted = (s) => !!(planning() || teamLead(s) && !projectTeam(s) || s.investigationOnly || documentationOnly(s) || nativeLead(s) ||
-    s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read');
+    (s.readOnly || s.plan?.access === 'read') && !s.plan?.reviewChecks || s.role === 'reviewer' && !s.reviewAttempt);
 
   const restrictedApprovalMode = (s, requested) => planning() || s.investigationOnly ? 'plan' :
     routedApprovalMode(s.workflow?.approvalMode || requested);
@@ -819,7 +828,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const preparing = db.acpInFlight?.[s.id];
     const cancellable = preparing?.stage === 'preparing' && !s.stopping && preparing.turn === rt.get(s.id)?.turn
       ? preparing.items.filter(item => item.clientMessageId && !deliveryCancelled(s.id, item)).map(item => item.clientMessageId) : [];
-    return { ...s, steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
+    const assignment = s.taskId && db.tasks.find(t => t.id === s.taskId && t.planAssignment);
+    const round = assignment?.review;
+    return { ...s, ...(assignment && { taskId: null, assignmentId: assignment.id,
+      ...(round?.workerSessionId === s.id && { assignmentReview: { state: round.state, attempt: round.attempt, reviewerSessionId: round.reviewerSessionId } }) }),
+      steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
       ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s, batch),
       ...(s.acpRecovery && s.launcherId === 'gigacode' && gigaContextTooLarge(s.acpRecovery.detail) &&
         { acpRecovery: { ...s.acpRecovery, contextTooLarge: true } }),
@@ -828,7 +841,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ...(pushReviewRevision && { pushReviewRevision }),
       ...(liveTokenDays && { liveTokenDays }),
       ...(cancellable.length && { cancellableDeliveryIds: cancellable }),
-      openQuestionRefs, autonomy: autonomy(s), approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
+      openQuestionRefs, autonomy: autonomy(s), autonomyInherited: !!s.parentId && !autonomyModes.has(s.autonomy),
+      approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
       ...(s.kind === 'chat' && !s.virtual && sessionTransport(s) === 'acp' ? { acpConnection: {
         ...acp.state(s.id), waiting: wait === 'memory' || wait === 'provider',
         waitReason: wait === 'memory' ? 'memory' : wait === 'provider' ? 'capacity' : null,
@@ -955,17 +969,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function fullTeamAccess(s, forLocalTools = false) {
     const owner = s?.parentId ? find(s.parentId) : s;
     if (!owner || planning() || !(routedCoordinator(owner) && owner.atRoot || projectTeam(owner)) ||
-        !FULL_ACCESS_MODES.includes(owner.delegatedApprovalMode ?? owner.approvalMode) || owner.workRoute?.state !== 'ready' ||
+        !FULL_ACCESS_MODES.includes(owner.delegatedApprovalMode ?? owner.approvalMode ?? config.agents[owner.agent]?.approvalMode) || owner.workRoute?.state !== 'ready' ||
         owner.workRoute.executionMode === 'plan' || owner.approvalMode === 'plan' || owner.archived ||
         owner.interrupted || owner.startBlocked || owner.acpRecovery || owner.stopping || owner.status === 'stopped' ||
       (owner.workflow && !(forLocalTools && implementationWorkflow(owner))) ||
       owner.investigationOnly || owner.parentId || !chatAccess(owner).trusted) return false;
     if (s === owner) return true;
     const node = s.plan && owner.orchestrationPlan?.nodes.find(n => n.id === s.plan.nodeId);
-    return !!(node && !['reviewer', 'auditor'].includes(node.teamRole) && s.role === 'worker' && !s.archived && !s.stopping && !s.interrupted && !s.startBlocked &&
+    const review = s.plan?.reviewChecks && s.plan.access === 'read' && node &&
+      ['reviewer', 'auditor', 'tester'].includes(node.teamRole) && node.state === 'running' && FULL_ACCESS_MODES.includes(s.approvalMode);
+    return !!(node && (review || !['reviewer', 'auditor'].includes(node.teamRole)) && s.role === 'worker' && !s.archived && !s.stopping && !s.interrupted && !s.startBlocked &&
       !s.acpRecovery && !s.investigationOnly && !s.sddParticipant && !s.blindReview && !s.workflowVerifier &&
       !s.independentReview && (!s.workflow || forLocalTools && implementationWorkflow(s)) &&
-      !s.profile && s.approvalMode !== 'plan' && s.agent === owner.agent &&
+      (!s.profile || review || s.plan.access === 'write' && FULL_ACCESS_MODES.includes(s.approvalMode)) && s.approvalMode !== 'plan' && s.agent === owner.agent &&
       s.plan.planId === owner.orchestrationPlan?.id && hooks.delegationOwner?.(s) && chatAccess(s).trusted);
   }
 
@@ -990,7 +1006,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   // Recheck the live plan on each grant, including turns after answers.
+  function reviewAccess(s) {
+    if (!s?.reviewAttempt || s.role !== 'reviewer' || s.readOnly || s.archived || s.stopping || s.interrupted ||
+        s.investigationOnly || s.acpRecovery || s.workflowVerifier || s.reconciliation || s.startBlocked ||
+        planning() || !FULL_ACCESS_MODES.includes(s.approvalMode) || !chatAccess(s).trusted) return false;
+    const owner = hooks.reviewOwner?.(s);
+    return !!owner && owner.agent === s.agent && !owner.readOnly && !owner.stopping && !owner.archived &&
+      !owner.interrupted && !owner.acpRecovery && !owner.startBlocked && owner.status !== 'stopped' &&
+      FULL_ACCESS_MODES.includes(owner.approvalMode ?? config.agents[owner.agent]?.approvalMode) &&
+      chatAccess(owner).trusted && (!owner.plan || fullTeamAccess(owner, true));
+  }
+
   function rootToolSession(s) {
+    if (s.plan?.reviewChecks && fullTeamAccess(s, true)) return { ...s, fullReview: true, delegatedApprovalMode: s.approvalMode };
+    if (reviewAccess(s)) return { ...s, fullReview: true, delegatedApprovalMode: s.approvalMode };
     if (s.plan?.access === 'write' && !s.readOnly && FULL_ACCESS_MODES.includes(s.approvalMode) && fullTeamAccess(s, true)) {
       return { ...s, fullTeamWriter: true, delegatedApprovalMode: s.approvalMode };
     }
@@ -1009,7 +1038,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   function rootToolsFor(s, profile = config.agents[s.agent]) {
     if (!profile || profile.enabled === false || planning()) return [];
-    if (s.plan || projectTeam(s)) return rootNativeTools(rootToolSession(s), profile);
+    if (s.plan || s.reviewAttempt || projectTeam(s)) return rootNativeTools(rootToolSession(s), profile);
     if (!routedCoordinator(s) || !s.atRoot) return [];
     const root = db.workspaces.find(w => w.id === s.workspaceId && w.kind === 'root');
     const run = db.workRuns?.[s.routingId];
@@ -1072,7 +1101,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!profile || profile.enabled === false || !owner) return null;
       return resolveMcpAccess(config, { session: owner, agentCfg: profile, cliReadsFile: cliReadsMcpFile(config, profile) });
     };
-    const parentAtStart = assignment && parentAccess(parent);
+    const parentAtStart = (assignment || s.reviewAttempt) && parentAccess(parent);
     const externalMcpPermission = (server, name) => {
       const current = find(s.id);
       if (!fence || !turn || r.turn !== turn || !r.running || r.closedEarly || r.stopRequested || r.recoveringAcp || r.compressing ||
@@ -1081,13 +1110,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           current.parentId !== s.parentId || current.workspaceId !== s.workspaceId || planning() ||
           !!current.plan !== !!assignment || current.acpRecovery || current.reconciliation || current.investigationOnly ||
           current.workflowVerifier || current.sddParticipant || documentationOnly(current) ||
-          !(routedCoordinator(current) && current.atRoot || projectTeam(current) || current.role === 'worker' && (!current.readOnly || assignment?.sharedMcp?.length)) ||
+          !(routedCoordinator(current) && current.atRoot || projectTeam(current) || reviewAccess(current) ||
+            current.role === 'worker' && (!current.readOnly || assignment?.sharedMcp?.length)) ||
           !access.permission(server).available) return null;
       const profile = config.agents[current.agent];
       if (!profile || profile.enabled === false || profile.launcher !== cfg.launcher) return null;
       const live = resolveMcpAccess(config, { session: current, agentCfg: profile, cliReadsFile: cliReadsMcpFile(config, profile) });
       if (!live.permission(server).available || !isDeepStrictEqual(access.definitionOf(server), live.definitionOf(server))) return null;
       let automatic = FULL_ACCESS_MODES.includes(externalMode(s, cfg)) && FULL_ACCESS_MODES.includes(externalMode(current, profile));
+      if (current.role === 'reviewer') {
+        const shared = grants => grants?.permission(server).available && isDeepStrictEqual(grants.definitionOf(server), live.definitionOf(server));
+        if (!automatic || !reviewAccess(current) || s.reviewAttempt !== current.reviewAttempt ||
+            parent !== find(current.parentId) || !shared(parentAtStart) || !shared(parentAccess(parent))) return null;
+      }
       if (assignment) {
         const owner = find(current.parentId);
         if (!owner || owner !== parent || !accessPolicy?.trusted || !chatAccess(current).trusted ||
@@ -1098,7 +1133,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const sharedGrant = actorAccess => actorAccess?.permission(server).available &&
           isDeepStrictEqual(actorAccess.definitionOf(server), live.definitionOf(server));
         if (scope === 'shared_read') {
-          return current.readOnly && current.agent === owner.agent && fullTeamAccess(current) &&
+          return current.readOnly && current.agent === owner.agent && fullTeamAccess(current, !!current.plan?.reviewChecks) &&
             FULL_ACCESS_MODES.includes(ownerApproval) &&
             sharedGrant(parentAtStart) && sharedGrant(parentAccess(owner)) ? 'auto' : null;
         }
@@ -2345,6 +2380,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             }
           }
           updateMessage(s, m);
+          if (wasRunning && !denied && !protectedCall && !ev.unconfirmed && !r.recoveringAcp) hooks.observeTool?.(s, m.tool);
           if (wasRunning && s.parentId && r.running && !r.stopRequested && !r.handle?.reattached && !r.compressing && !r.recoveringAcp) {
             hooks.workerProgress?.(s, 'step');
           }
@@ -8127,8 +8163,8 @@ ${note.trim()}` : text });
     patch(sid, p, { strict = true } = {}) {
       const s = get(sid);
       if ('autonomy' in p) {
-        if (s.kind !== 'chat' || s.parentId || s.virtual) fail(403, 'Самостоятельность задаётся в ведущем чате');
-        if (!autonomyModes.has(p.autonomy)) fail(400, 'Самостоятельность: consult, independent или no_questions');
+        if (s.kind !== 'chat' || s.virtual) fail(403, 'Самостоятельность доступна только в чате Harness');
+        if (!autonomyModes.has(p.autonomy) && !(s.parentId && p.autonomy === 'inherit')) fail(400, 'Самостоятельность: consult, independent или no_questions');
       }
       for (const k of ['title', 'approvalMode', 'model']) if (k in p && p[k] !== null && typeof p[k] !== 'string') fail(400, `${k}: нужна строка`);
       for (const k of ['autoReport', 'archived', 'stop', 'dismissed', 'pinned']) if (k in p && typeof p[k] !== 'boolean') fail(400, `${k}: нужно true или false`);
@@ -8178,13 +8214,21 @@ ${note.trim()}` : text });
         s.contextLimit = contextLimit(s);
       }
       if ('autoReport' in p) s.autoReport = p.autoReport;
-      if ('autonomy' in p) Object.assign(s, { autonomy: p.autonomy, autonomySetAt: Date.now() });
+      if ('autonomy' in p) Object.assign(s, { autonomy: p.autonomy === 'inherit' ? undefined : p.autonomy, autonomySetAt: Date.now() });
       if ('includeDirs' in p) s.includeDirs = normalizeIncludeDirs(p.includeDirs, s.cwd, strict); // applies from the next turn
       if ('allowedTools' in p) {
         if (!Array.isArray(p.allowedTools) || p.allowedTools.some((x) => typeof x !== 'string' || !x.trim())) fail(400, 'allowedTools: нужен массив непустых строк');
         s.allowedTools = [...new Set(p.allowedTools.map((x) => x.trim()))];
       }
       emit(s);
+      if ('autonomy' in p) {
+        const family = new Set([s.id]);
+        for (const id of family) for (const child of db.sessions) {
+          if (child.parentId !== id || family.has(child.id) || autonomyModes.has(child.autonomy)) continue;
+          family.add(child.id);
+          if (!child.archived) emit(child);
+        }
+      }
       // messages left queued by a turn that could not start (e.g. unknown model) go once another model is picked
       if ('model' in p && s.kind === 'chat' && s.queue?.length && !runtime(sid).running) {
         if (s.startRetryAt > Date.now()) armStartRetry(s);

@@ -475,7 +475,7 @@ export function sessionContinuityId(sessions: Session[], id: string): string {
 function placeTab(tab: Tab, sessions: Map<string, Session>, paths: string[]): { cwd: string; tab: Tab } | null {
   if (tab.kind === 'session') {
     const s = findContinuitySession(tab.id, (id) => sessions.get(id))
-    return s ? { tab: s.id === tab.id ? tab : { ...tab, id: s.id }, cwd: sessionWorktree(s, paths) } : null
+    return s && !s.archived ? { tab: s.id === tab.id ? tab : { ...tab, id: s.id }, cwd: sessionWorktree(s, paths) } : null
   }
   if (tab.kind === 'recorded-diff') return { tab, cwd: tab.cwd }
   const cwd = containingWorktree(tab.cwd, paths) ?? tab.cwd

@@ -53,7 +53,8 @@ export function WorkspacePanel() {
   const issues = useStore((s) => s.sessions.find((session) => session.id === activeSession)?.nativeWorkflow?.openIssues ?? 0)
 
   if (!cwd) return null
-  const name = shared ? 'Общая папка' : project && wtKey(project.path) !== wtKey(cwd) ? `${project.name} / ${basename(cwd)}` : project?.name ?? basename(cwd)
+  const showTree = project && wtKey(project.path) !== wtKey(cwd) && !/^plan-[a-f0-9]{6}-/i.test(basename(cwd))
+  const name = shared ? 'Общая папка' : showTree ? `${project.name} / ${basename(cwd)}` : project?.name ?? basename(cwd)
 
   const tabs = [
     { key: 'overview' as const, label: 'Работа', Icon: LayoutList, count: issues, countLabel: 'открытых замечаний', countClass: 'count-fail' },

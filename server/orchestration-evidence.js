@@ -132,7 +132,11 @@ function evidenceInputInTree(input, root) {
 export function makeEvidenceProbe(args, requirementKey, actor, messages, cwd) {
   const { requirementId, tool, input, expect } = args;
   const keyPath = expect?.path;
-  if (typeof tool !== 'string' || !/^[\w.:-]{1,120}$/.test(tool) || /^(?:(?:mcp__)?harness[_.]|workflow_|worker_|question_|task_)|^(?:agent|fork|tool_search|read_chat_history|inspect_context|send_message|workspace_list|plan_status|whoami)$/i.test(tool) ||
+  const projectRead = /^(?:mcp__harness__|harness\.)workspace_ops$/.test(tool) && input?.action === 'read' &&
+    (input.zone ?? 'workspace') === 'workspace' && typeof input.path === 'string' && input.path.trim() &&
+    Object.keys(input).every(k => ['action', 'zone', 'path', 'offset', 'limit'].includes(k)) &&
+    keyPath?.length === 1 && keyPath[0] === 'content' && typeof expect.value === 'string' && expect.value.trim();
+  if (typeof tool !== 'string' || !/^[\w.:-]{1,120}$/.test(tool) || !projectRead && /^(?:(?:mcp__)?harness[_.]|workflow_|worker_|question_|task_)|^(?:agent|fork|tool_search|read_chat_history|inspect_context|send_message|workspace_list|plan_status|whoami)$/i.test(tool) ||
     !input || typeof input !== 'object' || Array.isArray(input) || Buffer.byteLength(JSON.stringify(input)) > 4096 || !evidenceInputInTree(input, cwd) ||
     !Array.isArray(keyPath) || keyPath.length < 1 || keyPath.length > 8 || keyPath.some((key) => typeof key !== 'string' ||
       !/^(?:\$text|[\w-]{1,80})$/.test(key) || sensitive.test(key) || ['constructor', 'prototype', '__proto__'].includes(key)) ||

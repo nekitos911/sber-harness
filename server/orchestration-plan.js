@@ -157,6 +157,9 @@ export function validatePlan(nodes, workspaceExists, baselines) {
     if (typeof node.workspaceId !== 'string' || !workspaceExists(node.workspaceId)) rejectPlan(400, `Неизвестный workspace для ${node.id}`,
       'Возьми ID проекта из workspace_list. Общая папка не является проектом. Не подставляй чужое дерево для внешних отчётов. Для передачи результата используй зону temp и keep.');
     if (!['read', 'write'].includes(node.access)) fail(400, `Выбери access: read или write для ${node.id}`);
+    if (node.read_only != null && (typeof node.read_only !== 'boolean' || node.read_only && node.access !== 'read')) {
+      fail(400, 'read_only задаётся только для шага без правок');
+    }
     if (node.teamRole != null && (node.kind || typeof node.teamRole !== 'string' || !Object.hasOwn(TEAM_ROLES, node.teamRole))) {
       fail(400, 'Неизвестная роль исполнителя или служебный шаг интеграции');
     }
@@ -195,6 +198,7 @@ export function validatePlan(nodes, workspaceExists, baselines) {
       ...(node.baseRevision && { baseRevision: node.baseRevision.toLowerCase() }),
       ...(suggestions.length && { suggestedSkills: [...new Set(suggestions)].slice(0, 16) }),
       ...(node.teamRole && { teamRole: node.teamRole }),
+      ...(node.read_only && { read_only: true }),
       ...(optionalMcp.length ? { optionalMcp } : {}),
       ...(requiredMcp.length ? { requiredMcp } : {}),
       ...(node.agent && { agent: node.agent }),
@@ -392,13 +396,27 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
 
   return {
     hasUpdateActivity: () => !!draining || launches.size > 0 || recoveries > 0,
+    cancelPending(plan) {
+      // An in-flight launch still needs its dispatch reservation to attach.
+      // Revoking it here prevents a late launch after Stop or a new message.
+      const cancelled = plan.nodes.filter(n => n.state === 'pending' || n.state === 'dispatching' && !n.sessionId && n.kind !== 'integration');
+      if (!cancelled.length) return;
+      for (const node of cancelled) {
+        node.state = 'cancelled';
+        node.reason = 'Команда остановлена пользователем';
+        delete node.waitReason;
+      }
+      save(plan);
+      for (const node of cancelled) onTerminal(plan, node);
+      tick();
+    },
     submit(owner, input, baselines, targets, goalConditions = [], workScope) {
       const nodes = validatePlan(input, allowedWorkspace, baselines);
       const signature = JSON.stringify(nodes);
       const existing = ownerPlan(owner);
       checkWorkScope(existing?.workScope ?? workScope, nodes);
       if (existing?.signature === signature) { tick(); return existing; }
-      if (existing) fail(409, 'В этом чате уже принят план. Изменение требует отдельной ревизии');
+      if (existing) fail(409, 'В этом чате уже принят план. Изменение требует отдельной ревизии. Сверьте plan_status и передайте обновлённые nodes в revise_plan с revision=' + existing.revision);
       const plan = { id: randomUUID(), owner, revision: 1, signature, ...(goalConditions.length && { goalConditions }), ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node)) };
       if (workScope) plan.workScope = workScope;
       records[plan.id] = plan;

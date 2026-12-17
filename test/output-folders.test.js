@@ -728,7 +728,7 @@ test('a finished plan can be retried from its own chat without a provider turn, 
   assert.equal(released.lastTeamPlan.accepted, 0);
   assert.equal(released.lastTeamPlan.taskId, taskId);
   assert.equal(released.lastTeamPlan.revision, 2);
-  assert.equal((await x.state()).tasks.find(row => row.id === taskId).status, 'in_progress');
+  assert.ok(!(await x.state()).tasks.some(row => row.id === prior.assignmentId));
   assert.ok(await x.session(next.sessionId));
   assert.equal(fs.readFileSync(old, 'utf8'), 'keep');
   const newPlan = await x.submit('A different assignment #fail');

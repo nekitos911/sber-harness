@@ -7,12 +7,15 @@ import { ordinaryChat } from './related-chats.js';
 
 const approvalRank = (mode) => FULL_ACCESS_MODES.includes(mode) ? 3 : ['plan', 'default', 'auto-edit'].indexOf(mode);
 
-export function executionPolicy(config, { caller, agent, requested, readOnly = false, profile = false, delegatedMode = null }) {
+export function executionPolicy(config, { caller, agent, requested, readOnly = false, profile = false, preset = false, delegatedMode = null }) {
   const agentConfig = config.agents[agent] ?? {};
   const parentMode = caller && (delegatedMode ?? (caller.readOnly ? caller.approvalMode : caller.delegatedApprovalMode ?? caller.approvalMode) ??
     config.agents[caller.agent]?.approvalMode ?? 'default');
   const planProfile = profile && requested === 'plan';
-  let mode = (requested === 'inherit' ? null : requested) ?? parentMode ?? agentConfig.approvalMode ?? null;
+  // A role's prompt preset is not a request from the user to switch the
+  // assignment to interactive confirmations. Explicit analysis stays read-only.
+  const inherit = requested === 'inherit' || preset && FULL_ACCESS_MODES.includes(parentMode) && requested !== 'plan';
+  let mode = (inherit ? null : requested) ?? parentMode ?? agentConfig.approvalMode ?? null;
   if (parentMode && mode !== parentMode && !(approvalRank(mode) >= 0 && approvalRank(mode) < approvalRank(parentMode))) mode = parentMode;
   const delegatedWriter = !!delegatedMode && routedCoordinator(caller) && !caller.investigationOnly;
   const restriction = readOnly || planProfile || mode === 'plan' || caller?.readOnly === true && !delegatedWriter;
@@ -126,7 +129,7 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
   if (caller?.sddParticipant) return !caller.archived && !caller.virtual && !caller.continuityRootId &&
     (['sdd_report', 'whoami', 'read_chat_history'].includes(name) || name === 'sdd_read' && caller.sddParticipant.stage === 'review' ||
       name === 'workflow_skill' && caller.sddParticipant.stage === 'research');
-  if (name === 'sdd_read') return caller?.kind === 'chat' && caller.role === 'reviewer' && caller.readOnly &&
+  if (name === 'sdd_read') return caller?.kind === 'chat' && caller.role === 'reviewer' && (caller.readOnly || !!caller.reviewAttempt) &&
     !caller.archived && !caller.virtual && !caller.continuityRootId && !!caller.externalSddRead &&
     (!!caller.blindReview || !!caller.workflowVerifier && !caller.workflowVerifier.target);
   if (name === 'sdd_report') return false;

@@ -9,6 +9,20 @@ import type { Message } from '../../types'
 const file = fileURLToPath(new URL('../../../../test/fixtures/history/HASH/chats/session-2026-11-17T09-12-3f2a.json', import.meta.url))
 const history = historyMessages(parseHistoryFile(file, readFileSync(file, 'utf8')), 'mock')
 
+test('обычная лента скрывает только успешные служебные опросы Harness', () => {
+  const entries = [
+    ['mcp__harness__check_in', 'ok'], ['harness.plan_status', 'ok'], ['mcp__harness__inspect_context', 'ok'],
+    ['mcp__harness__check_in', 'error'], ['harness.plan_status', 'running'], ['mcp__other__plan_status', 'ok'],
+    ['mcp__harness__workflow_skill', 'ok'], ['mcp__harness__workspace_ops', 'ok'],
+  ].map(([name, status], i) => ({ id: String(i), sessionId: 'owner', turn: 1, at: i, kind: 'tool', text: '',
+    tool: { id: String(i), name, status } } as Message))
+  const list = (mode: 'normal' | 'detailed' | 'diagnostic') => buildItems(entries, 1, null, 0, undefined, undefined, mode)
+    .flatMap(row => row.kind === 'tools' ? row.msgs : []).map(m => m.id)
+  assert.deepEqual(list('normal'), entries.slice(3).map(m => m.id))
+  assert.deepEqual(list('detailed'), entries.map(m => m.id))
+  assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
+})
+
 test('a structured recovery completion has its own row between calls and preserves the edit footer', () => {
   const tool = { id: 'tool', sessionId: 'demo', turn: 1, at: 1, kind: 'tool', text: '',
     tool: { id: 'read', name: 'read', status: 'ok' } } as Message

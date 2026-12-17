@@ -1,5 +1,6 @@
 // Task board: CRUD, column ordering (float `order`), deps/ready computation, task keys.
 // Locks (one active worker per task, agents editing foreign tasks) are enforced in orchestration.js.
+import { randomUUID } from 'node:crypto';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'review', 'done'];
 export const managedDelivery = (task) => (task?.targets?.length ?? 0) > 1 || !!task?.publishTargets?.length;
@@ -27,7 +28,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
   }
   const find = (id) => db.tasks.find((t) => t.id === id);
   const get = (id) => find(id) || fail(404, `задача ${id} не найдена`);
-  const column = (status, exceptId) => db.tasks.filter((t) => t.status === status && t.id !== exceptId).sort((a, b) => a.order - b.order);
+  const column = (status, exceptId) => db.tasks.filter((t) => !t.planAssignment && t.status === status && t.id !== exceptId).sort((a, b) => a.order - b.order);
   const endOrder = (status, exceptId) => (column(status, exceptId).at(-1)?.order ?? 0) + 1;
 
   function emit(task) {
@@ -36,7 +37,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
     task.suggestedWorkspace = !task.workspaceId && suggest ? suggest(task) ?? null : null;
     task.suggestedWorkspaceId = task.suggestedWorkspace?.id ?? null;
     store.save();
-    bus.send({ t: 'task', task });
+    if (!task.planAssignment) bus.send({ t: 'task', task });
     return task;
   }
 
@@ -52,7 +53,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
   /** Key for branches and commit/PR titles: tracker key of the ROOT task, else the root's local id. */
   const key = (t) => {
     const r = root(t);
-    return r.externalId || r.id;
+    return r.externalId || (r.planAssignment ? t.planAssignment?.branchKey || r.planAssignment.branchKey : r.id);
   };
 
   /** true if `from` reaches `target` by following `next(task)` ids */
@@ -109,11 +110,17 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
 
     list({ status, ready } = {}) {
       return db.tasks
-        .filter((t) => (!status || t.status === status) && (!ready || isReady(t)))
+        .filter((t) => !t.planAssignment && (!status || t.status === status) && (!ready || isReady(t)))
         .sort((a, b) => STATUSES.indexOf(a.status) - STATUSES.indexOf(b.status) || a.order - b.order);
     },
 
-    create(fields, by = 'user') {
+    // The scheduler needs durable ownership, reviews and evidence for a step.
+    // It does not allocate a board number or publish a task event.
+    assign(fields, owner, branchKey) {
+      return this.create(fields, owner, { branchKey });
+    },
+
+    create(fields, by = 'user', planAssignment = null) {
       const f = defined(fields);
       validate(f, null, by);
       if (typeof f.title !== 'string') fail(400, 'нужно название');
@@ -122,7 +129,8 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
       const targetsAuto = !f.targets?.length && (!parent || parent.targetsAuto === true);
       const now = Date.now();
       const task = {
-        id: `T-${++db.seq.task}`,
+        id: planAssignment ? 'assignment_' + randomUUID() : `T-${++db.seq.task}`,
+        ...(planAssignment && { planAssignment }),
         title: f.title.trim(),
         description: f.description || '',
         status: f.status || 'todo',
@@ -156,7 +164,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
       };
       if (f.publishTargets) task.publishTargets = task.targets.filter((branch) => f.publishTargets.includes(branch));
       if (f.publishExclusions) task.publishExclusions = distinctTargets(f.publishExclusions);
-      task.order = endOrder(task.status);
+      if (!planAssignment) task.order = endOrder(task.status);
       db.tasks.push(task);
       return emit(task);
     },

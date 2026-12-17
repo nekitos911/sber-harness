@@ -7,7 +7,7 @@ import { api, ApiError, errorText, qs, tryApi } from '../api'
 import type { TurnEditRow, TurnEditsPage } from '../../../server/turn-edits.js'
 import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
-import { isHistoryAsk, mergePages, WINDOW_SIZE, pageCapacity, PAGE_SIZE, pendingMessage, withLiveTail, type MessagePage } from '../lib/transcriptPages'
+import { isHistoryAsk, mergePages, pageCapacity, PAGE_SIZE, pendingMessage, prefetchEdge, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, fullTime, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
 import { describeSkillActivity, mergeSkillActivity, skillActivity, skillActivityKey, type SkillActivityPage } from '../lib/skillActivity'
@@ -608,17 +608,18 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     if (stick.current && expansion.current === null) placeScroll(el, el.scrollHeight)
   }, [list.length, lastAt, lastText, active, running, id, newSince, after, placeScroll, readHistory])
 
-  // Fill a short viewport up to the normal window. More pages of a collapsed
-  // group are available on scroll or click without eagerly downloading them.
+  // Recheck the next edge when a page loads or a group collapses, even if
+  // the viewport no longer has enough content to emit a scroll event.
   const loadEdge = useRef<(direction: 'before' | 'after') => void>(() => {})
   useEffect(() => {
     const root = scroller.current
     const col = transcript.current
-    if (!active || (!before && !after) || paging || pageError || !col || !root || list.length + PAGE_SIZE > WINDOW_SIZE) return
+    if (!active || (!before && !after) || paging || pageError || !col || !root) return
     const observer = new ResizeObserver(() => {
-      if (!restored.current || !root.clientHeight || root.scrollHeight >= root.clientHeight * 2) return
-      const direction = before && after ? readingDirection.current : before ? 'before' : 'after'
-      loadEdge.current(direction)
+      const current = pageRef.current
+      if (!restored.current || !current || current.after !== after || current.before !== before) return
+      const direction = prefetchEdge(current, readingDirection.current, root.scrollHeight, root.clientHeight, root.scrollTop)
+      if (direction) loadEdge.current(direction)
     })
     observer.observe(root)
     observer.observe(col)
@@ -912,11 +913,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           })}
           {renderTranscript && incompleteEdits &&
             <small className="muted">Изменения за ход · неполные данные, доступна только загруженная история</small>}
-          {after && <div className="chat-older">
+          {after && pageError?.direction === 'after' && <div className="chat-older">
             <button type="button" className="btn btn-ghost btn-sm" disabled={paging}
-              data-tip={pageError?.direction === 'after' ? pageError.reason : undefined}
+              data-tip={pageError.reason}
               onClick={() => void showPage('after')}>
-              {pageError?.direction === 'after' && !pageError.prefetch ? 'Повторить загрузку следующих сообщений' : 'Показать следующие сообщения'}
+              Повторить загрузку следующих сообщений
             </button>
           </div>}
           {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded && !q.answerTo).map(q => {
@@ -946,7 +947,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         )}
         <div className="chat-col">
           {sessionVisualState(session) === 'stalled' && <StallBanner session={session} />}
-          {session.nativeWorkflow?.warning && <div className="chat-alert chat-stall" role="status">
+          {session.nativeWorkflow?.missingResource && session.nativeWorkflow.warning && <div className="chat-alert chat-stall" role="status">
             <TriangleAlert aria-hidden /><span>{session.nativeWorkflow.warning} Проверьте установку команд в настройках инструментов.</span>
             <button type="button" className="link-btn" onClick={() => openScreen('settings')}>Настройки</button>
           </div>}

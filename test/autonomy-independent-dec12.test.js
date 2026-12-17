@@ -121,10 +121,10 @@ test('steer and queue across restart preserve one file effect and exact delivery
   assert.equal((await h.session(id)).queue.length,0);
 });
 
-test('explicit default profile under auto uses ACP confirmation', async t => {
+test('explicit default request under auto uses ACP confirmation', async t => {
   const h = await lab(t);
   const s = await h.open({agent:'localAcp'});
-  const r = await h.call(s.id,'worker_run',{profile:'confirm',spec:'#perm',background:true});
+  const r = await h.call(s.id,'worker_run',{profile:'confirm',approvalMode:'default',spec:'#perm',background:true});
   assert.equal(r.status,200,r.body.error);
   const id = r.body.sessionId;
   const w = await waitFor(async () => {

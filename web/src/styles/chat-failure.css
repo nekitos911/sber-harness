@@ -1,3 +1,9 @@
+.chat-failure[data-stopped] {
+  background: var(--deck); color: var(--ink); border-color: var(--rule);
+}
+.chat-failure[data-stopped] .chat-failure-status > svg { color: var(--ink-2); }
+.chat-failure[data-stopped] .chat-failure-main { padding-block: 9px; }
+
 .chat-confirm-result {
   container: confirm-result / inline-size;
   min-width: 0;

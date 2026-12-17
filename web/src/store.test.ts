@@ -153,6 +153,18 @@ test('older saved buckets merge aliases, restore the active tab and reconcile de
   assert.equal(s.drafts.chat, 'draft')
 })
 
+test('reconciliation keeps filtered chats open but removes archived and deleted sessions', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const filtered = { ...chat, sidebarHidden: true }
+  const archived = { ...chat, id: 'archived', archived: true }
+  const state = store.getState()
+  const entry = { cwd: root, active: 's:chat', tabs: [chat.id, archived.id, 'deleted'].map(id => ({ kind: 'session' as const, id })) }
+  const tabs = store.reconcileTabs({ ...state, wt: { [store.wtKey(root)]: entry } }, [filtered, archived])
+  assert.deepEqual(tabs.wt[store.wtKey(root)].tabs.map(store.tabKey), ['s:chat'])
+})
+
 test('legacy relative files and commit diffs move to the deepest known tree, while CLI history keeps its cwd', async () => {
   saved.clear()
   perTab.clear()

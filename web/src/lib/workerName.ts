@@ -31,6 +31,15 @@ export function workerPlan(worker: Session | undefined, sessions: Session[]) {
   return sessions.find(s => s.orchestrationPlan?.id === worker.plan!.planId)?.orchestrationPlan
 }
 
+/** Revisions can retain existing workers. Only a replaced binding is historical. */
+export function attemptLabel(worker: Session, plan?: SessionPlan) {
+  const attempt = worker.plan
+  if (!attempt || !plan || attempt.planId !== plan.id || !attempt.revision) return
+  const node = plan.nodes.find(n => n.id === attempt.nodeId)
+  const past = plan.revision > attempt.revision && node?.sessionId !== worker.id
+  return { revision: attempt.revision, past, role: node && !past ? planRole(plan, node) : '' }
+}
+
 /** Labels belong to the accepted node; session and node IDs remain the navigation keys. */
 export function workerName(worker: Session | undefined, plan?: SessionPlan, node?: Node) {
   node ??= worker?.plan && plan?.nodes.find(n => n.id === worker.plan!.nodeId && n.sessionId === worker.id)

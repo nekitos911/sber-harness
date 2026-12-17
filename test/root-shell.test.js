@@ -230,7 +230,7 @@ test('a settled team and its user follow-up retain full access even before retir
     const s = await idle();
     return s && s.orchestrationPlan?.settledAt && s.turnCount > first.turnCount && s;
   }, { what: 'coordinator received the finished plan' });
-  assert.ok(ended.taskId && !excludes().includes(shell));
+  assert.ok(ended.assignmentId && !ended.taskId && !excludes().includes(shell));
   const resume = async (before, allowed) => {
     await api('POST', route + '/messages', { text: 'Продолжи шаг ' + before + ' #local-permission #same-process #end-turn', clientMessageId: 'follow-up-' + before });
     const next = await waitFor(async () => {
@@ -242,7 +242,7 @@ test('a settled team and its user follow-up retain full access even before retir
     }, { what: 'follow-up after turn ' + before });
     assert.equal(next.orchestrationPlan?.id, plan.id);
     assert.equal(next.orchestrationPlan?.revision, plan.revision);
-    assert.equal(next.taskId, ended.taskId);
+    assert.equal(next.assignmentId, ended.assignmentId);
     assert.equal(next.externalSessionId, first.externalSessionId);
     for (const name of [shell, ...editors]) assert.equal(excludes().includes(name), !allowed, name);
     const call = (await api('GET', route + '/messages')).find(m => m.turn === next.turnCount && m.tool?.name === shell);

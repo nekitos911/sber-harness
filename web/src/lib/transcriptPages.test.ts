@@ -1,9 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { legacyPage, mergePages, pageCapacity, MAX_FOLDED_WINDOW, PAGE_SIZE, WINDOW_SIZE, withLiveTail, type MessagePage } from './transcriptPages.ts'
+import { legacyPage, mergePages, pageCapacity, prefetchEdge, MAX_FOLDED_WINDOW, PAGE_SIZE, WINDOW_SIZE, withLiveTail, type MessagePage } from './transcriptPages.ts'
 import type { Message } from '../types.ts'
 
 const list = Array.from({ length: 950 }, (_, i) => ({ id: 'm' + i } as Message))
+
+test('a folded gap at the bottom fills forward even when the ordinary 300-message window is full', () => {
+  const page = { before: 'older', after: 'newer', items: list.slice(0, WINDOW_SIZE) }
+  assert.equal(prefetchEdge(page, 'before', 720, 720, 0), 'after')
+  assert.equal(prefetchEdge(page, 'after', 1860, 720, 1100), 'after')
+  assert.equal(prefetchEdge(page, 'before', 1860, 720, 0), null)
+  assert.equal(prefetchEdge({ ...page, after: null }, 'before', 720, 720, 0), null)
+  assert.equal(prefetchEdge({ ...page, items: list.slice(0, 100) }, 'before', 720, 720, 0), 'before')
+  assert.equal(prefetchEdge({ ...page, items: Array(MAX_FOLDED_WINDOW) }, 'after', 720, 720, 0), null)
+})
 
 test('a folded page retains both screenfuls rather than discarding the visible block on a single wheel step', () => {
   const tail = list.slice(600, 900)

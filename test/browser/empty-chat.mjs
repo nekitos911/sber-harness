@@ -1791,6 +1791,15 @@ async function verifyUnknownPr(server, evaluate) {
   await interrupt('run_shell_command');
   await until('generic unknown result', () => evaluate(() =>
     document.querySelector('.tabpanel:not([hidden]) .chat-failure')?.innerText.includes('Результат действия неизвестен')));
+  await evaluate(async id => {
+    const { setState } = await import('/src/store.ts');
+    setState(state => ({ sessions: state.sessions.map(row => row.id !== id ? row : { ...row, status: 'stopped' }) }));
+  }, id);
+  await until('intentional stop with unknown outcome stays actionable and neutral', () => evaluate(() => {
+    const status = document.querySelector('.tabpanel:not([hidden]) .chat-failure[data-stopped]');
+    return status?.innerText.includes('Итог команды не подтверждён') && !!status.querySelector('button') &&
+      !!status.querySelector('details') && !status.querySelector('.lucide-circle-alert');
+  }));
   await interrupt('mcp__sourcecontrol__git_create_pull_request');
   await until('PR review before resuming', () => evaluate(card => {
     const row = document.querySelector(card);

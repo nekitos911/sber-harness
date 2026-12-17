@@ -226,14 +226,15 @@ test('two scoped writers use the preceding version through a reader, then reject
 });
 
 test('exit code zero cannot certify a plain project changed by its own check', async t => {
-  const { ws, api, node, tool, wait } = await setup(t);
+  const { ws, api, node, tool, wait, disk } = await setup(t);
   await api('settings', { checks: { byWorkspace: { [ws.id]: 'node -e "require(\'node:fs\').appendFileSync(\'item.txt\',\'during-check\')"' } } });
   await tool('submit_plan', { nodes: [node('update', 'write', 'edit\n#hang 1100\n#done updated'),
     { ...node('dependent'), dependencies: ['update'] }] });
   await wait('update', 'running');
   fs.writeFileSync(path.join(ws.path, 'item.txt'), 'new');
   const failed = await wait('update', 'failed');
-  const task = (await api('state')).tasks.find(t => t.id === failed.taskId);
+  assert.ok(!(await api('state')).tasks.some(t => t.id === failed.taskId));
+  const task = await waitFor(() => disk().tasks.find(t => t.id === failed.taskId && t.checks?.state === 'failed'));
   assert.equal(task.checks.state, 'failed');
   const [check] = task.log.find(row => row.type === 'checks').data.results;
   assert.equal(check.code, 0);

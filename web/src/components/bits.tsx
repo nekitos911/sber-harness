@@ -17,12 +17,15 @@ if (typeof document !== 'undefined') {
   })
 }
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'report' | 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending'>>
 
 function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   if (s.cliPending) return { state: 'unknown' as const, label: 'В журнале CLI ещё нет результата' }
   const shells = s.bgShells?.length ?? 0
   const state = sessionIndicatorState(s, kidsWorking > 0 || shells > 0)
+  if (state === 'done' && s.report?.verdict === 'INCONCLUSIVE') {
+    return { state: 'reported' as const, label: s.report.reason || 'Отчёт получен. Требуется повторное ревью.' }
+  }
   if (state === 'error' && missingReply(s)) return { state, label: 'Нет итогового ответа' }
   if (s.deferredQuestionCount && state === 'waiting_answer' && !s.waitingFor) return { state, label: s.status === 'running' ? 'Работает · нужно уточнение' : 'Нужно уточнение' }
   if (state === 'kids') return { state, label: [

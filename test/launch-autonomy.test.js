@@ -144,7 +144,9 @@ test('project handoff applies the launch policy to children without delegating t
   const sid = child.body.sessionId;
   assert.match(await h.firstPrompt(sid), /Текущая самостоятельность: no_questions/);
   assert.equal((await h.chat(sid)).autonomy, 'no_questions');
-  assert.equal((await h.api('PATCH', '/api/sessions/' + sid, { autonomy: 'consult' })).status, 403);
+  assert.equal((await h.api('PATCH', '/api/sessions/' + sid, { autonomy: 'consult' })).body.autonomy, 'consult');
+  assert.equal((await h.chat(id)).autonomy, 'no_questions');
+  assert.equal((await h.api('PATCH', '/api/sessions/' + sid, { autonomy: 'inherit' })).body.autonomy, 'no_questions');
   const asked = await tool(sid, 'ask', { question: 'Подтвердите приоритет требований', blocking: true, answer_authority: 'user' });
   assert.equal(asked.status, 200, asked.body.error);
   assert.equal(asked.body.originSessionId, sid);

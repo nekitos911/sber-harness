@@ -3,7 +3,7 @@ import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './config.js';
 import { MAX_TEXT, resolveInside } from './fs.js';
-import { git, isService, lineStats, status as gitStatus } from './git.js';
+import { git, isService, lineStats, resolveCommit, status as gitStatus } from './git.js';
 import { applyObservedFindings, applyObservedResolutions, attemptToolMessages, candidateEvidence, installedVerificationOutcome, isOpenSpecValidate, makeEvidenceProbe, openVerificationIssues, outcomeOfProbes, unboundNegativeResults, updateVerificationIssues } from './orchestration-evidence.js';
 import { documentObservation } from './document-observation.js';
 import { redactHistory } from './acp-recovery.js';
@@ -435,8 +435,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     }
   }
   function availability(record, procedures) {
-    if (!record.change) return record.sources.some(entry => entry.kind === 'sdd')
-      ? { warning: 'Нет подтверждённого change. Проверки OPSX не выполнены.' } : {};
+    if (!record.change) return { warning: undefined, missingResource: undefined };
     const expected = record.validateRequired ? ['validate', 'verify'] : ['verify'];
     const missing = expected.filter(stage => !procedures.some(p => p.stage === stage));
     return { missingResource: missing[0], warning: missing.length
@@ -585,6 +584,20 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (bytesRead !== current.size) fail(409, 'Источник изменился во время чтения');
       bytes = bytes.subarray(0, bytesRead);
     } finally { await handle.close(); }
+    if (input.revision != null) {
+      const repo = workspace ?? registered.find(ws => samePath(ws.path, root));
+      const revision = input.revision;
+      if (!repo?.isGit || !samePath(repo.path, root) || input.kind !== 'sdd' || change.changeDirectory ||
+          typeof revision !== 'string' || !/^(?:[0-9a-f]{7,64}|HEAD|refs\/(?:heads|remotes)\/[\w./-]{1,200})$/i.test(revision)) {
+        fail(409, 'Для локального документа опустите revision. Для сверки укажите репозиторий и точный коммит или локальную ссылку Git.');
+      }
+      const commit = await resolveCommit(root, revision);
+      const address = path.relative(root, file).split(path.sep).join('/');
+      const blob = commit && await git(root, ['cat-file', 'blob', commit + ':' + address], { maxBuffer: 256000 }).catch(() => null);
+      if (!blob || blob.stdout.replaceAll('\r\n', '\n') !== bytes.toString('utf8').replaceAll('\r\n', '\n')) {
+        fail(409, 'Содержимое документа не совпадает с указанной ревизией или файл в ней недоступен. Сверьте путь и коммит.');
+      }
+    }
     return { kind: input.kind, path: input.path, file, workspaceId: workspace?.id, ...change,
       digest: sha(bytes), lines: normativeLines(bytes.toString('utf8'), input.kind, file) };
   }
@@ -1091,7 +1104,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         fail(409, reason);
       }
       if (args.sources.some((entry) => !entry || typeof entry.path !== 'string')) fail(400, 'Источник должен содержать путь');
-      const gitSources = args.sources.filter(entry => entry.revision != null);
+      const configuredTargets = s.workflow.requiredSources ?? [s.workflow.requiredSource].filter(Boolean);
+      const targets = [...new Set([...(record.targets ?? configuredTargets),
+        ...configuredTargets.filter(target => s.workflow.requiredSourceDigests?.[target])])];
+      const gitSources = args.sources.filter(entry => entry.revision != null &&
+        (/^openspec[\\/]changes[\\/]/i.test(entry.path) || !/\.(?:md|txt)$/i.test(entry.path) || /^https?:/i.test(entry.path)));
       if (gitSources.length) {
         const entry = gitSources[0];
         const repo = projects().find(ws => ws.id === entry.workspaceId && ws.isGit);
@@ -1116,12 +1133,16 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (historical.externalSdd.workspaceId !== entry.workspaceId ||
             record.externalSdd && record.externalSdd.digest !== historical.externalSdd.digest) fail(409, 'Источник SDD изменился');
       }
-      const requested = new Map([...args.sources.filter(entry => entry.revision == null).map((entry) => {
+      const requested = new Map([...args.sources.filter(entry => !gitSources.includes(entry)).map((entry) => {
         const classification = references.find(({ path }) => path === entry.path)?.classification;
         if (classification === 'not-applicable' || classification === 'reference' && entry.required !== true) return { ...entry, required: false };
         return entry;
       }), ...discovered.filter((item) => item.required)]
         .map((entry) => [entry.kind + ':' + entry.path, entry]));
+      if (!requested.size && !gitSources.length && !historical && targets.length === 1 &&
+          /\.(?:md|txt)$/i.test(targets[0]) && !/^(?:https?:|openspec[\\/]changes[\\/])/i.test(targets[0])) {
+        requested.set('sdd:' + targets[0], { kind: 'sdd', path: targets[0], required: true });
+      }
       if (requested.size > 12) fail(409, 'Разделите задачу с большим числом источников');
       const externalSdd = historical?.externalSdd;
       if (externalSdd && ([...requested.values()].some(entry => entry.kind === 'sdd' && entry.required !== false) ||
@@ -1161,9 +1182,6 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         sourceInventory.push({ kind: item.kind, path: address, status: 'read', classification: 'required', required: true,
           observedAt: authority.sourceSnapshot.readAt, digest: sha(item.description) });
       }
-      const configuredTargets = s.workflow.requiredSources ?? [s.workflow.requiredSource].filter(Boolean);
-      const targets = [...new Set([...(record.targets ?? configuredTargets),
-        ...configuredTargets.filter(target => s.workflow.requiredSourceDigests?.[target])])];
       const changes = new Map(entries.filter((entry) => entry.changeDirectory).map((entry) => [entry.changeDirectory, entry]));
       if (changes.size > 1) fail(409, 'Несколько каталогов OpenSpec change: уточните, какой относится к задаче');
       let { change = null, changeDirectory = null } = changes.values().next().value ?? {};
@@ -1811,7 +1829,10 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       const requirementKey = record.requirementKeys?.[args.requirementId];
       const probe = requirementKey && makeEvidenceProbe(args, requirementKey, actor, sessions.messages(actor.id), attempt.candidate?.cwd ?? actor.cwd);
-      if (!probe?.lease || requiresSddEvidence(record) && shellMetadata(probe)) fail(400, 'Укажите точный вызов и проверяемое значение требования. Технический успех инструмента не подходит.');
+      if (!requirementKey) fail(400, 'Неизвестный requirementId. Используйте id пункта из requirements текущей попытки.');
+      if (!probe?.lease || requiresSddEvidence(record) && shellMetadata(probe)) fail(400,
+        'Укажите точный вызов и проверяемое значение требования. Технический успех инструмента не подходит. ' +
+        'Для run_shell_command проверяйте expect.path=["$text"] и строку результата теста. Для mcp__harness__workspace_ops укажите input={action:"read",path:"…"} и expect.path=["content"]. После регистрации выполните тот же вызов.');
       const probes = attempt.probes ?? {};
       if (probes[probe.key]) return { id: probe.key, requirementId: probe.requirementId, duplicate: true };
       if (Object.keys(probes).length >= 120) fail(409, 'Слишком много проверок в попытке');
@@ -1908,8 +1929,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const specification = requiresSddEvidence(record);
       const readMessages = contract && attemptToolMessages(messages, verification, actor);
       for (const [id, item] of items) {
-        const ids = item.evidence ?? [];
-        if (!Array.isArray(ids) || ids.some((ref) => typeof ref !== 'string')) fail(400, 'evidence: нужны ID наблюдений');
+        const refs = item.evidence ?? [];
+        if (!Array.isArray(refs) || refs.some((ref) => typeof ref !== 'string')) fail(400, 'evidence: нужны ID наблюдений');
+        // A probe is only a reference. Resolve it against this actor, lease,
+        // requirement and snapshot. An expectation alone proves nothing.
+        const ids = refs.map(ref => outcomes.find(p => p.requirementId === id && p.key === ref && p.state === 'passed')?.observation ?? ref);
         const matched = outcomes.filter((entry) => entry.state === 'passed' && entry.requirementId === id && ids.includes(entry.observation) &&
           !validationObservations.has(entry.observation) && !specificationOnly(verification, entry.input, record.sources) &&
           !(specification && shellMetadata(entry)));
@@ -1933,7 +1957,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         }
         if (ids.length !== new Set([...reads, ...[...matched, ...supporting].map((entry) => entry.observation)]).size) fail(409, `Чужое, устаревшее или неподтверждённое наблюдение пункта ${id}`);
         const projectCheck = !specification && !!check && item.projectCheck === true;
-        if ((specification || verification.resource) && !matched.length && !reads.size) fail(409, `Результат пункта ${id} не подтверждён наблюдением реализации`);
+        if ((specification || verification.resource) && !matched.length && !reads.size) fail(409,
+          `Результат пункта ${id} не подтверждён наблюдением реализации. Зарегистрируйте workflow_expect для этого пункта, выполните тот же вызов в своём чате и передайте полученный ID проверки в evidence.`);
         if (!verification.resource && !matched.length && !projectCheck && !nativeLead(s)) {
           fail(409, `Результат пункта ${id} не подтверждён наблюдением`);
         }

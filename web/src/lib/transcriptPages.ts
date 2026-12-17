@@ -19,6 +19,21 @@ export interface MessagePage {
   after: string | null
 }
 
+/** Collapsed tool runs can occupy only one line per page. Continue forward
+ * when there is no scroll range, without dropping the visible anchor. */
+export function prefetchEdge(page: Pick<MessagePage, 'items' | 'before' | 'after'>,
+  direction: 'before' | 'after', height: number, viewport: number, top: number) {
+  const { before, after, items } = page
+  if (!viewport || items.length >= MAX_FOLDED_WINDOW) return null
+  if (items.length + PAGE_SIZE <= WINDOW_SIZE && height < viewport * 2) {
+    if (before && after) return direction
+    if (before) return 'before'
+  }
+  if (after && (height <= viewport + 1 ||
+    direction === 'after' && height - viewport - top <= Math.min(viewport * .6, 750))) return 'after'
+  return null
+}
+
 export interface TranscriptMeta {
   offset: number
   before: string | null

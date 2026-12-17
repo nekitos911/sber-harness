@@ -90,6 +90,23 @@ test('native review escalates only a structured critical finding and still reque
   }
 });
 
+test('a submitted review of a stale snapshot is inconclusive, separate from a crashed reviewer', async t => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const { reviewer, caller, task, sessions, orchestration, db } = setup(dir);
+  sessions.setStatus = (id, status) => { sessions.find(id).status = status; };
+  task.review = { state: 'reviewing', reviewerSessionId: reviewer.id, workerSessionId: caller.id, round: 1,
+    candidates: [{ cwd: dir, ...await plainFolderEvidence(db.workspaces[0], dir, []), fingerprint: 'older' }] };
+  const result = await orchestration.call('worker_done', { status: 'done', summary: 'VERDICT: APPROVED' }, reviewer.id);
+  assert.equal(result.verdict, 'INCONCLUSIVE');
+  assert.equal(result.accepted, false);
+  assert.match(result.reason, /изменил/i);
+  assert.equal(reviewer.status, 'done');
+  assert.equal(reviewer.report.verdict, result.verdict);
+  assert.equal(reviewer.report.reason, task.review.stoppedReason);
+  assert.equal(task.review.state, 'review_stopped');
+});
+
 test('reviewing turn ending without a report cannot admit a verdict from the transcript', () => {
   const { reviewer, caller, task, sessions } = setup();
   task.review = { state: 'reviewing', reviewerSessionId: reviewer.id, workerSessionId: caller.id, round: 1 };
