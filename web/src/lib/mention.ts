@@ -59,6 +59,17 @@ export interface ComposerEntry {
 
 export type ComposerCatalog = { commands: ComposerEntry[]; skills: ComposerEntry[] }
 
+/** Command names already known to this profile and chat. No skills or cross-chat history. */
+export function quickCommands(profile?: { compressCommand?: string | null; contextCommand?: string | null; tasksCommand?: string | null }, names?: string[]): ComposerCatalog {
+  const commands: ComposerEntry[] = []
+  for (const raw of [profile?.compressCommand, profile?.contextCommand, profile?.tasksCommand, ...(Array.isArray(names) ? names : [])]) {
+    if (typeof raw !== 'string') continue
+    const name = raw.replace(/^\//, '')
+    if (name.length <= 160 && providerName.test(name)) commands.push({ name, source: 'provider' })
+  }
+  return { commands, skills: [] }
+}
+
 export function catalogEntries(catalog: ComposerCatalog, kind: '/' | '$', query: string, parent?: string) {
   const needle = query.toLowerCase()
   const path = parent ? parent.toLowerCase() + ' ' : ''

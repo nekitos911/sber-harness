@@ -52,7 +52,7 @@ import { createWorkerProfiles } from './orchestration-profiles.js';
 import { createDelegatedApprovals } from './orchestration-approvals.js';
 import { createTaskPorts, portDigest } from './orchestration-ports.js';
 import { createAgentMail, clipResult, mailId, mailClosed } from './orchestration-mail.js';
-import { createRelatedChats } from './related-chats.js';
+import { createRelatedChats, ordinaryChat } from './related-chats.js';
 import { createChatManagement } from './chat-management.js';
 import { createOutputFolders } from './output-folders.js';
 import { createPlanActions } from './plan-actions.js';
@@ -2191,8 +2191,54 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   /** Result of an ephemeral run: worker_done, or its turn ended without one (no_report). Wakes worker_wait callers. */
   function settleRun(s, result) {
     if (!s.report) saveRunReport(s, result, result.status === 'stopped' ? false : s.askedParent);
+    settleChangeReview(s);
     reportToAsker(s);
     wake(s.id);
+  }
+
+  function setChangeReview(author, previous, state, reviewerId = previous.reviewerId) {
+    // The assessment may finish after another call in the same turn has already started.
+    if (sessions.find(author.id) !== author || author.changeReview !== previous) return;
+    sessions.update(author.id, { changeReview: {
+      turn: previous.turn, state, at: Date.now(), ...(reviewerId && { reviewerId }),
+    } });
+  }
+
+  function settleChangeReview(reviewer, ended = false) {
+    const author = reviewer.parentId && sessions.find(reviewer.parentId);
+    const review = author?.changeReview;
+    if (review?.state !== 'running' || review.reviewerId !== reviewer.id) return;
+    if (reviewer.report || ended) setChangeReview(author, review, reviewer.report?.status === 'done' ? 'reported' : 'failed');
+  }
+
+  function changeReviewScope(caller, cwd) {
+    return cwd && caller.workspaceId && !caller.atRoot && !caller.parentId && !caller.plan && !caller.readOnly &&
+      caller.approvalMode !== 'plan' && !nativeWork(caller) && !caller.archived && !caller.stopping && !caller.virtual && !caller.continuedTo &&
+      projectSettings.gitRules.projectFor(cwd)?.id === caller.workspaceId;
+  }
+
+  const changeReviewOptionsAllowed = a => (!Object.hasOwn(a, 'title') || typeof a.title === 'string') &&
+    Object.keys(a).every(k => ['review_changes', 'spec', 'timeoutMin', 'title'].includes(k));
+
+  async function runChangeReview(a, caller, key) {
+    if (!ordinaryChat(caller) || !changeReviewScope(caller, caller.worktreePath || caller.cwd)) {
+      return workerRun(a, caller, key);
+    }
+    const review = { turn: caller.turnCount ?? 0, state: 'assessing', at: Date.now() };
+    sessions.update(caller.id, { changeReview: review });
+    try {
+      const result = await workerRun(a, caller, key);
+      if (result.status === 'not_needed') setChangeReview(caller, review, 'not_needed');
+      else {
+        const reviewer = sessions.find(result.sessionId);
+        setChangeReview(caller, review, reviewer ? 'running' : 'failed', result.sessionId);
+        if (reviewer) settleChangeReview(reviewer, reviewer.archived || reviewer.status === 'stopped');
+      }
+      return result;
+    } catch (error) {
+      setChangeReview(caller, review, 'failed');
+      throw error;
+    }
   }
 
   /** User delegation depth counts parent links, including persistent and plan children. */
@@ -2217,13 +2263,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     };
     checkWait();
     if (a.review_changes) {
-      if (Object.keys(a).some(k => !['review_changes', 'spec', 'timeoutMin'].includes(k))) {
-        fail(400, 'Для автоматического ревью передайте только spec, review_changes и при необходимости timeoutMin.');
+      if (!changeReviewOptionsAllowed(a)) {
+        fail(400, 'Для автоматического ревью передайте spec, review_changes и при необходимости timeoutMin или строковый title. Harness сам задаёт заголовок ревью.');
       }
       const cwd = caller.worktreePath || caller.cwd;
-      if (!cwd || !caller.workspaceId || caller.atRoot || caller.parentId || caller.plan || caller.readOnly || caller.approvalMode === 'plan' ||
-          nativeWork(caller) || caller.archived || caller.stopping || caller.virtual || caller.continuedTo ||
-          projectSettings.gitRules.projectFor(cwd)?.id !== caller.workspaceId) fail(403, 'Ревью доступно в обычном чате своего Git-проекта.');
+      if (!changeReviewScope(caller, cwd)) fail(403, 'Ревью доступно в обычном чате своего Git-проекта.');
       if (sessions.hasUnconfirmedCheck(caller)) fail(409, 'Перед ревью разберите неуспешную проверку.');
       const turn = caller.turnCount;
       const changes = await git.status(cwd, gitCfg().excludeFromCommit);
@@ -3193,6 +3237,14 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
    * reviewerDone continues from its persisted report or verdict text, else the reviewer is asked to finish.
    */
   function resumeReviews() {
+    for (const author of db.sessions) {
+      const review = author.changeReview;
+      if (review?.state === 'assessing') setChangeReview(author, review, 'failed');
+      if (review?.state !== 'running') continue;
+      const reviewer = sessions.find(review.reviewerId);
+      if (reviewer?.parentId === author.id) settleChangeReview(reviewer, reviewer.archived || !sessions.isRunning(reviewer.id));
+      else setChangeReview(author, review, 'failed');
+    }
     for (const task of db.tasks) {
       const rv = task.review;
       // a review whose reviewer is gone (deleted, archived, never created) cannot finish: said so, not «ревью…» forever
@@ -3723,6 +3775,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   };
   sessions.hooks.peerContext = (s) => [!isPlainProject(findWs(s.workspaceId)) && !s.worktreeRulesSent && WORKTREE_RULE, peerContext(s)].filter(Boolean).join('\n');
   sessions.hooks.sessionGone = (s, how) => {
+    settleChangeReview(s, true);
+    if (s.changeReview?.state === 'assessing') setChangeReview(s, s.changeReview, 'failed');
     if (how === 'removed') {
       dropAsk(s.id);
       wake(s.id);
@@ -4102,6 +4156,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   sessions.hooks.notify = notify;
   sessions.hooks.sessionChanged = s => {
     if (s.status === 'stopped' && !s.stopping) {
+      settleChangeReview(s, true);
+      if (s.changeReview?.state === 'assessing') setChangeReview(s, s.changeReview, 'failed');
       workerStops.confirm(s);
       wake(s.id);
     }
@@ -4983,7 +5039,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       run: (_, c) => {
         if (!sessions.isRunning(c.id) || !sessions.mcpAttempt(c.id)?.id) fail(403, 'Нужна активная попытка MCP этого чата');
         // Only the stdio bridge can reserve a correction and attach it to the result.
-        const next = [sessions.currentPlanAdvice?.(c), sessions.projectBatchAdvice?.(c)].filter(Boolean).join(' ');
+        const next = [sessions.currentPlanAdvice?.(c), sessions.projectBatchAdvice?.(c),
+          c.bgShells?.length && 'Harness отслеживает фоновую команду. Не опрашивай лог в цикле и не жди через ping или sleep. Если независимых дел не осталось, закончи ход словами «Жду фоновую команду». Harness сообщит результат.'].filter(Boolean).join(' ');
         return { ok: true, ...(next && { next }) };
       },
     },
@@ -5161,16 +5218,20 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       description: 'Run a sub-agent in its own harness chat and wait for its result (synchronous, like the built-in agent tool). profile = an agent profile name (~/.gigacode/agents/<profile>.md). Omit `model`: the harness picks it by the sub-agent type (reviewer -> review, explorer -> explore, file worker -> fast, else default); a grade whose model left the catalogue runs with the default model and a note.',
       inputSchema: obj({
         agent: str('optional explicit ID of the current provider profile'),
-        review_changes: { type: 'boolean', description: 'Ordinary project chat: before commit, assess current changes and launch a read-only reviewer only when needed. Pass only spec and this flag. A not_needed response is not a test result.' },
+        review_changes: { type: 'boolean', description: 'Set true in an ordinary project chat to assess its current changes before commit. Send spec and optionally timeoutMin or a string title. The harness supplies a fixed title and launches a read-only reviewer only when needed. not_needed means no reviewer was launched. A done result is the reviewer report; read its findings.' },
         task_id: str('exact board task id for a tracked assignment'), profile: str('agent profile name'), spec: str('the assignment'), model: str(`omit it (the harness picks the model by the sub-agent type and profile); else a grade: ${GRADES.join(', ')}`),
-        approvalMode: str('approval mode'), title: str('chat title'),
+        approvalMode: str('approval mode'), title: str('chat title for a regular helper; ignored when review_changes is true'),
         worktree: str('current or new; omit it for the automatic choice (new when workspace is another repository, else current)', { enum: ['current', 'new'] }), workspace: str('another repository (workspace name): a persistent child there'),
         name: str('short worktree name for worktree new'), timeoutMin: { type: 'number', description: 'minutes to wait (default 60)' },
         background: { type: 'boolean', description: 'true: return at once; the sub-agent works in its own chat and its result comes to you as a message' },
         run_in_background: { type: 'boolean', description: 'Alias of background' },
         mcp: strArr('requested MCP servers, subject to caller permissions'), description: str('short description'),
       }, ['spec']),
-      run: (a, c) => dispatchOnce('worker_run', a, c, (key) => workerRun(a, c, key)),
+      run: (a, c) => {
+        if (a.review_changes !== true) return dispatchOnce('worker_run', a, c, (key) => workerRun(a, c, key));
+        if (!changeReviewOptionsAllowed(a)) return runChangeReview(a, c, null);
+        return dispatchOnce('worker_run', a, c, (key) => runChangeReview(a, c, key));
+      },
     },
     {
       name: 'agent',

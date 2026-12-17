@@ -5,7 +5,7 @@ import { useAgentMeta } from '../../lib/agents'
 import { splitPath } from '../../lib/git'
 import { Popover } from '../ui'
 import { useFeature, useStore } from '../../store'
-import { catalogEntries, mentionInsertion, tokenAt, type ComposerCatalog, type ComposerEntry } from '../../lib/mention'
+import { catalogEntries, quickCommands, mentionInsertion, tokenAt, type ComposerCatalog, type ComposerEntry } from '../../lib/mention'
 import { safeToolText } from '../../lib/toolRun'
 import { ATT_REF } from '../../lib/attachments'
 import { isPasteTag } from '../../lib/pastedText'
@@ -92,6 +92,10 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
   }, [url, files])
 
   const result = response?.url === url ? response : undefined
+  const quick = active && catalogOn && tok?.kind === '/' && !result
+  const profile = useStore(st => quick ? st.agents.find(a => a.id === agentId) : undefined)
+  const announced = useStore(st => quick && sessionId
+    ? st.sessions.find(s => s.id === sessionId && s.agent === agentId)?.providerCommands?.names : undefined)
   const items = useMemo<Item[]>(() => {
     if (!tok || !active) return []
     if (tok.kind === '@') {
@@ -103,8 +107,9 @@ export function useComposerSuggest({ input, text, caret, cwd, agentId, sessionId
         .map(name => ({ name: name.replace(/^\//, ''), source: 'provider' as const }))
       return catalogEntries({ commands, skills: [] }, '/', tok.query).map(entry => toolItem(entry))
     }
-    return result?.catalog ? catalogEntries(result.catalog, tok.kind, tok.query, tok.parent).map(entry => toolItem(entry, !!tok.parent)) : []
-  }, [tok, active, result, legacy, meta, presets])
+    const catalog = result?.catalog ?? (quick ? quickCommands(profile, announced) : null)
+    return catalog ? catalogEntries(catalog, tok.kind, tok.query, tok.parent).map(entry => toolItem(entry, !!tok.parent)) : []
+  }, [tok, active, result, legacy, meta, presets, quick, profile, announced])
 
   const id = useId()
   const pending = !!url && !result

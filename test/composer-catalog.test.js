@@ -32,6 +32,17 @@ function install(root, relative, text) {
   return file;
 }
 
+test('GigaCode offers tasks even if command discovery omits it, without borrowing another profile', async t => {
+  const cwd = tmpDir();
+  t.after(() => rmrf(cwd));
+  const query = profile => composerCommands({ agentCfg: profile, cwd, projectDirs: [cwd], acpCommands: [{ name: 'context' }] });
+  const records = query({ launcher: 'gigacode' }).filter(row => row.name === 'tasks');
+  assert.equal(records.length, 1);
+  assert.equal(records[0].source, 'provider');
+  assert.equal(query({ launcher: 'mock' }).some(row => row.name === 'tasks'), false);
+  assert.equal(query({ launcher: 'gigacode', tasksCommand: '' }).some(row => row.name === 'tasks'), false);
+});
+
 test('каталог ввода ограничен текущим проектом и не запускает агент при просмотре', async t => {
   const temp = tmpDir();
   const repo = makeRepo(path.join(temp, 'project'));

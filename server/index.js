@@ -1209,6 +1209,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         // slash commands of the CLI (gigacode defaults; VERIFY, GIGACODE-FACTS q.15): «Сжать контекст» / breakdown (unused yet)
         compressCommand: a.compressCommand ?? launchers[a.launcher]?.defaults.compressCommand ?? null,
         contextCommand: a.contextCommand ?? launchers[a.launcher]?.defaults.contextCommand ?? null,
+        tasksCommand: a.tasksCommand ?? launchers[a.launcher]?.defaults.tasksCommand ?? null,
       };
     }),
     defaultAgent: config.agents[config.defaultAgent] && config.agents[config.defaultAgent].enabled !== false

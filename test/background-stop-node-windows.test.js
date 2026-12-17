@@ -97,7 +97,7 @@ for (const changed of [false, true]) test('Windows stops only a verified local b
   assert.equal(await proof.stop(), false);
 });
 
-async function startMaven(t, { log, fork, wrapper, foreign } = {}) {
+async function startMaven(t, { log, fork, wrapper, foreign, acp } = {}) {
   const cwd = tmpDir('local maven ');
   const home = path.join(cwd, 'maven');
   const java = path.join(cwd, 'jdk', 'bin', 'java.exe');
@@ -117,8 +117,14 @@ async function startMaven(t, { log, fork, wrapper, foreign } = {}) {
     '  public static void Main(string[] args) {',
     '    bool leaf = Array.IndexOf(args, "-jar") >= 0;',
     '    File.WriteAllText(leaf ? "fork-pid" : "launcher-pid", Process.GetCurrentProcess().Id.ToString());',
+    '    if (!leaf) Console.WriteLine("[INFO] Running sample.SmokeTest");',
     '    Process child = null;',
+    '    bool reported = false;',
     '    for (int i = 0; i < 2500 && !File.Exists("finish"); i++) {',
+    '      if (!leaf && !reported && File.Exists("report")) {',
+    '        Console.WriteLine("[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.01 s -- in sample.SmokeTest");',
+    '        reported = true;',
+    '      }',
     '      if (!leaf && child == null && File.Exists("fork")) {',
     '        child = Process.Start(new ProcessStartInfo(File.ReadAllText("fork-exe"), File.ReadAllText("fork-args"))',
     '          { UseShellExecute = false, CreateNoWindow = true });',
@@ -146,9 +152,11 @@ async function startMaven(t, { log, fork, wrapper, foreign } = {}) {
     quote('-Dlibrary.jansi.path=' + path.join(home, 'lib', 'jansi-native')),
     quote('-Dmaven.multiModuleProjectDirectory=' + cwd), 'org.codehaus.plexus.classworlds.launcher.Launcher', '%*',
   ].join(' '), ''].join('\r\n'));
-  const logfile = path.join(cwd, 'test.log');
+  if (acp) fs.mkdirSync(path.join(cwd, 'target'));
+  const logfile = acp ? path.join(cwd, 'target', 'test.log') : path.join(cwd, 'test.log');
   const command = quote(mvn) + ' -o -Dexample.flag=value ' + (log ? 'test > ' + quote(logfile) +
     ' 2>&1 & findstr /i "BUILD ERROR FAIL"' + (log === 2 ? ' | findstr /v "jacoco instrument"' : '') : 'clean verify');
+  if (acp) return { cwd, command };
   const script = [
     "const child = require('node:child_process').spawn(process.env.ComSpec, ['/d','/s','/c', '\"'+process.argv[1]+'\"'],",
     "{ windowsHide:true, windowsVerbatimArguments:true, stdio:'ignore' });",
@@ -164,6 +172,72 @@ async function startMaven(t, { log, fork, wrapper, foreign } = {}) {
   const launcher = await pidFrom('launcher-pid');
   return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true };
 }
+
+test('Windows native ACP is_background exposes Maven progress even with an empty provider output', windows, async t => {
+  const { cwd, command } = await startMaven(t, { acp: true, log: 2 });
+  const shim = path.join(cwd, 'fixture.cmd');
+  const peer = path.join(cwd, 'peer.cjs');
+  const file = path.join(cwd, '.gigacode', 'sandbox', 'output', 'shell-5b1e7c9a-0d3f-4a52-9f61-2c8e4b7d1a30');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file + '.output', '');
+  fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
+  const config = path.join(cwd, 'user.json');
+  fs.writeFileSync(config, '{}');
+  fs.writeFileSync(peer, [
+    'const fs=require("node:fs"), cp=require("node:child_process");',
+    'const send = data => console.log(JSON.stringify({jsonrpc:"2.0", ...data}));',
+    'let sent = false;',
+    'require("node:readline").createInterface({input:process.stdin}).on("line", line=>{',
+    '  const {id,method,params} = JSON.parse(line); if(id==null)return;',
+    '  const reply = result => send({id,result});',
+    '  if(method==="initialize")return reply({protocolVersion:1,agentCapabilities:{loadSession:true}});',
+    '  if(method==="session/new")return reply({sessionId:"local-test-peer"});',
+    '  if(method!=="session/prompt")return reply({});',
+    '  if(sent)return reply({stopReason:"end_turn"}); sent=true;',
+    '  const command=' + JSON.stringify(command) + ', file=' + JSON.stringify(file) + ';',
+    '  const event = data => send({method:"session/update",params:{sessionId:params.sessionId,update:{toolCallId:"cmd",',
+    '    _meta:{toolName:"run_shell_command",provenance:"builtin"}, ...data}}});',
+    '  event({sessionUpdate:"tool_call",status:"pending",title:"Shell",rawInput:{}});',
+    '  event({sessionUpdate:"tool_call_update",status:"in_progress",rawInput:{command,is_background:true,directory:process.cwd(),timeout:60000,description:"test"}});',
+    '  const child=cp.spawn(process.env.ComSpec,["/d","/s","/c",String.fromCharCode(34)+command+String.fromCharCode(34)],',
+    '    {windowsHide:true,windowsVerbatimArguments:true,stdio:"ignore"});',
+    '  const pid=child.pid;',
+    '  fs.writeFileSync(file+".status",JSON.stringify({id:"bg_fixture",status:"running",pid,cwd:process.cwd(),command}));',
+    '  event({sessionUpdate:"tool_call_update",status:"completed",content:[{type:"content",content:{type:"text",',
+    '    text:["Background shell started.","id: bg_fixture","pid: "+pid,"output file: "+file+".output","status file: "+file+".status"].join("\\n")}}]});',
+    '  reply({stopReason:"end_turn"});',
+    '});',
+  ].join('\n'));
+  const h = await startTestServer({ agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
+    transport: 'acp', cliEntry: peer, isolatedHome: true, modelsDiscovery: null, userSettingsPath: config } } });
+  t.after(async () => {
+    fs.writeFileSync(path.join(cwd, 'finish'), '');
+    await h.close();
+    rmrf(cwd);
+  });
+  const session = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd, prompt: 'Run the local check' });
+  assert.equal(session.status, 200);
+  const base = '/api/sessions/' + session.body.id;
+  const card = async () => (await h.api('GET', base + '/messages')).body.find(m => m.tool?.bgShell);
+  const initial = await waitFor(async () => {
+    const row = await card();
+    return row?.tool.bgShell.checkingStop === false && row;
+  }, { timeout: 18000 });
+  const shell = initial.tool.bgShell;
+  assert.equal(shell.canStop, true, shell.stopReason);
+  assert.equal(shell.command, command);
+  fs.writeFileSync(path.join(cwd, 'report'), '');
+  const state = await waitFor(async () => {
+    const current = (await card()).tool.bgShell;
+    return current.buildProgress?.tests === 6 && current;
+  }, { timeout: 18000 });
+  assert.equal(state.buildProgress.reports, 1);
+  assert.equal(state.state, 'running');
+  assert.equal(state.tail, '');
+  assert.doesNotMatch(JSON.stringify(state.buildProgress), /cursor|fingerprint|launcher-pid|\\.log/);
+  assert.equal((await h.api('POST', base + '/background/' + initial.id + '/stop', {})).status, 200);
+  await waitPidGone(shell.pid);
+});
 
 for (const options of [{ log: 2, fork: true, wrapper: true }, { log: 1, fork: true }, {}]) {
   test('Windows stops only the verified native Maven chain ' + JSON.stringify(options), windows, async t => {

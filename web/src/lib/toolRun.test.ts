@@ -120,6 +120,28 @@ test('shell details use an explicit result, never stdout or the next call for ti
     { output: 'waiting --token=[скрыто]', status: 'running' })
 })
 
+test('a completed log search with no match does not mark the build as failed or as successful', async () => {
+  const { shellDetails } = await import('./toolRun.ts')
+  const command = 'ping -n 180 127.0.0.1 >nul & findstr /c:"BUILD SUCCESS" /c:"BUILD FAILURE" C:\\logs\\build.log'
+  const frame = 'Command: ' + command + '\nDirectory: (root)\nOutput: (none)\nError: (none)\nExit Code: 1\nSignal: (none)\nProcess Group PGID: (none)'
+  const call = (output = frame, cmd = command) => ({ id: 'tool', name: 'run_shell_command', input: { command: cmd }, output, exitCode: 1, status: 'ok' as const })
+  assert.equal(shellDetails(call()).logPending, true)
+  assert.equal(shellDetails(call(), 'summary').exitCode, 1)
+  assert.equal(shellDetails(call(frame.replace('(root)', 'repo'))).logPending, true)
+  for (const unsafe of [
+    call(frame.replace('Error: (none)', 'Error: Access denied')),
+    call(frame.replace('Output: (none)', 'Output: BUILD FAILURE')),
+    call(frame, 'mvn test'),
+    call(frame.replace('Signal: (none)', 'Signal: SIGINT')),
+    call(frame + '\nextra output'),
+    call(frame.replace(command, command + ' & exit 1'), command + ' & exit 1'),
+    { ...call(), status: 'error' as const },
+  ]) {
+    assert.equal(shellDetails(unsafe).status, 'error')
+    assert.equal(shellDetails(unsafe).logPending, undefined)
+  }
+})
+
 test('tool display masks credentials without obscuring ordinary arguments', async () => {
   const { safeToolInput, safeToolText, shellCommand } = await import('./toolRun.ts')
   const input = safeToolInput({ ticket: 'QA-12', headers: { authorization: 'synthetic secret', 'X-Api-Key': 'secret2' }, password: 'secret3' })

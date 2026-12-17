@@ -1,4 +1,5 @@
 import { StopCommand } from './StopActivity'
+import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
 import { createContext, memo, useContext, useRef, useState, type ReactNode } from 'react'
 import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
@@ -263,7 +264,7 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
           <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{pendingFile ? <>Правка <span className="mono">{basename(pendingFile)}</span></> : unknown && !shell ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <AutoApproval />}
-            {notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
+            {shellResult?.logPending ? <span className="muted">Итог в логе не найден</span> : notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
               <OperationStatus state={unknown ? 'unknown' : status} label={unknown ? undefined : shellResult?.difference ? 'Есть различия' : failure?.status ? `Ошибка ${failure.status}` : undefined} />}
             {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
             {exitCode !== undefined && duration && <span aria-hidden>·</span>}
@@ -341,7 +342,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
       <div className="step-detail-meta">{typeof directory === 'string' ? `Папка команды · ${safeToolText(directory)}` : cwd ? `Папка команды не указана · папка чата ${cwd}` : 'Папка команды не указана'}</div>
       <span>Запуск · {fullTime(sh.startedAt)}{sh.endedAt != null && ` · результат получен ${fullTime(sh.endedAt)}`}</span>
       {sh.exitCode == null && sh.state !== 'running' && <span>Код выхода не получен</span>}
-      {sh.tail?.trim() && <pre tabIndex={0} aria-label="Последний вывод">{safeToolText(sh.tail)}</pre>}
+      <BackgroundOutput shell={sh} />
       {relative && cwd ? <button className="step-link" onClick={() => openTab({ kind: 'file', cwd, path: relative })}>Открыть файл лога</button>
         : sh.outputFile && <div className="mono">Файл лога · {safeToolText(sh.outputFile)}
           <CopyTextButton text={safeToolText(sh.outputFile)} label="Скопировать путь к логу" what="путь к логу" />

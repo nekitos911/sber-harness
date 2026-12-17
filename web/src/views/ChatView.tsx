@@ -40,7 +40,7 @@ import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, LiveTurnFiles, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { turnFilesKey } from '../components/chat/turnItems'
-import { missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
+import { changeReviewLabel, missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
 import { CompressionActivity, ContextCommandStatus } from '../components/chat/ContextDivider'
@@ -1445,6 +1445,7 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
     ['Модель для запуска', session.modelSelection?.chosen],
     ['Подтверждена CLI', session.cliModel],
     ['Причина выбора модели', session.modelSelection?.reason],
+    ['Ревью этой рабочей копии', changeReviewLabel(session)],
     ['Последний ход ACP', missingReply(session) && session.lastAcpTurn?.turn === session.turnCount
       ? acpResultLabel(session.lastAcpTurn) + ' · нет итогового ответа' : acpResultLabel(session.lastAcpTurn)],
     ['Последний лимит хода', session.lastAcpLimit?.turn !== session.lastAcpTurn?.turn ? acpResultLabel(session.lastAcpLimit) : null],

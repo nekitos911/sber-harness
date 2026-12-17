@@ -95,8 +95,11 @@ export function backgroundDifference(shell: BackgroundShell) {
     gitDifference(shell.command, shell.tail ?? '')
 }
 
+// A literal, read-only log probe. Its exit code describes findstr, not the command writing that log.
+const LOG_PROBE = /^(?:ping(?:\.exe)? -n \d{1,4} 127\.0\.0\.1 *> *nul *& *)?findstr(?:\.exe)? +\/c:"BUILD SUCCESS" +\/c:"BUILD FAILURE" +(?:"[a-z]:[\\/][\p{L}\d_ .()\\/-]+\.(?:log|txt)"|[a-z]:[\\/][\p{L}\d_.\\/-]+\.(?:log|txt))$/iu
+
 /** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
-export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'): { output: string; status: ToolCall['status']; difference?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
+export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'): { output: string; status: ToolCall['status']; difference?: boolean; logPending?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
   // Closed groups only show the result code. Format the body once its row opens.
   const full = view === 'full'
   if (tool.status === 'running' && tool.liveOutput) return { output: full ? safeToolText(tool.liveOutput) : '', status: 'running' }
@@ -125,11 +128,15 @@ let structured: Record<string, unknown> = {}
     : typeof structured.output === 'string' ? [structured.output, separate ? stderr : ''].filter(Boolean).join('\n')
       : typeof structured.text === 'string' ? structured.text : raw
   const signal = confirmed?.[6] ?? structured.signal
+  const logPending = exitCode === 1 && tool.status === 'ok' && tool.name === 'run_shell_command' &&
+    typeof command === 'string' && !tool.outputTruncated && LOG_PROBE.test(command.trim()) &&
+    confirmed?.[5] === '1' && signal === '(none)' && stderr === '(none)' && !stdout
   const difference = exitCode === 1 && (tool.status === 'ok' || tool.status === 'error') &&
     (!signal || signal === '(none)') && !structured.timedOut && (!frame || !!confirmed) &&
     gitDifference(command, result, stderr)
   return {
-    output: full ? safeToolText(result) : '', status: difference ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    output: full ? safeToolText(result) : '', status: difference || logPending ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    ...(logPending && { logPending: true }),
     ...(difference && { difference }),
     ...(exitCode !== undefined ? { exitCode } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
     ...(full && typeof directory === 'string' && directory !== '(root)' ? { directory: safeToolText(directory) } : {}),

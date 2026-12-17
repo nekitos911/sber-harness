@@ -198,7 +198,9 @@ test('interactive terminal of an agent types its resolved CLI; state has default
 
   const res = await h.api('POST', '/api/sessions', { kind: 'terminal', agent: 'giga', cwd: os.tmpdir() }); // the PTY host can hold its cwd briefly after kill
   if (res.status === 501) return t.skip(res.body.error);
-  assert.ok(res.body.command.includes('cli-entry.js') && !res.body.command.includes('-p'), res.body.command);
+  assert.ok(res.body.command.includes('cli-entry.js'), res.body.command);
+  // A directory such as "test-profile" can be part of a quoted path.
+  assert.doesNotMatch(res.body.command, /(?:^|\s)['"]?(?:-p|--prompt)['"]?(?:\s|=|$)/, res.body.command);
   await h.api('DELETE', `/api/sessions/${res.body.id}`);
   await waitPidGone(res.body.pid);
 });

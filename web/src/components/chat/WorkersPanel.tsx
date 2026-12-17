@@ -1,4 +1,6 @@
 import { StopCommand, StopWorker } from './StopActivity'
+import { BackgroundOutput } from './BackgroundOutput'
+import { commandOutput } from '../../lib/backgroundProgress'
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, ChevronUp, Clipboard, Clock, Folder, MessageCircle, MessageSquare, FolderGit2, SquareTerminal, TriangleAlert, Users, X } from 'lucide-react'
 import { openSession, openWorktree, showPanel, useStore } from '../../store'
@@ -7,7 +9,7 @@ import { workerName, workerPlan } from '../../lib/workerName'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, ROLE } from '../../lib/format'
 import { useCurrentTool, useElapsed } from '../../lib/live'
-import { sessionVisualState, STATE_LABEL, teamProgress } from '../../lib/sessionState'
+import { changeReviewLabel, sessionVisualState, STATE_LABEL, teamProgress } from '../../lib/sessionState'
 import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, gotoMessage, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
 import { mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
@@ -76,6 +78,11 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const toggle = (next: Panel) => { setPanel(panel === next ? null : next); setSelected(null); returnTo.current = null }
   const workerCount = workers.length + internal.length
   const commandCount = commands.length
+  const singleCommand = commandCount === 1 ? commands[0] : undefined
+  const currentShell = useStore(st => singleCommand
+    ? (st.messages[singleCommand.owner]?.find(m => m.id === singleCommand.id) ??
+        st.transcripts[singleCommand.owner]?.refs.find(m => m.id === singleCommand.id))?.tool?.bgShell
+    : undefined)
   const runningWorkers = connected ? workers.filter((w) => w.state === 'active').length + internal.filter(a => a.state === 'working').length : 0
   const waitingWorkers = workers.filter((w) => w.state === 'waiting').length + internal.filter((a) => ['waiting', 'blocked'].includes(a.state)).length
   const lostWorkers = workers.filter((w) => w.state === 'lost').length
@@ -114,13 +121,21 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const onlyHelper = !hasPlan && !internal.length && family.length === 1 ? family[0] : undefined
   const workerStatus = [workerLabel, workerNotes].filter(Boolean).join(' · ')
   const commandStatus = [commandLabel, commandNotes].filter(Boolean).join(' · ')
+  const buildCount = runningCommands && currentShell?.buildProgress ? commandOutput(currentShell, connected, activityNow).count : ''
   const workerAlert = lostWorkers ? 'error' : waitingWorkers ? 'ask' : unknownWorkers ? 'unknown' : undefined
   const WorkerIcon = lostWorkers ? TriangleAlert : waitingWorkers ? MessageCircle : unknownWorkers ? Clock : Users
-  if (!hasPlan && !commandCount && !workerCount && !summary && !onlyHelper) return null
+  const review = owner && !hasPlan ? changeReviewLabel(owner) : null
+  const reviewer = review && family.find(m => m.id === owner?.changeReview?.reviewerId)
+  const showReview = review && (!reviewer || !workers.some(w => w.id === reviewer.id))
+  if (!hasPlan && !commandCount && !workerCount && !summary && !onlyHelper && !showReview) return null
   return (
     <div className="chat-activity" role="group" aria-label="Активность чата" data-plan={hasPlan || undefined}>
       {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={owner} live />}
-      {onlyHelper && <SingleHelper id={onlyHelper.id} />}
+      {showReview && (reviewer
+        ? <Button size="sm" variant="ghost" className="chat-activity-toggle" icon={<Clipboard aria-hidden />}
+            onClick={() => openSession(reviewer.id)} tip="Открыть последнее ревью этой рабочей копии">{review}</Button>
+        : <span className="muted">{review}</span>)}
+      {onlyHelper && (!showReview || !reviewer || onlyHelper.id !== reviewer.id) && <SingleHelper id={onlyHelper.id} />}
       {!onlyHelper && workerCount > 0 && (
         <Button ref={workersButton} size="sm" variant="ghost" className="chat-activity-toggle"
           icon={<WorkerIcon aria-hidden />} data-alert={workerAlert} aria-description={hasPlan ? workerStatus : undefined}
@@ -142,7 +157,8 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
           aria-haspopup="dialog" aria-expanded={panel === 'commands'}
           aria-controls={panel === 'commands' ? `${baseId}-commands` : undefined} tip={hasPlan ? commandStatus : undefined} onClick={() => toggle('commands')}>
           {!hasPlan && runningCommands > 0 && <span className="chat-activity-live" aria-hidden />}
-          {hasPlan ? <span>{backgroundLabel}</span> : <><span>{commandLabel}</span>{commandNotes && <span className="chat-activity-counts">{commandNotes}</span>}</>}
+          {buildCount ? <span className="ellipsis" data-tip={commandStatus}>Maven · {buildCount}</span>
+            : hasPlan ? <span>{backgroundLabel}</span> : <><span>{commandLabel}</span>{commandNotes && <span className="chat-activity-counts">{commandNotes}</span>}</>}
           <ChevronUp aria-hidden className="chat-activity-chevron" />
         </Button>
       )}
@@ -279,6 +295,9 @@ function CommandRow({ id, command, running, select }: { id: string; command: Own
     ?? s.transcripts[command.owner]?.refs.find((m) => m.id === command.id))?.tool?.bgShell)
   const started = shell?.startedAt
   const elapsed = useElapsed(started ?? 0, running && !!started)
+  const connected = useStore(st => st.conn === 'open')
+  const output = shell ? commandOutput(shell, connected, Date.now()) : null
+  const lastLine = output?.lines.split('\n').filter(line => line.trim()).at(-1)
   const status = running ? `Выполняется${started ? ` · ${clock(elapsed * 1000)}` : ''}` : 'Состояние не подтверждено'
   const source = sourceName(owner, command.owner)
   return (
@@ -289,6 +308,8 @@ function CommandRow({ id, command, running, select }: { id: string; command: Own
         <span className="chat-activity-text">
           <span className="mono ellipsis" data-tip={safeToolText(command.label)} data-tip-trunc>{safeToolText(command.label)}</span>
           <span className="chat-activity-meta"><span className="ellipsis" data-tip={source} data-tip-trunc>{source}</span><span>{status}</span></span>
+          {lastLine && <span className="mono ellipsis command-last-line">{safeToolText(lastLine)}</span>}
+          {output && <span className="chat-activity-meta">{[output.count, output.note].filter(Boolean).join(' · ')}</span>}
         </span>
       </button>
       <StopCommand owner={command.owner} id={command.id} compact />
@@ -340,7 +361,7 @@ function CommandView({ command, backButton, running, back, close }: {
         {started != null && ended != null && Number.isFinite(ended - started) && ended >= started && <span>Длительность: {clock(ended - started)}</span>}
         {exitCode != null && Number.isFinite(exitCode) && <span>Код выхода: {exitCode}</span>}
       </div>
-      {details?.output.trim() ? <div>
+      {last.current?.tool?.bgShell ? <BackgroundOutput shell={last.current.tool.bgShell} /> : details?.output.trim() ? <div>
         <strong>Последние строки вывода</strong>
         <pre className="chat-command-output" tabIndex={0} aria-label="Последние строки вывода">{safeToolText(details.output)}</pre>
       </div> : null}

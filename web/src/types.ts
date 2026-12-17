@@ -194,6 +194,8 @@ export interface AcpTurnResult {
 export interface Session {
   steerAdmissionVersion?: string
   lastAcpTurn?: AcpTurnResult
+  providerCommands?: { turn: number; names: string[] }
+  changeReview?: { turn: number; at: number; reviewerId?: string; state: 'assessing' | 'not_needed' | 'running' | 'reported' | 'failed' }
   lastAcpLimit?: AcpTurnResult
   lastAcpPayload?: {
     turn: number
@@ -431,6 +433,17 @@ export interface BackgroundShell {
   checkingStop?: boolean
   stopReason?: string
   verifiedAt?: number | null // watchdog saw a live PID and an explicit running status
+  outputAt?: number
+  buildProgress?: {
+    updatedAt: number
+    tests: number | null
+    failed: number | null
+    errors: number | null
+    skipped: number | null
+    reports: number | null
+    partial: boolean
+    lines: string[]
+  }
   tail: string // the last lines of its output
 }
 
@@ -597,6 +610,7 @@ export interface AgentInfo {
   defaultModel?: string | null // what a chat on «по умолчанию» really runs (from /api/state)
   compressCommand?: string | null // e.g. «/compress»: what «Сжать контекст» sends
   contextCommand?: string | null // e.g. «/context»: the per-category breakdown (later)
+  tasksCommand?: string | null
 }
 
 export interface AgentTransportObservation {

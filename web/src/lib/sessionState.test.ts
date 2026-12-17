@@ -1,7 +1,16 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
+import { changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
+
+test('only an observed review of this turn shows up, and a report is not an approval', () => {
+  const review = { turn: 2, state: 'reported', at: 1, reviewerId: 'w' } as const
+  assert.equal(changeReviewLabel({ turnCount: 2 }), null)
+  assert.equal(changeReviewLabel({ turnCount: 3, changeReview: review }), null)
+  assert.equal(changeReviewLabel({ turnCount: 2, changeReview: review }), 'Получен отчёт ревью')
+  assert.equal(changeReviewLabel({ turnCount: 2, changeReview: { ...review, state: 'failed' } }), 'Ревью не завершено')
+  assert.equal(changeReviewLabel({ turnCount: 2, changeReview: { ...review, state: 'not_needed' } }), 'Ревью не требуется')
+})
 
 test('a missing report stays visible only on the failed turn, before the next send', () => {
   const chat = { kind: 'chat', status: 'idle', turnCount: 2, incompleteTurn: 2, incompleteReason: 'file_arguments' } as const

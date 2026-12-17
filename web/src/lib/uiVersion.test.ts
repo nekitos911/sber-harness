@@ -22,6 +22,17 @@ test('a saved display name permits a UI refresh, an edit or a pending save block
   assert.equal(hasUiInput(doc), true)
 })
 
+test('only an unchanged automatic commit suggestion allows a window refresh', () => {
+  const field = { value: 'PROJ-7', dataset: { suggestedCommit: 'PROJ-7' } }
+  const doc = { querySelector: () => null, querySelectorAll: (s: string) => s.includes('textarea') ? [field] : [] } as unknown as Document
+  assert.equal(hasUiInput(doc), false)
+  field.value = 'PROJ-7 text'
+  assert.equal(hasUiInput(doc), true)
+  field.value = 'PROJ-7'
+  Reflect.deleteProperty(field.dataset, 'suggestedCommit')
+  assert.equal(hasUiInput(doc), true)
+})
+
 test('the last valid announcement persists and a reconnect can clear the offer', () => {
   const seen: (string | null)[] = []
   const unsubscribe = subscribeUiVersion(() => seen.push(availableUiVersion()))

@@ -1176,6 +1176,7 @@ export function composerCommands({ agentCfg, session, cwd, projectDirs, acpComma
   };
   add(agentCfg.compressCommand ?? defaults?.compressCommand, 'Сжать контекст переписки');
   add(agentCfg.contextCommand ?? defaults?.contextCommand, 'Показать использование контекста');
+  add(agentCfg.tasksCommand ?? defaults?.tasksCommand, 'Показать фоновые задачи GigaCode');
   if (acpCommands) for (const command of acpCommands) add(command.name, command.description);
   else for (const command of session?.providerCommands?.names ?? []) add(command);
   const observed = acpCommands ?? session?.providerCommands?.names;
@@ -1607,6 +1608,7 @@ const gigacodeLauncher = () => {
   const base = geminiFamily('gigacode', {
     editorHint: 'Перед правкой существующего файла прочитай нужный участок через read_file в этой сессии. После отказа сверь путь и перечитай его перед повтором. Не заменяй файл целиком ради обхода отказа.',
     acpFlag: '--experimental-acp', quickArgs: ['--safe-mode'], compressCommand: '/compress', contextCommand: '/context', command: 'gigacode', settingsEnv: GIGA_SETTINGS_ENV, firstEventTimeoutMs: 120000,
+    tasksCommand: '/tasks',
     continueArgs: ['-c'], approvalModeMap: { auto: 'auto-edit' }, allowedToolsFlag: '--allowed-tools', allowedTools: DEFAULT_ALLOWED_TOOLS, autoSandbox: null,
     partialMessagesFlag: null /* opt-in: on the target 2 of 3 tool calls then came without arguments (VERIFY) */, stripModelSuffix: true,
     // The agent runs on the person's own ~/.gigacode: its protected storage holds the sign-in, and a data folder per run

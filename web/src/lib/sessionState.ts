@@ -49,6 +49,19 @@ export const STATE_LABEL: Record<VisualState, string> = {
   queued: 'в очереди', interrupted: 'ход прерван', error: 'ошибка', stopped: 'остановлен', done: 'агент завершил работу', exited: 'завершён', terminal: 'запущен', idle: 'ответил',
 }
 
+const reviewLabels = {
+  assessing: 'Оцениваем изменения',
+  not_needed: 'Ревью не требуется',
+  running: 'Ревью запущено',
+  reported: 'Получен отчёт ревью',
+  failed: 'Ревью не завершено',
+}
+
+export function changeReviewLabel(s: Partial<Pick<Session, 'turnCount' | 'changeReview'>>) {
+  const record = s.changeReview
+  return record && record.turn === s.turnCount && Object.hasOwn(reviewLabels, record.state) ? reviewLabels[record.state] : null
+}
+
 type Workflow = NonNullable<Session['nativeWorkflow']>
 const WORKFLOW_PHASE: Record<Workflow['phase'], string> = {
   preparing: 'Разбор задачи', implementing: 'Реализация', verifying: 'Проверка требований',

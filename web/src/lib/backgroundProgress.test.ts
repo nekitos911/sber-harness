@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { BackgroundShell } from '../types'
+import { commandOutput } from './backgroundProgress.ts'
+
+const now = 1000000
+const shell: BackgroundShell = {
+  id: 'bg', command: 'build', outputFile: null, statusFile: 'test.status',
+  state: 'running', tail: '', verifiedAt: now - 1000, startedAt: now - 180000,
+}
+
+test('a live process and an empty log are independent observations', () => {
+  const live = commandOutput(shell, true, now)
+  assert.match(live.check, /подтверждён/)
+  assert.match(live.note, /Вывода пока нет/)
+  assert.equal(live.lines, '')
+  assert.match(commandOutput(shell, false, now).check, /Нет связи/)
+  assert.match(commandOutput(shell, true, now + 60000).check, /не подтверждено/)
+})
+
+test('show last output, age and exact or partial test counts without asserting completion', () => {
+  const row = { ...shell, buildProgress: { updatedAt: now - 62000, lines: ['Running ItemTest', 'Tests run: 18'], reports: 1,
+    partial: false, tests: 18, failed: 1, errors: 0, skipped: 2 } }
+  const progress = commandOutput(row, true, now)
+  assert.equal(progress.lines, 'Running ItemTest\nTests run: 18')
+  assert.match(progress.note, /1 мин/)
+  assert.match(progress.count, /18 тестов/)
+  assert.match(progress.count, /1 падение/)
+  assert.doesNotMatch(progress.count, /прошл|успеш/i)
+  assert.match(commandOutput({ ...row, buildProgress: { ...row.buildProgress, partial: true } }, true, now).count, /фрагмент/i)
+  const plain = commandOutput({ ...shell, tail: 'first\nsecond', outputAt: now - 10000 }, true, now)
+  assert.equal(plain.lines, 'first\nsecond')
+  assert.match(plain.note, /10 с/)
+  assert.doesNotMatch(commandOutput({ ...row, state: 'completed', endedAt: now }, true, now).check, /подтверждён/)
+})

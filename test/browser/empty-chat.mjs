@@ -500,7 +500,7 @@ try {
       assert.equal(quoted.reply.text, 'real message');
       assert.equal(quoted.text, 'Уточни этот фрагмент');
       await verifyModelChange(app, evaluate);
-      await verifyUnknownContextLimit(app, evaluate);
+      await verifyUnknownContextLimit(app, evaluate, call);
       await verifyContextWindowAction(app, evaluate);
       await verifyFirstTurnPosition(app, evaluate, call);
       await verifyDeliveryRecovery(app, evaluate);
@@ -953,7 +953,7 @@ async function verifyContextWindowAction(server, evaluate) {
   }
 }
 
-async function verifyUnknownContextLimit(server, evaluate) {
+async function verifyUnknownContextLimit(server, evaluate, call) {
   const { body: { id } } = await server.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repos[0] });
   await until('context test chat', () => evaluate(async id =>
     (await import('/src/store.ts')).getState().sessions.some(s => s.id === id), id));
@@ -1044,6 +1044,8 @@ async function verifyUnknownContextLimit(server, evaluate) {
         messages: { ...s.messages, [id]: [{ id: 'bg-check', sessionId: id, turn: 1, at: Date.now(), kind: 'tool', text: 'run_shell_command',
           tool: { id: 'cmd', name: 'run_shell_command', status: 'ok', input: { command: 'mvn.cmd -o test', is_background: true },
             bgShell: { command: 'mvn.cmd -o test', state: 'running', verifiedAt: Date.now(), startedAt: Date.now(), canStop,
+              buildProgress: canStop ? { lines: ['Running sample.Test'], updatedAt: Date.now() - 15000, reports: 1, tests: 8,
+                failed: 0, errors: 0, skipped: 0, partial: false } : undefined,
               stopReason: canStop ? undefined : 'Не подтверждён процесс' } } }] } }));
       change(false);
       await tick();
@@ -1061,6 +1063,12 @@ async function verifyUnknownContextLimit(server, evaluate) {
       await tick();
       values.stop = !!document.querySelector('.chat-activity-row [aria-label="Остановить фоновую команду"]') &&
         !document.querySelector('.chat-stop-reason');
+      values.count = find('.chat-activity-toggle')?.innerText.includes('8 тестов');
+      document.querySelector('.chat-activity-row .chat-activity-entry')?.click();
+      await tick();
+      const progress = document.querySelector('.chat-activity-pop .build-log')?.innerText || '';
+      values.progress = progress.includes('8 тестов') && progress.includes('Running sample.Test') &&
+        progress.includes('Вывод обновлён') && progress.includes('Процесс подтверждён');
       find('.chat-activity-toggle')?.click();
     } finally {
       setDraft(id, priorDraft);
@@ -1069,9 +1077,44 @@ async function verifyUnknownContextLimit(server, evaluate) {
     return values;
   }, id);
   assert.equal(controls.status, 'Нет итогового ответа');
+  assert.ok(controls.count && controls.progress, JSON.stringify(controls));
   assert.match(controls.draft, /укажи path/);
   assert.ok(controls.preserved && controls.compact && controls.reason && controls.stop, JSON.stringify(controls));
   assert.equal((await server.api('GET', '/api/sessions/' + id + '/messages')).body.length, 0, 'draft does not submit a request');
+  await evaluate(async id => {
+    const { getState, setState } = await import('/src/store.ts');
+    const agents = getState().agents;
+    const original = window.fetch;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    window.__pendingCommands = { seen: 0, release: () => { release(); window.fetch = original; setState({ agents }); } };
+    window.fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input, location.href);
+      if (url.pathname.endsWith('/workflow-tools') && url.searchParams.get('sessionId') === id) {
+        window.__pendingCommands.seen++;
+        await gate;
+      }
+      return original.call(window, input, init);
+    };
+    setState({ agents: agents.map(a => a.id === 'mock' ? { ...a, contextCommand: '/context', compressCommand: '/compress', tasksCommand: '/tasks' } : a) });
+    document.querySelector('.tabpanel:not([hidden]) .composer-input').focus();
+  }, id);
+  try {
+    await call('Input.insertText', { text: '/co' });
+    await until('immediate commands while the catalogue is blocked', () => evaluate(() =>
+      window.__pendingCommands.seen && document.querySelector('.suggest-tools [aria-busy="true"]')?.innerText.includes('/context')));
+    assert.equal(await evaluate(() => window.__pendingCommands.seen), 1);
+    assert.ok(await evaluate(() => document.querySelector('.suggest-tools').innerText.includes('/compress')));
+    await evaluate(() => document.querySelector('.tabpanel:not([hidden]) .composer-input').select());
+    await call('Input.insertText', { text: '/task' });
+    await until('immediate tasks lookup', () => evaluate(() => document.querySelector('.suggest-tools')?.innerText.includes('/tasks')));
+    assert.equal(await evaluate(() => window.__pendingCommands.seen), 1, 'typing filters in place');
+  } finally {
+    await evaluate(async id => {
+      window.__pendingCommands.release();
+      (await import('/src/store.ts')).setDraft(id, '');
+    }, id);
+  }
   for (const [name, sample] of Object.entries(result)) {
     assert.ok(sample.fits, name);
     assert.ok(sample.ring, name);

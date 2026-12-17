@@ -59,6 +59,7 @@ import { recordGitWrite } from './commit-scope.js';
 import { projectCliHistory } from './cli-history-agents.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
 import { proveShellChild } from './background-stop.js';
+import { observeBuildLog } from './background-output.js';
 
 import { behaviorRevision, checkCommands, confirmAdvice, observeBehavior, reserveAdvice, resetBehavior, successfulQuery, unfinishedChecks, verifyBuildAdvice } from './behavior-guard.js';
 
@@ -2800,7 +2801,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!current) return;
       if (!proof || proof.pid !== shell.pid || !Number.isFinite(proof.pidStartedAt) ||
           current.pidStartedAt != null && current.pidStartedAt !== proof.pidStartedAt) return explain(reason);
-      (r.shellStops ??= new Map()).set(m.id, { ...proof, shell });
+      (r.shellStops ??= new Map()).set(m.id, { ...proof, shell, ...(nativeMaven && { build: { cwd, startedAt: m.at } }) });
       const canStop = shellStatus(readTail(shell.statusFile, 4096))?.status === 'running';
       m.tool = { ...m.tool, bgShell: { ...current, canStop, checkingStop: !canStop, pidStartedAt: proof.pidStartedAt, verifiedAt: canStop ? Date.now() : null,
         stopReason: canStop ? undefined : 'Проверяем, появился ли статус выполнения команды.' } };
@@ -2839,7 +2840,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       const tail = shellTail(sh);
       m.tool = { ...m.tool, bgShell: { ...sh, state: 'cancelled', canStop: false, exitCode: null,
-        endedAt: Date.now(), verifiedAt: null, tail } };
+        endedAt: Date.now(), verifiedAt: null, tail, outputAt: tail && tail !== sh.tail ? Date.now() : sh.outputAt } };
       updateMessage(s, m);
       s.bgShells = s.bgShells.filter(id => id !== messageId);
       hooks.claimBackgroundSettled?.(s);
@@ -2909,6 +2910,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const tail = shellTail(sh);
       const goneAt = alive ? null : sh.goneAt ?? Date.now();
       const verifiedAt = alive && birth != null && st?.status === 'running' ? Date.now() : null;
+      const outputAt = tail && tail !== sh.tail ? Date.now() : sh.outputAt;
+      // Only a new, identified launch can grant access. Never reopen a saved redirect after a restart.
+      // Keep the private file cursor off the wire and out of the agent's wake-up message.
+      let buildProgress = sh.buildProgress;
+      if (proof?.build && !reused && proof.pid === sh.pid && proof.shell.command === sh.command &&
+          (verifiedAt && proof.pidStartedAt === birth || state && proof.build.cursor)) {
+        const observed = observeBuildLog(sh.command, { cwd: proof.build.cwd, home: os.homedir(),
+          startedAt: proof.build.startedAt, now: Date.now() }, proof.build.cursor);
+        if (observed) {
+          proof.build.cursor = observed.cursor;
+          buildProgress = observed.progress;
+        }
+      }
+      const output = { tail, ...(outputAt && { outputAt }), ...(buildProgress && { buildProgress }) };
       if (!state) {
         if (reused) {
           r.checkingShells?.delete(id);
@@ -2921,16 +2936,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           stopReason = 'Время запуска процесса изменилось. Остановка недоступна.';
         } else if (owned) stopReason = 'Проверяем состояние процесса и статус выполнения команды.';
         const checkingStop = !canStop && !reused && !!(owned || r.checkingShells?.has(id));
-        if (tail !== sh.tail || goneAt !== sh.goneAt || verifiedAt !== (sh.verifiedAt ?? null) ||
+        if (tail !== sh.tail || buildProgress !== sh.buildProgress || goneAt !== sh.goneAt || verifiedAt !== (sh.verifiedAt ?? null) ||
             sh.canStop !== canStop || stopReason !== sh.stopReason || sh.checkingStop !== checkingStop) {
-          m.tool = { ...m.tool, bgShell: { ...sh, tail, goneAt, verifiedAt, canStop, checkingStop, stopReason, pidStartedAt: sh.pidStartedAt ?? (verifiedAt ? birth : null) } };
+          m.tool = { ...m.tool, bgShell: { ...sh, ...output, goneAt, verifiedAt, canStop, checkingStop, stopReason, pidStartedAt: sh.pidStartedAt ?? (verifiedAt ? birth : null) } };
           updateMessage(s, m);
         }
         continue;
       }
       r.checkingShells?.delete(id);
       r.shellStops?.delete(id);
-      m.tool = { ...m.tool, bgShell: { ...sh, state, canStop: false, checkingStop: false, exitCode: st?.exitCode ?? null, endedAt: Date.now(), tail, verifiedAt: null } };
+      m.tool = { ...m.tool, bgShell: { ...sh, ...output, state, canStop: false, checkingStop: false, exitCode: st?.exitCode ?? null, endedAt: Date.now(), verifiedAt: null } };
       updateMessage(s, m);
       settled.add(id);
       shellDone(s, m.tool.bgShell);

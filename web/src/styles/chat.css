@@ -396,6 +396,8 @@ button.chat-activity-entry:hover { background: var(--deck-2); }
 button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .chat-activity-entry > svg { width: 15px; height: 15px; flex: none; }
 .chat-activity-text { display: grid; min-width: 0; gap: 2px; flex: 1; }
+.chat-activity-text .command-last-line { color: var(--ink); margin-top: 3px; font-size: var(--fs-sm); }
+.chat-activity-row:has(.command-last-line) { padding-block: 4px; }
 .chat-activity-meta { display: flex; flex-wrap: wrap; gap: 2px 8px; min-width: 0; color: var(--ink-2); }
 .chat-activity-meta.worker-meta { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr) minmax(0, 1fr); }
 .chat-activity-meta > span { min-width: 0; max-width: 100%; }
@@ -412,6 +414,10 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .chat-command-argv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; background: var(--well); border-radius: var(--r-1); align-items: center; padding-right: 4px; }
 .chat-command-argv > .muted { grid-column: 1 / -1; padding: 6px 8px 0; }
 .chat-command-note { color: var(--ink-3); line-height: 1.5; border-top: 1px solid var(--rule); padding-top: 9px; }
+.build-log { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+.build-log-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.45; }
+.build-log-meta strong { color: var(--ink); }
+.build-log > pre.chat-command-output { max-height: 11em; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
 .chat-command > .btn { justify-self: end; }
 .chat-command-info { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .chat-command pre {

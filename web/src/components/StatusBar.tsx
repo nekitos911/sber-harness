@@ -108,7 +108,9 @@ function VersionNotice({ loaded, offered, server }: { loaded: string | null; off
     <Popover anchor={anchor} open={open} onClose={close} initialFocus={cancel}
       placement="top-end" label="Обновление окна" className="sb-ui-update">
       {reason ? <p role="status">{reason} Можно открыть новое окно и продолжить работу в текущем.</p>
-        : <p>Окно загрузит интерфейс {offered}. Активные задачи продолжаются.</p>}
+        : <p>Окно загрузит интерфейс {offered}. {server && server !== offered
+          ? 'Сервер переключится после завершения активных задач.'
+          : 'Активные задачи продолжаются.'}</p>}
       {!reason && <Button size="sm" onClick={() => {
         if (nextUiVersion(loaded, availableUiVersion()) !== offered) { close(); return }
         const blocked = check()

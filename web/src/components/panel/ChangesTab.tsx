@@ -320,6 +320,8 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       {hasChanges && <>
         <div className="scm-message" data-generating={gen.running || undefined}>
           <textarea className="textarea" aria-label="Сообщение коммита" placeholder="Сообщение коммита" rows={3} value={msg} disabled={gen.running} onChange={(e) => edit(e.target.value)}
+            data-busy={gen.running || undefined}
+            data-suggested-commit={!touched.current && !generated.current && suggest?.commit && suggest.branch === branch && msg === join(suggest.commit) ? msg : undefined}
             onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !primaryDisabled) { e.preventDefault(); primary() } }} />
           {gen.on && (
             <button type="button" className="icon-btn icon-btn-sm scm-gen" aria-label="Сгенерировать сообщение" data-tip="Сгенерировать: GigaCode напишет по изменениям и задаче"

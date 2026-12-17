@@ -1,7 +1,20 @@
 // Run: node --test web/src/lib/mention.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { catalogEntries, fileMention, mentionInsertion, tokenAt } from './mention.ts'
+import { catalogEntries, quickCommands, fileMention, mentionInsertion, tokenAt } from './mention.ts'
+
+test('slash commands in this chat are available before the full catalogue', () => {
+  const known = quickCommands({ contextCommand: '/context', compressCommand: '/compress' },
+    ['tasks', '/context', '/tasks', 'context detail', '../not-a-command', 'x'.repeat(161)])
+  assert.deepEqual(catalogEntries(known, '/', 'co').map(row => row.name), ['compress', 'context'])
+  assert.deepEqual(catalogEntries(known, '/', 'de', 'context').map(row => row.name), ['detail'])
+  assert.deepEqual(catalogEntries(known, '/', 'task').map(row => row.name), ['tasks'])
+  assert.deepEqual(catalogEntries(known, '/', '').map(row => row.name), ['compress', 'context', 'tasks'])
+  assert.deepEqual(catalogEntries(known, '$', ''), [])
+  assert.deepEqual(quickCommands(undefined, undefined), { commands: [], skills: [] })
+  assert.deepEqual(catalogEntries(quickCommands({ contextCommand: '/window' }, []), '/', 'co'), [])
+  assert.deepEqual(catalogEntries(quickCommands({ tasksCommand: '/tasks' }), '/', 'tasks').map(row => row.name), ['tasks'])
+})
 
 test('tokenAt finds @file anywhere and /command only as the first word', () => {
   assert.deepEqual(tokenAt('fix @src/su', 11), { kind: '@', query: 'src/su', start: 4 })
