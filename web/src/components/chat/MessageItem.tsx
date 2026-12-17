@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type MouseEvent } from 'react'
-import { CornerUpLeft, Bot, Check, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, ShieldCheck, TriangleAlert, X } from 'lucide-react'
+import { CornerUpLeft, Bot, Check, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { ChatAttachment } from './ChatAttachment'
@@ -16,7 +16,7 @@ import { ChatDiff } from './ChatDiff'
 import { Button, Disclosure, IconButton, PointMenu } from '../ui'
 import { fileMenuItems } from './Turn'
 import { isSubagentTool, SubagentCard } from './SubagentCard'
-import { AutoApproval, BackgroundShellStep, ThoughtBlock, ToolOutput, ToolStep } from './ToolSteps'
+import { AutoApproval, AutomaticPermission, BackgroundShellStep, ThoughtBlock, ToolOutput, ToolStep } from './ToolSteps'
 import { attachmentName, copyMessageBody, splitAttachments } from '../../lib/attachments'
 import { safeToolText } from '../../lib/toolRun'
 import { useActionJob } from '../../lib/jobs'
@@ -201,7 +201,12 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     if (m.agentMessage?.subtype === 'worker_checkpoint') {
       const reason = m.agentMessage.status === 'repeat' ? 'Повторяются действия с одинаковым результатом.'
         : m.agentMessage.status === 'stall' ? 'Давно нет новых событий.' : 'Пора сверить промежуточный результат с заданием.'
-      return <ChatMail incoming source={m.sessionId} text={reason} targets={[m.from!]} label="Проверка хода работы" />
+      return <div className="progress-note">
+        <Clock3 aria-hidden />
+        <span>{reason}</span>
+        {sender && <button type="button" className="link" data-tip={sender.title}
+          onClick={() => openSession(sender.id)}>Открыть чат</button>}
+      </div>
     }
     const notice = coordinationNotice(m.agentMessage?.subtype, text)
     const intent = m.teamIntent ?? (sender && parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
@@ -259,13 +264,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
 /** System lines: "⚠ …" is a warning (amber, not an error); "MCP: a ✓, b ✗" is a compact status line. */
 function SystemNote({ text, count, contextCompactions = false }: { text: string; count?: number; contextCompactions?: boolean }) {
   const t = text.trim()
-  if (t.startsWith('Разрешено автоматически: ')) {
-    const details = safeToolText(t.slice('Разрешено автоматически: '.length))
-    return <Disclosure className="perm-history" summary={<>
-      <ShieldCheck className="ask-history-icon" aria-hidden /><span>Разрешено автоматически</span>
-      <span className="ellipsis muted">{details.split(' ', 1)[0]}</span>
-    </>}><div className="attention-history-body"><pre tabIndex={0}>{details}</pre><CopyTextButton text={details} /></div></Disclosure>
-  }
+  if (t.startsWith('Разрешено автоматически: ')) return <AutomaticPermission text={t} />
   if (t.startsWith('⚠')) {
     const warning = t.replace(/^⚠️?\s*/, '')
     const prefix = 'Недоступные назначения уровней: '

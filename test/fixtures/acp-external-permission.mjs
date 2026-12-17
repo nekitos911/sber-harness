@@ -13,7 +13,7 @@ const retryMode = process.env.MOCK_RETRY_COMPRESSION;
 let next = 0;
 let replacement;
 
-async function chooseTeam(bridge, update) {
+async function chooseTeam(bridge, update, localEdit = false) {
   if (!bridge) throw new Error('Harness MCP bridge unavailable');
   const env = { ...process.env, ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) };
   const proc = spawn(bridge.command, bridge.args, { env, windowsHide: true });
@@ -43,7 +43,8 @@ async function chooseTeam(bridge, update) {
     if (!(await names()).includes('assess_work')) throw new Error('assess_work missing before team selection');
     const source = (await call('inspect_context', { include_work: true })).workAssessment?.sourceMessageId;
     if (!source) throw new Error('Missing current user source for assess_work');
-    const decision = await call('assess_work', { finding: 'independent_parts', action: 'new', source_message_id: source });
+    const decision = await call('assess_work', { finding: localEdit ? 'local_edit' : 'independent_parts', action: 'new', source_message_id: source });
+    if (localEdit && decision.executionMode === 'solo') return;
     if (decision.executionMode !== 'team' || !(await names()).includes('submit_plan')) {
       throw new Error('submit_plan unavailable after team selection');
     }
@@ -253,8 +254,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
     }
     return send({ id, result: { stopReason: 'end_turn' } });
   }
-  if (/^#fixture-choose-team\s*$/m.test(text)) {
-    try { await chooseTeam(bridges.get(sessionId), update); }
+  if (/^#fixture-choose-(team|local)\s*$/m.test(text)) {
+    try { await chooseTeam(bridges.get(sessionId), update, /^#fixture-choose-local\s*$/m.test(text)); }
     catch (error) { return send({ id, error: { code: -32603, message: error.message } }); }
   }
   if (attempt === 1 && text.includes('#survey-only')) {
@@ -314,6 +315,35 @@ createInterface({ input: process.stdin }).on('line', async line => {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Часть отчётов готова. Упоминаю лимит вызовов.' } });
     return send({ id, result: { stopReason: text.includes('#actual-turn-limit') || process.env.MOCK_LIMIT_AFTER_PROGRESS === '1' ? 'max_turn_requests' : 'end_turn' } });
   }
+  if (attempt === 1 && text.includes('#broken-format')) {
+    const raw = fs.readFileSync(new URL('./gigacode.dsml-fragment.txt', import.meta.url), 'utf8').trim();
+    const value = text.includes('#example') ? 'Example: ' + raw : raw;
+    for (const part of [value.slice(0, 7), value.slice(7)]) {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: part } });
+    }
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (process.env.MOCK_ALIAS_FIXED && attempt === 2 && text.includes('run_shell_command')) {
+    const toolName = 'run_shell_command', toolCallId = 'corrected-shell';
+    const command = 'git status --short --branch';
+    update({ sessionUpdate: 'tool_call', toolCallId, title: toolName, status: 'pending', rawInput: { command },
+      _meta: { toolName, provenance: 'builtin' } });
+    const result = spawnSync('git', ['status', '--short', '--branch'], { encoding: 'utf8', windowsHide: true });
+    update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.status === 0 ? 'completed' : 'failed',
+      content: [{ type: 'content', content: { type: 'text', text: result.stdout || result.stderr } }] });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checked project after correction' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text.includes('#missing-alias') || (process.env.MOCK_ALIAS_REPEAT && attempt === 2)) {
+    const toolName = 'run_command';
+    const rawInput = process.env.MOCK_ALIAS_FIXED ? {} : { command: 'git status' };
+    update({ sessionUpdate: 'tool_call', toolCallId: 'alias', title: toolName, status: 'pending', rawInput,
+      _meta: { toolName, provenance: 'builtin' } });
+    const error = fs.readFileSync(new URL('./gigacode.run-command-missing.txt', import.meta.url), 'utf8').trim();
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'alias', status: 'failed',
+      content: [{ type: 'content', content: { type: 'text', text: error } }] });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (attempt === 1 && /#(?:code-off|guard-no-write|missing-shell)/.test(text)) {
     const editor = text.includes('#guard-no-write');
     const shell = text.includes('#missing-shell');
@@ -333,7 +363,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     const local = !repeat && text.includes('#local-permission');
     const serverId = process.env.MOCK_PERMISSION_SERVER || 'fixture';
     const editor = text.includes('#disabled-editor');
-    const toolName = editor ? 'write_file' : local ? 'run_shell_command' : 'mcp__' + serverId + '__validateSpec';
+    const toolName = text.includes('#exit-plan') ? 'exit_plan_mode' : editor ? 'write_file' : local ? 'run_shell_command' : 'mcp__' + serverId + '__validateSpec';
     const rawInput = editor ? { file_path: 'reports/final.md', content: 'report' } : local ? { command: 'echo fixture' } : { document: 'spec' };
     const toolCall = { toolCallId: 'validation', title: 'Validate', rawInput,
       _meta: local || editor ? { toolName, provenance: 'builtin' } : { toolName, provenance: 'mcp', serverId } };

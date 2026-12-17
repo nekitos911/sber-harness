@@ -204,6 +204,62 @@ test('a lead that looked up the team but ended before dispatch gets one targeted
   assert.equal(msgs.filter(m => m.kind === 'user' && m.from === 'user').length, 1);
 });
 
+test('a direct full access ACP helper keeps its shell in a new worktree without a plan', async t => {
+  const { h, state, call, lead, repo } = await routedFixture(t, { project: true, prompt: 'Prepare a change #end-turn' });
+  const started = await call('worker_run', {
+    worktree: 'new', background: true, spec: 'Check the worktree #local-permission #hold-result #end-turn',
+  });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const id = started.body.sessionId;
+  const result = await waitFor(async () => {
+    const worker = (await state()).find(s => s.id === id);
+    if (worker?.waitingFor === 'permission' || worker?.status === 'error') assert.fail('Unexpected permission wait or failed launch');
+    const messages = (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+    const tool = messages.find(m => m.tool?.name === 'run_shell_command')?.tool;
+    return tool && tool.status !== 'running' && { worker, tool };
+  }, { what: 'direct helper shell', timeout: 10000 });
+  assert.equal(result.worker.parentId, lead.id);
+  assert.equal(result.worker.approvalMode, 'auto');
+  assert.notEqual(result.worker.cwd, repo);
+  assert.equal(result.tool.status, 'ok');
+  assert.equal(result.tool.autoApproved, true);
+});
+
+test('adaptive project plan retains native commands for a writer and a review after a solo start', async t => {
+  const { h, ws, state, call, lead } = await routedFixture(t, { project: true, prompt: 'Prepare a change #end-turn\n#fixture-choose-local' });
+  const owner = (await state()).find(s => s.id === lead.id);
+  assert.equal(owner.role, 'solo');
+  assert.ok(!owner.workRoute.assessmentPending);
+  assert.equal(owner.workRoute.preference, 'adaptive');
+  const nodes = [
+    { id: 'impl', access: 'write', teamRole: 'developer', writePaths: ['result.md'] },
+    { id: 'review', access: 'read', teamRole: 'reviewer' },
+  ].map(node => ({ ...node, workspaceId: ws.id, goal: 'Check #local-permission #hold-result #end-turn', acceptance: [node.id] }));
+  const started = await call('submit_plan', { nodes, scopeFromNodes: true });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  for (const node of nodes) {
+    const result = await waitFor(async () => {
+      const child = (await state()).find(s => s.plan?.nodeId === node.id);
+      if (!child) return;
+      const log = (await h.api('GET', '/api/sessions/' + child.id + '/messages')).body;
+      return log.find(m => m.tool?.name === 'run_shell_command' && m.tool.status !== 'running')?.tool;
+    }, { timeout: 15000, what: node.id });
+    assert.equal(result.status, 'ok', node.id);
+    assert.equal(result.autoApproved, true, node.id);
+  }
+});
+
+test('explicit read_only on an adaptive plan remains read only after a solo start', async t => {
+  const { h, ws, state, call } = await routedFixture(t, { project: true, prompt: 'Check the project #end-turn\n#fixture-choose-local' });
+  const started = await call('submit_plan', { scopeFromNodes: true, nodes: [{ id: 'check', workspaceId: ws.id,
+    teamRole: 'reviewer', access: 'read', read_only: true, goal: 'Inspect #hold-result #end-turn', acceptance: ['checked'] }] });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const child = await waitFor(async () => (await state()).find(s => s.plan?.nodeId === 'check' && s.turnCount));
+  const who = await h.api('POST', '/api/agent/whoami', {}, { 'x-harness-session': child.id });
+  assert.equal(who.body.shell.available, false);
+  assert.equal(child.readOnly, true);
+});
+
 test('a full access project team retains the coordinator shell and shares enabled connections with readers and writers', async t => {
   const { h, ws, state, call, lead } = await routedFixture(t, { project: true,
     prompt: 'Распредели работу между агентами. #local-permission #end-turn\n#fixture-choose-team' });

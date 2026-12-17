@@ -1206,10 +1206,13 @@ function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, activ
     const labels = assignments.map(s => attemptLabel(s, workerPlan(s, st.sessions)))
     if (!labels.every(Boolean)) return ''
     const current = labels.find(item => item && !item.past)
-    if (current) return current.revision > 1 ? 'Ред. ' + current.revision : ''
-    return 'Прошлая · ред. ' + Math.max(...labels.map(item => item!.revision))
+    if (current) return current.revision > 1 ? 'План v' + current.revision : ''
+    return 'История v' + Math.max(...labels.map(item => item!.revision))
   })
-  const previous = attempt.startsWith('Прошлая')
+  const previous = attempt.startsWith('История')
+  const attemptTip = attempt && (previous
+    ? 'Рабочее дерево из прошлой версии плана. В текущем плане этот шаг переназначен или удалён.'
+    : 'В этом рабочем дереве выполнялся шаг текущего плана.')
   const rawName = wt ? worktreeCaption(wt) : basename(path) || path
   const name = wt?.branch && /^plan-[a-f0-9]{6}-/i.test(rawName) ? wt.branch : rawName
   const branch = wt?.branch
@@ -1275,7 +1278,8 @@ function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, activ
               {dup && !/^plan-[a-f0-9]{6}-/i.test(basename(path)) && <span className="tree-path"> · {basename(path)}</span>}
               {project && <span className="tree-path"> · {project}</span>}
             </span>
-            {attempt && <span className="wt-attempt" data-previous={previous || undefined}>{attempt}</span>}
+            {attempt && <span className="wt-attempt" data-tip={attemptTip} aria-description={attemptTip}
+              data-previous={previous || undefined}>{attempt}</span>}
             {detachedHead && <span className="wt-commit" aria-label={'HEAD ' + detachedHead}>{detachedHead}</span>}
             {subtitle && <span className="wt-origin">{subtitle}</span>}
           </span>
@@ -1489,7 +1493,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
   const generated = s.planTitleAuto && attempt
   const roleTitle = generated ? attempt.role || (s.plan?.access === 'write' ? 'Исполнитель' : 'Проверка') : ''
   const autoReview = s.role === 'reviewer' && from?.plan && /^Ревью (?:T-\d+$|· )/.test(s.title)
-  const title = roleTitle || (autoReview ? 'Ревью · ред. ' + from.plan!.revision : name.primary || s.id)
+  const title = roleTitle || (autoReview ? 'Ревью · план v' + from.plan!.revision : name.primary || s.id)
   const subtitle = generated ? planHeadline(name.primary.replace(/^T-\d+:\s*/, '')) : name.secondary
   const details = [name.description, statusText(s, kidsWorking), teamSummary, cards.showModel && (model.id ? `${model.source}: ${model.id}` : model.source),
     placeName, place, cards.showAction && doing].filter(Boolean).join(' · ')

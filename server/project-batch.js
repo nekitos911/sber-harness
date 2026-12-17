@@ -72,3 +72,56 @@ export function projectBatchHint(state, session, { attemptId, targets, strategy,
     (route.assessmentPending ? 'При подтверждении выбери independent_parts через assess_work. ' : '') +
     'Независимые части поручи разным исполнителям в одном submit_plan с зависимостями и критериями. Сверь уже запущенное, не дублируй фоновые команды.';
 }
+
+
+// Only the initial shared-folder assignment (or a new explicit user turn)
+// supplies destinations. Workspace matches are coverage hints, never grants.
+export function batchAssignment(input, projects) {
+  if (typeof input !== 'string' || input.length > 120000) return null;
+  const text = input.split(/(?:^|\r?\n\r?\n)Вложения:\r?\n/u, 1)[0].trim();
+  if (!text || /^[\/!>]/.test(text) || /\?\s*$/.test(text)) return null;
+  const request = text.replace(/~~~[\s\S]*?~~~|«[^»]*»|"[^"\n]*"|^>.*$/gm, ' ')
+    .replace(/[\x60]{3}[\s\S]*?[\x60]{3}/g, ' ').toLowerCase();
+  if (/(?:не (?:выполняй|делай|запускай|делегируй|создавай|разделяй|меняй)|без (?:суб)?агентов|в одном чате|работай (?:сам|один)|сделай сам|только (?:план|анализ)|do not|don.t|no (?:sub)?agents|work alone)/iu.test(request)) return null;
+  const action = /^(?:(?:пожалуйста|давай|please)[, ]+)?(?:выполни|сделай|реализуй|обнови|доделай|исправь|поправь|переведи|добавь|внедри|подготовь|нужно|надо|implement|complete|update|fix|apply|migrate)(?=\s|[:,])/iu;
+  if (!action.test(request) && !/^(?:вот |есть )?\d+ (?:задач|сервис|проект)[\s\S]*[,.!\n]\s*(?:делай|сделай|выполни|реализуй)\s*[.!]*$/iu.test(request)) return null;
+  const declared = /^(?:[^\n\d]{0,40}\s)?(\d{1,3})\s+(?:задач[а-я]*|сервис[а-я]*|проект[а-я]*|репозитори[а-я]*|tasks?|services?|projects?|repositories)(?=\s|[,:.!]|$)/iu.exec(request);
+  const rows = request.split(/\r?\n/);
+  const entries = rows.flatMap((line, i) => /^\s*(?:[-*•]|\d{1,3}[.)])\s+\S/u.test(line) ? [i + 1] : []);
+  const header = rows[0].replace(/[.,:]$/, '');
+  const explicitList = entries.length >= 2 && /(?:задач(?:и|у|[а-я]* по)|сервис(?:ы|ам|ов|ах)|проекты|репозитории|tasks|services|projects|repositories)/iu.test(header);
+  if (!declared && !explicitList && !/(?:сервис[ыаов]|проект[ыаов]|репозитори|services|projects|repositories)/iu.test(header)) return null;
+  if (/(?:пример|документаци[юя] (?:о|про)|example|образец)/iu.test(header)) return null;
+  const labels = new Map();
+  for (const ws of projects) {
+    if (ws.kind || !ws.id || !ws.name) continue;
+    const label = ws.name.toLowerCase();
+    labels.set(label, labels.has(label) ? null : ws.id);
+  }
+  const names = entries.length ? entries.map(n => rows[n - 1].replace(/^\s*(?:[-*•]|\d{1,3}[.)])\s+/u, '').split(/[\s:,]/u)[0])
+    : header.split(/[\s,;:/]+/u);
+  const workspaceIds = [...new Set(names.map(name => labels.get(name.replace(/^[\x60(]|[\x60).]$/g, ''))).filter(Boolean))];
+  const count = Math.max(Number(declared?.[1] ?? 0), explicitList ? entries.length : 0, workspaceIds.length);
+  if (count < 2 || count > 50) return null;
+  return { count, lines: explicitList ? entries : [], workspaceIds };
+}
+
+export function batchGuidance(batch, limits) {
+  return 'В запросе несколько работ (' + batch.count + '). Один координатор ведёт общий план. ' +
+    (batch.workspaceIds.length ? 'Проверь через workspace_list проекты ' + batch.workspaceIds.join(', ') + '. ' : '') +
+    (batch.lines.length ? 'Учти все пункты в строках ' + batch.lines.join(', ') + ' через sourceRefs, если доступны briefSources. ' : '') +
+    'Передай весь план через submit_plan сразу. Для одного сервиса объедини связанные правки, независимым сервисам назначь разных разработчиков. ' +
+    'Проверку результата свяжи с автором через dependencies. Harness сам назначает независимое ревью изменений. ' +
+    'Сверку общих контрактов, интеграцию и отчёт привяжи к их входам, если они нужны. ' +
+    'Свободного места дождётся очередь. Лимиты на задачу ' + limits.task + ', всего ' + limits.global + ', тяжёлых проверок ' + limits.checks + '. ' +
+    'Для нового обычного плана с точными writePaths используй scopeFromNodes=true без отдельного workScope. ' +
+    'При новых фактах меняй только затронутые шаги через revise_plan, не дублируй выполненную работу.';
+}
+
+export function batchPlanGap(batch, nodes) {
+  if (!batch) return null;
+  const missing = batch.workspaceIds.filter(id => !nodes.some(n => !n.kind && n.workspaceId === id));
+  if (missing.length) return 'Нет шагов для проектов ' + missing.join(', ') + '.';
+  if (nodes.length < 2) return 'Для нескольких поручений предусмотрен только один шаг.';
+  return null;
+}

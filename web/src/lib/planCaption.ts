@@ -7,6 +7,15 @@ export function planHeadline(text: string) {
   return title.slice(0, cut > 40 ? cut : 89).trimEnd() + '…'
 }
 
+/** A short activity title for the result. The original assignment remains available in the disclosure. */
+export function stepCaption(title: string, role?: string) {
+  const text = title.trim()
+  if (/^(?:independent\s+)?(?:read[- ]only\s+)?(?:code\s+)?review\b/i.test(text)) return 'Независимое ревью'
+  if (/^(?:verification only|verify only|run (?:the )?tests)\b/i.test(text)) return 'Проверка результата'
+  const short = text.split(/(?:[,\s]+(?:in (?:the )?worktree|в рабочем дереве)(?=\s|$)|[a-z]:[\\/]|(?:^|\s)\/(?:home|Users|tmp|var)\/)/i, 1)[0].trim()
+  return short && short.length <= 78 ? planHeadline(short) : role || planHeadline(short || text)
+}
+
 /** The repository is already the primary label. Preserve other identifiers, filenames and paths. */
 export function planCaption(text: string, primary: string, repository?: string) {
   if (!repository || primary !== repository || !text) return text

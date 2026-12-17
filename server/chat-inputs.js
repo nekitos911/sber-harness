@@ -42,6 +42,39 @@ function bytesOf(file) {
   } finally { fs.closeSync(fd); }
 }
 
+function uploadName(uploads, file) {
+  if (typeof file !== 'string') invalid();
+  const name = path.basename(file);
+  if (path.join(uploads, name) !== file || !/^\d{8}-\d{6}-[^\/\\:\x00-\x1f]+$/u.test(name)) invalid();
+  return name;
+}
+
+// Home has no session before Send. Recheck the selected bytes when importing
+// the draft. A retried HTTP request must never overwrite another attachment.
+export function homeFiles(run, files) {
+  if (!Array.isArray(files) || new Set(files).size !== files.length) invalid();
+  if (!files.length) return () => [];
+  const uploads = directory(run, 'attachments');
+  const selected = files.map(file => {
+    const name = uploadName(uploads, file);
+    if (!fs.existsSync(file)) invalid();
+    return { file, name, sha: digest(bytesOf(file)) };
+  });
+  return dest => {
+    fs.mkdirSync(dest, { recursive: true });
+    directory(path.dirname(dest), 'attachments');
+    return selected.map(({ file, name, sha }) => {
+      const target = path.join(dest, name);
+      const bytes = bytesOf(file);
+      if (digest(bytes) !== sha) invalid();
+      try { fs.writeFileSync(target, bytes, { flag: 'wx' }); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+      if (digest(bytesOf(target)) !== sha) invalid();
+      return target;
+    });
+  };
+}
+
 // Keep the original text and paths in the transcript. The CLI sees only the
 // selected files, under content-bound names. Preparing a receipt publishes nothing.
 export function sentAttachmentText(run, text, { publish = false, expected, published } = {}) {
@@ -55,8 +88,7 @@ export function sentAttachmentText(run, text, { publish = false, expected, publi
     const number = (index + 1) + '. ';
     if (!line.startsWith(number)) invalid();
     const file = line.slice(number.length);
-    const name = path.basename(file);
-    if (path.join(uploads, name) !== file || !/^\d{8}-\d{6}-[^\/\\:\x00-\x1f]+$/u.test(name)) invalid();
+    const name = uploadName(uploads, file);
     const sha = digest(bytesOf(file));
     const target = path.join(dest, sha.slice(0, 20) + '-' + name.slice(16));
     return { file, target, sha, line: number + target };

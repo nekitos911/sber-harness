@@ -1,0 +1,1 @@
+<｜DSML｜tool_calls><｜DSML｜invoke name="tool_call"><｜DSML｜parameter name="name" string="true">mcp__harness__inspect_context</｜DSML｜parameter>

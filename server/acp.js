@@ -91,7 +91,12 @@ function connect(child, { onRequest, onNotify, log }) {
         p.resolve(msg.result);
       }
     }
-  }, (error) => { failAll(error); endChild(child); });
+  }, (error) => {
+    // The local frame reader has permanently closed this pipe. Mark the
+    // transport loss before rejecting the in-flight RPC, just as on EOF.
+    failAll(Object.assign(error, { transportClosed: true }));
+    endChild(child);
+  });
   return {
     pending: () => incoming + pending.size,
     uncertain: () => uncertain,

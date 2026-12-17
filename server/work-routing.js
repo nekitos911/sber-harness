@@ -12,6 +12,7 @@ import { redactHistory } from './acp-recovery.js';
 import { continuationAddress, continuationTail, hasResumeTopics, negatedRequest, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
 import { investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, turnBriefIntent, workControlIntent } from './workflow-intent.js';
 import { batchTaskTargets, configuredTaskKey } from './task-intent.js';
+import { batchAssignment } from './project-batch.js';
 import { insidePath, samePath } from './workspace-paths.js';
 import { smartEnabled } from './smart-features.js';
 
@@ -81,6 +82,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     id: run.id, strategy: run.strategy, reason: run.reason, state: run.state, revision: run.revision,
     ...(run.executionMode ? { executionMode: run.executionMode, preference: run.preference, assessmentPending: !!run.assessmentPending } : {}),
     ...(run.targets ? { targets: run.targets } : {}),
+    ...(run.batch && { batch: run.batch }),
     taskId: run.taskId, workspaceIds: run.workspaceIds, planId: plans().find((plan) => plan.owner === run.owner)?.id ?? null,
     ...(run.state === 'selection_required' && run.candidates?.length ? { candidates: run.candidates } : {}),
     ...(run.selection ? { questionId: run.selection.questionId } : {}),
@@ -740,13 +742,15 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     const missingTargets = targets && (!targets.length || targets.some(target => !workspace(target.workspaceId)));
     const unresolvedScope = missingTargets || unknownWorkspace || !simple && (ref.taskIds.length > 1 || !!ref.worktree || (ref.taskIds.length === 1 && !task));
     const workspaceCount = new Set(scope.workspaceIds ?? []).size;
-    const decision = executionChoice(query, { preference: config.orchestration?.strategy,
+    const batch = !targets && !task && !unresolvedScope && !options.startTask && !simple && !investigating &&
+      batchAssignment(addressInput, db.workspaces.filter(w => !ref.workspaceIds.length || ref.workspaceIds.includes(w.id)));
+    const decision = executionChoice(query, { preference: config.orchestration?.strategy, batch,
       approvalMode: options.approvalMode ?? current?.approvalMode ?? config.agents[options.agent ?? current?.agent ?? config.defaultAgent]?.approvalMode,
       workspaceCount, targetCount: targets?.length, simple, investigating,
       // The routed coordinator can still declare a finding without a semantic
       // lookup. Disabling context turns off candidate discovery for ordinary chats.
       mayAssess: (!simple || smartEnabled(config, 'context')) && !query.trimStart().startsWith('/') });
-    if (decision.preference === 'adaptive' && decision.executionMode === 'team' && workspaceCount > 1 && !targets &&
+    if (!decision.batch && decision.preference === 'adaptive' && decision.executionMode === 'team' && workspaceCount > 1 && !targets &&
         smartEnabled(config, 'context') && !query.trimStart().startsWith('/')) decision.assessmentPending = true;
     const reason = memory?.choices.length ? 'Уточните, какую работу продолжить'
       : found.length > 1 ? 'Выберите подходящую работу'

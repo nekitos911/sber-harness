@@ -10,9 +10,9 @@
 .chat-mail[data-kind="alert"] { --mail-ink: var(--lamp-fail); }
 .chat-mail-head {
   position: relative;
-  display: grid; grid-template-columns: 26px minmax(0, 1fr) 16px;
-  align-items: center; gap: 1px 9px; width: 100%; min-height: 36px;
-  padding: 5px 6px; border: 0; border-radius: var(--r-2);
+  display: grid; grid-template-columns: var(--event-icon) minmax(0, 1fr) var(--event-arrow);
+  align-items: center; gap: 1px var(--event-gap); width: 100%; min-height: 36px;
+  padding: 5px var(--event-inset); border: 0; border-radius: var(--r-2);
   font: inherit; text-align: left; color: var(--ink-2); background: transparent;
 }
 .chat-mail-head:hover { background: var(--deck-2); }
@@ -31,7 +31,13 @@
 }
 .chat-mail-icon svg { width: 15px; height: 15px; }
 .chat-mail-meta { display: flex; align-items: center; min-width: 0; gap: 7px; line-height: 20px; }
-.chat-mail-meta .ellipsis { font-weight: 600; color: var(--ink); }
+.chat-mail-meta .ellipsis { font-weight: 500; color: var(--ink); }
+.chat-mail-project { color: var(--ink-3); font-weight: 400; }
+.progress-note { display: flex; align-items: center; gap: 7px; color: var(--ink-3); font-size: var(--fs-sm); }
+.progress-note > svg { width: 14px; height: 14px; flex: none; }
+.progress-note .link { flex: none; font-size: inherit; }
+.chat-mail-head .chat-mail-peer { color: var(--signal); }
+.chat-mail-head .chat-mail-peer:hover { text-decoration: underline; }
 .chat-mail-route { flex: none; width: 14px; height: 14px; color: var(--ink-3); }
 .chat-mail-kind { margin-inline-start: auto; }
 .chat-mail-kind, .chat-mail-meta .num { flex: none; font-size: var(--fs-sm); color: var(--ink-3); }
@@ -53,7 +59,7 @@
 .chat-mail-peers .ellipsis { max-width: 100%; }
 .chat-mail pre { white-space: pre-wrap; max-height: 180px; overflow: auto; }
 @container mail (max-width: 420px) {
-  .chat-mail-head { gap: 2px 6px; padding-inline: 1px; }
+  .chat-mail-head { row-gap: 2px; }
   .chat-mail-meta { flex-wrap: wrap; gap: 0 4px; }
   .chat-mail-kind { flex-basis: 100%; margin-inline-start: 0; }
   .chat-mail-preview { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }

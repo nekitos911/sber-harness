@@ -3,12 +3,12 @@ import { api, qs } from '../../api'
 import type { TurnEditRow, TurnEditsPage } from '../../../../server/turn-edits.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { memo, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ChevronRight, CircleHelp, ClipboardCopy, Ellipsis, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
+import { ChevronRight, CircleHelp, ClipboardCopy, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { hasFeature, toast, useFeature, useStore } from '../../store'
 import { copyFile } from './ChatAttachment'
-import { openFile, REVEAL } from '../WorktreeMenu'
+import { copy, openFile, REVEAL } from '../WorktreeMenu'
 import { basename, fullTime, normPath, plural } from '../../lib/format'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
@@ -18,7 +18,7 @@ import { dur } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, Session } from '../../types'
 import { ChatDiff } from './ChatDiff'
-import { Disclosure, IconButton, MenuButton, PointMenu, type MenuItem } from '../ui'
+import { Disclosure, isMenuKey, PointMenu, type MenuItem } from '../ui'
 import { CopyTextButton } from './MessageActions'
 import { groupRecordedTurnFiles } from './turnItems'
 export { buildItems, type Item } from './turnItems'
@@ -31,7 +31,7 @@ export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[];
   const [previous, setPrevious] = useState(reveal)
   if (previous !== reveal) { setPrevious(reveal); if (reveal) setOpen(true) }
   return <div data-mid={msgs[0].id}><Disclosure className="msg tool tool-run" open={open} onToggle={setOpen}
-    chevron="end" summary={<><Wrench aria-hidden />Служебные события <span className="num muted">{msgs.length}</span></>}>
+    chevron="end" summary={<><Wrench className="tool-st" aria-hidden /><span>Служебные события · <span className="num muted">{msgs.length}</span></span></>}>
     {msgs.map((m) => <div key={m.id} data-mid={m.id} className="step-details">
       <span className="step-detail-meta">{fullTime(m.at)}{diagnostic && ` · ${m.systemInfo ?? m.kind} · ${m.id}`}</span>
       <pre tabIndex={0}>{safeToolText(m.text)}</pre>
@@ -280,7 +280,9 @@ function TurnFilesPanel({ files, cwd, linked, partial, sessionId }: { files: Tur
   return (
     <section className="turn-files" aria-label="Изменённые файлы">
       <button type="button" className="turn-files-head" aria-expanded={open} aria-describedby={limited ? coverageId : undefined}
+        data-tip="По журналу инструментов записи"
         onClick={() => { if (open) reset(''); setOpen(!open) }}>
+        <FileCode className="turn-file-icon" aria-hidden />
         <span className="turn-files-summary">
           <span>Изменения за {linked ? 'запрос' : 'ход'} · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
           {counts.complete > 0 && <>{' '}<span className="turn-files-counts">
@@ -293,9 +295,7 @@ function TurnFilesPanel({ files, cwd, linked, partial, sessionId }: { files: Tur
       </button>
       {limited && <span id={coverageId} hidden>{coverageHelp}</span>}
       {open && <>
-        <div className="muted">{counts.complete === 0
-          ? 'В журнале записи нет полного набора данных о строках до и после правок.'
-          : 'По журналу инструментов записи'}</div>
+        {counts.complete === 0 && <div className="muted">В журнале записи нет полного набора данных о строках до и после правок.</div>}
         {paged && <div className="turn-files-nav">
           <input type="search" className="input" value={query} aria-label="Найти изменённый файл" placeholder="Имя или путь"
             onChange={event => reset(event.target.value)} />
@@ -329,91 +329,119 @@ export function fileMenuItems(cwd: string, f: string, canOpen: boolean): MenuIte
   ]
 }
 
-/** The whole file row toggles its diff. Opening the file is a separate action. */
+/** The name opens the current file. Only the trailing button expands the recorded edits. */
 const TurnFileRow = memo(function TurnFileRow({ path, file: c, cwd, open, onSelect, sessionId }: {
   path: string; file: TurnFile; cwd: string; open: boolean; onSelect: (file: string | null) => void; sessionId?: string
 }) {
   const f = c.file
   const [at, setAt] = useState<{ x: number; y: number } | null>(null)
   const canOpen = useFeature('open-file')
+  const previewId = useId()
   const name = basename(path)
   const dir = path.slice(0, -name.length)
   const extension = name.match(/.\.([a-z0-9]{1,8})$/i)?.[1]?.toUpperCase()
-  const items = open || at ? fileMenuItems(cwd, f, canOpen) : []
-  return (
-    <div onContextMenu={e => { e.preventDefault(); setAt({ x: e.clientX, y: e.clientY }) }}>
-      <PointMenu at={at} onClose={() => setAt(null)} items={items} label={`Действия с ${name}`} />
-      <Disclosure
-        open={open} onToggle={value => onSelect(value ? f : null)}
-        className="turn-file" chevron="end" label={`Изменения в ${path}, ${c.unknown ? 'статистика недоступна' : `+${c.added} −${c.removed}`}`}
-        summary={<>
-          <FileCode className="turn-file-icon" aria-hidden />
-          <span className="turn-file-name ellipsis" data-tip={f}>{name}</span>
-          {dir && <span className="muted ellipsis turn-file-dir" data-tip={dir}>{dir}</span>}
-          {c.unknown ? <span className="muted">Статистика недоступна</span> : <TurnLineCounts added={c.added} removed={c.removed} />}
-          {extension && <span className="turn-file-ext" aria-hidden>· {extension}</span>}
-        </>}
-      >
-        {open && <TurnFilePreview file={c} cwd={cwd} items={items} sessionId={sessionId} />}
-      </Disclosure>
+  const items = at ? fileMenuItems(cwd, f, canOpen) : []
+  if (at && (!sessionId || c.recorded?.some(row => row.added !== null))) {
+    items.push({ label: 'Дифф на момент правки', icon: <GitCompare />, onSelect: () => void openRecordedFileDiff(cwd, f, c.recorded
+      ? c.recorded.map(row => ({ sessionId: row.sessionId, messageId: row.id, file: row.file }))
+      : c.edits.map(m => ({ sessionId: m.sessionId, messageId: m.id }))) })
+    if ((c.recorded?.length ?? c.edits.length) === 1) items.push({ label: 'Копировать дифф', icon: <ClipboardCopy />,
+      onSelect: () => void copyOperation(c, sessionId) })
+  }
+  return <div className="turn-file" data-open={open}>
+    <PointMenu at={at} onClose={() => setAt(null)} items={items} label={`Действия с ${name}`} />
+    <div className="turn-file-header"
+      onContextMenu={e => { e.preventDefault(); setAt({ x: e.clientX, y: e.clientY }) }}
+      onKeyDown={e => {
+        if (!isMenuKey(e)) return
+        e.preventDefault()
+        e.stopPropagation()
+        const bounds = e.currentTarget.getBoundingClientRect()
+        setAt({ x: bounds.left + 20, y: bounds.bottom })
+      }}>
+      <button type="button" className="turn-file-target" aria-label={`Открыть файл ${path}`} data-tip={f}
+        onClick={() => void openChatFile(cwd, f)}>
+        <FileCode className="turn-file-icon" aria-hidden />
+        <span className="turn-file-name ellipsis">{name}</span>
+        {dir && <span className="muted ellipsis turn-file-dir">{dir}</span>}
+        {c.unknown ? <span className="muted">Статистика недоступна</span> : <TurnLineCounts added={c.added} removed={c.removed} />}
+        {extension && <span className="turn-file-ext" aria-hidden>· {extension}</span>}
+      </button>
+      <button type="button" className="disclosure-toggle turn-file-toggle" aria-expanded={open} aria-controls={previewId}
+        aria-label={`Изменения в ${path}, ${c.unknown ? 'статистика недоступна' : `+${c.added} −${c.removed}`}`}
+        data-tip={open ? 'Свернуть правки' : 'Показать правки'} onClick={() => onSelect(open ? null : f)}>
+        <ChevronRight className="chev" aria-hidden />
+      </button>
     </div>
-  )
+    <div id={previewId} hidden={!open}>{open && <TurnFilePreview file={c} sessionId={sessionId} />}</div>
+  </div>
 }, (a, b) => a.open === b.open && a.cwd === b.cwd && a.path === b.path && a.onSelect === b.onSelect &&
   a.sessionId === b.sessionId && a.file.recorded === b.file.recorded && sameMsgs(a.file.edits, b.file.edits))
 
-function TurnFilePreview({ file, cwd, items, sessionId }: { file: TurnFile; cwd: string; items: MenuItem[]; sessionId?: string }) {
-  const [preview, setPreview] = useState<{ file: TurnFile; sessionId: string; lines: DiffLine[] } | null>(null)
+const recordedLines = (sessionId: string, row: TurnEditRow, signal: AbortSignal) =>
+  api<{ lines: DiffLine[] | null }>('GET',
+    `/sessions/${encodeURIComponent(sessionId)}/turn-edits${qs({ message: row.id, file: row.file })}`, undefined, { signal })
+
+const diffText = (lines: DiffLine[]) => lines.map(line =>
+  (line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : line.kind === 'ctx' ? ' ' : '') + line.text).join('\n')
+
+async function copyOperation(file: TurnFile, sessionId?: string) {
+  const row = file.recorded?.[0]
+  const tool = file.edits[0]?.tool
+  const lines = row && sessionId ? (await recordedLines(sessionId, row, AbortSignal.timeout(10_000)).catch(() => null))?.lines
+    : tool && chatDiff(tool)?.lines
+  if (!lines?.length) return toast('Дифф недоступен', 'error')
+  await copy(safeToolText(diffText(lines)), 'дифф')
+}
+
+function TurnFilePreview({ file, sessionId }: { file: TurnFile; sessionId?: string }) {
+  const count = file.recorded?.length ?? file.edits.length
+  const [limit, setLimit] = useState(FILES_PER_PAGE)
+  return <div className="turn-file-preview">
+    {Array.from({ length: Math.min(count, limit) }, (_, index) => {
+      const row = file.recorded?.[index]
+      const edit = file.edits[index]
+      return <TurnOperation key={row?.id ?? edit.id} path={file.file} sessionId={sessionId} row={row}
+        edit={edit} number={count > 1 ? index + 1 : undefined} />
+    })}
+    {count > limit && <button className="link-btn" type="button" onClick={() => setLimit(n => n + FILES_PER_PAGE)}>
+      Показать ещё {Math.min(count - limit, FILES_PER_PAGE)} из {count - limit}
+    </button>}
+  </div>
+}
+
+// Keep all hunks of one tool call together. No preview requests for folded operations.
+function TurnOperation({ path, sessionId, row, edit, number }: {
+  path: string; sessionId?: string; row?: TurnEditRow; edit?: Message; number?: number
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const open = !number || expanded
+  const [preview, setPreview] = useState<{ row: TurnEditRow; lines: DiffLine[] } | null>(null)
   useEffect(() => {
-    if (!sessionId || !file.recorded) return
+    if (!open || !sessionId || !row || row.added == null || preview?.row === row) return
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
-    const known = file.recorded.filter(row => row.added !== null)
-    void (async () => {
-      const lines: DiffLine[] = []
-      let missing = file.unknown
-      for (const row of known) {
-        if (lines.length >= 1500 || signal.aborted) { missing = true; break }
-        const result = await api<{ lines: DiffLine[] | null }>('GET',
-          `/sessions/${encodeURIComponent(sessionId)}/turn-edits${qs({ message: row.id, file: row.file })}`, undefined, { signal }).catch(() => null)
-        if (!result?.lines?.length) { missing = true; continue }
-        if (lines.length) lines.push({ kind: 'hunk', text: '…', old: null, new: null })
-        lines.push(...result.lines)
-      }
-      if (lines.length && (missing || lines.length > 1500)) {
-        lines.length = Math.min(lines.length, 1500)
-        lines.push({ kind: 'note', text: 'Показана часть изменений', old: null, new: null })
-      }
-      if (!controller.signal.aborted) setPreview({ file, sessionId, lines })
-    })()
+    void Promise.resolve().then(() => signal.aborted ? null : recordedLines(sessionId, row, signal))
+      .catch(() => null).then(result => {
+        if (controller.signal.aborted) return
+        const lines = result?.lines ?? []
+        setPreview({ row, lines: lines.length > 1500 ? [...lines.slice(0, 1500),
+          { kind: 'note', text: 'Показана часть изменений', old: null, new: null }] : lines })
+      })
     return () => controller.abort()
-  }, [file, sessionId])
-  const localLines = useMemo(() => {
-    const merged: DiffLine[] = []
-    for (const msg of file.edits) {
-      const edit = msg.tool && chatDiff(msg.tool)
-      if (!edit) continue
-      if (file.edits.length === 1) return edit.lines
-      if (merged.length) merged.push({ kind: 'hunk', text: '…', old: null, new: null })
-      for (const line of edit.lines) merged.push(line)
-    }
-    return merged
-  }, [file])
-  const lines = sessionId ? preview?.file === file && preview.sessionId === sessionId ? preview.lines : null : localLines
-  const recorded = () => openRecordedFileDiff(cwd, file.file, file.recorded
-    ? file.recorded.map(row => ({ sessionId: row.sessionId, messageId: row.id, file: row.file }))
-    : file.edits.map(m => ({ sessionId: m.sessionId, messageId: m.id })))
-  return <div className="turn-file-preview">
-    <div className="turn-file-actions">
-      <button type="button" className="link-btn ellipsis" data-tip={file.file} onClick={() => void openChatFile(cwd, file.file)}>Открыть {basename(file.file)}</button>
-      {(!sessionId || file.recorded?.some(row => row.added !== null)) &&
-        <IconButton size="sm" label="Дифф на момент правки" icon={<GitCompare />} onClick={() => void recorded()} />}
-      {!!lines?.length && <CopyTextButton label="Копировать дифф" what="дифф" text={() => lines.map(line =>
-        (line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : line.kind === 'ctx' ? ' ' : '') + line.text).join('\n')} />}
-      <MenuButton label="Действия с файлом" icon={<Ellipsis />} items={items} placement="bottom-end" className="icon-btn-sm" />
-    </div>
-    {lines === null ? <span role="status">Загрузка диффа…</span> :
-      lines.length ? <ChatDiff file={file.file} lines={lines} /> : <span className="muted">Дифф недоступен</span>}
-  </div>
+  }, [open, sessionId, row, preview])
+  const local = useMemo(() => open && edit?.tool ? chatDiff(edit.tool)?.lines : undefined, [open, edit])
+  const lines = row && sessionId && row.added != null ? preview?.row === row ? preview.lines : null : local ?? []
+  const content = lines === null ? <span role="status">Загрузка диффа…</span> :
+    lines.length ? <ChatDiff file={path} lines={lines} /> : <span className="muted">Дифф недоступен</span>
+  if (!number) return content
+  const copyButton = !!lines?.length && <CopyTextButton label="Копировать дифф" what="дифф" text={() => diffText(lines)} />
+  const stats = row ?? (edit?.tool && chatEditSummary(edit.tool))
+  return <Disclosure open={open} onToggle={setExpanded} className="turn-operation" actions={copyButton} chevron="end"
+    summary={<><span>Правка {number}</span>
+      {stats?.added != null && stats.removed != null && <TurnLineCounts added={stats.added} removed={stats.removed} />}</>}>
+    {open && content}
+  </Disclosure>
 }
 
 // ---------- live activity of a running turn ----------

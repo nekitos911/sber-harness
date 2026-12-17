@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { historyMessages, parseHistoryFile } from '../../../../server/history.js'
 import { buildItems, groupRecordedTurnFiles, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
+import { mcpFailure, toolStatus } from '../../lib/toolRun.ts'
 import type { Message } from '../../types'
 
 const file = fileURLToPath(new URL('../../../../test/fixtures/history/HASH/chats/session-2026-11-17T09-12-3f2a.json', import.meta.url))
@@ -21,6 +22,36 @@ test('обычная лента скрывает только успешные �
   assert.deepEqual(list('normal'), entries.slice(3).map(m => m.id))
   assert.deepEqual(list('detailed'), entries.map(m => m.id))
   assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
+})
+
+test('обычная лента скрывает подтверждённый резерв и опрос соседей, сохраняя конфликты и предупреждения', () => {
+  const tool = (id: string, output: string, name = 'mcp__harness__worktree_claim'): Message => ({
+    id, sessionId: 'owner', turn: 1, at: 1, kind: 'tool', text: '', tool: { id, name, status: 'ok', output },
+  })
+  const conflict = tool('collision', '{"ok":false,"kind":"physical_collision","file":"package.json"}')
+  const entries = [
+    tool('claimed', '{"ok":true}'), tool('neighbors', '{"peers":[]}', 'harness.worktree_peers'), conflict,
+    tool('overlap', '{"ok":true,"warnings":[{"kind":"path_overlap"}]}'), tool('cut', '{"ok":tr'),
+    tool('missing', ''), tool('another', '{"ok":true}', 'mcp__other__worktree_claim'),
+    tool('unknown', '{"ok":false}'), tool('bad-peer', '{"error":"failed"}', 'harness.worktree_peers'),
+  ]
+  const list = (mode: 'normal' | 'detailed' | 'diagnostic') => buildItems(entries, 1, null, 0, undefined, undefined, mode)
+    .flatMap(row => row.kind === 'tools' ? row.msgs : []).map(m => m.id)
+  assert.deepEqual(list('normal'), entries.slice(2).map(m => m.id))
+  assert.deepEqual(list('detailed'), entries.map(m => m.id))
+  assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
+  assert.equal(toolStatus(conflict.tool!), 'error')
+  assert.match(mcpFailure(conflict.tool!)?.reason ?? '', /package\.json/)
+  assert.equal(toolStatus(entries[3].tool!), 'ok')
+})
+
+test('routine worker checkpoints stay in details, warnings stay visible', () => {
+  const rows = ['step', 'repeat', 'stall'].map(status => ({ id: status, sessionId: 'owner', turn: 1, at: 1,
+    kind: 'user', text: 'progress', from: 'worker', agentMessage: { subtype: 'worker_checkpoint', status } } as Message))
+  const ids = (mode: 'normal' | 'detailed') => buildItems(rows, 1, null, 0, undefined, undefined, mode)
+    .flatMap(row => row.kind === 'msg' ? [row.m.id] : [])
+  assert.deepEqual(ids('normal'), ['repeat', 'stall'])
+  assert.deepEqual(ids('detailed'), ['step', 'repeat', 'stall'])
 })
 
 test('a structured recovery completion has its own row between calls and preserves the edit footer', () => {
@@ -120,9 +151,18 @@ test('inter-chat mail stays visible between grouped calls and outside technical 
   assert.deepEqual(buildItems([call, mail, system], null, null).map(row => row.kind), ['tools', 'msg', 'msg'])
 })
 
+test('protocol residue stays in diagnostics while ordinary examples remain visible', () => {
+  const fragment = { ...history.at(-1)!, kind: 'assistant' as const, text: '<｜DSML｜tool_calls>', tool: null, toolSyntaxError: true }
+  const visible = buildItems([fragment], null, null)
+  assert.doesNotMatch(JSON.stringify(visible), /DSML/)
+  assert.match(JSON.stringify(visible), /не запускался/)
+  assert.match(JSON.stringify(buildItems([fragment], null, null, 0, undefined, undefined, 'diagnostic')), /DSML/)
+  assert.match(JSON.stringify(buildItems([{ ...fragment, toolSyntaxError: false }], null, null)), /DSML/)
+})
+
 test('auto permissions do not split adjacent calls, hide errors or repeat their shields', () => {
   const name = 'mcp__harness__inspect_context'
-  const approval = { kind: 'system', id: 'notice', systemInfo: 'auto-permission', turn: 1, at: 20,
+  const approval = { kind: 'system', id: 'notice', sessionId: history.at(-1)!.sessionId, systemInfo: 'auto-permission', turn: 1, at: 20,
     text: 'Разрешено автоматически: ' + name + ' {"include_git":true}' }
   const first = { ...history.at(-1), id: 'a', at: 10, turn: 1, tool: { id: 'one', name, autoApproved: true, status: 'error' } }
   const next = { ...first, id: 'b', at: 30, tool: { ...first.tool, id: 'two', status: 'running' } }
@@ -135,7 +175,17 @@ test('auto permissions do not split adjacent calls, hide errors or repeat their 
   assert.deepEqual(buildItems([first, approval, question, next], 1, null).map(row => row.kind), ['tools', 'msg', 'tools'])
   assert.deepEqual(buildItems([approval, { ...next, turn: 2 }], 2, null).map(row => row.kind), ['msg', 'tools'])
   const other = { ...approval, autoPermissionToolId: 'other' }
-  assert.deepEqual(buildItems([other, next], 1, null).map(row => row.kind), ['msg', 'tools'])
+  const grouped = buildItems([other, next], 1, null)
+  assert.deepEqual(grouped.map(row => row.kind), ['tools'])
+  assert.deepEqual(grouped[0].msgs, [other, next])
+  const pending = { ...next, tool: { ...next.tool, name: 'write_file', autoApproved: undefined } }
+  const notice = { ...approval, autoPermissionToolId: 'two', text: 'Разрешено автоматически: write_file' }
+  const result = buildItems([notice, pending, first], 1, null)
+  assert.deepEqual(result.map(row => row.kind), ['tools'])
+  assert.equal(result[0].msgs.length, 2)
+  assert.equal(result[0].msgs[0].tool?.autoApproved, true)
+  assert.equal(pending.tool.autoApproved, undefined)
+  assert.deepEqual(buildItems([notice], 1, null).map(row => row.kind), ['msg'])
   assert.deepEqual(buildItems([{ ...other, text: 'Другой формат', autoPermissionToolId: 'two' }, next], 1, null).map(row => row.kind), ['tools'])
 })
 

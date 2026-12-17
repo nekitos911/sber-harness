@@ -9,7 +9,9 @@ import { adoptSession, sessionActionKey } from '../lib/actions'
 import { taskProject } from '../lib/taskProjects'
 import { runAction, useActionJob } from '../lib/jobs'
 import { loadDraft, saveDraft } from '../lib/draft'
-import { useComposerHistory } from '../components/chat/useComposerHistory'
+import { useComposerFiles, uploadDraftText } from '../components/chat/useComposerFiles'
+import { withAttachments } from '../lib/attachments'
+import { clearDraftPastes } from '../lib/pastedText'
 import { ago, basename, normPath } from '../lib/format'
 import { dur, sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import { useCurrentTool, useElapsed, useTurnStart } from '../lib/live'
@@ -136,7 +138,12 @@ function Handoff() {
   const agentId = agent?.id ?? ''
   const [model, setModel] = useState<string | null>(null)
   const [mode, setMode] = useState<string | null>(null)
-  const [input, setInput] = useState(() => loadDraft<string>(inputKey) ?? loadDraft<string>(legacyKey) ?? loadDraft<string>('home:chat') ?? '')
+  const [draftText, setInput] = useState(() => loadDraft<string>(inputKey) ?? loadDraft<string>(legacyKey) ?? loadDraft<string>('home:chat') ?? '')
+  const [draftId] = useState(() => {
+    const id = loadDraft<string>('home:file-draft') || crypto.randomUUID()
+    saveDraft('home:file-draft', id)
+    return id
+  })
   const [savedNote, setSavedNote] = useState(() => {
     const note = loadDraft<string>('home:notes')
     return typeof note === 'string' && note.trim() ? note : ''
@@ -154,6 +161,14 @@ function Handoff() {
   const [opening, setOpening] = useState(false)
   const [projectError, setProjectError] = useState('')
   const box = useRef<HTMLTextAreaElement>(null)
+  const draftRoute = `/home-drafts/${draftId}`
+  const files = useComposerFiles({
+    ref: box, session: { id: draftId, cwd: cwd ?? '' }, disabled: job, draftText,
+    uploadUrl: draftRoute + '/attachments', readText: () => loadDraft<string>(inputKey) ?? draftText,
+    writeText: value => { setInput(value); saveDraft(inputKey, value); setError(null) },
+  })
+  const { text: input, caret, history, uploads, atts, pastes } = files
+  const attached = !!(atts.length || pastes.length)
   useTextareaHeight(box, input, 260)
   const chooseProject = (id: string) => {
     setProjectError('')
@@ -184,10 +199,6 @@ function Handoff() {
     } finally { setOpening(false) }
   }
 
-  // Keep an explicit empty draft so a previously sent legacy input cannot reappear.
-  const edit = (v: string) => { setInput(v); saveDraft(inputKey, v); setError(null) }
-  const [caret, setCaret] = useState(0)
-  const history = useComposerHistory(box, inputKey, input, edit, setCaret)
   const restoreNote = () => {
     const next = input.trim() ? `${input}\n\n${savedNote}` : savedNote
     history.edit(next)
@@ -203,15 +214,36 @@ function Handoff() {
   const needsProject = !where && (repos.length > 1 || !!projectId)
   const projectPending = !!picking || !!newProject || opening || !!projectError
   const go = async () => {
-    const text = input.trim()
-    if (!text || needsProject || !agentId || action || projectPending) return
+    const text = draftText.trim()
+    if (uploads || (!text && !attached) || needsProject || !agentId || action || projectPending) return
     await runAction(actionKey, handoff ? 'Передаём запрос агенту' : 'Создаём чат', async (id) => {
       setError(null)
       const opts = { agent: agentId || undefined, approvalMode: mode ?? undefined, model: model ?? undefined, manualSend: true,
         ...(canChooseAutonomy && autonomy ? { autonomy } : {}) }
       // Same click retried after a lost response keeps its key. A subsequent intentional send must get a fresh result.
-      const key = JSON.stringify([text, opts, where?.id])
+      const key = JSON.stringify([text, opts, where?.id, atts.map(file => file.path), pastes.map(clip => clip.id)])
       if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() }
+      if (attached) {
+        const requestId = request.current.id
+        const prepared = await api<{ session: Session; paths: string[] }>('POST', draftRoute + '/prepare',
+          { ...opts, cwd, workspaceId: where?.id, requestId, paths: atts.map(file => file.path) })
+        const owner = prepared.session.id
+        const wire = await uploadDraftText(owner, text, pastes)
+        if (wire == null) throw new Error('Вставленный текст не сохранён. Проверьте вложение.')
+        const result = await api<{ sessionId?: string }>('POST', `/sessions/${owner}/messages`,
+          { text: withAttachments(wire, prepared.paths), clientMessageId: requestId, manualSend: !handoff }, { jobId: id })
+        const target = result.sessionId ?? owner
+        const session = getState().sessions.find(s => s.id === target) ?? (target === owner ? prepared.session :
+          (await api<{ sessions: Session[] }>('GET', '/state')).sessions.find(s => s.id === target))
+        if (!session) throw new Error('Отправка принята. Откройте чат из списка.')
+        request.current = null
+        clearDraftPastes(draftId)
+        saveDraft('home:file-draft', null)
+        setAutonomy(undefined)
+        history.reset()
+        adoptSession(session)
+        return
+      }
       const r = handoff
         ? await api<{ session: Session & { jumped?: boolean }; task: Task | null; receipt?: { id: string }; trackerError?: string; releaseWarning?: string }>('POST', '/handoff',
           { input: text, requestId: request.current.id, ...opts, workspaceId }, { jobId: id })
@@ -227,7 +259,7 @@ function Handoff() {
     }, { inline: true, confirmOutcome: true, onError: setError })
   }
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void go() }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); if (!e.repeat) void go() }
   }
   const setRoot = async (path: string) => {
     setPicking(null)
@@ -240,21 +272,22 @@ function Handoff() {
   return (
     <div className="handoff" data-suggest={suggest.open || undefined}>
       <h1>Новый запрос</h1>
-      <div className="composer handoff-box" data-busy={!!job || undefined}>
+      <div className="composer handoff-box" data-busy={job || undefined} data-unsent-input={!!(uploads || attached) || undefined} {...files.dragProps}>
+        {files.preview}
         <div className="composer-field">
+          {files.mirror}
           <textarea ref={box} className="composer-input" rows={2} autoFocus value={input} disabled={!!job}
             placeholder={REQUEST_PLACEHOLDER} aria-label="Запрос агенту"
             onChange={history.onChange}
-            onCompositionStart={history.startComposition}
-            onCompositionEnd={history.endComposition}
-            onSelect={e => setCaret(e.currentTarget.selectionStart)}
+            {...files.inputProps}
             onKeyDown={e => {
               if (history.onKeyDown(e)) return
-              if (!suggest.onKeyDown(e)) onKey(e)
+              if (!suggest.onKeyDown(e) && !files.handleDelete(e)) onKey(e)
             }} />
           {suggest.popover}
         </div>
         <div className="composer-bar handoff-bar">
+          {files.picker}
           {agent && agent.approvalModes.length > 0 && <Select compactHints size="sm" label="Режим подтверждений"
             disabled={job} className={FULL_ACCESS.has(effectiveMode ?? '') ? 'mode-select mode-access' : 'mode-select'}
             value={effectiveMode ?? ''} display={modeShort(effectiveMode ?? '')} onChange={setMode}
@@ -269,13 +302,13 @@ function Handoff() {
           {agentId && <ModelPicker agentId={agentId} label="Модель" disabled={job} value={model} onChange={setModel} placement="top-end" />}
           <div className="composer-actions">
             <button type="button" className="composer-send" aria-label="Отправить" data-tip={job ? step ?? 'Запуск' : 'Отправить · Enter'}
-              disabled={!input.trim() || !!action || needsProject || !agentId || projectPending} aria-busy={job || undefined} onClick={() => void go()}>
+              disabled={!!uploads || (!draftText.trim() && !attached) || !!action || needsProject || !agentId || projectPending} aria-busy={job || undefined} onClick={() => void go()}>
               {job ? <LoaderCircle className="spinner" aria-hidden /> : <ArrowUp aria-hidden />}
             </button>
           </div>
         </div>
       </div>
-      {!input && !job && <RequestStarters choose={text => history.edit(text)} />}
+      {!input && !attached && !job && <RequestStarters choose={text => history.edit(text)} />}
       {savedNote && <div className="handoff-note">
         Сохранённая заметка не войдёт в запрос.
         <button type="button" className="link-btn" disabled={!!action} onClick={restoreNote}>Вернуть в запрос</button>

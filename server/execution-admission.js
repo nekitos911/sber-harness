@@ -111,8 +111,10 @@ export function createExecutionAdmission({ config, running, taskKey, canStart = 
       const queue = [...pending];
       const hasLead = queue.some(([, request]) => request.lead);
       if (!hasLead) progressStarts = 0;
-      else if (progressStarts < 2 * executionLimits(config.orchestration).global) {
-        queue.sort(([, a], [, b]) => Number(!!a.lead) - Number(!!b.lead));
+      const progressFirst = !hasLead || progressStarts < 2 * executionLimits(config.orchestration).global;
+      if (progressFirst && queue.length > 1) {
+        const priority = r => r.resuming || r.session?.role === 'reviewer' || r.heavy !== undefined ? 0 : r.lead ? 2 : 1;
+        queue.sort(([, a], [, b]) => priority(a) - priority(b));
       }
       for (const [id, request] of queue) {
         if (pending.get(id) !== request) continue;

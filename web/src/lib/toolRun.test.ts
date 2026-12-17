@@ -36,6 +36,7 @@ test('kinds cover GigaCode and Claude names', () => {
   assert.equal(toolKind('replace'), 'edit')
   assert.equal(toolKind('MultiEdit'), 'edit')
   assert.equal(toolKind('Bash'), 'shell')
+  assert.equal(toolKind('run_command'), 'shell')
   assert.equal(toolKind('read_many_files'), 'read')
   assert.equal(toolKind('grep_search'), 'search')
   assert.equal(toolKind('mcp__playwright__browser_click'), 'mcp')

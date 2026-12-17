@@ -179,6 +179,52 @@ test('a silent missing native shell prompts discovery without replaying the comm
   assert.equal(messages.filter(m => m.tool?.name === 'run_shell_command').length, 1);
 });
 
+test('a missing run_command gets a single correction without replaying command or attachments', async t => {
+  const { prompts, messages } = await exercise(t, '#missing-alias', { MOCK_ALIAS_REPEAT: '1' }, { project: true });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[1].text, /run_shell_command/);
+  assert.doesNotMatch(prompts[1].text, /work\.zip|git status|#missing-alias/);
+  assert.equal(messages.filter(m => m.tool?.name === 'run_command').length, 2);
+});
+
+test('empty run_command input recovers in the same ACP chat and gets real output without user intervention', async t => {
+  const { prompts, messages, state } = await exercise(t, '#missing-alias', { MOCK_ALIAS_FIXED: '1' }, { project: true });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.equal(state.status, 'idle');
+  assert.ok(!state.interrupted && !state.incompleteTurn);
+  const calls = messages.filter(m => m.tool?.name === 'run_shell_command');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].tool.status, 'ok');
+  assert.match(calls[0].tool.output, /## develop/);
+  assert.ok(messages.some(m => m.kind === 'assistant' && m.text.includes('Checked project after correction')));
+});
+
+test('a bare DSML fragment prompts correction without parsing it as a tool call', async t => {
+  const { prompts, messages } = await exercise(t, '#broken-format', {}, { project: true });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.doesNotMatch(prompts[1].text, /mcp__harness__inspect_context|work\.zip|#broken-format/);
+  assert.equal(messages.filter(m => m.tool).length, 0);
+  assert.ok(messages.some(m => m.toolSyntaxError && m.text.includes('DSML')));
+});
+
+test('explanatory text with DSML is ordinary content', async t => {
+  const { prompts, messages } = await exercise(t, '#broken-format #example', {}, { project: true });
+  assert.equal(prompts.length, 1);
+  assert.ok(messages.some(m => !m.toolSyntaxError && m.text.includes('DSML')));
+});
+
+test('a denied exit_plan_mode points to a read-only checksum in the same session', async t => {
+  const { prompts, messages } = await exercise(t, '#local-permission #exit-plan');
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.match(prompts[1].text, /file_sha256/);
+  assert.doesNotMatch(prompts[1].text, /work\.zip|#exit-plan/);
+  assert.ok(messages.some(m => m.tool?.name === 'exit_plan_mode' && m.tool.status === 'error' && /режим/i.test(m.tool.output)));
+});
+
 test('a registry string from a different tool never wakes a session', async t => {
   const { prompts } = await exercise(t, '#missing-shell #foreign-message');
   assert.equal(prompts.length, 1);

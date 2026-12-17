@@ -26,6 +26,7 @@ export function rememberChecks(session, checks) {
 
 export function isCheck(cmd, planned) {
   if (planned?.includes(cmd) || build.test(cmd)) return true;
+  if (/^(?:node(?:\.exe)?\s+--test(?:\s|$)|(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?\s+-m\s+(?:pytest|unittest)\b|(?:pytest|vitest|jest|ctest|phpunit|dotnet test)\b)/i.test(cmd)) return true;
   const [runner, ...args] = cmd.split(/\s+/);
   return ['mvn', 'mvn.cmd', 'mvnw', 'mvnw.cmd', './mvnw', '.\\mvnw.cmd'].includes(runner) &&
     args.some(arg => ['test', 'verify', 'test-compile'].includes(arg));
@@ -59,7 +60,7 @@ export function unfinishedChecks(tools, cwd, planned, previous = [], skipTests =
 }
 
 // Only simple local commands have a useful Git snapshot. Explicitly redirected builds have unknown inputs.
-function localBuild(tool, cwd, directory, planned) {
+export function localBuild(tool, cwd, directory, planned) {
   const cmd = tool.input?.command ?? tool.input?.cmd;
   if (!cwd || typeof cmd !== 'string' || !isCheck(cmd.trim(), planned) || /[;&|\r\n<>$`]|--(?:prefix|project|workspace|manifest-path|build-directory)\b|(?:^|\s)-(?:C|f|p)\b/.test(cmd)) return false;
   const framedDir = /^Command: [^\r\n]+\r?\nDirectory: ([^\r\n]+)/.exec(tool.output)?.[1];

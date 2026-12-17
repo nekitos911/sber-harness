@@ -1,9 +1,27 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkWorkScope, createScheduler, prepareWorkScope, scopeFromNodes, validatePlan } from '../server/orchestration-plan.js';
+import { checkWorkScope, createScheduler, prepareWorkScope, scopeFromNodes, validatePlan, withReviewCriteria } from '../server/orchestration-plan.js';
 
 const makeNode = (id, dependencies = []) => ({ id, dependencies, goal: id, acceptance: ['checks'], workspaceId: 'ws', access: 'read' });
 const specs = [makeNode('a'), makeNode('b'), makeNode('c', ['a', 'b'])];
+
+test('ordinary review criteria are derived without widening the writer scope', () => {
+  const author = { ...makeNode('dev'), access: 'write', writePaths: ['ledger.cjs'], acceptance: ['exports net'] };
+  const verify = { ...makeNode('review', ['dev']), acceptance: ['independent check'] };
+  const nodes = [author, verify];
+  const input = [{ workspaceId: 'ws', access: 'write', reason: 'net', writePaths: author.writePaths, criteria: author.acceptance }];
+  for (const criteria of [author.acceptance, [...author.acceptance, ...verify.acceptance]]) {
+    const scope = prepareWorkScope(withReviewCriteria([{ ...input[0], criteria }], nodes), ['ws']);
+    checkWorkScope(scope, nodes);
+    assert.deepEqual(scope[0].readCriteria, verify.acceptance);
+    assert.deepEqual(scope[0].writePaths, author.writePaths);
+    assert.throws(() => checkWorkScope(scope, [{ ...author, writePaths: ['other'] }, verify]), { status: 403 });
+  }
+  assert.deepEqual(withReviewCriteria(input, [author, { ...verify, dependencies: [] }]), input);
+  assert.deepEqual(withReviewCriteria(input, [author, { ...verify, workspaceId: 'elsewhere' }]), input);
+  const explicit = [{ ...input[0], readCriteria: [] }];
+  assert.deepEqual(withReviewCriteria(explicit, nodes), explicit);
+});
 
 test('derived scope preserves separate author and reviewer criteria in one project', () => {
   const author = { ...makeNode('author'), access: 'write', writePaths: ['result/report.md'], acceptance: ['report'] };

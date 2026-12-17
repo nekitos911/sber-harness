@@ -11,7 +11,7 @@ export type ToolKind = 'edit' | 'shell' | 'agent' | 'mcp' | 'read' | 'search' | 
 
 const KIND: [ToolKind, RegExp][] = [
   ['edit', EDIT_TOOL],
-  ['shell', /^(run_shell_command|bash|shell|exec_command)$/i],
+  ['shell', /^(run_shell_command|run_command|bash|shell|exec_command)$/i],
   ['read', /^(read_file|readfile|read|read_many_files|readmanyfiles|readfolder|view)$/i],
   ['web', /^(web_?search|web_search_preview|google_web_search|googlesearch|search_web|web\.search_query|mcp__web__search_query)$/i],
   ['search', /^(glob|grep_search|grep|search|searchtext|findfiles|search_file_content|list_directory|ls)$/i],
@@ -144,8 +144,29 @@ let structured: Record<string, unknown> = {}
   }
 }
 
+// A reservation conflict is a valid MCP response. Keep incomplete or
+// unfamiliar replies visible, without guessing from a substring of stdout.
+export function reservationOutcome(tool: ToolCall) {
+  if (tool.status !== 'ok' || !tool.output || tool.outputTruncated ||
+      !/^(?:mcp__harness__|harness\.)worktree_(?:claim|peers)$/i.test(tool.name)) return null
+  try {
+    const data = obj(JSON.parse(tool.output))
+    if (/worktree_peers$/i.test(tool.name)) {
+      return !data.error && data.ok !== false && (Array.isArray(data.peers) || Array.isArray(data.members)) ? 'quiet' : null
+    }
+    if (data.ok === false && data.kind === 'physical_collision' && typeof data.file === 'string') {
+      return { reason: 'Файл уже занят · ' + safeToolText(data.file).slice(0, 360), code: 'PHYSICAL_COLLISION',
+        hint: 'Дождитесь освобождения файла или продолжите в отдельном рабочем дереве. Список соседей показывает только вашу команду.' }
+    }
+    return data.ok === true && !data.error && (data.warnings == null ||
+      Array.isArray(data.warnings) && !data.warnings.length) ? 'quiet' : null
+  } catch { return null }
+}
+
 /** GigaCode may echo the whole request before the MCP error, including a large plan. */
 export function mcpFailure(tool: ToolCall): { reason: string; status?: number; code?: string; hint?: string } | null {
+  const reservation = reservationOutcome(tool)
+  if (reservation && reservation !== 'quiet') return reservation
   if (tool.status !== 'error' || !tool.output) return null
   const harness = /^(?:mcp__harness__|harness\.)([\w-]+)$/i.exec(tool.name)?.[1]
   if (!harness && mcpParts(tool.name).join('.') !== 'onework.sbertrack_getIssue') return null
@@ -195,6 +216,7 @@ export function missingEditTarget(tool: ToolCall, live: boolean) {
 export function toolStatus(tool: ToolCall): ToolCall['status'] {
   const kind = toolKind(tool.name)
   if (kind === 'shell') return shellDetails(tool, 'summary').status
+  if (kind === 'mcp' && /worktree_claim$/i.test(tool.name) && mcpFailure(tool)) return 'error'
   if (kind === 'edit' && tool.status === 'ok' && tool.exitCode != null && tool.exitCode !== 0) return 'error'
   return tool.status
 }

@@ -17,11 +17,19 @@ function Peer({ id, source, link }: { id: string; source?: string; link?: boolea
     const node = plan?.nodes.find(n => n.id === peer?.plan?.nodeId && n.sessionId === peer?.id)
     return plan && node ? planRole(plan, node) : ''
   })
-  const title = role || (id === 'user' ? 'Пользователь' : id === 'parent' || peer?.role === 'coordinator' ? 'Координатор'
+  const project = useStore(st => peer?.workspaceId ? st.workspaces.find(w => w.id === peer.workspaceId && !w.kind)?.name : '')
+  const title = role || (id === 'user' ? 'Пользователь'
+    : peer?.role === 'reviewer' || /^(?:Независимое ревью|Independent review)(?:\s|$)/i.test(peer?.title ?? '') ? 'Ревьюер'
+    : peer?.role === 'coordinator' ? 'Координатор'
+    : peer?.role === 'solo' ? 'Основной чат'
+    : id === 'parent' ? 'Координатор'
+    : peer?.role === 'worker' ? (peer.title && peer.title.length < 36 ? peer.title : 'Исполнитель')
     : peer?.title || safeToolText(id))
   if (link && peer && peer.id !== source) return <button type="button" className="link ellipsis chat-mail-peer" data-tip={'Открыть чат · ' + peer.title}
     aria-label={'Открыть чат · ' + title} onClick={() => openSession(peer.id)}>{title}</button>
-  return <span className="ellipsis" data-tip={title} data-tip-trunc>{title}</span>
+  return <span className="ellipsis" data-tip={peer?.title || title}>{title}
+    {!link && peer?.role === 'solo' && project && <span className="chat-mail-project"> · {project}</span>}
+  </span>
 }
 
 export function ChatMail({ text, targets, label, incoming, source, receipt }: {

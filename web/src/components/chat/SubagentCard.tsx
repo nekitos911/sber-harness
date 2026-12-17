@@ -66,19 +66,21 @@ export function SubagentCard({ tool, sessionId }: { tool: ToolCall; sessionId?: 
       onToggle={setOpen}
       chevron="end"
       actions={chat ? (
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => openSession(chat.id)}>
-          <MessageSquare />{chat.virtual ? 'Наблюдать' : 'Открыть чат'}
+        <button type="button" className="btn btn-ghost btn-sm" aria-label={chat.virtual ? 'Наблюдать' : 'Открыть чат'} onClick={() => openSession(chat.id)}>
+          <MessageSquare /><span>{chat.virtual ? 'Наблюдать' : 'Открыть чат'}</span>
         </button>
       ) : undefined}
       summary={<>
+        <Bot className="agent-ico" aria-hidden />
+        <span className="agent-kind">{chat?.cliRecorded ? 'Субагент CLI' : chat?.virtual ? 'Внутренний субагент' : chat ? 'Исполнитель' : 'Делегирование'}{type && <> <strong>{type}</strong></>}</span>
+        <span className="tool-sum ellipsis" data-tip={name.details}>{name.primary || ask.split('\n').find(l => l.trim())}</span>
+        <span className="agent-state">
         {chat ? <StatusIcon session={chat} /> : running ? <LoaderCircle className="tool-st spinner" data-s="running" aria-label="работает" />
           : tool.status === 'error' && !chat ? <X className="tool-st" data-s="error" aria-label="ошибка" />
             : background ? <Radio className="tool-st" data-s="bg" aria-label="работал в фоне" />
               : <Check className="tool-st" data-s="ok" aria-label="вызов завершён" />}
-        <Bot className="agent-ico" aria-hidden />
-        <span className="agent-kind">{chat?.cliRecorded ? 'Субагент CLI' : chat?.virtual ? 'Внутренний субагент' : chat ? 'Исполнитель' : 'Делегирование'}{type && <> <strong>{type}</strong></>}</span>
-        <span className="tool-sum ellipsis" data-tip={name.details}>{name.primary || ask.split('\n').find(l => l.trim())}</span>
-        {outcome && <span className="muted">{outcome}</span>}
+        {outcome && <span className="muted ellipsis">{outcome}</span>}
+        </span>
       </>}
     >
       <div className="agent-body">

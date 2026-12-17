@@ -25,12 +25,12 @@ import { authorizesInvestigationEdit, documentationOnly, investigationRequest, i
 import { briefMessages, turnWorkBrief } from './work-brief.js';
 import { asksForDecision, notePlan, markPlanForReview, planReviewHint } from './agent-plan.js';
 import { NO_TESTS, TESTS_SKIPPED, TEST_POLICY_HINT, directPolicyEvidence, testCommand } from './check-policy.js';
-import { projectBatchHint, recordProjectAction } from './project-batch.js';
+import { batchAssignment, batchGuidance, projectBatchHint, recordProjectAction } from './project-batch.js';
 import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaContextTooLarge, gigaNativeRefusal, gigaMissingToolName, gigaWorkspaceArgsRejected, gigaMessageArgsRejected, gigaFileArgumentsRejected, gigaShellExitCode, hookPolicyOverride, editorTargets, ROOT_EDITORS, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaContextTooLarge, gigaNativeRefusal, gigaToolMarkup, gigaMissingToolName, gigaWorkspaceArgsRejected, gigaMessageArgsRejected, gigaFileArgumentsRejected, gigaShellExitCode, hookPolicyOverride, editorTargets, ROOT_EDITORS, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
@@ -55,6 +55,7 @@ import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } 
 import { assertPlainAccess, autonomyDirective, autonomyModes, autonomyProposal, nativeScratchRoot, workspaceAreas, workspaceAttempt, workspaceFenced } from './workspace-operations.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import * as git from './git.js';
+import { captureLocalCommit, reconcileLocalCommit } from './verified-commit-result.js';
 import { recordGitWrite } from './commit-scope.js';
 import { projectCliHistory } from './cli-history-agents.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
@@ -734,7 +735,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const teamLead = s => !s.parentId && s.role === 'coordinator' && s.workRoute?.executionMode === 'team';
   // A regular coordinator in a project keeps the mode selected for that chat.
   // Assigned workflows and reviews keep their own policy.
-  const projectTeam = s => teamLead(s) && !!s.workspaceId && !s.atRoot && !s.routingId && !s.taskId &&
+  // Adaptive local edits may acquire an actual plan without changing the
+  // initial routing role. Only the live owner of that plan can delegate.
+  const adaptivePlanOwner = s => !s.parentId && s.role === 'solo' && s.workRoute?.preference === 'adaptive' &&
+    s.workRoute.executionMode === 'solo' && !s.workAssessment?.solo && !s.workRoute.assessmentPending &&
+    !!s.orchestrationPlan?.id && s.orchestrationPlan.owner === s.id && !s.orchestrationPlan.settledAt;
+  const projectTeam = s => (teamLead(s) || adaptivePlanOwner(s)) && !!s.workspaceId && !s.atRoot && !s.routingId && !s.taskId &&
     !s.readOnly && !s.profile && !s.plan && !s.workflow && !s.origin && !s.continuedTo && !s.continuityRootId &&
     !s.virtual && !s.system && !s.investigationOnly && !s.blindReview && !s.workflowVerifier && !s.sddParticipant &&
     !s.sddImplementationOwner && !s.targetRepair && !s.reconciliation && !s.acpRecovery && !s.startBlocked;
@@ -941,6 +947,25 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return FULL_ACCESS_MODES.includes(s.effectiveApprovalMode);
   }
 
+  // Direct project chats and their ad-hoc helpers have no scheduler node.
+  // Use live approval and trust for both sides, never a worker's role alone.
+  function directProjectAccess(s) {
+    const active = actor => actor?.kind === 'chat' && !actor.atRoot && !actor.archived && !actor.system &&
+      !actor.virtual && !actor.origin && !actor.plan && !actor.orchestrationPlan && !actor.workflow &&
+      !actor.blindReview && !actor.workflowVerifier && !actor.sddParticipant && !actor.sddImplementationOwner &&
+      !actor.targetRepair && !actor.continuedTo && !actor.continuityRootId && !actor.acpRecovery && !actor.reconciliation &&
+      !actor.stopping && !actor.interrupted && !actor.startBlocked && actor.status !== 'stopped' &&
+      !actor.readOnly && !actor.investigationOnly && !actor.workRoute?.planId && actor.workRoute?.executionMode !== 'plan' &&
+      (!actor.workRoute?.state || actor.workRoute.state === 'ready') &&
+      !(actor.workAssessment?.turn === actor.turnCount && actor.workAssessment?.result?.state && actor.workAssessment.result.state !== 'ready') &&
+      !api.peerTurn(actor.id) && fullAccess(actor) && chatAccess(actor).trusted;
+    if (!active(s) || !s.workspaceId) return false;
+    if (!s.parentId) return s.role === 'solo' || projectTeam(s);
+    const owner = find(s.parentId);
+    return s.role === 'worker' && !!s.writerRoot && !s.independentReview && owner?.agent === s.agent &&
+      !owner.parentId && (owner.role === 'solo' || projectTeam(owner)) && active(owner);
+  }
+
   // Only direct user input can change this work's test preference. Inherit
   // restrictions from a live parent, not from task descriptions or tool output.
   function skipTests(s) {
@@ -1018,6 +1043,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function rootToolSession(s) {
+    if (s.role === 'worker' && !s.plan && directProjectAccess(s)) {
+      return { ...s, fullDirectWriter: true, delegatedApprovalMode: s.approvalMode };
+    }
     if (s.plan?.reviewChecks && fullTeamAccess(s, true)) return { ...s, fullReview: true, delegatedApprovalMode: s.approvalMode };
     if (reviewAccess(s)) return { ...s, fullReview: true, delegatedApprovalMode: s.approvalMode };
     if (s.plan?.access === 'write' && !s.readOnly && FULL_ACCESS_MODES.includes(s.approvalMode) && fullTeamAccess(s, true)) {
@@ -1038,7 +1066,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   function rootToolsFor(s, profile = config.agents[s.agent]) {
     if (!profile || profile.enabled === false || planning()) return [];
-    if (s.plan || s.reviewAttempt || projectTeam(s)) return rootNativeTools(rootToolSession(s), profile);
+    if (s.plan || s.reviewAttempt || projectTeam(s) || s.role === 'worker' && s.writerRoot) return rootNativeTools(rootToolSession(s), profile);
     if (!routedCoordinator(s) || !s.atRoot) return [];
     const root = db.workspaces.find(w => w.id === s.workspaceId && w.kind === 'root');
     const run = db.workRuns?.[s.routingId];
@@ -1814,6 +1842,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const sharedWriteHint = 'Редактор не записал файл. Для итогов сверь workspace_ops(action="areas"), используй zone="output" относительно output.path и проверь stat. Для временных файлов есть temp.';
   const reportAfterDenial = ' Проверь уже записанные результаты. Для готового ответа используй list_results и save_result, для файла из temp — export. Затем сдай отчёт через worker_done.';
 
+  const shellAliasHint = 'Вызов run_command отклонён до запуска. Сверь уже выполненные шаги. Для оставшейся команды используй run_shell_command, только если он доступен в этом чате. Иначе сообщи, что осталось проверить.';
+
   function missingShellHint(s) {
     const files = hooks.workspaceToolAllowed?.(s, 'workspace_ops');
     return 'GigaCode не зарегистрировал run_shell_command. Команда не запускалась. Проверь доступные инструменты текущего хода.' +
@@ -2002,7 +2032,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const editor = !ev.external && ROOT_EDITORS.includes(ev.tool);
         const shared = editor && fullTeamAccess(s) && (s.atRoot || s.plan && find(s.parentId)?.atRoot);
         const policyDenied = ev.policy === 'execution';
-        const reason = policyDenied
+        const modeDenied = !ev.external && ev.tool === 'exit_plan_mode' && !policyDenied;
+        const reason = modeDenied ? 'Режим чата не изменён. Для сверки контрольных сумм доступных файлов используйте file_sha256.'
+          : policyDenied
           ? 'Команда отклонена. Изменять или обходить политику запуска нельзя. Продолжай разрешённые шаги без изменения политики.'
           : ev.external
           ? 'Harness не разрешил вызов внешнего инструмента. Проверьте доступ к сервису в меню MCP этого чата.'
@@ -2010,7 +2042,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           : editor ? 'Редактор не получил разрешение на запись. Временный файл можно создать через workspace_ops в области temp.'
           : 'Harness отклонил запрос за пределами рабочей области. Для операций с файлами доступен workspace_ops.';
         const entry = ev.id && c.tools.get(ev.id);
-        c.refusal = policyDenied ? 'execution_policy' : ev.external ? 'mcp' : editor ? 'editor' : 'workspace';
+        c.refusal = modeDenied ? 'mode_denied' : policyDenied ? 'execution_policy' : ev.external ? 'mcp' : editor ? 'editor' : 'workspace';
         if (policyDenied && s.plan) c.reportCorrection = reason + ' Зафиксируй ограничение в отчёте.';
         if (shared && s.plan) {
           c.reportCorrection = reason + reportAfterDenial;
@@ -2199,6 +2231,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ...(conflict && { mcpIdentityConflict: true }),
           ...(c.autoApproved?.delete(ev.id) ? { autoApproved: true } : {}),
           ...(evidenceLease ? { evidenceLease } : {}), ...(sub ? { subSessionId: sub } : {}) } }));
+        if (s.plan?.access === 'write' && !r.recoveringAcp) hooks.beforePlanCommand?.(s, c.tools.get(ev.id).tool);
+        if (!r.recoveringAcp && !s.readOnly && !s.investigationOnly && !s.atRoot && s.workspaceId &&
+            !s.parentId && !s.workflow && !s.orchestrationPlan && fullAccess(s) && chatAccess(s).trusted) {
+          captureLocalCommit(c, c.tools.get(ev.id).tool, s.cwd);
+        }
         break;
       }
       case 'tool_input': {
@@ -2262,6 +2299,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const sub = m.tool.subSessionId ?? delegationProjection(s, { ...ev, name, input: rawInput }, c);
         m.text = m.text === m.tool.name ? name : m.text; // the card shows the tool it really was (not the wrapper)
         m.tool = { ...m.tool, input, name, ...(sub && !m.tool.subSessionId ? { subSessionId: sub } : {}) };
+        if (s.plan?.access === 'write' && m.tool.status === 'running' && !r.recoveringAcp) hooks.beforePlanCommand?.(s, m.tool);
         updateMessage(s, m);
         if (sub) fillVirtual(c, sub, m.tool.name, rawInput);
         break;
@@ -2307,7 +2345,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         else if (nativeDenial && !c.unsettledStep && !s.bgShells?.length && !r.recoveringAcp && !r.compressing) {
           const code = nativeDenial === 'code_mode';
           const shared = fullTeamAccess(s) && (s.atRoot || s.plan && find(s.parentId)?.atRoot);
-          const hint = nativeDenial === 'shell_missing' ? missingShellHint(s)
+          const hint = nativeDenial === 'shell_alias' ? shellAliasHint : nativeDenial === 'shell_missing' ? missingShellHint(s)
             : code ? codeModeHint(s, c) : shared ? sharedWriteHint : 'Редактор отклонил путь вне проекта. Сверь доступные области через workspace_ops(action="areas").';
           c.refusal = nativeDenial;
           if (s.plan) c.reportCorrection = hint + (shared ? reportAfterDenial : ' Сверь результат и сдай отчёт через worker_done.');
@@ -2437,6 +2475,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       case 'result':
         if (r.sandboxAbort) break;
         c.turnLimit = ev.turnLimit === true;
+        if (s.launcherId === 'gigacode' && sessionTransport(s) === 'acp' && ev.deliveryCompleted === true &&
+            !ev.isError && !ev.text?.trim() && c.gotText && !c.tools.size && !c.unsettledStep &&
+            !s.parentId && !s.plan && !s.bgShells?.length && !s.shellWakes?.length && r.lastItems?.length === 1 &&
+            (r.lastItems[0].from === 'user' || r.lastItems[0].afterRefusal) && !/DSML/i.test(r.lastItems[0].text)) {
+          const replies = store.messages(s.id).filter(m => m.turn === r.turn && m.kind === 'assistant' && m.text.trim());
+          if (replies.length === 1 && gigaToolMarkup(replies[0].text)) {
+            replies[0].toolSyntaxError = true;
+            s.preview = 'Агент вывел разметку вместо вызова инструмента';
+            updateMessage(s, replies[0]);
+            c.refusal = 'tool_markup';
+          }
+        }
         // A completed prompt acknowledges delivery. It is not necessarily a reply.
         // Detect this before closeAtResult advertises an idle, answered chat.
         if (!c.refusal && !c.answeredSinceCall && !ev.text?.trim() && !ev.isError && ev.deliveryCompleted === true &&
@@ -2513,7 +2563,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       // the user's own follow-up (not the first turn, every message from the user): no escalation to the user
       const userFollowUp = r.turn > 1 && !!r.lastItems?.length && r.lastItems.every((it) => it.from === 'user');
-      hooks.turnEnded(s, { ...r.flags, turn: r.turn, stopped, reviving, queueEmpty: !s.queue.length, userFollowUp });
+      const finalPlanEdit = !stopped && !reviving && s.orchestrationPlan?.settledAt && r.lastItems?.length === 1 &&
+        currentPlanReceipt(s, r.lastItems[0]) && r.lastItems[0].from === 'harness' &&
+        [...(r.cur?.tools?.values() ?? [])].some(({ tool }) => tool?.status === 'ok' && !tool.unconfirmed &&
+          !tool.mcpCall && !tool.bgShell && /^(edit|write_file|apply_patch|run_shell_command|shell|bash)$/i.test(tool.name));
+      hooks.turnEnded(s, { ...r.flags, turn: r.turn, stopped, reviving, queueEmpty: !s.queue.length, userFollowUp, finalPlanEdit });
     } catch (e) {
       console.error('[sessions] turnEnded hook failed:', e);
     }
@@ -3485,7 +3539,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !r.cur?.unsettledStep && !r.stopRequested && !s.stopping && !db.runtimePaused && !s.shellWakes?.length &&
       r.lastItems?.some(item => item.from === 'user' && !item.answerTo && !item.agentMessage && item.requestText) &&
       hooks.workspaceToolAllowed?.(s, 'submit_plan') &&
-      actions.some(tool => /^(?:mcp__harness__|harness\.)(?:workspace_list|plan_status|submit_plan|assess_work)$/.test(tool.name)) &&
+      (s.workRoute.batch || actions.some(tool => /^(?:mcp__harness__|harness\.)(?:workspace_list|plan_status|submit_plan|assess_work)$/.test(tool.name))) &&
       !actions.some(tool => tool.status === 'ok' && (ROOT_EDITORS.includes(tool.name) || mutationTool(tool) ||
         tool.name === 'run_shell_command' || ['write', 'export', 'save_result'].includes(tool.input?.action))) &&
       !api.children(s.id).some(child => !child.archived && !db.closedTeamPlans?.[child.plan?.planId]);
@@ -4366,7 +4420,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         (routedRun.executionMode === 'plan') !== (planning() || requestedMode === 'plan');
       if (routedRun?.owner === s.id && routedRun.state === 'ready' && (teamRequest || reassess || changedPlanMode || routedRun.preference !== config.orchestration?.strategy)) {
         const workspaceCount = routedRun.workspaceIds?.length ?? 0;
-        const decision = executionChoice(request.requestText ?? request.displayText ?? request.text, { preference: config.orchestration?.strategy,
+        const requestBody = request.requestText ?? request.displayText ?? request.text;
+        const batch = !s.orchestrationPlan && !routedRun.targets?.length && !s.taskId &&
+          batchAssignment(requestBody, db.workspaces.filter(w => !workspaceCount || routedRun.workspaceIds.includes(w.id)));
+        const decision = executionChoice(requestBody, { preference: config.orchestration?.strategy, batch,
           approvalMode: requestedMode, mayAssess: !!assessableRequest && smartEnabled(config, 'context'),
           simple: !reassess && !teamRequest && !changedPlanMode &&
             routedRun.preference === config.orchestration?.strategy && routedRun.strategy === 'direct', investigating: s.investigationOnly,
@@ -4374,10 +4431,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             routedRun.targets?.length ?? s.orchestrationPlan?.nodes.length ?? 0) });
         if (reassess) {
           delete routedRun.assessment;
-          if (decision.executionMode === 'team' && workspaceCount > 1 && !routedRun.targets?.length) decision.assessmentPending = true;
+          if (!decision.batch && decision.executionMode === 'team' && workspaceCount > 1 && !routedRun.targets?.length) decision.assessmentPending = true;
           decision.strategy = decision.executionMode === 'team' ? 'delegate' : 'inspect';
         } else if (teamRequest && decision.executionMode === 'team') decision.strategy = 'delegate';
         decision.assessmentPending &&= !routedRun.assessment && !s.orchestrationPlan;
+        if (!s.orchestrationPlan && !decision.batch) { delete routedRun.batch; delete s.workRoute.batch; }
         Object.assign(routedRun, decision);
         s.workRoute = { ...s.workRoute, ...decision };
       }
@@ -4545,6 +4603,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (remaining > 1 && teamRequest && teamLead(s) && hooks.workspaceToolAllowed?.(s, 'submit_plan')) {
         prompt += '\n\n[harness] Пользователь продолжает командную задачу. Предыдущий план закрыт. Сверь уже выполненное и неизвестные результаты. Составь новый submit_plan только для оставшихся независимых частей. До их обработки проверь запуски по plan_status. Не повторяй действия из архива вслепую.';
+      }
+      if (s.workRoute?.batch && !s.orchestrationPlan && teamLead(s) && !peerQuestion && !r.compressing &&
+          !r.recoveringAcp && !documentation && !cmd && hooks.workspaceToolAllowed?.(s, 'submit_plan')) {
+        prompt += '\n\n[harness] ' + batchGuidance(s.workRoute.batch, executionLimits(config.orchestration));
       }
       if (assess && cardCommand && !humanInput) prompt += '\n\n' + assess;
       // Warm sessions do not get the initial preamble again. Keep discovery available
@@ -5350,6 +5412,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       r.startFails = 0;
     }
     if (res.sawResult && !res.error) r.hookRetried = false; // a good turn: the next hook timeout gets its retry again
+    if (r.cur?.localCommit && failedMutation(r.cur) && res.sawResult && !res.error && !res.detached &&
+        !res.stopped && !r.stopRequested && !s.stopping && !s.bgShells?.length && !res.untrackedSideEffect &&
+        !r.recoveringAcp && !s.acpRecovery && !s.interrupted && !s.startBlocked && !s.archived &&
+        fullAccess(s) && chatAccess(s).trusted && smartEnabled(config, 'followThrough')) {
+      const current = r.cur;
+      const head = await reconcileLocalCommit(current, s.cwd).catch(() => null);
+      if (head && current === r.cur && find(s.id) === s && !r.stopRequested && !s.stopping) {
+        addMessage(s, { kind: 'system', text: 'Git подтвердил локальный коммит ' + head.slice(0, 12) + '. Рабочее дерево чистое. Повторный запуск не потребовался.' });
+      } else if (head) current.recoveredGit.delete(current.tools.get(current.localCommit.id)?.tool);
+    }
     if (!res.detached) finishTurn(s, res);
   }
 
@@ -5888,11 +5960,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         !(res.workspaceDenied || res.testSkipped || ['end_turn', 'max_turn_requests'].includes(res.stopReason)) ||
         !s.externalSessionId || res.sessionId !== s.externalSessionId) return;
     if (r.cur.refusal === 'missing_reply' && !fileReadCorrection(s, r, res)) return;
+    if (r.cur.refusal === 'tool_markup' && (res.untrackedSideEffect || res.stopReason !== 'end_turn' ||
+        r.cur.acpConflicts?.size || r.cur.acpOrphans?.size || !smartEnabled(config, 'followThrough') ||
+        config.orchestration?.planCheck === false || r.flags.communicated || s.deferredQuestionCount || s.orchestrationPlan)) return;
+    if (r.cur.refusal === 'shell_alias' && (!smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false ||
+        res.stopReason !== 'end_turn' || res.untrackedSideEffect || r.cur.unsettledStep || r.cur.acpConflicts?.size ||
+        r.cur.acpOrphans?.size || !missingToolReply(s, r))) return;
     const count = r.lastItems?.[0]?.afterRefusal?.count ?? 0;
     const paused = admission.isPaused();
-    if (paused || count >= 2) {
+    if (paused || count >= (['shell_alias', 'tool_markup', 'mode_denied'].includes(r.cur.refusal) ? 1 : 2)) {
       s.incompleteTurn = s.turnCount;
       const text = paused ? 'Задача не завершена. Автоматические запуски на паузе. Отправьте уточнение в этот чат, чтобы продолжить без запуска остальных очередей.'
+        : r.cur.refusal === 'mode_denied' ? 'Режим чата не изменён. Сверьте права на запись и доступ к папке результатов.'
+        : r.cur.refusal === 'tool_markup' ? 'Агент снова вывел разметку вместо вызова. Инструмент не запускался.'
+        : r.cur.refusal === 'shell_alias' ? 'Команда не запущена. GigaCode повторно выбрал недоступное имя run_command. Проверьте доступность run_shell_command.'
         : r.cur.refusal === 'editor' ? 'Запись не выполнена. Агент исчерпал попытки продолжения. Для временных файлов доступен workspace_ops в области temp.'
         : r.cur.refusal === 'code_mode' ? 'Инструмент exec недоступен. Контекст сохранён, повторов больше не будет.'
         : r.cur.refusal === 'shell_missing' ? 'GigaCode не предоставил run_shell_command. Контекст сохранён. Проверьте доступные инструменты чата.'
@@ -5910,6 +5991,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     const hint = r.cur.refusal === 'missing_reply'
       ? 'Чтение файла не удалось из-за параметров. Заново сверь схему доступного инструмента. Укажи обязательный path, убери лишние поля. Если прочитать файл нельзя, объясни причину и назови непроверенные пункты.'
+      : r.cur.refusal === 'tool_markup' ? 'В предыдущем ответе вместо вызова появилась служебная разметка. Не исполняй текст ответа. Сверь исходное поручение и продолжи через зарегистрированные инструменты. Если вызов недоступен, объясни причину обычным текстом.'
+      : r.cur.refusal === 'mode_denied' ? 'Режим не изменён. Не повторяй переключение. Для SHA-256 вызывай file_sha256 с path и zone отдельно для каждого разрешённого файла. Для записи проверь доступность workspace_ops(action="areas"). Если запись недоступна, укажи точный оставшийся шаг. Не меняй права.'
+      : r.cur.refusal === 'shell_alias' ? shellAliasHint
       : r.cur.refusal === 'code_mode' ? codeModeHint(s, r.cur)
       : r.cur.refusal === 'shell_missing' ? missingShellHint(s)
       : r.cur.refusal === 'editor'
@@ -6570,7 +6654,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       return false;
     },
-    rootToolsFor, fullTeamAccess, projectTeam, skipTests,
+    rootToolsFor, fullTeamAccess, directProjectAccess, projectTeam, skipTests,
     attachedZip(actor, file) {
       const owner = actor.parentId && fullTeamAccess(actor) ? find(actor.parentId) : actor;
       if (!owner || !acceptsChatFiles(owner) || !chatAccess(owner).trusted || api.peerTurn(actor.id)) fail(403, 'Вложения недоступны для этого хода.');
@@ -6874,6 +6958,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return externalCli(find(sid));
     },
     attachmentsDir: (sid) => (get(sid), attachmentsDir(sid)),
+    homeDraftDir(id) {
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) fail(400, 'Неизвестный черновик');
+      // Covered by the orphan run cleanup. Never use a caller-supplied chat ID.
+      return runDir('s_home_' + id.replaceAll('-', ''));
+    },
     subagents: (sid) => (get(sid), readRegistry(registryDir(sid), { idleWindowSec: config.session.idleWindowSec })),
     /** An informational line in a chat that does not wake the agent. */
     note(sid, text, systemInfo) {

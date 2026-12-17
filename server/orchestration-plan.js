@@ -78,6 +78,23 @@ export function scopeFromNodes(nodes) {
   return [...areas.values()];
 }
 
+// For a new ordinary plan only. A dependent review can have its own
+// acceptance wording. It cannot grant a write path or change a writer's task.
+export function withReviewCriteria(input, nodes) {
+  if (!Array.isArray(input)) return input;
+  return input.map(area => {
+    if (area?.access !== 'write' || area.readCriteria !== undefined || !Array.isArray(area.criteria)) return area;
+    const writers = nodes.filter(n => n.workspaceId === area.workspaceId && n.access === 'write' && !n.kind);
+    if (!writers.length) return area;
+    const assigned = new Set(writers.flatMap(n => n.acceptance));
+    const checks = nodes.filter(n => n.access === 'read' && n.workspaceId === area.workspaceId &&
+      n.dependencies.some(id => writers.some(w => w.id === id)));
+    const readCriteria = [...new Set(checks.flatMap(n => n.acceptance).filter(text => !assigned.has(text)))];
+    if (!readCriteria.length || !area.criteria.some(text => assigned.has(text))) return area;
+    return { ...area, criteria: [...new Set([...area.criteria, ...readCriteria])], readCriteria };
+  });
+}
+
 // Scope belongs to the assignment. A profile or teamRole never grants access.
 export function prepareWorkScope(input, workspaceIds, criteria, previous) {
   if (!Array.isArray(input) || !input.length || input.length > 50) fail(400, 'Нужны границы работы по проектам в workScope');
@@ -131,12 +148,13 @@ export function checkWorkScope(scope, nodes) {
         'Укажи в nodes[].writePaths точные относительные файлы из workScope.writePaths этого проекта. Проверь также checkpointPaths. Права роли менять не нужно.');
     }
     if (node.acceptance.some(text => !area.criteria.includes(text))) rejectPlan(409, 'Критерий узла вне назначенной области',
-      'Сохрани точные формулировки acceptance в criteria строки workScope для того же workspaceId.');
+      'Сохрани точные формулировки acceptance в criteria строки workScope для того же workspaceId. Для нового обычного плана с writePaths можно указать scopeFromNodes=true без отдельного workScope.');
   }
   for (const area of scope) {
     if (area.criteria.some(text => !nodes.some(node => !node.kind && node.workspaceId === area.workspaceId &&
         node.access === (area.readCriteria?.includes(text) ? 'read' : area.access) && node.acceptance.includes(text)))) {
-      fail(409, 'В плане отсутствует назначенный критерий или тип доступа для ' + area.workspaceId);
+      rejectPlan(409, 'В плане отсутствует назначенный критерий или тип доступа для ' + area.workspaceId,
+        'Критерии проверки на чтение укажи в readCriteria той же строки проекта. Для нового обычного плана с точными writePaths можно передать scopeFromNodes=true без workScope.');
     }
   }
 }
@@ -306,7 +324,12 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
             node.waitReason = reason;
             waitsChanged = true;
           };
-          for (const node of nodes) {
+          // Keep the displayed order stable. Finish a ready review before
+          // allocating the same slot to a new independent service.
+          const reviewReady = n => pending(n) && n.access === 'read' && n.dependencies.length &&
+            ['reviewer', 'tester', 'auditor'].includes(n.teamRole) && n.dependencies.every(id => dependency(plan, id).state === 'accepted');
+          const order = nodes.some(reviewReady) ? [...nodes].sort((a, b) => Number(!!reviewReady(b)) - Number(!!reviewReady(a))) : nodes;
+          for (const node of order) {
             if (!isCurrent()) break;
             if (!pending(node)) continue;
             const deps = node.dependencies.map((id) => dependency(plan, id));

@@ -3,13 +3,13 @@ import { BackgroundOutput } from './BackgroundOutput'
 import { commandOutput } from '../../lib/backgroundProgress'
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, ChevronUp, Clipboard, Clock, Folder, MessageCircle, MessageSquare, FolderGit2, SquareTerminal, TriangleAlert, Users, X } from 'lucide-react'
-import { openSession, openWorktree, showPanel, useStore } from '../../store'
+import { openSession, openWorktree, useStore } from '../../store'
 import { PlanProgress } from '../PlanProgress'
 import { workerName, workerPlan } from '../../lib/workerName'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, ROLE } from '../../lib/format'
 import { useCurrentTool, useElapsed } from '../../lib/live'
-import { changeReviewLabel, sessionVisualState, STATE_LABEL, teamProgress } from '../../lib/sessionState'
+import { changeReviewLabel, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
 import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, gotoMessage, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
 import { mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
@@ -26,14 +26,14 @@ interface Owner extends BackgroundActivity {
 }
 
 type Panel = 'workers' | 'commands'
-type Team = { summary: string; workers: { id: string; indent: number; state: ReturnType<typeof workerActivityState>; starting: boolean; queued: boolean }[]; family: Pick<Session, 'id' | 'externalSessionId'>[]; sources: string[] }
+type Team = { workers: { id: string; indent: number; state: ReturnType<typeof workerActivityState>; starting: boolean; queued: boolean }[]; family: Pick<Session, 'id' | 'externalSessionId'>[]; sources: string[] }
 
 const hasCurrentTurn = (s: Session) => s.status === 'running' && !s.turnClosing
 
 /** The right inspector keeps the history. These controls show current activity even when it is open. */
 export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionId: string }) {
   const sessions = useStore(s => s.sessions)
-  const { workers, family, sources, summary } = useMemo<Team>(() => {
+  const { workers, family, sources } = useMemo<Team>(() => {
     const { live, done } = dockRows(sessions, sessionId)
     const own = sessions.find((s) => s.id === sessionId)
     const workers = [...live, ...done.filter((s) => s.executionQueued || workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
@@ -44,7 +44,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
     const sources = [...(own && !own.archived ? [own] : []), ...family]
       .filter((s) => hasCurrentTurn(s) || s.bgShells?.length)
       .map((s) => s.id)
-    return { summary: teamProgress([...live.map(row => row.s), ...done], own?.orchestrationPlan).summary, workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources }
+    return { workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources }
   }, [sessions, sessionId])
   const connected = useStore((s) => s.conn === 'open')
   const owner = useStore(s => s.sessions.find(session => session.id === sessionId))
@@ -95,7 +95,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const commandLabel = runningCommands
     ? `Фоновые процессы · ${runningCommands} ${runningCommands === 1 ? 'выполняется' : 'выполняются'}`
     : `Фоновые процессы · ${commandCount}`
-  const workerNotes = [!plan && summary, waitingWorkers && `Ждут · ${waitingWorkers}`, startingWorkers && `Запуск · ${startingWorkers}`, queuedWorkers && `В очереди · ${queuedWorkers}`, unknownWorkers && `Не подтверждены · ${unknownWorkers}`, lostWorkers && `Прерваны · ${lostWorkers}`].filter(Boolean).join(' · ')
+  const workerNotes = [waitingWorkers && `Ждут · ${waitingWorkers}`, startingWorkers && `Запуск · ${startingWorkers}`, queuedWorkers && `В очереди · ${queuedWorkers}`, unknownWorkers && `Не подтверждены · ${unknownWorkers}`, lostWorkers && `Прерваны · ${lostWorkers}`].filter(Boolean).join(' · ')
   const commandNotes = unknownCommands ? `Не подтверждены · ${unknownCommands}` : ''
   const backgroundLabel = !runningCommands ? 'Фон · нет данных'
     : unknownCommands ? `В фоне ${runningCommands} из ${commandCount}` : `В фоне ${commandCount}`
@@ -123,10 +123,10 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const buildCount = runningCommands && currentShell?.buildProgress ? commandOutput(currentShell, connected, activityNow).count : ''
   const workerAlert = lostWorkers ? 'error' : waitingWorkers ? 'ask' : unknownWorkers ? 'unknown' : undefined
   const WorkerIcon = lostWorkers ? TriangleAlert : waitingWorkers ? MessageCircle : unknownWorkers ? Clock : Users
-  const review = owner && !hasPlan ? changeReviewLabel(owner) : null
+  const review = owner && !hasPlan && owner.changeReview?.state !== 'reported' ? changeReviewLabel(owner) : null
   const reviewer = review && family.find(m => m.id === owner?.changeReview?.reviewerId)
   const showReview = review && (!reviewer || !workers.some(w => w.id === reviewer.id))
-  if (!hasPlan && !commandCount && !workerCount && !summary && !showReview) return null
+  if (!hasPlan && !commandCount && !workerCount && !showReview) return null
   return (
     <div className="chat-activity" role="group" aria-label="Активность чата" data-plan={hasPlan || undefined}>
       {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={owner} live />}
@@ -144,10 +144,6 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
           <ChevronUp aria-hidden className="chat-activity-chevron" />
         </Button>
       )}
-      {!plan && !workerCount && !!summary && !showReview && <Button size="sm" variant="ghost" className="chat-activity-toggle"
-        tip={workerNotes || undefined} icon={<Users aria-hidden />} onClick={() => showPanel('overview')}>
-        <span>Команда</span><span className="chat-activity-counts">{workerNotes}</span>
-      </Button>}
       {commandCount > 0 && (
         <Button ref={commandsButton} size="sm" variant="ghost" className="chat-activity-toggle"
           icon={unknownCommands ? <Clock aria-hidden /> : <SquareTerminal aria-hidden />}

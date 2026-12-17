@@ -2,7 +2,7 @@ import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
 import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { isChatTechnicalNote, isSubagentTool, safeToolText, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
+import { isChatTechnicalNote, isSubagentTool, reservationOutcome, safeToolText, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
@@ -26,12 +26,15 @@ export type Item =
 
 const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool)
   && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
+const autoNote = (m: Message) => m.kind === 'system' && m.systemInfo === 'auto-permission' &&
+  !m.permission && !m.question && !m.action && !m.link && !m.options?.length
 
 // Keep the event in the journal and detailed views. Actions, tool errors,
 // permissions and calls still in progress must stay visible in every mode.
 const routinePoll = (m: Message) => m.kind === 'tool' && m.tool?.status === 'ok' && !m.permission &&
   !m.question && !m.action && !m.outgoingMessage && !m.link && !m.options?.length &&
-  /^(?:mcp__harness__|harness\.)(?:check_in|plan_status|inspect_context|whoami|read_chat_history|worker_list|worker_inspect|workspace_list)$/i.test(m.tool.name)
+  (/^(?:mcp__harness__|harness\.)(?:check_in|plan_status|inspect_context|whoami|read_chat_history|worker_list|worker_inspect|workspace_list)$/i.test(m.tool.name) ||
+    reservationOutcome(m.tool) === 'quiet')
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
 const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
@@ -57,9 +60,13 @@ export function groupRecordedTurnFiles(rows: readonly TurnEditRow[], cwd: string
 export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet = quietCompactionTurns(messages), compression?: Session['compression'], mode: ChatMode = 'normal', recorded?: ReadonlyMap<string, TurnEditRow[]>): Item[] {
   // ACP can announce permission before or after a call. Older transcripts only recorded its name.
   const approvals = new Set<string>()
-  for (const m of messages) if (m.tool?.autoApproved && isGroupable(m)) {
-    approvals.add(m.turn + ':id:' + m.tool.id)
-    approvals.add(m.turn + ':name:' + m.tool.name)
+  const noticesById = new Set<string>()
+  const scope = (m: Message) => turnFilesKey(m.sessionId, m.turn)
+  for (const m of messages) {
+    if (m.autoPermissionToolId && autoNote(m)) noticesById.add(scope(m) + ':id:' + m.autoPermissionToolId)
+    if (!m.tool || !isGroupable(m)) continue
+    approvals.add(scope(m) + ':id:' + m.tool.id)
+    if (m.tool.autoApproved) approvals.add(scope(m) + ':name:' + m.tool.name)
   }
   const notices = new Map<Message, ContextCommandResult>()
   const seenNotices = new Set<string>()
@@ -79,7 +86,13 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   }
   const list: Message[] = []
   for (const m of messages) {
+    if (m.kind === 'assistant' && m.toolSyntaxError && mode !== 'diagnostic') {
+      list.push({ ...m, kind: 'system', text: 'Агент вывел служебную разметку. Инструмент не запускался.' })
+      continue
+    }
     if (mode === 'normal' && routinePoll(m)) continue
+    if (mode === 'normal' && m.agentMessage?.subtype === 'worker_checkpoint' && m.agentMessage.status === 'step' &&
+        !m.options?.length && !m.permission && !m.question && !m.action && !m.link) continue
     const body = sent.get(m)
     if (body) {
       const shown = byTurn.get(turnFilesKey(m.sessionId, m.turn))!
@@ -102,9 +115,13 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       }
       continue
     }
-    if (m.kind === 'system' && m.systemInfo === 'auto-permission' && !m.action && !m.link && !m.options?.length) {
+    if (autoNote(m)) {
       const key = m.autoPermissionToolId ? 'id:' + m.autoPermissionToolId : 'name:' + /^Разрешено автоматически: (\S+)/.exec(m.text)?.[1]
-      if (approvals.has(m.turn + ':' + key)) continue
+      if (approvals.has(scope(m) + ':' + key)) continue
+    }
+    if (noticesById.size && m.tool && !m.tool.autoApproved && isGroupable(m) && noticesById.has(scope(m) + ':id:' + m.tool.id)) {
+      list.push({ ...m, tool: { ...m.tool, autoApproved: true } })
+      continue
     }
     if ((mode !== 'normal' || !routineNote(m)) &&
       (m.kind !== 'assistant' || m.text.trim() || m.options?.length || m.link || m.action)) list.push(m)
@@ -198,13 +215,17 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       const first = i
       while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn && !notices.has(list[i + 1]) && routineNote(list[i + 1])) i++
       out.push({ kind: 'technical', key: m.id, msgs: list.slice(first, i + 1) })
-    } else if (isGroupable(m)) {
+    } else if (isGroupable(m) || autoNote(m)) {
       // Only consecutive tool calls share a row. Provider thought events keep their place in the transcript.
       const start = i
-      while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn && isGroupable(list[i + 1])) i++
+      while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn &&
+        (isGroupable(list[i + 1]) || autoNote(list[i + 1]))) i++
       const run = list.slice(start, i + 1)
-      out.push(run.length > 1 || toolKind(m.tool!.name) !== 'edit'
-        ? { kind: 'tools', key: `tools-${m.id}`, msgs: run } : { kind: 'msg', key: m.id, m })
+      const call = run.find(isGroupable)
+      if (!call) {
+        for (const note of run) out.push({ kind: 'msg', key: note.id, m: note })
+      } else out.push(run.length > 1 || toolKind(call.tool!.name) !== 'edit'
+        ? { kind: 'tools', key: `tools-${call.id}`, msgs: run } : { kind: 'msg', key: m.id, m })
     } else if (m.kind === 'thought') {
       const first = i
       while (list[i + 1]?.kind === 'thought' && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn) i++

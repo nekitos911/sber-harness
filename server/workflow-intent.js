@@ -129,7 +129,7 @@ export function simpleWorkQuestion(text) {
     || /^(?:объясни|расскажи|explain|can you explain|could you explain)(?=\s)/iu.test(clean);
 }
 
-export function executionChoice(_text, { preference = 'adaptive', approvalMode, simple, investigating, workspaceCount = 0, targetCount = 0, mayAssess = true }) {
+export function executionChoice(_text, { preference = 'adaptive', approvalMode, simple, investigating, batch, workspaceCount = 0, targetCount = 0, mayAssess = true }) {
   const result = (executionMode, reason, assessmentPending = false) => ({ executionMode, reason, preference, assessmentPending });
   if (preference === 'plan' || approvalMode === 'plan') return result('plan', 'Планирование на чтение. Запись требует перехода к исполнению');
   if (simple && preference === 'adaptive' && !investigating) {
@@ -137,6 +137,7 @@ export function executionChoice(_text, { preference = 'adaptive', approvalMode, 
   }
   if (investigating) return result('solo', 'Исследование выполняется на чтение');
   if (preference === 'solo') return result('solo', 'Выбран один исполнитель. Узлы выполняются последовательно');
+  if (batch && preference === 'adaptive') return { ...result('team', 'В общем запросе несколько работ. Проекты и зависимости войдут в единый план.'), batch };
   if (workspaceCount > 1) return result('team', 'Для работы явно выбраны несколько проектов');
   if (preference === 'team' || targetCount > 1) {
     return result('team', 'Координатор распределяет независимые направления по узлам');

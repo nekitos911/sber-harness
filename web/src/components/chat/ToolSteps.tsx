@@ -1,4 +1,5 @@
 import { StopCommand } from './StopActivity'
+import { commandPreview } from '../../lib/commandPreview'
 import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
 import { createContext, memo, useContext, useRef, useState, type ReactNode } from 'react'
@@ -70,7 +71,7 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
       const path = e?.file ?? file
       return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'ok' && path ? 'Изменено' : 'Правка'} <span className="mono">{path ? safeToolText(basename(path)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
-    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input) || 'Команда'}</span> }
+    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input) || t.name}</span> }
     case 'search': {
       const query = safeToolText(String(input.pattern ?? input.query ?? input.path ?? ''))
       return { icon: <Search />, text: <>Поиск{query && <> <span className="mono">{query}</span></>}</> }
@@ -95,6 +96,14 @@ const subChat = (t: ToolCall) => t.subSessionId
 
 const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово', skipped: 'Пропущено', unknown: 'Итог неизвестен', stopped: 'Остановлено' } as const
 
+export function AutomaticPermission({ text }: { text: string }) {
+  const details = safeToolText(text.trim().replace(/^Разрешено автоматически: /, ''))
+  return <Disclosure className="perm-history" summary={<>
+    <ShieldCheck className="ask-history-icon" aria-hidden /><span>Разрешено автоматически</span>
+    <span className="ellipsis muted">{details.split(' ', 1)[0]}</span>
+  </>}><div className="attention-history-body"><pre tabIndex={0}>{details}</pre><CopyTextButton text={details} /></div></Disclosure>
+}
+
 export function AutoApproval() {
   return <span className="step-approval" role="img" aria-label="Разрешено автоматически" title="Разрешено автоматически"><ShieldCheck size={12} aria-hidden /></span>
 }
@@ -114,9 +123,10 @@ export function ToolOutput({ message, output, failed }: { message: Message; outp
   const pending = useRef(false)
   const tool = message.tool!
   const text = loaded ?? output
-  const preview = tool.status === 'running' ? text.slice(-6000).split('\n').slice(-30).join('\n')
-    : text.slice(0, 6000).split('\n', 30).join('\n')
-  const long = text.length > preview.length || !!tool.outputTruncated
+  const excerpt = tool.status !== 'running' && toolKind(tool.name) === 'shell' ? commandPreview(text, failed) : null
+  const preview = excerpt ?? (tool.status === 'running' ? text.slice(-6000).split('\n').slice(-30).join('\n')
+    : text.slice(0, 6000).split('\n', 30).join('\n'))
+  const long = excerpt !== null || text.length > preview.length || !!tool.outputTruncated
   const showAll = async () => {
     if (pending.current) return
     if (!tool.outputTruncated || loaded != null) { setExpanded(true); return }
@@ -133,6 +143,7 @@ export function ToolOutput({ message, output, failed }: { message: Message; outp
     finally { pending.current = false; setLoading(false) }
   }
   return <>
+    {excerpt !== null && <small className="muted">GigaCode сократил вывод. В чате доступна только его часть.</small>}
     <div className="tool-output">
     <pre tabIndex={0} aria-label="Вывод" data-error={failed}>{expanded ? text : preview}</pre>
     <CopyTextButton text={expanded ? text : preview} what={long && !expanded ? 'видимая часть вывода' : 'вывод команды'}
@@ -140,7 +151,7 @@ export function ToolOutput({ message, output, failed }: { message: Message; outp
     </div>
     {long && <button type="button" className="step-link" aria-expanded={expanded} disabled={loading}
       onClick={() => expanded ? setExpanded(false) : void showAll()}>
-      {loading ? 'Загрузка…' : expanded ? 'Свернуть вывод' : 'Показать весь вывод'}
+      {loading ? 'Загрузка…' : expanded ? 'Свернуть вывод' : excerpt !== null ? 'Показать полученный фрагмент' : 'Показать весь вывод'}
     </button>}
     {error && <span className="field-error" role="status">{error}</span>}
   </>
@@ -203,6 +214,8 @@ const StepDetails = memo(function StepDetails({ message, status }: { message: Me
   return (
     <div className="step-details">
       {command && <CommandBlock command={command} />}
+      {streams && !command && status === 'error' && !t.inputDeferred &&
+        <p className="muted tool-noinput">Агент не передал текст команды. Инструмент — {t.name}.</p>}
       {e && <ChatDiff file={e.file} lines={e.lines} />}
       {e?.replacesOutput ? null : streams?.stderr && !t.outputTruncated && output.length <= 6000 && output.split('\n', 31).length <= 30
         ? <>
@@ -358,7 +371,8 @@ export function StepList({ msgs, live, firstOpen, reveal }: { msgs: Message[]; l
   return (
     <div className="tool-steps">
       {msgs.map((m, i) => {
-        if (m.tool?.bgShell) return <div key={m.id} data-mid={m.id}><BackgroundShellStep message={m} reveal={m.id === reveal ? reveal : undefined} /></div>
+        if (!m.tool) return <div className="step" key={m.id} data-mid={m.id}><AutomaticPermission text={m.text} /></div>
+        if (m.tool.bgShell) return <div key={m.id} data-mid={m.id}><BackgroundShellStep message={m} reveal={m.id === reveal ? reveal : undefined} /></div>
         return <ToolStep key={m.id} m={m} live={live} defaultOpen={i === 0 && firstOpen} />
       })}
     </div>

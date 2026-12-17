@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { autonomyDirective, autonomyProposal, createWorkspaceOperations } from '../server/workspace-operations.js';
@@ -135,6 +135,13 @@ test('a planned reader uses owned scratch and cannot mutate or follow a real jun
     throw new Error(error.message + ': ' + JSON.stringify(plan.body.nodes));
   });
   const run = (args) => call(reader.id, 'workspace_ops', args);
+  const digest = await call(reader.id, 'file_sha256', { path: 'README.md' });
+  assert.equal(digest.status, 200);
+  assert.deepEqual(digest.body, { sha256: createHash('sha256').update(fs.readFileSync(path.join(repo, 'README.md'))).digest('hex') });
+  assert.equal((await call(reader.id, 'file_sha256', { path: 'link/foreign.txt' })).status, 403);
+  assert.equal((await call(reader.id, 'file_sha256', { path: '../outside/foreign.txt' })).status, 403);
+  const catalog = (await h.api('GET', '/api/agent/tools', undefined, { 'x-harness-session': reader.id })).body;
+  assert.equal(catalog.find(tool => tool.name === 'file_sha256')?.annotations?.readOnlyHint, true);
   assert.equal((await h.api('POST', `/api/sessions/${lead.id}/messages`, {
     text: 'Сделай задачу, не задавай вопросов, сам решай как лучше', clientMessageId: 'natural-no-questions',
   })).status, 200);

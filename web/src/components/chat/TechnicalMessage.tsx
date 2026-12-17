@@ -1,13 +1,35 @@
-import { useState } from 'react'
-import { Info, ListTree, SquareTerminal } from 'lucide-react'
+import { useId, useState } from 'react'
+import { Check, ChevronRight, CircleCheck, Info, ListTree, SquareTerminal } from 'lucide-react'
 import { Disclosure } from '../ui'
 import { Markdown } from '../Markdown'
 import { planNotice } from '../../lib/planNotice'
+import { stepCaption } from '../../lib/planCaption'
+import type { Message } from '../../types'
+import { openSession, useStore } from '../../store'
+
+function ResultStep({ task, state, showProject }: { task: NonNullable<Message['planTasks']>[number]; state: string; showProject: boolean }) {
+  const chat = useStore(st => task.sessionId && st.sessions.find(s => s.id === task.sessionId && !s.archived)?.id)
+  const name = stepCaption(task.title, task.role)
+  const content = <>
+    {state === 'accepted' && <Check aria-hidden />}
+    <span className="ellipsis">{name}</span>
+    {showProject && task.project && <span className="muted ellipsis">{task.project}</span>}
+    {chat && <ChevronRight className="chev" aria-hidden />}
+  </>
+  return <li>
+    {chat ? <button type="button" className="result-step" aria-label={'Открыть чат · ' + name} data-tip={task.title}
+      onClick={() => openSession(chat)}>{content}</button>
+      : <div className="result-step" data-tip={task.title}>{content}</div>}
+    {task.verification === 'review_only' && <small>Принято по ревью. Автопроверка не подтверждена.</small>}
+    {task.verification === 'tests_skipped' && <small>Тесты пропущены по запросу.</small>}
+  </li>
+}
 
 export function TechnicalMessage({ text, source, harness = false, tasks, contextCompactions = false }: {
-  text: string; source: string; harness?: boolean; tasks?: { id: string; title: string }[]; contextCompactions?: boolean
+  text: string; source: string; harness?: boolean; tasks?: Message['planTasks']; contextCompactions?: boolean
 }) {
   const [open, setOpen] = useState(false)
+  const detailsId = useId()
   const plan = harness ? planNotice(text) : null
   const [first, ...more] = text.trim().split(/\r?\n/)
   const fold = (more.some(Boolean) || first.length > 200) && !contextCompactions
@@ -18,26 +40,41 @@ export function TechnicalMessage({ text, source, harness = false, tasks, context
       <Markdown text={more.join('\n')} />
     </Disclosure>
   }
-  const taskNames = new Map(tasks?.filter(task => task.title && task.title !== task.id).map(task => [task.id, task.title]))
+  const taskNames = new Map(tasks?.filter(task => task.title).map(task => [task.id, task]))
+  const complete = plan && plan.total > 0 && plan.accepted === plan.total
+  const project = tasks?.length && tasks.every(t => t.project === tasks[0].project) ? tasks[0].project : ''
   const states = plan && [...new Set(plan.groups.map(group => group.state))]
   return <article className="technical-message" data-plan={!!plan || undefined} data-fold={fold || undefined} aria-label={plan ? 'Итог плана' : source}>
-    {plan || steps ? <ListTree aria-hidden /> : <Info aria-hidden />}
+    {!plan && (steps ? <ListTree aria-hidden /> : <Info aria-hidden />)}
     <div className="technical-content">
       <small className={harness && !plan ? 'technical-source' : 'sr-only'}>{source}</small>
       {plan ? <>
-        <div className="technical-plan-head"><strong>Проверка результатов</strong><span>Принято {plan.accepted} из {plan.total}</span></div>
+        <button type="button" className="technical-plan-head" aria-expanded={open} aria-controls={detailsId}
+          aria-label={`Итог плана. Принято ${plan.accepted} из ${plan.total}. Подробности`} onClick={() => setOpen(!open)}>
+          <span className="plan-result-icon" data-complete={complete || undefined}>
+            {complete ? <CircleCheck aria-hidden /> : <ListTree aria-hidden />}
+          </span>
+          <span className="plan-result-text">
+            <span className="ellipsis"><strong>{complete ? 'План выполнен' : 'Итог плана'}</strong>{project && ' · ' + project}</span>
+            <span className="num">Принято {plan.accepted} из {plan.total}</span>
+          </span>
+          <ChevronRight className="chev" aria-hidden />
+        </button>
         <ul className="technical-plan">{states?.map(state => {
           const groups = plan.groups.filter(group => group.state === state)
           return <li key={state} data-state={state}>
-            <div><strong>{groups[0].label}</strong> · {groups.reduce((n, group) => n + group.ids.length, 0)}</div>
+            {!complete && <div><strong>{groups[0].label}</strong> · {groups.reduce((n, group) => n + group.ids.length, 0)}</div>}
             {groups.map(group => <div key={group.reason}>
               {group.ids.some(id => taskNames.has(id)) && <ul className="technical-tasks">{group.ids.map(id =>
-                taskNames.has(id) && <li key={id}>{taskNames.get(id)}</li>)}</ul>}
+                taskNames.has(id) && <ResultStep key={id} state={state} task={taskNames.get(id)!} showProject={!project} />)}</ul>}
               {group.reason && <p>{group.reason}</p>}
             </div>)}
           </li>
         })}</ul>
-        <Disclosure className="technical-note" chevron="end" summary="Исходное сообщение"><pre>{text}</pre></Disclosure>
+        <div className="plan-result-details" id={detailsId} hidden={!open}>
+          {tasks?.map(task => <p key={task.id}><strong>{task.role || task.id}</strong> · {task.title}</p>)}
+          <pre>{text}</pre>
+        </div>
       </> : fold ? <Disclosure className="technical-note" chevron="end" open={open} onToggle={setOpen}
         summary={<span className="ellipsis">{heading}</span>}>
         <Markdown text={first.length > 200 ? text : more.join(steps ? '\n\n' : '\n')} />

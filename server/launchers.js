@@ -748,7 +748,8 @@ export function rootNativeTools(session, agentCfg) {
       session.workRoute?.executionMode === 'team' && !session.readOnly && !session.stopping && !session.investigationOnly &&
       !session.acpRecovery && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' &&
       agentCfg.enabled !== false && (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
-  if (session?.fullTeamWriter && session.role === 'worker' && session.plan?.access === 'write' &&
+  if (session?.role === 'worker' && (session.fullTeamWriter && session.plan?.access === 'write' ||
+      session.fullDirectWriter && !session.plan && session.writerRoot && !session.workflow) &&
       session.parentId && !session.readOnly && !session.acpRecovery && !session.investigationOnly &&
       !session.stopping && session.approvalMode !== 'plan' && agentCfg?.launcher === 'gigacode' && agentCfg.enabled !== false &&
       (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
@@ -1408,8 +1409,14 @@ export function gigaFileArgumentsRejected(output) {
   return text === "params must have required property 'path'" || text === 'params must NOT have additional properties';
 }
 
+// Never parse a tool invocation from assistant prose.
+export function gigaToolMarkup(text) {
+  return /^<\s*[｜|]\s*DSML\s*[｜|]\s*tool_calls\s*>\s*<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s+name=["']tool_call["']\s*>/u.test(text.trimStart());
+}
+
 export function gigaNativeRefusal(tool, output) {
   if (!tool || tool.mcpCall || tool.mcpIdentityConflict || typeof output !== 'string') return null;
+  if (tool.name === 'run_command' && /^Tool (?:run_command|"run_command") not found in registry\.?$/.test(output.trim())) return 'shell_alias';
   if (tool.name === 'run_shell_command' && output.trim() === 'Tool "run_shell_command" not found in registry.') return 'shell_missing';
   if (tool.name === 'exec' && output.trim() === 'Code Mode is no longer enabled.') return 'code_mode';
   if (tool.name === 'write_file' && output.trim() === 'Filesystem Guard denied write_file: workspace_escape') return 'editor';

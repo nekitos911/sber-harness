@@ -109,6 +109,38 @@ try {
     await expectText('Проверь @limit-check.txt ');
   };
 
+  // Local File objects and a synthetic paste event leave the system clipboard untouched.
+  const attach = async image => {
+    await evaluate(image => {
+      const file = window.field().closest('.composer').querySelector('input[type=file]');
+      const dt = new DataTransfer();
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      dt.items.add(image ? new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], 'pixel.png', { type: 'image/png' })
+        : new File(['report'], 'report.txt', { type: 'text/plain' }));
+      file.files = dt.files;
+      file.dispatchEvent(new Event('change', { bubbles: true }));
+    }, image);
+    await waitFor(async () => (await state()).files === (image ? 2 : 1), { what: 'attached file' });
+  };
+  await evaluate(() => window.field().focus());
+  const before = (await app.api('GET', '/api/state')).body.sessions.length;
+  assert.equal(await evaluate(() => !!window.field().closest('.handoff-box').querySelector('.composer-bar button[aria-label="Приложить файл"]')), true);
+  await attach(false);
+  await attach(true);
+  await evaluate(() => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'line of a long document\n'.repeat(45));
+    window.field().dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await waitFor(async () => (await state()).pastes === 1);
+  assert.equal((await app.api('GET', '/api/state')).body.sessions.length, before, 'a picker never starts a chat');
+  await undo();
+  await undo();
+  await undo();
+  await expectText('');
+  await redo();
+  assert.equal((await state()).files, 1);
+  await undo();
   await evaluate(() => window.field().focus());
   await suggestion();
   await open(first);
@@ -146,19 +178,6 @@ try {
   await redo();
   await expectText('Проверь @limit-check.txt ');
 
-  // Local File objects and a synthetic paste event leave the system clipboard untouched.
-  const attach = async image => {
-    await evaluate(image => {
-      const file = window.field().closest('.composer').querySelector('input[type=file]');
-      const dt = new DataTransfer();
-      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-      dt.items.add(image ? new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], 'pixel.png', { type: 'image/png' })
-        : new File(['report'], 'report.txt', { type: 'text/plain' }));
-      file.files = dt.files;
-      file.dispatchEvent(new Event('change', { bubbles: true }));
-    }, image);
-    await waitFor(async () => (await state()).files === (image ? 2 : 1), { what: 'attached file' });
-  };
   const plain = () => evaluate(id => window.store.getState().drafts[id], first);
   await attach(false);
   const withFile = await state();

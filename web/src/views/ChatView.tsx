@@ -41,6 +41,7 @@ import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, LiveTurnFiles, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { turnFilesKey } from '../components/chat/turnItems'
+import { readTurnEditPages } from '../lib/turnEditPages'
 import { changeReviewLabel, missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
@@ -314,45 +315,35 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const diagnosticEdits = mode === 'diagnostic'
   const editScope = JSON.stringify([id, firstEditTurn, lastEditTurn, diagnosticEdits])
   const [turnEdits, setTurnEdits] = useState<{ scope: string; rows: Map<string, TurnEditRow[]> | null } | null>(null)
-  const unavailableEdits = useRef<{ id: string; build: string | undefined } | null>(null)
+  const [editRetry, setEditRetry] = useState(0)
   const editAnchor = useRef<ScrollAnchor | null>(null)
   const captureEditAnchor = useRef<() => ScrollAnchor | null>(() => null)
   useEffect(() => {
-    if (conn !== 'open') { unavailableEdits.current = null; return }
+    if (conn !== 'open') return
     if (!active || !Number.isFinite(firstEditTurn)) return
     const publish = (rows: Map<string, TurnEditRow[]> | null) => {
       editAnchor.current = captureEditAnchor.current()
       setTurnEdits({ scope: editScope, rows })
     }
-    if (unavailableEdits.current?.id === id && unavailableEdits.current.build === serverBuild) { publish(null); return }
     const controller = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
-    const rows = new Map<string, TurnEditRow[]>()
-    void (async () => {
-      let offset = 0
-      do {
-        const page = await api<TurnEditsPage>('GET', `/sessions/${encodeURIComponent(id)}/turn-edits${qs({
-          from: firstEditTurn, to: lastEditTurn, diagnostic: diagnosticEdits ? 1 : undefined, offset,
-        })}`, undefined, { signal })
-        if (!Array.isArray(page?.items) || (page.next !== null && (!Number.isSafeInteger(page.next) || page.next <= offset))) {
-          throw new ApiError('Сводка правок недоступна', 501)
-        }
-        for (const row of page.items) {
-          const key = turnFilesKey(row.sessionId, row.turn)
-          const group = rows.get(key) ?? []
-          group.push(row)
-          rows.set(key, group)
-        }
-        offset = page.next ?? 0
-      } while (offset)
-      if (!controller.signal.aborted) publish(rows)
-    })().catch(error => {
-      if (controller.signal.aborted) return
-      if (error instanceof ApiError && [404, 405, 501].includes(error.status)) unavailableEdits.current = { id, build: serverBuild }
-      publish(null)
+    const { signal } = controller
+    void readTurnEditPages(offset => api<TurnEditsPage>('GET', `/sessions/${encodeURIComponent(id)}/turn-edits${qs({
+      from: firstEditTurn, to: lastEditTurn, diagnostic: diagnosticEdits ? 1 : undefined, offset,
+    })}`, undefined, { signal, timeoutMs: 20_000 }), signal).then(items => {
+      if (signal.aborted) return
+      const rows = new Map<string, TurnEditRow[]>()
+      for (const row of items) {
+        const key = turnFilesKey(row.sessionId, row.turn)
+        const group = rows.get(key) ?? []
+        group.push(row)
+        rows.set(key, group)
+      }
+      publish(rows)
+    }).catch(() => {
+      if (!signal.aborted) publish(null)
     })
     return () => controller.abort()
-  }, [active, conn, id, firstEditTurn, lastEditTurn, diagnosticEdits, editScope, runningTurn, session?.turnCount, session?.status, serverBuild])
+  }, [active, conn, id, firstEditTurn, lastEditTurn, diagnosticEdits, editScope, runningTurn, session?.turnCount, session?.status, serverBuild, editRetry])
   const projectedEdits = turnEdits?.scope === editScope ? turnEdits.rows ?? undefined : undefined
   const incompleteEdits = Number.isFinite(firstEditTurn) && !projectedEdits && (conn !== 'open' || turnEdits?.scope === editScope)
   const items = useMemo(() => buildItems(displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits),
@@ -911,8 +902,12 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               case 'recovery': return <RecoveryCompletion key={it.key} message={it.m} />
             }
           })}
-          {renderTranscript && incompleteEdits &&
-            <small className="muted">Изменения за ход · неполные данные, доступна только загруженная история</small>}
+          {renderTranscript && incompleteEdits && <small className="muted" role="status">
+            {conn !== 'open' ? 'Обновим список изменений после подключения.' : <>
+              Показаны изменения из загруженных сообщений.{' '}
+              <button type="button" className="link" onClick={() => { setTurnEdits(null); setEditRetry(n => n + 1) }}>Загрузить все изменения</button>
+            </>}
+          </small>}
           {after && pageError?.direction === 'after' && <div className="chat-older">
             <button type="button" className="btn btn-ghost btn-sm" disabled={paging}
               data-tip={pageError.reason}

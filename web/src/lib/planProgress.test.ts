@@ -37,7 +37,7 @@ test('idle coordinator waits for its own unsettled work; user input and a settle
   assert.equal(coordinatorPlanStatus({...owner, waitingFor: 'permission'}), '')
   assert.equal(coordinatorPlanStatus({...owner, status:'running'}), '')
   assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('blocked'))}), 'План требует внимания')
-  assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('accepted'))}), 'План выполнен')
+  assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('accepted'))}), '')
   assert.equal(coordinatorPlanStatus({...owner, orchestrationPlan: plan(node('verifying'))}), 'Ожидает проверки результатов')
 })
 

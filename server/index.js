@@ -1517,13 +1517,13 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
    * a pasted screenshot, saved in the chat's own folder → { path }. Raw bytes, not JSON: a file is bigger than MAX_BODY as
    * base64. The browser never tells a picked file's real path, hence the copy.
    */
-  async function serveUpload(req, res, sid, u) {
+  async function serveUpload(req, res, sid, u, home = false) {
     if (!tokenOk(req.headers['x-harness-token'])) return sendJson(res, 401, { error: 'нет x-harness-token или он неверный' });
-    return runtimeControl.run(u.pathname, req.method, req, undefined, () => receiveUpload(req, res, sid, u));
+    return runtimeControl.run(u.pathname, req.method, req, undefined, () => receiveUpload(req, res, sid, u, home));
   }
 
-  async function receiveUpload(req, res, sid, u) {
-    const dir = sessions.attachmentsDir(sid); // 404 for an unknown chat
+  async function receiveUpload(req, res, sid, u, home) {
+    const dir = home ? path.join(sessions.homeDraftDir(sid), 'attachments') : sessions.attachmentsDir(sid);
     // the name as given, minus what a file system refuses or uses to climb (a separator, «..» stays a plain name)
     const name = path.basename(String(u.searchParams.get('name') || 'file')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().slice(-120) || 'file';
     const chunks = [];
@@ -1540,7 +1540,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
     let file = path.join(dir, `${stamp}-${name}`);
     for (let n = 2; fs.existsSync(file); n++) file = path.join(dir, `${stamp}-${n}-${name}`);
-    fs.writeFileSync(file, Buffer.concat(chunks));
+    fs.writeFileSync(file, Buffer.concat(chunks), { flag: 'wx' });
     return sendJson(res, 200, { path: file });
   }
 
@@ -1574,8 +1574,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
           ...(/^[a-f0-9]{32}$/.test(challenge) && { proof: runtimeProof(store.token, challenge, identity) }) });
       }
       if (u.pathname === '/api/fs/raw' && req.method === 'GET') return serveRaw(req, res, u);
-      const upload = req.method === 'POST' && /^\/api\/sessions\/([^/]+)\/attachments$/.exec(u.pathname);
-      if (upload) return await serveUpload(req, res, decodeURIComponent(upload[1]), u);
+      const upload = req.method === 'POST' && /^\/api\/(sessions|home-drafts)\/([^/]+)\/attachments$/.exec(u.pathname);
+      if (upload) return await serveUpload(req, res, decodeURIComponent(upload[2]), u, upload[1] === 'home-drafts');
       if (u.pathname === '/api' || u.pathname.startsWith('/api/')) {
         if (u.pathname === '/api/agent/credential' && req.method === 'POST') {
           return sendJson(res, 200, bridgeLease(req));

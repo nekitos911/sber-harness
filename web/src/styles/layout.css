@@ -658,11 +658,14 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
   .sess-time { display: none; }
 }
 .tree-sess .sess-link { width: 18px; height: 22px; min-width: 0; flex: none; }
-/* Parent navigation and the menu occupy separate slots after the timestamp. */
-.tree-sess > .actions { gap: 1px; }
+/* Keep the time column fixed at every depth, including rows with no parent. */
+.tree-sess > .actions { gap: var(--tree-action-gap); justify-content: flex-end; }
+@container sidebar (width > 340px) {
+  .tree-sess > .sess-time + .actions { min-width: calc(22px + var(--h-ctl-sm) + var(--tree-action-gap)); }
+}
 .tree-sess .sess-parent { width: 22px; height: 22px; display: inline-grid; place-items: center; padding: 0; }
 .tree-sess .sess-parent svg { width: 15px; height: 15px; }
-.tree-wt .wt-attempt { flex: none; font-size: var(--fs-xs); font-weight: 400; color: var(--ink-2); }
+.tree-wt .wt-attempt { flex: none; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 400; color: var(--ink-2); }
 .tree-wt .wt-attempt[data-previous] { color: var(--ink-3); }
 .tree-sess:not(:hover):not(:focus-within) .sess-parent { opacity: 0; pointer-events: none; }
 .tree-sess:focus-within .sess-parent, .tree-sess:hover .sess-parent { opacity: 1; }

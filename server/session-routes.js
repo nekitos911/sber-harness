@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { homeFiles } from './chat-inputs.js';
 import { redactHistory } from './acp-recovery.js';
 import { gigaHookActivity } from './launchers.js';
 import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard, outsideClipboard } from './clipboard-attachments.js';
@@ -69,6 +71,34 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     existingTask, taskEntryWorkspace, workScope, openTaskInput, attachDraftIssue, answerRelease,
     planReleases, releaseScopeTask, openReleaseInput, answerReleaseProposal,
   } = intake;
+
+  // The picker alone must not create a chat. Prepare a single empty session
+  // at Send, then use its normal message route, including the clipboard lease.
+  const preparing = new Map();
+  route('POST', '/api/home-drafts/:id/prepare', async ({ params, body }) => {
+    const { requestId, paths } = check(body, { requestId: 'string', paths: 'array' });
+    if (!/^[\w-]{8,100}$/.test(requestId)) fail(400, 'Неизвестный запрос');
+    const dir = sessions.homeDraftDir(params.id);
+    const opts = pick(body, ['agent', 'workspaceId', 'cwd', 'model', 'autonomy', 'approvalMode']);
+    checkLaunchAutonomy(opts.autonomy, 'chat');
+    const digest = value => createHash('sha256').update(value).digest('hex');
+    const key = digest('home-draft/' + requestId);
+    const hash = digest(JSON.stringify([params.id, opts, paths]));
+    const previous = preparing.get(key) ?? db.directSubmissions?.[key];
+    if (previous && previous.hash !== hash) fail(409, 'С тем же ID уже подготовлен другой запрос');
+    if (previous?.result) return previous.result;
+    const copy = homeFiles(dir, paths);
+    const prepare = async () => {
+      const session = previous ? sessions.get(previous.sessionId) : await sessions.create({
+        ...opts, kind: 'chat', deferSetup: true, userModelOverride: opts.model, directSubmission: { key, hash },
+      });
+      return { sessionId: session.id, session: sessions.view(session), paths: copy(sessions.attachmentsDir(session.id)) };
+    };
+    const result = prepare();
+    preparing.set(key, { hash, result });
+    try { return await result; }
+    finally { preparing.delete(key); }
+  });
 
   // sessions
   route('POST', '/api/sessions', async ({ body }) => {

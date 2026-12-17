@@ -63,6 +63,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   release = setInterval(() => {
     if (!fs.existsSync(PROBE_RELEASE)) return;
     clearInterval(release);
+    if (PROBE_MODE === 'frame-limit') return process.stdout.write(Buffer.alloc(8 * 1024 * 1024 + 1, 0x61));
     if (PROBE_MODE.startsWith('death') || PROBE_MODE === 'unverified') return process.exit(17);
     if (PROBE_MODE === 'connection') return send({ id, error: {
       code: -32603, message: 'Internal error', data: { details: 'Connection error.' }

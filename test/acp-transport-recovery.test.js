@@ -159,6 +159,18 @@ test('a generic successful write response and a successful read do not prove the
   assert.equal(f.receipt(), 'unknown_delivery');
 });
 
+test('exceeding the ACP frame limit starts one read-only inspection without replaying the unknown call', async t => {
+  const f = await fixture(t, 'frame-limit');
+  await f.start();
+  f.release();
+  await until(() => f.chat.startBlocked || f.chat.acpRecovery?.state === 'required' && !f.chat.acpRecovery.attemptId,
+    'frame overflow inspection');
+  assert.equal(f.chat.startBlocked, 'reconciliation');
+  assert.equal(f.calls().length, 2);
+  assert.match(f.calls()[1].prompt, /Не меняй файлы/);
+  assert.equal(f.receipt(), 'unknown_delivery');
+});
+
 test('a completed manual inspection never triggers a plan reminder or an unchecked continuation', async t => {
   const f = await fixture(t, 'death', false);
   await f.start();

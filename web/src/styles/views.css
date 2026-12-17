@@ -927,14 +927,15 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .home-col:has(.handoff[data-suggest]) { padding-block-start: clamp(10px, 3vh, 32px); }
 .handoff[data-suggest] .handoff-box { margin-block-start: clamp(90px, min(292px, 44vh + 12px), 100dvh - 270px); }
 .composer.handoff-box { padding: 16px 16px 12px; border-radius: 14px; box-shadow: 0 3px 14px rgb(0 0 0 / 5%); }
-.handoff-box .composer-input { min-height: 66px; font-size: 15px; line-height: 1.55; }
+.handoff-box .composer-input { min-height: 66px; }
+.handoff-box :is(.composer-input, .composer-mirror) { font-size: 15px; line-height: 1.55; }
 .handoff-box .composer-send:not(:disabled) { background: var(--signal); color: var(--canvas); }
 .handoff-box[data-busy] .composer-input { opacity: 0.6; }
 .handoff-bar .home-project { flex: none; max-width: min(420px, calc(100% - 250px)); }
 .handoff-bar .composer-actions { margin-inline-start: auto; }
 @container (max-width: 424px) {
-  .handoff .handoff-bar { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; }
-  .handoff-bar .home-project { grid-column: 3 / -1; max-width: 100%; justify-self: start; }
+  .handoff .handoff-bar { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; }
+  .handoff-bar .home-project { grid-column: 4 / -1; max-width: 100%; justify-self: start; }
   .handoff-bar > .grow { display: none; }
   .handoff-bar .model-chip { grid-column: 1 / -2; justify-self: start; }
   .handoff-bar .composer-actions { grid-column: -2; }
