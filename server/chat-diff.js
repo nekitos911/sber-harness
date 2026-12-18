@@ -2,6 +2,11 @@ import { parseDiff } from './unified-diff.js'
 
 export const EDIT_TOOL = /^(edit|replace|write_file|writefile|write|multiedit|notebookedit|apply_patch|create_file|str_replace\w*)$/i
 
+export function confirmedEditor(tool) {
+  return tool?.status === 'ok' && !tool.unconfirmed && !tool.exitCode && !tool.stillRunning &&
+    !tool.execution && !tool.mcpIdentityConflict && EDIT_TOOL.test(tool.name)
+}
+
 export const obj = (v) => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v : {})
 export const pathOf = (input) => {
   const o = obj(input)
@@ -269,7 +274,7 @@ const cache = new WeakMap()
 
 function cachedEdit(tool) {
   const { id, name, input, output, outputTruncated } = tool
-  if (tool.status !== 'ok' || tool.exitCode || tool.stillRunning || !EDIT_TOOL.test(name)) {
+  if (!confirmedEditor(tool)) {
     cache.delete(tool)
     return null
   }

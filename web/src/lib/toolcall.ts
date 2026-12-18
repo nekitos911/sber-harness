@@ -75,23 +75,37 @@ export function fileEdit(input: unknown): FileEdit | null {
 }
 
 /** A top-level coordinator's parent is the user. Prefer the actual delivery receipt. */
-export function mailDestination(to: string, output?: string | null): { target: string; receiptId?: string } {
-  if (!output || output.length > 65536) return { target: to }
+export function mailDestination(to: string, output?: string | null): { target: string; receiptId?: string; problem?: 'rejected' | 'unknown' } {
+  if (!output) return { target: to }
+  if (output.length > 65536) return { target: to, problem: 'unknown' }
   try {
     const receipt = JSON.parse(output)
-    const target = receipt?.target
-    if (receipt?.accepted === true && typeof target === 'string' && target && (to === 'parent' || to === target)) {
-      const id = receipt.receipt?.clientMessageId
-      return typeof id === 'string' && /^agent-[a-f0-9]{40}$/.test(id) && /^s_[\w-]+$/.test(target)
-        ? { target, receiptId: id } : { target }
-    }
-  } catch { /* Older calls can have plain-text output. */ }
+    const reported = receipt?.target
+    const matched = receipt?.accepted === true && typeof reported === 'string' && reported && (to === 'parent' || to === reported)
+    const target = matched ? reported : to
+    const state = receipt?.receipt?.state ?? receipt?.state
+    const user = to === 'user' || to === 'parent' && reported === 'user'
+    // A failure may omit the target. An accepted peer message can still need reconciliation.
+    let problem: 'rejected' | 'unknown' | undefined
+    if (state === 'unknown_delivery' || receipt?.execution === 'unknown' || receipt?.code === 'UNKNOWN_OUTCOME') problem = 'unknown'
+    else if (receipt?.accepted === false || receipt?.error || receipt?.isError || receipt?.ok === false ||
+        ['rejected', 'failed', 'cancelled', 'not_received'].includes(state)) problem = 'rejected'
+    else if (user && (reported != null && reported !== 'user' ||
+        state != null && !['published', 'completed', 'delivered'].includes(state))) problem = 'unknown'
+    const id = matched && receipt.receipt?.clientMessageId
+    return { target: problem && user ? 'user' : target, ...(problem && { problem }),
+      ...(typeof id === 'string' && /^agent-[a-f0-9]{40}$/.test(id) && /^s_[\w-]+$/.test(target) && { receiptId: id }) }
+  } catch {
+    // Older calls can have plain-text output. A partial JSON receipt is inconclusive.
+    if (output.trimStart().startsWith('{')) return { target: to, problem: 'unknown' }
+  }
   return { target: to }
 }
 
-export function toPerson(tool: { name: string; input?: unknown; status?: string; output?: string | null }): string | null {
-  if (!/^(?:mcp__harness__|harness\.)?send_message$/i.test(tool.name) || tool.status !== 'ok') return null
+export function toPerson(tool: { name: string; input?: unknown; status?: string; output?: string | null; outputTruncated?: boolean; unconfirmed?: boolean }): string | null {
+  if (!/^(?:mcp__harness__|harness\.)?send_message$/i.test(tool.name) || tool.status !== 'ok' || tool.outputTruncated || tool.unconfirmed) return null
   const input = tool.input
   if (!isObj(input) || typeof input.to !== 'string' || typeof input.body !== 'string') return null
-  return mailDestination(input.to, tool.output).target === 'user' ? input.body.trim() || null : null
+  const { target, problem } = mailDestination(input.to, tool.output)
+  return target === 'user' && !problem ? input.body.trim() || null : null
 }

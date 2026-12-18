@@ -2507,7 +2507,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           const orphan = orphans?.get(ev.id) ?? { name: 'tool', input: null };
           const { name, input, protectedCall } = orphan;
           orphan.message = addMessage(s, { kind: 'tool', text: name,
-            tool: { id: ev.id, name, input, output: protectedCall ? null : ev.output, status } });
+            tool: { id: ev.id, name, input, output: protectedCall ? null : ev.output, status,
+              ...(ev.unconfirmed && { unconfirmed: true }) } });
           orphans?.set(ev.id, orphan);
         }
         break;
@@ -6552,7 +6553,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const waiting = s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.bgShells?.length ||
         hooks.waits?.(s) || s.lastEventKind === 'tool_running' ||
         [...(r?.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running');
-      const quietMs = Date.now() - (s.lastEventAt || s.lastActivityAt);
+      // Preparing the context can take longer than the silence threshold before a process even exists.
+      const quietMs = Date.now() - Math.max(s.lastEventAt || s.lastActivityAt, s.pidStartedAt || 0);
       const stalled = !!(s.status === 'running' && s.phase !== 'auth' && !s.stopping && !waiting && s.pid && quietMs > limit && isAlive(s.pid));
       if (!!s.stalled !== stalled) {
         s.stalled = stalled;

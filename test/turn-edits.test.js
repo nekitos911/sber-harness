@@ -25,6 +25,8 @@ test('a late page and a search window find the same earlier edits by their origi
     write('repeat', 2, 'c:\\sample\\repo\\SRC\\a.js'),
     write('failed', 2, 'failed.js', { status: 'error' }),
     write('incomplete', 2, 'incomplete.js', { stillRunning: true }),
+    write('unconfirmed', 2, 'unconfirmed.js', { unconfirmed: true }),
+    write('wrong-kind', 2, 'wrong-kind.js', { execution: true }),
     write('exit', 2, 'exit.js', { exitCode: 1 }),
     write('path-only', 2, 'known.js', { input: { file_path: 'known.js' } }),
     ...Array.from({ length: 155 }, (_, i) => message('late-' + i, 2, { text: 'synthetic result' })),
@@ -43,6 +45,9 @@ test('a late page and a search window find the same earlier edits by their origi
     assert.equal(projection.items.at(-1).added, null);
     assert.ok(!JSON.stringify(projection).includes('synthetic result'));
     assert.ok(!JSON.stringify(projection).includes('old_string'));
+    const unconfirmed = list.find(m => m.id === 'unconfirmed');
+    assert.equal(transcriptTurnEditPreview(unconfirmed, 'unconfirmed.js', cwd, reader), null);
+    assert.equal(reader.chatEditSummary(unconfirmed.tool), null);
     assert.deepEqual(transcriptTurnEditPreview(list[1], 'src/a.js', cwd, reader)?.map(line => line.kind), ['del', 'add']);
     assert.equal(transcriptTurnEditPreview(patch, 'wrong.js'), null);
   }

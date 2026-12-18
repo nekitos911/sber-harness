@@ -410,6 +410,7 @@ export interface ToolCall {
   input: unknown
   displayInput?: unknown // early arguments for display only
   execution?: boolean
+  unconfirmed?: boolean
   mcpCall?: string
   mcpIdentityConflict?: boolean
   output: string | null

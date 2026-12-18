@@ -20,7 +20,7 @@ import type { Message, Session } from '../../types'
 import { ChatDiff } from './ChatDiff'
 import { Disclosure, isMenuKey, PointMenu, type MenuItem } from '../ui'
 import { CopyTextButton } from './MessageActions'
-import { groupRecordedTurnFiles, localEdit } from './turnItems'
+import { groupRecordedTurnFiles, localEdit, routinePoll } from './turnItems'
 export { buildItems, type Item } from './turnItems'
 import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
 import { backgroundDifference, missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
@@ -404,16 +404,19 @@ function TurnOperation({ path, sessionId, row, edit, number }: {
  * What the agent is doing right now, from the latest messages of the running turn and the last event: a running tool;
  * text that arrived in the last 3 s («Пишет ответ»); a finished answer while the CLI lingers («Завершает ход…»).
  */
-export function activityOf(list: Message[], lastEventKind?: string | null, quietMs = 0): { text: string; closing?: boolean; tool?: boolean } {
+export function activityOf(list: Message[], lastEventKind?: string | null, quietMs = 0, normal = false): { text: string; closing?: boolean; tool?: boolean } {
   const turn = list.length ? list[list.length - 1].turn : -1
+  let polling = false
   for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
     const t = list[i].tool
     if (list[i].kind === 'tool' && t?.status === 'running') {
+      if (normal && routinePoll(list[i], true)) { polling = true; continue }
       const kind = toolKind(t)
       const labels = { shell: 'Выполняет команду', mcp: 'Ожидает результат MCP', read: 'Читает', search: 'Ищет в проекте', web: 'Ищет в интернете', edit: 'Редактирует', agent: 'Ожидает исполнителя', other: 'Выполняет вызов' }
       return { text: labels[kind], tool: true }
     }
   }
+  if (polling) return { text: 'Работает…', tool: true }
   const last = list[list.length - 1]
   // a thought, or a tool just done: the next step is being worked out
   if (lastEventKind === 'thought' || lastEventKind === 'tool_done') return { text: 'Думает' }
@@ -450,8 +453,9 @@ export function ActivityLine({ session, list, runningTurn, waitingTeam }: { sess
   const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id])
   const queued = session.executionQueued || session.startWait
   const pastText = quiet > 3
-  const activity = useMemo(() => activityOf(list.filter(m => m.sessionId === session.id && m.turn === runningTurn), session.lastEventKind, pastText ? 4000 : 0),
-    [list, session.id, runningTurn, session.lastEventKind, pastText])
+  const normal = useContext(ChatModeContext) === 'normal'
+  const activity = useMemo(() => activityOf(list.filter(m => m.sessionId === session.id && m.turn === runningTurn), session.lastEventKind, pastText ? 4000 : 0, normal),
+    [list, session.id, runningTurn, session.lastEventKind, pastText, normal])
   const text = passive && idleLabel ? idleLabel : session.stopping ? 'Останавливается'
     : session.acpConnection?.reconnect ? reconnectLabel(session)
     : session.executionQueued ? admissionLabel(reason, session.acpConnection?.waitReason)

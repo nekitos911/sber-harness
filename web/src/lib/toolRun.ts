@@ -206,7 +206,7 @@ export function mcpFailure(tool: ToolCall): { reason: string; status?: number; c
 
 /** Older transcripts use the harness's synthetic end-of-turn result for unacknowledged calls. */
 export const missingToolResult = (tool: ToolCall, live: boolean) =>
-  (!live && tool.status === 'running') || (tool.status === 'error' && tool.output === 'Ход закончился без результата этого вызова.')
+  !!tool.unconfirmed || (!live && tool.status === 'running') || (tool.status === 'error' && tool.output === 'Ход закончился без результата этого вызова.')
 
 /** The requested destination is useful for reconciliation, never proof that the file changed. */
 export function missingEditTarget(tool: ToolCall, live: boolean) {

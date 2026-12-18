@@ -91,6 +91,25 @@ const updatesFor = id => frames.map(p => p.update).filter(u => u?.toolCallId ===
 const [shell, shellInput, shellResult] = updatesFor('call_shell4');
 const [glob, globInput, globResult] = updatesFor('call_glob1');
 
+test('preparing a turn does not count as silence from a newly started process', t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now });
+  const { session } = transcript(t);
+  Object.assign(session, { phase: 'starting', pid: process.pid, pidStartedAt: now - 5, lastActivityAt: now - 310000 });
+  try {
+    t.mock.timers.tick(15000);
+    assert.equal(!!session.stalled, false);
+    t.mock.timers.tick(300000);
+    assert.equal(session.stalled, true);
+    session.lastEventAt = Date.now();
+    t.mock.timers.tick(15000);
+    assert.equal(session.stalled, false);
+  } finally {
+    session.pid = null;
+    t.mock.timers.reset();
+  }
+});
+
 test('a builtin ACP execute event supplies activity and exit code without granting a command by name', t => {
   for (const name of ['run_shell_command', 'exec', 'execute', 'run_command', 'bash', 'exec_command', 'shell', 'custom_runner']) {
     const tr = transcript(t);
@@ -289,6 +308,14 @@ test('ACP enriches the same orphan result with late arguments and announcement',
   tr.push(result('orphan'));
   assert.deepEqual(tr.tools().map(({ name, input, status, output }) => [name, input, status, output]),
     [['write_file', permission.rawInput, 'ok', '"completed"']]);
+});
+
+test('a late announcement cannot turn an unconfirmed result into a confirmed edit', t => {
+  const tr = transcript(t);
+  tr.emit({ type: 'tool_result', id: 'later', output: '', unconfirmed: true });
+  tr.push(call('later', { rawInput: { path: 'example.txt' } }));
+  assert.equal(tr.tools().length, 1);
+  assert.equal(tr.tools()[0].unconfirmed, true);
 });
 
 test('ACP keeps results attributed to their original editor target', t => {

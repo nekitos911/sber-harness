@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { historyMessages, parseHistoryFile } from '../../../../server/history.js'
-import { buildItems, groupRecordedTurnFiles, indexTurnEdits, liveTurnEdits, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
+import { buildItems, groupRecordedTurnFiles, indexTurnEdits, liveTurnEdits, pendingActivity, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
 import { mcpFailure, toolStatus } from '../../lib/toolRun.ts'
 import { mailDestination } from '../../lib/toolcall.ts'
 import { beforeTranscriptTail, type TranscriptMeta } from '../../lib/transcriptPages.ts'
@@ -35,6 +35,57 @@ test('обычная лента скрывает только успешные �
   assert.deepEqual(list('normal'), entries.slice(3).map(m => m.id))
   assert.deepEqual(list('detailed'), entries.map(m => m.id))
   assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
+})
+
+test('служебный вызов не мигает в ленте активного чата при уточнении имени и завершении', () => {
+  const notice: Message = { id: 'notice', kind: 'system', systemInfo: 'auto-permission', autoPermissionToolId: 'call',
+    sessionId: 'active', turn: 8, at: 1, text: 'Разрешено автоматически: mcp__harness__plan_status', tool: null }
+  const poll: Message = { id: 'card', sessionId: 'active', turn: 8, at: 2, kind: 'tool', text: '',
+    tool: { id: 'call', name: 'mcp__harness__plan_status', input: {}, status: 'running', output: null } }
+  const items = (rows: Message[], mode: 'normal' | 'detailed' | 'diagnostic' = 'normal', live = 'active', now = 5) =>
+    buildItems(rows, 8, null, 0, undefined, undefined, mode, undefined, pendingActivity(rows, live, 8, now).held)
+  const variant = (patch: Partial<NonNullable<Message['tool']>>) => ({ ...poll, tool: { ...poll.tool!, ...patch } })
+  for (const step of [[], [variant({ name: 'tool', input: null })], [variant({ name: 'tool_search' })], [poll],
+    [variant({ name: 'tool', input: null, status: 'ok', output: '{"nodes":[]}' })],
+    [variant({ name: 'harness.workspace_ops', input: null })],
+    [variant({ name: 'harness.send_message', input: { to: 'user', body: 'Готово' } })],
+    [variant({ status: 'ok', output: '{"nodes":[]}' })]]) {
+    assert.deepEqual(items([notice, ...step]), [])
+    for (const mode of ['detailed', 'diagnostic'] as const) assert.ok(items([notice, ...step], mode).length)
+  }
+  for (const visible of [variant({ status: 'error' }), variant({ status: 'ok', output: '{"warning":"retry"}' }),
+    variant({ status: 'ok', unconfirmed: true }), variant({ name: 'tool', input: null, status: 'error' }),
+    variant({ name: 'harness.send_message', input: null, displayInput: { to: 'peer', body: 'Сверь' } }),
+    variant({ mcpIdentityConflict: true }), variant({ liveOutput: 'waiting' }), variant({ execution: true }),
+    variant({ name: 'mcp__harness__worker_start' }), variant({ name: 'mcp__other__plan_status' }),
+    variant({ name: 'harness.workspace_ops', input: { action: 'write' } }), variant({ name: 'run_shell_command' }),
+    { ...poll, turn: 7 }, { ...poll, deliveryState: 'unknown_delivery' as const },
+    { ...poll, kind: 'permission' as const }, { ...poll, kind: 'question' as const }]) {
+    assert.ok(items([visible]).length, JSON.stringify(visible))
+  }
+  assert.ok(items([poll], 'normal', 'other').length)
+  const due = pendingActivity([poll], 'active', 8, 5).releaseAt!
+  assert.ok(due > 5 && due < 5000)
+  assert.ok(items([poll], 'normal', 'active', due).length)
+  assert.ok(items([notice], 'normal', 'active', 300000).length)
+  assert.equal(pendingActivity([poll], 'active', 8, due).releaseAt, undefined)
+  const toParent = variant({ name: 'harness.send_message', input: { to: 'parent', body: 'Сверено' } })
+  assert.equal(pendingActivity([toParent], 'active', 8, 5, true).held.has(toParent), true)
+  assert.equal(pendingActivity([toParent], 'active', 8, 5, false).held.size, 0)
+  const worker = variant({ name: 'harness.worker_run', status: 'ok', input: { prompt: 'Сверь' } })
+  assert.equal(buildItems([notice, worker], null, null).length, 1)
+  assert.ok(buildItems([poll], null, null).length)
+  assert.ok(buildItems([notice], null, null).length)
+  const mailed = variant({ name: 'harness.send_message', input: { to: 'user', body: 'Готово' }, status: 'ok',
+    output: '{"accepted":true,"target":"user","receipt":{"state":"published"}}' })
+  assert.deepEqual(buildItems([notice, mailed], null, null).map(row => row.kind === 'msg' && row.m.kind), ['assistant'])
+  for (const m of [{ ...mailed, deliveryState: 'unknown_delivery' as const },
+    { ...mailed, deliveryState: 'cancelled' as const }, { ...mailed, deliveryState: 'not_received' as const },
+    { ...mailed, tool: { ...mailed.tool!, unconfirmed: true } },
+    { ...mailed, tool: { ...mailed.tool!, outputTruncated: true } }]) {
+    assert.ok(items([m]).some(row => row.kind === 'msg' && row.m.kind === 'tool'))
+  }
+  assert.ok(items([variant({ name: 'harness.send_message', input: { to: 'peer', body: 'Готово' } })]).length)
 })
 
 test('обычная лента скрывает подтверждённый резерв и опрос соседей, сохраняя конфликты и предупреждения', () => {
@@ -211,6 +262,8 @@ test('a parent receipt addressed to the user becomes ordinary chat text once per
     assert.equal(buildItems([msg, { ...answer, text: 'Другой ответ' }], null, null).length, 2)
   }
   assert.equal(buildItems([sent, recorded], null, null).length, 1)
+  const [detail] = buildItems([sent], null, null, 0, undefined, undefined, 'detailed')
+  assert.ok(detail.kind === 'msg' && detail.m.tool?.output === sent.tool?.output)
   assert.equal(buildItems([sent, answer], null, null, 0, undefined, undefined, 'diagnostic').length, 2)
   for (const tool of [{ ...sent.tool!, status: 'error' as const }, { ...sent.tool!, output: 'invalid' },
     { ...sent.tool!, output: '{"accepted":true,"target":"lead"}' }, { ...sent.tool!, output: '{"accepted":false,"target":"user"}' }]) {
@@ -372,6 +425,8 @@ test('failed edits with empty arguments do not enter the changed files summary',
   const message: Message = { ...request, kind: 'tool', id: 'edit',
     tool: { id: 'edit', name: 'write_file', input: {}, output: 'Synthetic refusal', status: 'ok', exitCode: 1 } }
   assert.deepEqual(buildItems([message], null, null).map(row => row.kind), ['msg'])
+  const pending = { ...message, tool: { ...message.tool!, exitCode: undefined, unconfirmed: true, input: { file_path: 'file.txt' } } }
+  assert.deepEqual(buildItems([pending], null, null).map(row => row.kind), ['msg'])
 })
 
 test('a linked clarification continues the same file summary, a new request starts a new one', () => {

@@ -1,10 +1,10 @@
 import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
 import type { TurnEditRow } from '../../../../server/turn-edits.js'
-import { chatEditSummary, pathOf } from '../../../../server/chat-diff.js'
+import { chatEditSummary, confirmedEditor, pathOf } from '../../../../server/chat-diff.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { isChatTechnicalNote, isSubagentTool, mcpFailure, obj, reservationOutcome, safeToolText, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
+import { isChatTechnicalNote, isSubagentTool, mcpFailure, obj, reservationOutcome, safeToolText, toolFileKey, toolKind } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
@@ -31,29 +31,55 @@ const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagent
 const autoNote = (m: Message) => m.kind === 'system' && m.systemInfo === 'auto-permission' &&
   !m.permission && !m.question && !m.action && !m.link && !m.options?.length
 
-// Keep the event in the journal and detailed views. Actions, tool errors,
-// permissions and calls still in progress must stay visible in every mode.
+// Only a live chat can represent a pending poll on its activity line.
+// History, lost connections and stalled turns must retain unresolved calls.
 const routineTools = new Set([
   'check_in', 'plan_status', 'inspect_context', 'whoami', 'read_chat_history',
   'worker_list', 'worker_inspect', 'workspace_list', 'task_list', 'task_get',
   'approval_list', 'question_list', 'assess_work', 'set_test_policy', 'mcp_search', 'mcp_describe',
 ])
 
-function routinePoll(m: Message) {
+export function routinePoll(m: Message, live = false, rootChat = false) {
   const tool = m.tool
-  if (m.kind !== 'tool' || !tool || tool.status !== 'ok' || m.permission || m.question || m.action ||
+  const pending = live && tool?.status === 'running'
+  if (m.kind !== 'tool' || !tool || (!pending && tool.status !== 'ok') || m.permission || m.question || m.action ||
       m.outgoingMessage || m.link || m.options?.length || m.deliveryState === 'unknown_delivery' ||
+      tool.execution || tool.mcpIdentityConflict || tool.unconfirmed || tool.outputTruncated || tool.bgShell || tool.subSessionId ||
       tool.exitCode != null && tool.exitCode !== 0) return false
+  if (pending && (tool.output || tool.liveOutput || tool.progress?.length || tool.stillRunning)) return false
+  const placeholder = live && tool.name === 'tool' && !tool.mcpCall && tool.input == null && tool.displayInput == null
   const name = /^(?:mcp__harness__|harness\.)(\w+)$/i.exec(tool.name)?.[1].toLowerCase()
-  if (name === 'worktree_claim' || name === 'worktree_peers') return reservationOutcome(tool) === 'quiet'
-  if (!routineTools.has(name ?? '') && !['tool_search', 'list_agents'].includes(tool.name) &&
+  if (pending && name === 'send_message') {
+    const input = tool.input ?? tool.displayInput
+    const to = obj(input).to
+    return input == null || to === 'user' || (to === 'parent' && rootChat)
+  }
+  if (pending && name === 'workspace_ops' && tool.input == null && tool.displayInput == null) return true
+  if (name === 'worktree_claim' || name === 'worktree_peers') return pending || reservationOutcome(tool) === 'quiet'
+  if (!placeholder && !routineTools.has(name ?? '') && !['tool_search', 'list_agents'].includes(tool.name) &&
       !(name === 'workspace_ops' && ['areas', 'list_results'].includes(String(obj(tool.input).action)))) return false
-  if (tool.outputTruncated || !tool.output?.trimStart().startsWith('{')) return true
+  if (!tool.output?.trimStart().startsWith('{')) return true
   try {
     const result = obj(JSON.parse(tool.output))
-    return result.ok !== false && result.success !== false && !result.isError && !result.error && !result.warning &&
+    return result.ok !== false && result.success !== false && result.accepted !== false && !result.isError && !result.error && !result.warning &&
       (!result.warnings || Array.isArray(result.warnings) && !result.warnings.length)
   } catch { return false }
+}
+
+// One deadline for the active view. Old, interrupted and unrelated calls are never deferred.
+export function pendingActivity(messages: Message[], sessionId: string, turn: number, now: number, rootChat = false) {
+  const held = new Set<Message>()
+  let releaseAt: number | undefined
+  for (const m of messages) {
+    if (m.turn !== turn || m.sessionId !== sessionId || m.deliveryState === 'unknown_delivery') continue
+    const until = m.at + 3000
+    if (!(m.at <= now && now < until)) continue
+    if (!(m.autoPermissionToolId && autoNote(m)) &&
+        !((m.tool?.status === 'running' || m.tool?.name === 'tool') && routinePoll(m, true, rootChat))) continue
+    held.add(m)
+    if (releaseAt === undefined || until < releaseAt) releaseAt = until
+  }
+  return { held, releaseAt }
 }
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
@@ -73,7 +99,7 @@ function recoveredAttempts(messages: Message[]) {
   const receipts = new Set<string>()
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i], t = m.tool
-    if (m.kind !== 'tool' || !t?.output || t.outputTruncated || t.inputDeferred || m.action || m.link ||
+    if (m.kind !== 'tool' || !t?.output || t.unconfirmed || t.outputTruncated || t.inputDeferred || m.action || m.link ||
         m.question || m.permission || m.options?.length || t.output.length > 65536) continue
     const name = /^(?:mcp__harness__|harness\.)(send_message|worker_done)$/.exec(t.name)?.[1]
     if (!name || !['ok', 'error'].includes(t.status)) continue
@@ -104,7 +130,7 @@ function recoveredAttempts(messages: Message[]) {
 
 function repeatedSkill(m: Message, seen: Set<string>) {
   const tool = m.tool
-  if (m.kind !== 'tool' || !tool?.output || tool.status !== 'ok' || tool.inputDeferred || tool.outputTruncated ||
+  if (m.kind !== 'tool' || !tool?.output || tool.status !== 'ok' || tool.unconfirmed || tool.inputDeferred || tool.outputTruncated ||
       m.permission || m.question || m.action || m.link || m.options?.length ||
       !/^(?:mcp__harness__|harness\.)workflow_skill$/.test(tool.name)) return false
   try {
@@ -125,7 +151,7 @@ function repeatedSkill(m: Message, seen: Set<string>) {
 }
 
 export function confirmedEdit(m: Message) {
-  return m.kind === 'tool' && !!m.tool && !m.tool.stillRunning && toolKind(m.tool.name) === 'edit' && toolStatus(m.tool) === 'ok'
+  return m.kind === 'tool' && confirmedEditor(m.tool)
 }
 
 export function liveTurnEdits(tail: Message[], sessionId: string, turn: number | null, clipped: boolean, diagnostic: boolean, editRevision = 0) {
@@ -202,14 +228,14 @@ export function groupRecordedTurnFiles(rows: readonly TurnEditRow[], cwd: string
   return [...files.values()]
 }
 
-export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet = quietCompactionTurns(messages), compression?: Session['compression'], mode: ChatMode = 'normal', recorded?: ReadonlyMap<string, TurnEditRow[]>): Item[] {
+export function buildItems(messages: Message[], runningTurn: number | null, newSince: number | null, lastActivity = 0, quiet = quietCompactionTurns(messages), compression?: Session['compression'], mode: ChatMode = 'normal', recorded?: ReadonlyMap<string, TurnEditRow[]>, held?: ReadonlySet<Message>): Item[] {
   // ACP can announce permission before or after a call. Older transcripts only recorded its name.
   const approvals = new Set<string>()
   const noticesById = new Set<string>()
   const scope = (m: Message) => turnFilesKey(m.sessionId, m.turn)
   for (const m of messages) {
     if (m.autoPermissionToolId && autoNote(m)) noticesById.add(scope(m) + ':id:' + m.autoPermissionToolId)
-    if (!m.tool || !isGroupable(m)) continue
+    if (!m.tool || (!isGroupable(m) && !(mode === 'normal' && m.kind === 'tool' && m.tool.id))) continue
     approvals.add(scope(m) + ':id:' + m.tool.id)
     if (m.tool.autoApproved) approvals.add(scope(m) + ':name:' + m.tool.name)
   }
@@ -219,7 +245,8 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   const byTurn = new Map<string, Set<string>>()
   if (mode !== 'diagnostic') {
     for (const m of messages) {
-      const body = m.outgoingMessage?.targets.includes('user') ? m.text.trim() : m.tool && toPerson(m.tool)
+      if (m.deliveryState === 'unknown_delivery' || m.deliveryState === 'not_received' || m.deliveryState === 'cancelled') continue
+      const body = m.outgoingMessage?.targets.includes('user') ? m.text.trim() : mode === 'normal' && m.tool && toPerson(m.tool)
       if (!body) continue
       sent.set(m, safeToolText(body))
       const turn = turnFilesKey(m.sessionId, m.turn)
@@ -239,7 +266,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       list.push({ ...m, kind: 'system', text: 'Агент вывел служебную разметку. Инструмент не запускался.' })
       continue
     }
-    if (mode === 'normal' && routinePoll(m)) continue
+    if (mode === 'normal' && (held?.has(m) || routinePoll(m))) continue
     if (mode === 'normal' && m.agentMessage?.subtype === 'worker_checkpoint' && m.agentMessage.status === 'step' &&
         !m.options?.length && !m.permission && !m.question && !m.action && !m.link) continue
     const body = sent.get(m)

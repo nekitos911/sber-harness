@@ -36,7 +36,7 @@ import { ChatManagement } from '../components/chat/ChatManagement'
 import { OutputRequest, OutputSettings } from '../components/chat/OutputFolder'
 import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { ActiveToolTurnContext, CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
-import { confirmedEdit, indexTurnEdits, liveTurnEdits, localEdit, supplementEdits, transcriptRunningTurn } from '../components/chat/turnItems'
+import { confirmedEdit, indexTurnEdits, liveTurnEdits, localEdit, pendingActivity, supplementEdits, transcriptRunningTurn } from '../components/chat/turnItems'
 import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
@@ -363,8 +363,21 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const liveNote = liveBehind ? 'Список ещё не подтверждён' : liveEdits.note
   const projectedEdits = useMemo(() => indexTurnEdits(historyEdits.rows.filter(r => r.turn >= firstEditTurn && r.turn <= lastEditTurn), liveRows, runningTurn),
     [historyEdits.rows, firstEditTurn, lastEditTurn, liveRows, runningTurn])
-  const items = useMemo(() => buildItems(displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits),
-    [displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits])
+  const activitySession = active && running && conn === 'open' && !after && !compacting && !session.stalled &&
+    !session.stopping && !session.waitingFor && !session.executionQueued && !session.startWait &&
+    session.workerLiveness?.state !== 'lost' && session.workerLiveness?.state !== 'unverifiable' ? id : undefined
+  const [pollTick, refreshPolls] = useState(0)
+  const pending = useMemo(() => activitySession && mode === 'normal' && runningTurn !== null
+    ? pendingActivity(displayList, activitySession, runningTurn, Date.now(), !session?.parentId) : null,
+    [displayList, activitySession, runningTurn, mode, pollTick, session?.parentId])
+  const releaseAt = pending?.releaseAt
+  useEffect(() => {
+    if (!releaseAt) return
+    const timer = window.setTimeout(() => refreshPolls(n => n + 1), Math.max(0, releaseAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [releaseAt, pollTick])
+  const items = useMemo(() => buildItems(displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits, pending?.held),
+    [displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits, pending])
   const latestTurn = tail.at(-1)?.turn
   const waitingTeam = coordinatorPlanStatus(session ?? undefined)
   const cliLive = useCliLive(session ?? PLACEHOLDER) && !!session

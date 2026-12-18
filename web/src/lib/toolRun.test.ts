@@ -225,6 +225,8 @@ test('a missing provider result stays unknown after the turn', () => {
   const started = { id: 'tool', name: 'run_shell_command', input: { command: 'build' }, status: 'running' as const, output: null }
   assert.equal(missingToolResult(started, true), false)
   assert.equal(missingToolResult(started, false), true)
+  assert.equal(missingToolResult({ ...started, status: 'ok', unconfirmed: true }, true), true)
+  assert.equal(missingToolResult({ ...started, status: 'ok', unconfirmed: true }, false), true)
   assert.equal(missingToolResult({ ...started, status: 'error', output: 'Ход закончился без результата этого вызова.' }, false), true)
   assert.equal(missingToolResult({ ...started, status: 'error', output: 'Ход закончился без результата этого вызова.' }, true), true)
   assert.equal(missingToolResult({ ...started, status: 'error', output: 'permission denied' }, false), false)

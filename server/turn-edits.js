@@ -4,13 +4,12 @@ import { redactHistory } from './acp-recovery.js';
 import { fail } from './route-validation.js';
 import { editorTargets } from './launchers.js';
 import { SERVICE_FILE } from './turn-edit-paths.js';
-import { chatDiff, chatEditSummary, EDIT_TOOL } from './chat-diff.js';
+import { chatDiff, chatEditSummary, confirmedEditor } from './chat-diff.js';
 
 const PAGE_SIZE = 100;
 const MAX_DIFF = 512 * 1024;
 const key = (sessionId, turn) => JSON.stringify([sessionId, turn]);
-const successfulEdit = (m) => m?.kind === 'tool' && m.tool?.status === 'ok' &&
-  !m.tool.exitCode && !m.tool.stillRunning && EDIT_TOOL.test(m.tool.name);
+const successfulEdit = (m) => m?.kind === 'tool' && confirmedEditor(m.tool);
 const pathOf = (input) => input?.absolute_path ?? input?.file_path ?? input?.path ?? input?.notebook_path ?? input?.filePath;
 
 const diffReader = { chatDiff, chatEditSummary };

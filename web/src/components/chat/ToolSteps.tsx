@@ -261,10 +261,13 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const sub = subChat(t)
   const input = obj(t.input)
   if (/^(?:mcp__harness__|harness\.)?send_message$/i.test(t.name) && typeof input.body === 'string' && typeof input.to === 'string' && mode !== 'diagnostic') {
-    const { target, receiptId } = mailDestination(input.to, t.output)
-    if (target !== 'user') return <ChatMail text={input.body} targets={[target]} source={m.sessionId}
-      label={unknown ? 'Отправка не подтверждена' : running ? 'Отправка' : status === 'ok' ? 'Исходящее сообщение' : 'Не отправлено'}
-      receipt={detail.output} receiptId={status === 'ok' && !unknown ? receiptId : undefined} />
+    const { target, receiptId, problem } = mailDestination(input.to, t.output)
+    const rejected = problem === 'rejected' || m.deliveryState === 'cancelled' || m.deliveryState === 'not_received'
+    const uncertain = unknown || problem === 'unknown' || failure?.code === 'UNKNOWN_OUTCOME' ||
+      m.deliveryState === 'unknown_delivery' || t.outputTruncated
+    if (mode === 'detailed' || target !== 'user' || rejected || uncertain) return <ChatMail text={input.body} targets={[target]} source={m.sessionId}
+      label={rejected ? 'Не отправлено' : uncertain ? 'Отправка не подтверждена' : running ? 'Отправка' : status === 'ok' ? 'Исходящее сообщение' : 'Не отправлено'}
+      receipt={detail.output} receiptId={status === 'ok' ? receiptId : undefined} />
   }
   const duration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0
     ? durationMs < 1000 ? `${Math.round(durationMs)} мс` : longDur(durationMs)

@@ -12,6 +12,7 @@ export interface ChatEdit {
 export type ChatEditSummary = Omit<ChatEdit, 'lines' | 'replacesOutput'>
 
 export const EDIT_TOOL: RegExp
+export function confirmedEditor(tool?: ToolCall | null): boolean
 export function obj(value: unknown): Record<string, unknown>
 export function pathOf(input: unknown): string | null
 export function safeToolText(text: string): string
