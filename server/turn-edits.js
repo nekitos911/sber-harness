@@ -1,5 +1,7 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { redactHistory } from './acp-recovery.js';
+import { fail } from './route-validation.js';
 import { editorTargets } from './launchers.js';
 import { SERVICE_FILE } from './turn-edit-paths.js';
 import { chatDiff, chatEditSummary, EDIT_TOOL } from './chat-diff.js';
@@ -20,10 +22,11 @@ function editFiles(tool, cwd) {
   const isPatch = /^apply_patch$/i.test(tool.name);
   const input = isPatch && typeof tool.input === 'string' ? { patch: tool.input } : tool.input ?? {};
   const paths = input.paths ?? input.file_paths ?? input.absolute_paths ?? input.files;
-  const patch = input.patch ?? input.input ?? input.patchText;
+  const field = isPatch && ['patch', 'input', 'patchText'].find(k => typeof input[k] === 'string');
   const direct = pathOf(input);
-  const targets = isPatch && typeof patch === 'string'
-    ? editorTargets('apply_patch', input) : [];
+  // Only the transcript tolerates the hunk terminator. Admission sees the original patch.
+  const targets = field
+    ? editorTargets('apply_patch', { ...input, [field]: input[field].replace(/^\*\*\* End of File\r?\n/gm, '') }) : [];
   const body = !tool.outputTruncated && typeof tool.output === 'string' ? tool.output : '';
   const output = body.length <= MAX_DIFF ? body : '';
   const files = new Map();
@@ -85,7 +88,7 @@ function editFiles(tool, cwd) {
   return files;
 }
 
-export function transcriptTurnEdits(list, { from, to, diagnostic, offset }, cwd, reader = diffReader, runningTurn = null) {
+function turnEditPages(list, { from, to, diagnostic, offset }, cwd, reader, runningTurn) {
   const low = Number(from), high = Number(to), start = Number(offset ?? 0);
   if (![low, high, start].every(n => Number.isSafeInteger(n) && n >= 0) || low > high) return null;
   const groups = new Map();
@@ -111,14 +114,26 @@ export function transcriptTurnEdits(list, { from, to, diagnostic, offset }, cwd,
     group.messages.push(m);
     groups.set(turn, group);
   }
-  const items = [];
+  const selected = [...groups.values()].filter(group => group.visibleTurn !== null);
+  // Sessions replace m.tool on updates. Capture the selected calls before yielding a page.
+  for (const group of selected) {
+    group.messages = group.messages.map(({ id, sessionId, turn, tool }) => ({ id, sessionId, turn, tool }));
+  }
+  return pages(selected, cwd, reader, start);
+}
+
+function* pages(groups, cwd, reader, start) {
+  let items = [];
   let position = 0;
-  for (const group of groups.values()) {
-    if (group.visibleTurn === null) continue;
+  for (const group of groups) {
     for (const m of group.messages) {
       for (const { file, tool } of editFiles(m.tool, cwd).values()) {
         if (position++ < start) continue;
-        if (items.length === PAGE_SIZE) return { items, next: start + PAGE_SIZE };
+        if (items.length === PAGE_SIZE) {
+          start += items.length;
+          yield { items, next: start };
+          items = [];
+        }
         const summary = tool && reader?.chatEditSummary(tool);
         items.push({ id: m.id, sessionId: m.sessionId, turn: group.visibleTurn, sourceTurn: m.turn,
           file, added: summary?.added ?? null, removed: summary?.removed ?? null });
@@ -126,6 +141,44 @@ export function transcriptTurnEdits(list, { from, to, diagnostic, offset }, cwd,
     }
   }
   return { items, next: null };
+}
+
+export function transcriptTurnEdits(list, query, cwd, reader = diffReader, runningTurn = null) {
+  return turnEditPages(list, query, cwd, reader, runningTurn)?.next().value ?? null;
+}
+
+// Keep only active iterators and one replayable page per request. A cancelled
+// client must not pin the journal indefinitely or force another client to mix pages.
+export function createTurnEditPager() {
+  const pending = new Map();
+  return (id, query, getList, cwd, reader, runningTurn) => {
+    const { from, to, diagnostic, live, snapshot } = query;
+    const scope = JSON.stringify([id, from, to, diagnostic, live]);
+    const offset = Number(query.offset ?? 0);
+    if (snapshot !== undefined) {
+      const state = pending.get(snapshot);
+      if (!state || state.scope !== scope || !Number.isSafeInteger(offset) ||
+          (offset !== state.offset && offset !== state.page.next)) fail(409, 'Обновите список изменений');
+      if (offset !== state.offset) {
+        state.page = state.pages.next().value;
+        state.offset = offset;
+      }
+      return { ...state.page, snapshot };
+    }
+    const pages = turnEditPages(getList(), query, cwd, reader, runningTurn);
+    if (!pages) return null;
+    const page = pages.next().value;
+    if (page.next === null) return page;
+    const token = randomUUID();
+    if (pending.size >= 8) {
+      const [oldest, state] = pending.entries().next().value;
+      clearTimeout(state.timer);
+      pending.delete(oldest);
+    }
+    const timer = setTimeout(() => pending.delete(token), 90_000).unref();
+    pending.set(token, { scope, pages, page, offset, timer });
+    return { ...page, snapshot: token };
+  };
 }
 
 export function transcriptTurnEditPreview(message, file, cwd = '', reader = diffReader) {

@@ -36,11 +36,10 @@ import { ChatManagement } from '../components/chat/ChatManagement'
 import { OutputRequest, OutputSettings } from '../components/chat/OutputFolder'
 import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { ActiveToolTurnContext, CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
-import { transcriptRunningTurn } from '../components/chat/turnItems'
+import { confirmedEdit, indexTurnEdits, liveTurnEdits, localEdit, supplementEdits, transcriptRunningTurn } from '../components/chat/turnItems'
 import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
-import { ActivityLine, buildItems, LiveTurnFiles, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
-import { turnFilesKey } from '../components/chat/turnItems'
+import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { readTurnEditPages } from '../lib/turnEditPages'
 import { changeReviewLabel, missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
@@ -71,6 +70,32 @@ const EMPTY: Message[] = []
 export function ChatView({ id, active }: { id: string; active: boolean }) {
   const rootId = useStore((s) => sessionContinuityId(s.sessions, id))
   return <LogicalChatView key={rootId} id={rootId} active={active} />
+}
+
+const NO_EDITS: TurnEditRow[] = []
+
+function useEditPages(scope: string, url: string | null, revision: string, active: boolean, connected: boolean, beforePublish: () => void) {
+  const [retry, setRetry] = useState(0)
+  const request = JSON.stringify([url, revision, retry])
+  const [snapshot, setSnapshot] = useState<{ scope: string; request: string; rows: TurnEditRow[]; failed: boolean }>()
+  useEffect(() => {
+    if (!active || !connected || !url) return
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(90_000)])
+    const publish = (rows?: TurnEditRow[]) => {
+      if (controller.signal.aborted) return
+      beforePublish()
+      setSnapshot(old => ({ scope, request, rows: rows ?? (old?.scope === scope ? old.rows : NO_EDITS), failed: !rows }))
+    }
+    void readTurnEditPages((offset, snapshot) => api<TurnEditsPage>('GET', url + '&offset=' + offset +
+      (snapshot ? '&snapshot=' + encodeURIComponent(snapshot) : ''), undefined,
+      { signal, timeoutMs: 20_000 }), signal).then(publish, () => publish())
+    return () => controller.abort()
+  }, [scope, url, request, active, connected, beforePublish])
+  const current = snapshot?.scope === scope && snapshot.request === request
+  const failed = !!url && connected && current && snapshot.failed
+  const note = !url ? undefined : !connected ? 'Нет связи' : failed ? 'Не удалось обновить список' : !current ? 'Загрузка…' : undefined
+  return { rows: snapshot?.scope === scope ? snapshot.rows : NO_EDITS, note, failed, retry: () => setRetry(n => n + 1) }
 }
 
 function LogicalChatView({ id, active }: { id: string; active: boolean }) {
@@ -313,39 +338,31 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     return [first, last]
   }, [list])
   const diagnosticEdits = mode === 'diagnostic'
-  const editScope = JSON.stringify([id, firstEditTurn, lastEditTurn, diagnosticEdits])
-  const [turnEdits, setTurnEdits] = useState<{ scope: string; rows: Map<string, TurnEditRow[]> | null } | null>(null)
-  const [editRetry, setEditRetry] = useState(0)
+  const editScope = JSON.stringify([id, diagnosticEdits, serverBuild])
   const editAnchor = useRef<ScrollAnchor | null>(null)
   const captureEditAnchor = useRef<() => ScrollAnchor | null>(() => null)
-  useEffect(() => {
-    if (conn !== 'open') return
-    if (!active || !Number.isFinite(firstEditTurn)) return
-    const publish = (rows: Map<string, TurnEditRow[]> | null) => {
-      editAnchor.current = captureEditAnchor.current()
-      setTurnEdits({ scope: editScope, rows })
-    }
-    const controller = new AbortController()
-    const { signal } = controller
-    void readTurnEditPages(offset => api<TurnEditsPage>('GET', `/sessions/${encodeURIComponent(id)}/turn-edits${qs({
-      from: firstEditTurn, to: lastEditTurn, diagnostic: diagnosticEdits ? 1 : undefined, offset,
-    })}`, undefined, { signal, timeoutMs: 20_000 }), signal).then(items => {
-      if (signal.aborted) return
-      const rows = new Map<string, TurnEditRow[]>()
-      for (const row of items) {
-        const key = turnFilesKey(row.sessionId, row.turn)
-        const group = rows.get(key) ?? []
-        group.push(row)
-        rows.set(key, group)
-      }
-      publish(rows)
-    }).catch(() => {
-      if (!signal.aborted) publish(null)
-    })
-    return () => controller.abort()
-  }, [active, conn, id, firstEditTurn, lastEditTurn, diagnosticEdits, editScope, runningTurn, session?.turnCount, session?.status, serverBuild, editRetry])
-  const projectedEdits = turnEdits?.scope === editScope ? turnEdits.rows ?? undefined : undefined
-  const incompleteEdits = Number.isFinite(firstEditTurn) && !projectedEdits && (conn !== 'open' || turnEdits?.scope === editScope)
+  const beforeEdits = useCallback(() => { editAnchor.current = captureEditAnchor.current() }, [])
+  const editUrl = (from: number, to: number, live?: number) =>
+    `/sessions/${encodeURIComponent(id)}/turn-edits${qs({ from, to, live, diagnostic: diagnosticEdits ? 1 : undefined })}`
+  const historyVersion = useMemo(() => JSON.stringify([runningTurn, session?.turnCount, session?.status, runningTurn === null && meta?.editRevision,
+    list.filter(m => m.turn !== runningTurn && confirmedEdit(m)).map(m => [m.sessionId, m.id])]),
+    [list, runningTurn, session?.turnCount, session?.status, meta?.editRevision])
+  const historyEdits = useEditPages(editScope, Number.isFinite(firstEditTurn) ? editUrl(firstEditTurn, lastEditTurn) : null,
+    historyVersion, active, conn === 'open', beforeEdits)
+  const live = useMemo(() => liveTurnEdits(tail, id, runningTurn, !!meta?.before, diagnosticEdits, meta?.editRevision),
+    [tail, id, runningTurn, meta?.before, diagnosticEdits, meta?.editRevision])
+  const liveEdits = useEditPages(editScope, runningTurn !== null && live.cursor ? editUrl(runningTurn, runningTurn, runningTurn) : null,
+    live.cursor, active, conn === 'open', beforeEdits)
+  // Keep the live snapshot through turn closing until history catches up.
+  const liveRows = useMemo(() => liveEdits.rows.filter(r => r.sessionId === id &&
+    (r.turn === runningTurn && live.cursor || runningTurn === null && !!historyEdits.note && r.turn === lastEditTurn)),
+    [liveEdits.rows, id, runningTurn, live.cursor, historyEdits.note, lastEditTurn])
+  const liveFiles = useMemo(() => live.cursor && liveRows.length ? supplementEdits(liveRows, live.msgs) : liveRows,
+    [liveRows, live])
+  const liveBehind = !!live.cursor && !liveEdits.note && (liveFiles !== liveRows || !liveRows.length && live.msgs.some(localEdit))
+  const liveNote = liveBehind ? 'Список ещё не подтверждён' : liveEdits.note
+  const projectedEdits = useMemo(() => indexTurnEdits(historyEdits.rows.filter(r => r.turn >= firstEditTurn && r.turn <= lastEditTurn), liveRows, runningTurn),
+    [historyEdits.rows, firstEditTurn, lastEditTurn, liveRows, runningTurn])
   const items = useMemo(() => buildItems(displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits),
     [displayList, runningTurn, newSince, session?.lastActivityAt, quietTurns, session?.compression, mode, projectedEdits])
   const latestTurn = tail.at(-1)?.turn
@@ -442,7 +459,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       const element = transcript.current?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(saved.id)}"]`)
       if (element) placeScroll(el, el.scrollTop + element.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offset)
     } else if (stick.current && !after && expansion.current === null) placeScroll(el, el.scrollHeight)
-  }, [turnEdits, active, after, placeScroll])
+  }, [projectedEdits, active, after, placeScroll])
   const pendingGoto = useRef<{ id: string; offset?: number } | null>(null)
   const showMsg = (mid: string, offset?: number) => {
     viewportAnchor.current = null
@@ -893,19 +910,19 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
               case 'files': return it.turn === runningTurn && it.msgs.at(-1)?.sessionId === id ? null :
                 <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
-                <TurnFiles msgs={it.msgs} cwd={session.cwd} partial /></div>
+                <TurnFiles msgs={it.msgs} cwd={session.cwd} scopeNote={historyEdits.note} /></div>
               case 'recorded-files': return it.turn === runningTurn && it.rows[0]?.sessionId === id ? null :
                 <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>
-                <RecordedTurnFiles rows={it.rows} cwd={session.cwd} sessionId={id} /></div>
+                <RecordedTurnFiles rows={it.rows} cwd={session.cwd} sessionId={id} scopeNote={historyEdits.note} /></div>
               case 'new': return <div key={it.key} className="new-divider" role="separator" aria-label="Новые сообщения"><span>Новое</span></div>
               case 'compacted': return <ContextCommandStatus key={it.key} id={it.id} result={it.result} />
               case 'recovery': return <RecoveryCompletion key={it.key} message={it.m} />
             }
           })}
-          {renderTranscript && incompleteEdits && <small className="muted" role="status">
+          {renderTranscript && (historyEdits.failed || historyEdits.note && conn !== 'open') && <small className="muted" role="status">
             {conn !== 'open' ? 'Обновим список изменений после подключения.' : <>
-              Показаны изменения из загруженных сообщений.{' '}
-              <button type="button" className="link" onClick={() => { setTurnEdits(null); setEditRetry(n => n + 1) }}>Загрузить все изменения</button>
+              Не удалось загрузить список изменений.{' '}
+              <button type="button" className="link" onClick={historyEdits.retry}>Повторить</button>
             </>}
           </small>}
           {after && pageError?.direction === 'after' && <div className="chat-older">
@@ -947,9 +964,13 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             <button type="button" className="link-btn" onClick={() => openScreen('settings')}>Настройки</button>
           </div>}
           <SlowStartHint session={session} />
-          {active && runningTurn !== null && <LiveTurnFiles key={JSON.stringify([id, runningTurn, diagnosticEdits, serverBuild])}
-            sessionId={id} turn={runningTurn} cwd={session.cwd} tail={tail} clipped={!!meta?.before}
-            diagnostic={diagnosticEdits} connected={conn === 'open'} />}
+          {active && runningTurn !== null && <div key={runningTurn} className="latest-turn-files live-turn-files">
+            {liveRows.length ? <RecordedTurnFiles rows={liveFiles} cwd={session.cwd} sessionId={id} scopeNote={liveNote} /> :
+              live.msgs.length ? <TurnFiles msgs={live.msgs} cwd={session.cwd} scopeNote={liveNote} /> : null}
+            {(liveEdits.failed || liveBehind) && <small role="status" className="muted">Не удалось сверить изменения за ход.{' '}
+              <button type="button" className="link" onClick={liveEdits.retry}>Повторить</button>
+            </small>}
+          </div>}
           {!historyRecovery && ((session.continuedTo || session.acpRecovery || session.startBlocked === 'reconciliation' || retryPending ||
             (session.interrupted && (!session.interrupted.dismissedAt || session.interrupted.reason === 'unknown_result') && !running) ||
             (session.status === 'error' && !session.interrupted && !compactError)) ? (

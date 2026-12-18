@@ -9,7 +9,7 @@ import { workerName, workerPlan } from '../../lib/workerName'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, ROLE } from '../../lib/format'
 import { useCurrentTool, useElapsed } from '../../lib/live'
-import { changeReviewLabel, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
+import { answerWaitLabel, changeReviewLabel, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
 import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, gotoMessage, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
 import { mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
@@ -200,9 +200,10 @@ function workerState(s: Session, tool: string, connected: boolean): string {
   if (state === 'queued' || state === 'starting') return state === 'queued' && s.startWait ? `В очереди на запуск: ${s.startWait}` : STATE_LABEL[state]
   const live = s.workerLiveness?.state
   if (live === 'lost') return 'Попытка прервана'
+  if (s.waitingFor === 'answer') return answerWaitLabel(s)
   if (live === 'unverifiable') return 'Процесс не подтверждён'
   if (live === 'settled') return 'Попытка завершена'
-  if (s.waitingForCoordinator || s.pendingPlanQuestions?.length || s.delegatedPermissionId) return 'Ждёт координатора'
+  if (s.delegatedPermissionId) return 'Ждёт решения команды'
   if (state === 'running') return tool ? `Последнее действие: ${toolLabel(tool)}`
     : connected && workerActivityState(s) === 'active' ? STATE_LABEL[state] : 'Процесс не подтверждён'
   return STATE_LABEL[state]

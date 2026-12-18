@@ -1,4 +1,5 @@
 import type { Message } from '../types.ts'
+import { EDIT_TOOL } from '../../../server/chat-diff.js'
 
 export const PAGE_SIZE = 100
 export const WINDOW_SIZE = 300
@@ -39,6 +40,16 @@ export interface TranscriptMeta {
   before: string | null
   first: Message | null
   refs: Message[]
+  editRevision?: number
+}
+
+// A late tool result outside the socket window must still invalidate the edit snapshot.
+export function beforeTranscriptTail(page: TranscriptMeta & { items: Message[] }, msg: Message, position?: number) {
+  const before = position !== undefined ? position < page.offset : !!page.before && msg.at < (page.items[0]?.at ?? 0)
+  if (before && msg.kind === 'tool' && msg.tool && msg.tool.status !== 'running' && EDIT_TOOL.test(msg.tool.name)) {
+    page.editRevision = (page.editRevision ?? 0) + 1
+  }
+  return before
 }
 
 export function withLiveTail(page: MessagePage, tail: Message[], refs: Message[], following = false): MessagePage {

@@ -66,6 +66,43 @@ test('a live coordination question uses the held MCP answer without polling or a
   assert.equal((await x.state()).find(s => s.id === worker.id).queued, 0);
 });
 
+test('a revised plan keeps a coordination question on the same attempt and rejects stale replies', async t => {
+  const x = await setup(t, [['writer', 'Collect the report #hang 60000'], ['next', 'Read it', ['writer']]]);
+  const nodes = await x.begin();
+  const worker = await waitFor(async () => (await x.state()).find(s => s.parentId === x.owner && s.status === 'running' && s.turnCount));
+  const sent = await x.tools(worker.id, 'ask', { question: 'Where to send?', answer_authority: 'coordination' });
+  const question = async () => (await x.list()).find(item => item.id === sent.body.questionId);
+  const original = await question();
+  nodes[1].goal = 'Read it twice';
+  assert.equal((await x.tools(x.owner, 'revise_plan', { revision: 1, nodes })).status, 200);
+  const answer = (caller, reply) => x.tools(caller, 'answer_question', { ...reply, answer: 'Keep in temp' });
+  assert.equal((await answer(x.owner, original.reply)).status, 409);
+  const current = await question();
+  assert.equal(current.reply.plan_revision, 2);
+  assert.equal((await answer(worker.id, current.reply)).status, 403);
+  assert.equal((await answer(x.owner, current.reply)).body.state, 'completed');
+  assert.equal((await answer(x.owner, { question_id: current.id })).body.duplicate, true);
+  assert.equal((await x.tools(x.owner, 'worker_stop', { session_id: worker.id })).body.stopped, true);
+  await waitFor(async () => (await x.node('writer')).state === 'cancelled');
+  nodes[0].goal = 'Collect another report #done ready';
+  assert.equal((await x.tools(x.owner, 'revise_plan', { revision: 2, nodes })).status, 200);
+  assert.equal((await answer(x.owner, { question_id: current.id })).status, 409);
+});
+
+test('a revised plan keeps the original goal when an accepted node is copied from plan_status', async t => {
+  const x = await setup(t, [['a', 'Read ' + 'данные '.repeat(50) + '#done checked'], ['b', 'Check outputs #fail']]);
+  const nodes = await x.begin();
+  await waitFor(async () => (await x.node('a')).state === 'accepted' && (await x.node('b')).state === 'failed');
+  const accepted = await x.node('a');
+  assert.notEqual(accepted.goal, nodes[0].goal);
+  const revised = await x.tools(x.owner, 'revise_plan', { revision: 1, nodes: [
+    { ...nodes[0], goal: accepted.goal }, { ...nodes[1], goal: 'Check again #done ok' },
+  ] });
+  assert.equal(revised.status, 200);
+  assert.equal(revised.body.nodes[0].state, 'accepted');
+  assert.equal(revised.body.nodes[0].attemptId, accepted.attemptId);
+});
+
 test('busy coordinator sees one evidence wake and answers only the dependent asking worker', async (t) => {
   const x = await setup(t, [
     ['fact', 'Read repository contract #slow #done cache.rev: catalog-v2'],

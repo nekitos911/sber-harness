@@ -1,6 +1,6 @@
 import { admissionLabel } from '../../lib/admission'
 import { api, qs } from '../../api'
-import type { TurnEditRow, TurnEditsPage } from '../../../../server/turn-edits.js'
+import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { memo, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ChevronRight, CircleHelp, ClipboardCopy, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
@@ -14,16 +14,16 @@ import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import { turnStartLabel } from '../../lib/turnStart'
 import { backgroundActivity, backgroundActivityRunning } from '../../lib/overview'
-import { dur } from '../../lib/sessionState'
+import { answerWaitLabel, dur, reconnectLabel } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, Session } from '../../types'
 import { ChatDiff } from './ChatDiff'
 import { Disclosure, isMenuKey, PointMenu, type MenuItem } from '../ui'
 import { CopyTextButton } from './MessageActions'
-import { groupRecordedTurnFiles } from './turnItems'
+import { groupRecordedTurnFiles, localEdit } from './turnItems'
 export { buildItems, type Item } from './turnItems'
 import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
-import { backgroundDifference, missingToolResult, pathOf, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { backgroundDifference, missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
 import { compressionActivity, isContextCompacting } from './contextCompaction'
 
 export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[]; diagnostic: boolean; reveal?: string }) {
@@ -133,11 +133,9 @@ interface TurnFile {
 }
 
 function collectEdit(map: Map<string, TurnFile>, message: Message, cwd: string) {
-  const tool = message.tool
-  if (!tool || tool.status !== 'ok' || tool.exitCode || tool.stillRunning) return
-  const edit = chatEditSummary(tool)
-  const path = edit?.file ?? pathOf(tool.input)
-  if (!path || path.length > 2048 || /[\r\n\0]/.test(path) || SERVICE_FILE.test(path)) return
+  const local = localEdit(message)
+  if (!local) return
+  const { file: path, edit } = local
   const key = toolFileKey(path, cwd)
   const file: TurnFile = map.get(key) ?? { file: safeToolText(path), added: 0, removed: 0, unknown: false, edits: [] }
   file.edits.push(message)
@@ -176,59 +174,12 @@ function useTurnFiles(msgs: Message[], cwd: string) {
   return ready?.cwd === cwd && ready.msgs.every((m, i) => m === msgs[i]) ? ready.files : []
 }
 
-function TurnFilesView({ msgs, cwd, partial }: { msgs: Message[]; cwd: string; partial?: boolean }) {
+function TurnFilesView({ msgs, cwd, scopeNote }: { msgs: Message[]; cwd: string; scopeNote?: string }) {
   const files = useTurnFiles(msgs, cwd)
-  return <TurnFilesPanel files={files} cwd={cwd} linked={msgs[0].turn !== msgs.at(-1)?.turn} partial={partial} />
+  return <TurnFilesPanel files={files} cwd={cwd} linked={msgs[0].turn !== msgs.at(-1)?.turn} scopeNote={scopeNote} />
 }
 
-// Most live turns fit in the socket tail. A page crossing, a linked answer or
-// a multi-file tool needs the server's full per-turn projection. Text deltas
-// and scrolling never request the same confirmed edit a second time.
-export const LiveTurnFiles = memo(function LiveTurnFiles({ sessionId, turn, cwd, tail, clipped, diagnostic, connected }: {
-  sessionId: string; turn: number; cwd: string; tail: Message[]; clipped: boolean; diagnostic: boolean; connected: boolean
-}) {
-  const { msgs, needsPage } = useMemo(() => {
-    const msgs: Message[] = []
-    let needsPage = clipped && !!tail.length && tail[0].turn === turn && tail[0].kind !== 'user'
-    for (const m of tail) {
-      if (m.turn !== turn || m.sessionId !== sessionId) continue
-      if (!diagnostic && m.kind === 'user' && m.answerTo) needsPage = true
-      if (m.kind !== 'tool' || !m.tool || toolKind(m.tool.name) !== 'edit' || toolStatus(m.tool) !== 'ok') continue
-      if (!pathOf(m.tool.input) || /^(apply_patch|multiedit)$/i.test(m.tool.name)) needsPage = true
-      msgs.push(m)
-    }
-    return { msgs, needsPage }
-  }, [sessionId, turn, tail, clipped, diagnostic])
-  const [snapshot, setSnapshot] = useState<{ cursor: string; rows: TurnEditRow[] }>()
-  const cursor = needsPage ? JSON.stringify([msgs.length, msgs.at(-1)?.id]) : ''
-  useEffect(() => {
-    if (!cursor || !connected) return
-    const controller = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
-    void (async () => {
-      const rows: TurnEditRow[] = []
-      let offset = 0
-      do {
-        const page = await api<TurnEditsPage>('GET', `/sessions/${encodeURIComponent(sessionId)}/turn-edits${qs({
-          from: turn, to: turn, live: turn, diagnostic: diagnostic ? 1 : undefined, offset,
-        })}`, undefined, { signal })
-        if (!Array.isArray(page?.items) || page.next !== null && (!Number.isSafeInteger(page.next) || page.next <= offset)) return
-        rows.push(...page.items.filter(row => row.sessionId === sessionId && row.turn === turn))
-        offset = page.next ?? 0
-      } while (offset)
-      if (!signal.aborted) setSnapshot({ cursor, rows })
-    })().catch(() => { /* Keep locally confirmed edits visible while the server is unavailable. */ })
-    return () => controller.abort()
-  }, [cursor, connected, sessionId, turn, diagnostic])
-  const complete = needsPage && snapshot?.cursor === cursor && snapshot.rows.length > 0
-  if (!complete && !msgs.length) return null
-  return <div className="latest-turn-files live-turn-files">
-    {complete ? <RecordedTurnFiles rows={snapshot.rows} cwd={cwd} sessionId={sessionId} /> :
-      <TurnFiles msgs={msgs} cwd={cwd} partial={needsPage} />}
-  </div>
-})
-
-export const RecordedTurnFiles = memo(function RecordedTurnFiles({ rows, cwd, sessionId }: { rows: TurnEditRow[]; cwd: string; sessionId: string }) {
+export const RecordedTurnFiles = memo(function RecordedTurnFiles({ rows, cwd, sessionId, scopeNote }: { rows: TurnEditRow[]; cwd: string; sessionId: string; scopeNote?: string }) {
   const files = useMemo(() => groupRecordedTurnFiles(rows, cwd).map((recorded): TurnFile => ({
     file: recorded[0].file,
     added: recorded.reduce((total, row) => total + (row.added ?? 0), 0),
@@ -237,7 +188,7 @@ export const RecordedTurnFiles = memo(function RecordedTurnFiles({ rows, cwd, se
     edits: [],
     recorded,
   })), [rows, cwd])
-  return <TurnFilesPanel files={files} cwd={cwd} linked={rows.some(row => row.sourceTurn !== rows[0].sourceTurn)} sessionId={sessionId} />
+  return <TurnFilesPanel files={files} cwd={cwd} scopeNote={scopeNote} linked={rows.some(row => row.sourceTurn !== rows[0].sourceTurn)} sessionId={sessionId} />
 })
 
 function TurnLineCounts({ added, removed }: { added: number; removed: number }) {
@@ -247,7 +198,7 @@ function TurnLineCounts({ added, removed }: { added: number; removed: number }) 
   </span>
 }
 
-function TurnFilesPanel({ files, cwd, linked, partial, sessionId }: { files: TurnFile[]; cwd: string; linked: boolean; partial?: boolean; sessionId?: string }) {
+function TurnFilesPanel({ files, cwd, linked, scopeNote, sessionId }: { files: TurnFile[]; cwd: string; linked: boolean; scopeNote?: string; sessionId?: string }) {
   const [open, setOpen] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [visibleCount, setVisibleCount] = useState(FILES_PER_PAGE)
@@ -285,12 +236,12 @@ function TurnFilesPanel({ files, cwd, linked, partial, sessionId }: { files: Tur
         onClick={() => { if (open) reset(''); setOpen(!open) }}>
         <FileCode className="turn-file-icon" aria-hidden />
         <span className="turn-files-summary">
-          <span>Изменения за {linked ? 'запрос' : 'ход'} · {files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
+          <span>Изменения за {linked ? 'запрос' : 'ход'} · {scopeNote && 'показано '}{files.length} {plural(files.length, 'файл', 'файла', 'файлов')}</span>
           {counts.complete > 0 && <>{' '}<span className="turn-files-counts">
             <TurnLineCounts added={counts.added} removed={counts.removed} />
             {limited && <> <span className="muted" data-tip={coverageHelp}>по {counts.complete} из {files.length}</span></>}
           </span></>}
-          {partial && <> <span className="muted turn-files-scope">Загружена часть списка файлов</span></>}
+          {scopeNote && <> <span className="muted turn-files-scope">{scopeNote}</span></>}
         </span>
         <ChevronRight className="chev" aria-hidden />
       </button>
@@ -501,10 +452,11 @@ export function ActivityLine({ session, list, runningTurn, waitingTeam }: { sess
   const activity = useMemo(() => activityOf(list.filter(m => m.sessionId === session.id && m.turn === runningTurn), session.lastEventKind, pastText ? 4000 : 0),
     [list, session.id, runningTurn, session.lastEventKind, pastText])
   const text = passive && idleLabel ? idleLabel : session.stopping ? 'Останавливается'
+    : session.acpConnection?.reconnect ? reconnectLabel(session)
     : session.executionQueued ? admissionLabel(reason, session.acpConnection?.waitReason)
       : queued ? 'Ждёт запуска'
       : session.waitingFor === 'auth' || session.phase === 'auth' ? 'Ждёт входа в CLI'
-        : waiting ? session.waitingFor === 'answer' ? session.waitingForCoordinator ? 'Ждёт координатора' : 'Ждёт ответа' : 'Ждёт разрешения'
+        : waiting ? answerWaitLabel(session, false) || 'Ждёт разрешения'
           : isContextCompacting(session) ? compressionActivity(session.compression)
             : unverified ? 'Состояние процесса не подтверждено'
               : starting ? turnStartLabel(session, list.some(m => m.turn === turn && m.from === 'user' && !!m.answerTo))
@@ -543,4 +495,4 @@ export function StallBanner({ session }: { session: Session }) {
 const sameMsgs = (a: Message[], b: Message[]) => a === b || (a.length === b.length && a.every((m, i) => m === b[i]))
 export const TurnHead = memo(TurnHeadView)
 export const ToolRun = memo(ToolRunView, (p, n) => p.cwd === n.cwd && p.live === n.live && p.fresh === n.fresh && p.reveal === n.reveal && sameMsgs(p.msgs, n.msgs))
-export const TurnFiles = memo(TurnFilesView, (p, n) => p.cwd === n.cwd && p.partial === n.partial && sameMsgs(p.msgs, n.msgs))
+export const TurnFiles = memo(TurnFilesView, (p, n) => p.cwd === n.cwd && p.scopeNote === n.scopeNote && sameMsgs(p.msgs, n.msgs))

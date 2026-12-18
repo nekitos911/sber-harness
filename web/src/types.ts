@@ -290,7 +290,8 @@ export interface Session {
   startWait?: number
   cancellableDeliveryIds?: string[]
   executionQueued?: boolean
-  acpConnection?: { state: 'loaded' | 'retiring' | 'reserved' | 'cold'; pid?: number; supportsLoad?: boolean; held?: string | null; waiting: boolean; waitReason: 'memory' | 'capacity' | null; lastEviction: string | null; reloadReason?: 'access' | 'directories' | 'settings' | 'launch' }
+  acpConnection?: { state: 'loaded' | 'retiring' | 'reserved' | 'cold'; pid?: number; supportsLoad?: boolean; held?: string | null; waiting: boolean; waitReason: 'memory' | 'capacity' | null; lastEviction: string | null; reloadReason?: 'access' | 'directories' | 'settings' | 'launch'
+    reconnect?: { attempt: number; limit: number; delayMs: number } }
   sandboxBlocked?: boolean
   sandboxFailure?: 'startup' | 'operation'
   /** while it starts: the last line the agent wrote to stderr since this start (what the start waits for) */

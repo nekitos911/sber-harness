@@ -165,6 +165,11 @@ test('a chat without a task can still have an unread result; active workers take
   assert.equal(work.cat, 'run')
   assert.deepEqual([work.busy, work.attention], [1, 0])
   assert.equal(agentStep(work.who, sessionVisualState(worker)), 'Ждёт координатора')
+  const consent = { ...worker, waitingForCoordinator: false, pendingPlanQuestions: ['consent'] }
+  assert.equal(agentStep(consent, sessionVisualState(consent)), 'Ждёт ответа')
+  const sibling = s('independent', { parentId: 'a', status: 'running', lastEventKind: 'text_delta' })
+  const [team] = rows([{ ...chat, status: 'error' }, worker, sibling])
+  assert.deepEqual(team.kids.map(k => agentStep(k, sessionVisualState(k))).sort(), ['Ждёт координатора', 'Пишет ответ'])
   const [human] = rows([chat, { ...worker, waitingForCoordinator: false }])
   assert.deepEqual([human.cat, human.busy, human.attention], ['you', 0, 1])
 })

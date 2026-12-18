@@ -1,7 +1,7 @@
 // «Обзор» of a chat: its original task, the tree of its helpers, where they worked, its key events. Pure: types only
 // (node --test runs it as is).
 import type { Message, Session, Task } from '../types'
-import { sessionVisualState, STATE_LABEL, teamProgress, type VisualState } from './sessionState.ts'
+import { answerWaitLabel, sessionVisualState, STATE_LABEL, teamProgress, type VisualState } from './sessionState.ts'
 import { toolRunSummary } from './toolRun.ts'
 import { wtKey } from './workContext.ts'
 
@@ -43,10 +43,10 @@ export function workSnapshot(s: Session, messages: Message[], workers: Session[]
   const current = messages.filter(m => m.sessionId === s.id && m.turn === turn)
   const tools = current.filter(m => m.kind === 'tool' && m.tool?.status === 'running')
   const plan = s.orchestrationPlan
-  const delegated = s.waitingForCoordinator || s.pendingPlanQuestions?.length || s.delegatedPermissionId
   const error = state === 'error' || state === 'interrupted'
   // PlanProgress knows which workers are actually running. The first open item may just be waiting.
-  const step = delegated ? 'Ждёт координатора'
+  const step = s.waitingFor === 'answer' ? answerWaitLabel(s)
+    : s.delegatedPermissionId ? 'Ждёт решения команды'
     : state === 'running' && tools.length ? toolRunSummary(tools, true, s.cwd)
     : state === 'idle' ? '' : STATE_LABEL[state]
   const answer = error ? current.findLast(m => m.kind === 'error')

@@ -5,7 +5,7 @@ import { saveDraft } from './lib/draft'
 import { StreamBatch } from './lib/streamBatch'
 import { createWorktreeLoader } from './lib/worktreeLoading'
 import { stateAgents } from './lib/apiShapes'
-import { isHistoryAsk, legacyPage, PAGE_SIZE, pendingMessage, type MessagePage, type PageTarget, type TranscriptMeta, type TranscriptSearch } from './lib/transcriptPages'
+import { beforeTranscriptTail, isHistoryAsk, legacyPage, PAGE_SIZE, pendingMessage, type MessagePage, type PageTarget, type TranscriptMeta, type TranscriptSearch } from './lib/transcriptPages'
 import { applyJobEvent } from './lib/jobs'
 import { applyAgentCatalog, mergeAgentSnapshot, updateCatalogMeta } from './lib/agents'
 import { loadRecovery } from './lib/recovery'
@@ -262,7 +262,7 @@ function legacyRefs(items: Message[], id: string) {
   return refs
 }
 
-function acceptMessage(page: Pick<TranscriptMeta, 'first' | 'refs' | 'offset' | 'before'> & { items: Message[] }, ev: MessageFrame) {
+function acceptMessage(page: TranscriptMeta & { items: Message[] }, ev: MessageFrame) {
   const { msg, position } = ev
   if (page.refs.some((m) => m.id === msg.id) || pendingMessage(msg) || msg.tool?.bgShell?.state === 'running' || isHistoryAsk(msg)) {
     const refs = upsert(page.refs, msg)
@@ -271,7 +271,7 @@ function acceptMessage(page: Pick<TranscriptMeta, 'first' | 'refs' | 'offset' | 
     page.refs = refs.filter((m) => pinned(m) || settled.has(m.id))
   }
   if (msg.id === page.first?.id || (!page.first && msg.kind === 'user')) page.first = msg
-  if (position !== undefined ? position < page.offset : !!page.before && msg.at < (page.items[0]?.at ?? 0)) return
+  if (beforeTranscriptTail(page, msg, position)) return
   const updated = upsert(page.items, msg)
   const trim = Math.max(0, updated.length - PAGE_SIZE)
   page.items = trim ? updated.slice(trim) : updated

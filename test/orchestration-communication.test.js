@@ -563,6 +563,31 @@ test('no_questions preserves one addressed decision, independent steps can proce
   assert.equal(agent.queue.filter(q => q.answerTo === entry.questionId).length, 1);
 });
 
+test('only the asking worker waits when a coordinator loses its connection', async t => {
+  const h = fixture(t);
+  const asker = h.member('waiting');
+  const sibling = h.member('independent');
+  h.owner.status = 'error';
+  h.owner.acpRecovery = { state: 'required', reason: 'unknown_delivery' };
+  const ask = () => h.call(asker.id, 'ask', { question: 'Куда положить отчёт?', answer_authority: 'coordination' });
+  const first = await ask();
+  assert.equal(first.state, 'coordinator');
+  assert.equal((await ask()).questionId, first.questionId);
+  assert.equal(asker.waitingForCoordinator, true);
+  assert.equal(h.owner.queue.filter(item => item.questionWake === first.questionId).length, 1);
+  assert.equal(sibling.waitingForCoordinator ?? false, false);
+  assert.equal(sibling.queue.length, 0);
+  assert.ok(!h.store.db.notifications.some(n => n.questionId === first.questionId));
+  h.owner.acpRecovery = null;
+  h.owner.status = 'idle';
+  const answer = { question_id: first.questionId, answer: 'В папку результатов' };
+  await h.call('lead', 'answer_question', answer);
+  assert.equal((await h.call('lead', 'answer_question', answer)).duplicate, true);
+  assert.equal(asker.waitingForCoordinator, false);
+  assert.equal(asker.queue.filter(item => item.answerTo === first.questionId).length, 1);
+  assert.ok(!h.owner.queue.some(item => item.questionWake === first.questionId));
+});
+
 test('coordination questions go to the owner first, then to the user on explicit escalation', async t => {
   const h = fixture(t);
   const asker = h.member('writer');

@@ -3,9 +3,10 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { historyMessages, parseHistoryFile } from '../../../../server/history.js'
-import { buildItems, groupRecordedTurnFiles, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
+import { buildItems, groupRecordedTurnFiles, indexTurnEdits, liveTurnEdits, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
 import { mcpFailure, toolStatus } from '../../lib/toolRun.ts'
 import { mailDestination } from '../../lib/toolcall.ts'
+import { beforeTranscriptTail, type TranscriptMeta } from '../../lib/transcriptPages.ts'
 import type { Message } from '../../types'
 
 const file = fileURLToPath(new URL('../../../../test/fixtures/history/HASH/chats/session-2026-11-17T09-12-3f2a.json', import.meta.url))
@@ -66,6 +67,15 @@ test('routine worker checkpoints stay in details, warnings stay visible', () => 
   assert.deepEqual(ids('detailed'), ['step', 'repeat', 'stall'])
 })
 
+test('a recovered connection needs no extra event outside diagnostics', () => {
+  const m: Message = { id: 'recovery', sessionId: 'demo', turn: 1, at: 2, kind: 'system', text: 'Контекст восстановлен',
+    recoveryInfo: { status: 'completed', continued: true, confirmationRequired: false, cause: 'connection' } }
+  for (const mode of ['normal', 'detailed', 'diagnostic'] as const) {
+    const items = buildItems([m], null, null, 0, undefined, undefined, mode)
+    assert.deepEqual(items.map(item => item.kind), mode === 'diagnostic' ? ['recovery'] : [])
+  }
+})
+
 test('a structured recovery completion has its own row between calls and preserves the edit footer', () => {
   const tool = { id: 'tool', sessionId: 'demo', turn: 1, at: 1, kind: 'tool', text: '',
     tool: { id: 'read', name: 'read', status: 'ok' } } as Message
@@ -114,6 +124,59 @@ test('a late empty HTTP page does not hide a successful live edit or duplicate a
   ]]])
   const grouped = buildItems([live, reply], null, null, 0, undefined, undefined, 'normal', rows)
   assert.deepEqual(grouped.map(item => item.kind), ['msg', 'msg', 'recorded-files'])
+})
+
+test('a saved page and a newer socket edit share one footer without losing files or counting an edit twice', () => {
+  const edits = ['a', 'b'].map(id => ({ id, sessionId: 'owner', turn: 1, at: 1, kind: 'tool', text: '',
+    tool: { id, name: 'edit', status: 'ok', input: { file_path: id + '.txt' } } } as Message))
+  const saved = { id: 'a', sessionId: 'owner', turn: 1, sourceTurn: 1, file: 'a.txt', added: 1, removed: 0 }
+  const rows = new Map([[turnFilesKey('owner', 1), [saved]]])
+  const items = buildItems(edits, null, null, 0, undefined, undefined, 'normal', rows)
+  const footer = items.at(-1)
+  assert.ok(footer?.kind === 'recorded-files')
+  assert.deepEqual(footer.rows.map(r => r.file), ['a.txt', 'b.txt'])
+  assert.deepEqual(groupRecordedTurnFiles([saved, saved, { ...saved, file: 'b.txt' }], ''), [[saved], [{ ...saved, file: 'b.txt' }]])
+})
+
+test('live requests follow confirmed edits and page boundaries, not streamed text', () => {
+  const edit = (id: string, input: unknown = { file_path: id }): Message => ({
+    id, sessionId: 'owner', turn: 2, kind: 'tool', text: '', at: 1,
+    tool: { id, name: 'edit', status: 'ok', input, output: null },
+  })
+  const cursor = (tail: Message[], clipped = false, diagnostic = false) => liveTurnEdits(tail, 'owner', 2, clipped, diagnostic).cursor
+  const a = edit('a'), b = edit('b')
+  const linked: Message = { ...a, id: 'reply', kind: 'user', from: 'user', answerTo: 'q', tool: undefined }
+  assert.equal(cursor([a]), '')
+  assert.ok(cursor([a], true))
+  assert.ok(cursor([linked, a]))
+  assert.equal(cursor([linked, a], false, true), '')
+  const steer = { ...linked, answerTo: undefined, deliveryVia: 'mcp' as const }
+  assert.ok(cursor([steer, a], true))
+  const page: TranscriptMeta & { items: Message[] } = { offset: 10, before: steer.id, first: null, refs: [], items: [steer, a] }
+  const current = () => liveTurnEdits(page.items, 'owner', 2, true, false, page.editRevision).cursor
+  const prior = current()
+  assert.equal(beforeTranscriptTail(page, { ...b, kind: 'assistant', tool: undefined }, 5), true)
+  assert.equal(current(), prior)
+  assert.equal(beforeTranscriptTail(page, b, 5), true)
+  assert.notEqual(current(), prior)
+  assert.ok(cursor([edit('batch', { file_path: 'a', files: ['a', 'b'] })]))
+  assert.equal(cursor([a, b], true), cursor([a, b, { ...linked, kind: 'assistant', text: 'delta' }], true))
+  assert.notEqual(cursor([a, b], true), cursor([edit('other'), b], true))
+  assert.equal(cursor([a, { ...b, tool: { ...b.tool!, stillRunning: true } }], true), cursor([a], true))
+})
+
+test('the live answer replaces the linked footer only for its own session', () => {
+  const a = { id: 'a', sessionId: 'owner', turn: 1, sourceTurn: 1, file: 'a', added: 1, removed: 0 }
+  const other = { ...a, sessionId: 'other' }
+  const live = [{ ...a, turn: 2 }, { ...a, id: 'b', turn: 2, sourceTurn: 2, file: 'b' }]
+  const indexed = indexTurnEdits([other, a], live, 2)
+  assert.equal(indexed.size, 2)
+  assert.deepEqual(indexed.get(turnFilesKey('other', 1)), [other])
+  assert.deepEqual(indexed.get(turnFilesKey('owner', 2)), live)
+  // A disconnect brings back the loading note after the final history has already arrived.
+  const final = [...live, { ...live[1], id: 'c', file: 'c' }]
+  assert.deepEqual(indexTurnEdits(final, live, null).get(turnFilesKey('owner', 2)), final)
+  assert.deepEqual(indexTurnEdits([a], live, null).get(turnFilesKey('owner', 2)), live)
 })
 
 test('CLI history without turn ends at the recorded ReadFile call', () => {

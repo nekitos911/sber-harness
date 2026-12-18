@@ -6,6 +6,18 @@ export type VisualState =
 
 export type IndicatorState = VisualState | 'kids' | 'unknown' | 'verifying' | 'reported' | 'dependency' | 'blocked'
 
+export function reconnectLabel(s: Pick<Session, 'acpConnection'>) {
+  const progress = s.acpConnection?.reconnect
+  return progress ? `Переподключение ${progress.attempt}/${progress.limit}` : ''
+}
+
+// pendingPlanQuestions also includes decisions reserved for the user.
+export function answerWaitLabel(s: Pick<Session, 'waitingFor' | 'waitingForCoordinator'>, compact = true) {
+  if (s.waitingFor !== 'answer') return ''
+  if (!s.waitingForCoordinator) return 'Ждёт ответа'
+  return compact ? 'Ждёт координатора' : 'На паузе · ждёт ответа координатора'
+}
+
 type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait' | 'turnCount' | 'incompleteTurn' | 'incompleteReason'>>
 
 export function missingReply(s: StateInput) {

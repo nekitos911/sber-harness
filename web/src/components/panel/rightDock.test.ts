@@ -50,6 +50,8 @@ test('обзор не выдаёт первый шаг за текущую ра�
 test('coordinator waits and errors carry distinct labels', () => {
   const waiting = chat('worker', { waitingFor: 'answer', waitingForCoordinator: true })
   assert.equal(workSnapshot(waiting, [], []).step, 'Ждёт координатора')
+  assert.equal(workSnapshot({ ...waiting, waitingForCoordinator: false, pendingPlanQuestions: ['consent'] }, [], []).step, 'Ждёт ответа')
+  assert.equal(workSnapshot({ ...waiting, status: 'running', waitingFor: null }, [], []).step, 'работает')
   const failed = chat('worker', { status: 'failed', report: { status: 'failed', summary: 'Сбой проверки', at: 1 } })
   assert.equal(workSnapshot(failed, [], []).label, 'Ошибка')
   assert.equal(workSnapshot(failed, [], []).result, 'Сбой проверки')

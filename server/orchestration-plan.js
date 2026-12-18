@@ -499,11 +499,14 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         }
       }
       if (!retryMcp && signature === plan.signature) { tick(); return plan; }
-      const previous = new Map(JSON.parse(plan.signature).map((node) => [node.id, JSON.stringify(node)]));
-      const next = new Map(nodes.map((node) => [node.id, node]));
-      const affected = new Set(plan.nodes.filter((node) => previous.get(node.id) !== JSON.stringify(next.get(node.id))).map((node) => node.id));
+      // plan_status spells out the default responsibility even when the author omitted it.
+      const definition = node => [node.id, JSON.stringify({ teamRole: teamRole(node).teamRole, ...node })];
+      const previous = new Map(JSON.parse(plan.signature).map(definition));
+      const next = new Map(nodes.map(definition));
+      const affected = new Set(plan.nodes.filter((node) => previous.get(node.id) !== next.get(node.id)).map((node) => node.id));
       if (retryMcp) affected.add(retryMcp);
       for (const node of nodes) if (!previous.has(node.id)) affected.add(node.id);
+      if (!affected.size && nodes.every((node, i) => node.id === plan.nodes[i].id)) { tick(); return plan; }
       let changed;
       do {
         changed = false;

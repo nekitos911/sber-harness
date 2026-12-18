@@ -5,16 +5,20 @@ import { test } from 'node:test';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
-async function openTurn(t, { strategy = 'adaptive', solo = false } = {}) {
+async function openTurn(t, { strategy = 'adaptive', solo = false, approvalMode = 'default', summary = false } = {}) {
   const root = tmpDir();
   const cwd = path.join(root, 'notes');
   fs.mkdirSync(cwd);
   fs.writeFileSync(path.join(cwd, 'index.txt'), 'Index\n');
   fs.writeFileSync(path.join(cwd, 'example.txt'), 'Example\n');
+  // Keep the summary's own MCP lease alive after the original request finishes.
+  const command = [process.execPath, '--input-type=module', '-e',
+    `if (process.argv.some(arg => arg.includes('План: принято'))) await new Promise(resolve => setTimeout(resolve, 25000));
+     await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)});`, '--', 'mock-agent'];
   const h = await startTestServer({
     workspaces: { root, repos: [] },
     orchestration: { strategy, maxActiveWorkers: 4, maxWorkersPerTask: 3 },
-    agents: { gigacode: { enabled: false }, mock: { userHooks: false, spawnGapMs: 0 } },
+    agents: { gigacode: { enabled: false }, mock: { userHooks: false, spawnGapMs: 0, ...(summary && { command }) } },
   });
   t.after(async () => { await h.close(); rmrf(root); });
   const api = async (method, route, args, expected = 200, headers) => {
@@ -24,9 +28,9 @@ async function openTurn(t, { strategy = 'adaptive', solo = false } = {}) {
   };
   const project = await api('POST', '/api/workspaces', { path: cwd });
   const chat = await api('POST', '/api/sessions', {
-    kind: 'chat', agent: 'mock', workspaceId: project.id, cwd, approvalMode: 'default',
+    kind: 'chat', agent: 'mock', workspaceId: project.id, cwd, approvalMode,
   });
-  const text = 'Update the index and its separate spelling example.' + (solo ? ' Work alone.' : '') + '\n#hang 25000';
+  const text = 'Update the index and its separate spelling example.' + (solo ? ' Work alone.' : '') + '\n#hang ' + (summary ? 3000 : 25000);
   const messages = '/api/sessions/' + chat.id + '/messages';
   await api('POST', messages, { text, clientMessageId: 'original-request', deliveryMode: 'queue', manualSend: true });
   const sessions = async () => (await api('GET', '/api/state')).sessions;
@@ -38,8 +42,9 @@ async function openTurn(t, { strategy = 'adaptive', solo = false } = {}) {
   assert.ok(!owner.parentId && !owner.routingId && !owner.taskId && !owner.workflow);
   const source = (await api('GET', messages)).find(m => m.kind === 'user' && m.text === text);
   assert.ok(source);
-  const headers = { 'x-harness-token': deriveMcpToken(h.srv.token, owner.id, owner.mcpLease.id), 'x-harness-session': owner.id };
-  const tool = (name, args, expected) => api('POST', '/api/agent/' + name, args, expected, headers);
+  const headers = actor => ({ 'x-harness-token': deriveMcpToken(h.srv.token, actor.id, actor.mcpLease.id), 'x-harness-session': actor.id });
+  const tool = (name, args, expected, actor = owner) => api('POST', '/api/agent/' + name, args, expected, headers(actor));
+  const names = async () => (await api('GET', '/api/agent/tools', undefined, 200, headers(owner))).map(t => t.name);
   const children = async () => (await sessions()).filter(s => s.parentId === owner.id);
   const plan = () => tool('plan_status', {});
   const waitNode = (id, state) => waitFor(async () => {
@@ -69,8 +74,47 @@ async function openTurn(t, { strategy = 'adaptive', solo = false } = {}) {
     goal: 'Correct the spelling in the separate example.\n#hang 25000',
     acceptance: ['The example spelling is corrected'],
   };
-  return { owner, source, tool, plan, children, waitNode, assessLocalEdit, assertSameTurn, lateFix };
+  return { owner, source, tool, plan, children, waitNode, assessLocalEdit, assertSameTurn, lateFix, names, lead, api, messages };
 }
+
+for (const summary of [false, true]) test('adaptive retry keeps accepted work on ' + (summary ? 'plan summary' : 'original request'), async t => {
+  const { owner, names, tool, assessLocalEdit, lateFix, lead, api, messages } = await openTurn(t, { approvalMode: 'auto', summary });
+  assert.ok((await names()).includes('retry_plan_nodes'));
+  const args = { revision: 1, node_ids: ['check'] };
+  await tool('retry_plan_nodes', args, 409);
+  await assessLocalEdit();
+  const nodes = [{ id: 'list', goal: 'Read notes.\n#done listed' }, { id: 'check', goal: 'Check examples.\n#fail' }]
+    .map(node => ({ ...node, access: 'read', workspaceId: lateFix.workspaceId, acceptance: ['checked'] }));
+  const plan = await tool('submit_plan', { nodes });
+  const actor = await waitFor(async () => {
+    const s = await lead();
+    if (!s.orchestrationPlan?.settledAt || !s.pid || !s.mcpLease) return;
+    if (!summary) return s.turnCount === owner.turnCount && s;
+    return (await api('GET', messages)).some(m => m.turn === s.turnCount && m.clientMessageId === 'plan-summary-' + plan.id + '-1') && s;
+  }, { what: 'live owner after settlement' });
+  const status = () => tool('plan_status', {}, 200, actor);
+  const before = await waitFor(async () => {
+    const current = await status();
+    return current.nodes[1].retryable && current;
+  });
+  assert.deepEqual(before.nodes.map(n => n.state), ['accepted', 'failed']);
+  if (summary) {
+    const history = await api('GET', messages);
+    assert.ok(!history.some(m => m.turn === actor.turnCount && m.runInfo?.rootShell));
+    assert.equal(history.filter(m => m.kind === 'user' && m.from === 'user').length, 1);
+    await api('PATCH', '/api/sessions/' + owner.id, { autonomy: 'consult' });
+    assert.ok(!(await status()).retry);
+    await tool('retry_plan_nodes', args, 403, actor);
+    await api('PATCH', '/api/sessions/' + owner.id, { autonomy: 'independent' });
+  }
+  assert.deepEqual(before.retry, { tool: 'retry_plan_nodes', ...args });
+  const after = await tool('retry_plan_nodes', args, 200, actor);
+  assert.equal(after.revision, 2);
+  assert.equal(after.nodes[0].state, 'accepted');
+  assert.equal(after.nodes[0].attemptId, before.nodes[0].attemptId);
+  assert.equal(after.nodes[1].retryOfAttempt, before.nodes[1].attemptId);
+  assert.equal(after.nodes[0].sessionId, before.nodes[0].sessionId);
+});
 
 test('adaptive local edit can submit one newly discovered fix in the same live turn', async t => {
   const { owner, tool, children, waitNode, assessLocalEdit, assertSameTurn, lateFix } = await openTurn(t);
@@ -130,8 +174,9 @@ test('a late plan revision adds one fix and preserves running and accepted attem
 });
 
 test('explicit delegation=solo prevents late implementation delegation', async t => {
-  const { tool, plan, children, assessLocalEdit, assertSameTurn, lateFix } = await openTurn(t, { solo: true });
+  const { tool, plan, children, assessLocalEdit, assertSameTurn, lateFix, names } = await openTurn(t, { solo: true, approvalMode: 'auto' });
   const route = await assessLocalEdit();
+  assert.ok(!(await names()).includes('retry_plan_nodes'));
   const rejected = await tool('submit_plan', { nodes: [lateFix], scopeFromNodes: true }, 409);
   assert.match(rejected.error, /просит работать одному/);
   assert.equal((await plan()).hasPlan, false);
@@ -140,7 +185,8 @@ test('explicit delegation=solo prevents late implementation delegation', async t
 });
 
 test('an explicit solo strategy prevents adaptive team selection during the live turn', async t => {
-  const { owner, source, tool, plan, children, assertSameTurn } = await openTurn(t, { strategy: 'solo' });
+  const { owner, source, tool, plan, children, assertSameTurn, names } = await openTurn(t, { strategy: 'solo' });
+  assert.ok(!(await names()).includes('retry_plan_nodes'));
   assert.equal(owner.workRoute.preference, 'solo');
   assert.equal(owner.workRoute.executionMode, 'solo');
   assert.equal(owner.workRoute.assessmentPending, false);

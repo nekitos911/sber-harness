@@ -1,5 +1,5 @@
 import type { ExecutionBudget, Message, Notification, Session, Task } from '../types'
-import { workflowStage, type VisualState } from './sessionState.ts'
+import { answerWaitLabel, workflowStage, type VisualState } from './sessionState.ts'
 import { admissionLabel } from './admission.ts'
 import { doneForReview } from './pending.ts'
 
@@ -35,7 +35,7 @@ export function resultLabel(task: Task | undefined, state: VisualState) {
 /** Only use a cached tool from this turn. Opening the board must not load every transcript. */
 export function agentStep(s: Session, state: VisualState, reason?: ExecutionBudget['waitReasons'][string], last?: Message) {
   if (s.cliPending) return 'В журнале CLI ещё нет результата'
-  if (state === 'waiting_answer' && (s.waitingForCoordinator || s.pendingPlanQuestions?.length)) return 'Ждёт координатора'
+  if (state === 'waiting_answer') return answerWaitLabel(s)
   if (state === 'waiting_permission' && s.delegatedPermissionId) return 'Ждёт решения команды'
   if (state === 'queued') {
     if (s.startWait && !s.executionQueued) return `В очереди на запуск · №${s.startWait}`

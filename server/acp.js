@@ -18,7 +18,7 @@ import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
 import { nativeWritePath, safeNativeRead, readWorkspaceText } from './workspace-operations.js';
-import { acpFailureDisposition, retryCompression } from './acp-recovery.js';
+import { acpFailureDisposition, connectAcp, retryCompression } from './acp-recovery.js';
 import { acpModelCatalogue, catalogueHit } from './models.js';
 
 const PROTOCOL_VERSION = 1;
@@ -1288,6 +1288,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let stderrStart = 0;
     let cancelTimer;
     let compressionController;
+    const connectionController = new AbortController();
     const tools = o.compressionRetry || o.inspectOnDisconnect ? compressionTools() : null;
     let settle;
     const usage = o.tokenUsage ?? turnTokenUsage();
@@ -1302,7 +1303,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     };
     (async () => {
       try {
-        c = await ensure({ ...o, cancelled: () => stop });
+        const connect = () => ensure({ ...o, cancelled: () => stop || connectionController.signal.aborted });
+        c = o.reconnect ? await connectAcp(connect, { ...o.reconnect, signal: connectionController.signal }) : await connect();
         if (c.turn) {
           c = null;
           throw new Error('В текущей ACP-сессии ещё выполняется запрос');
@@ -1608,6 +1610,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       stop() {
         if (stop) return;
         stop = true;
+        connectionController.abort();
         compressionController?.abort();
         res.stopped = true;
         if (!prompting) {
@@ -1630,6 +1633,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       },
       detach() {
         res.detached = true;
+        connectionController.abort();
         compressionController?.abort();
         drop(o.sid);
         settle(res);

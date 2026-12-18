@@ -1,5 +1,5 @@
 import type { ExecutionBudget, Session, SessionPlan } from '../types'
-import { isSettledTeamPlan, PLAN_STATE, type IndicatorState } from './sessionState.ts'
+import { answerWaitLabel, isSettledTeamPlan, PLAN_STATE, type IndicatorState } from './sessionState.ts'
 import { admissionLabel } from './admission.ts'
 
 export { isSettledTeamPlan }
@@ -56,7 +56,7 @@ export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitR
   }
   if (node.state === 'running' && s) {
     if (s.waitingFor === 'permission') return fact('attention', 'waiting_permission', 'ждёт разрешения')
-    if (s.waitingFor === 'answer' || s.openQuestionCount) return fact('attention', 'waiting_answer', 'ждёт ответа')
+    if (s.waitingFor === 'answer' || s.openQuestionCount) return fact('attention', 'waiting_answer', answerWaitLabel(s) || 'ждёт ответа')
     if (s.waitingFor === 'auth' || s.phase === 'auth') return fact('attention', 'auth', 'требуется вход')
     if (s.interrupted || s.workerLiveness?.state === 'lost') return fact('interrupted', 'interrupted', 'попытка прервана')
     if (s.status === 'stopped' || s.report?.status === 'stopped') return fact('stopped', 'stopped', 'исполнитель остановлен')

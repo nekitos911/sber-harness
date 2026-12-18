@@ -80,7 +80,10 @@ export function canCallTool(name, caller, { owner = false, planning = false } = 
   // the current plan owner, active request, attempts and revision at call time.
   if (name === 'retry_plan_nodes') return !planning && !!caller && !caller.parentId && !caller.plan &&
     (caller.orchestrationPlan ? caller.orchestrationPlan.owner === caller.id :
-      caller.role === 'coordinator' && canCallTool('submit_plan', caller, { owner, planning })) &&
+      (caller.role === 'coordinator' || ordinaryChat(caller) && caller.role === 'solo' &&
+        caller.workRoute?.preference === 'adaptive' && !caller.workAssessment?.solo && caller.autonomy !== 'consult' &&
+        !caller.atRoot && !caller.routingId && !caller.taskId && !caller.profile && !caller.readOnly) &&
+      canCallTool('submit_plan', caller, { owner, planning })) &&
     !caller.stopping && !caller.interrupted && !caller.acpRecovery &&
     !caller.investigationOnly && !caller.startBlocked && caller.approvalMode !== 'plan' && caller.delegatedApprovalMode !== 'plan' &&
     canCallTool('revise_plan', caller, { owner, planning });

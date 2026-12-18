@@ -1,7 +1,16 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
+import { answerWaitLabel, changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
+
+test('only an active coordination question pauses the worker in chat', () => {
+  const waiting = { waitingFor: 'answer', waitingForCoordinator: true } as const
+  assert.equal(answerWaitLabel(waiting, false), 'На паузе · ждёт ответа координатора')
+  assert.equal(answerWaitLabel(waiting), 'Ждёт координатора')
+  assert.equal(answerWaitLabel({ ...waiting, waitingFor: 'permission' }), '')
+  assert.equal(answerWaitLabel({ ...waiting, waitingFor: null }), '')
+  assert.equal(answerWaitLabel({ waitingFor: 'answer' }, false), 'Ждёт ответа')
+})
 
 test('only an observed review of this turn shows up, and a report is not an approval', () => {
   const review = { turn: 2, state: 'reported', at: 1, reviewerId: 'w' } as const

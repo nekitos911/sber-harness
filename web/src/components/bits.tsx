@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Activity, ClipboardCheck, GitMerge, SearchCheck, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
-import { missingReply, sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
+import { answerWaitLabel, missingReply, sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
 // CSS restarts an animation after display:none. Anchor each new instance to
@@ -17,12 +17,13 @@ if (typeof document !== 'undefined') {
   })
 }
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'report' | 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'report' | 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'waitingForCoordinator' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending'>>
 
 function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   if (s.cliPending) return { state: 'unknown' as const, label: 'В журнале CLI ещё нет результата' }
   const shells = s.bgShells?.length ?? 0
   const state = sessionIndicatorState(s, kidsWorking > 0 || shells > 0)
+  if (s.waitingFor === 'answer') return { state, label: answerWaitLabel(s) }
   if (state === 'done' && s.report?.verdict === 'INCONCLUSIVE') {
     return { state: 'reported' as const, label: s.report.reason || 'Отчёт получен. Требуется повторное ревью.' }
   }

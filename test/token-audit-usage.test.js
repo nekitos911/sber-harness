@@ -40,9 +40,29 @@ function transcript(t) {
   t.after(async () => { await api.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
   const r = api.runtime(s.id);
   Object.assign(r, { turn: 1, running: true, cur: { tools: new Map(), subTools: new Map() } });
-  return { s, r, profile: catalog.windowProfile(s.agent), push: event => api.applyEvent(s, event), finish: () => api.finishTurn(s,
+  return { s, r, api, catalog, store, profile: catalog.windowProfile(s.agent), push: event => api.applyEvent(s, event), finish: () => api.finishTurn(s,
     { turn: 1, sawResult: false, code: 1, eventCount: 5, stderrTail: '' }) };
 }
+
+test('one early checkpoint per measured high turn, with no mid-command compression or repeated hints', t => {
+  const { s, r, api, catalog, store, profile, push } = transcript(t);
+  const saved = [];
+  store.flushTurn = id => saved.push(id);
+  const usage = contextTokens => push({ type: 'usage', contextTokens, input: 20, output: 1 });
+  usage(110000); // configured size alone isn't a measurement
+  assert.deepEqual(saved, []);
+  assert.ok(catalog.rememberWindow(s.agent, 'Sample', { limit: 128000, precision: 'exact' }, profile));
+  usage(95999);
+  assert.deepEqual(saved, []);
+  usage(96000);
+  usage(117000);
+  assert.deepEqual(saved, [s.id]);
+  assert.match(api.currentPlanAdvice(s), /контекст/iu);
+  assert.equal(api.currentPlanAdvice(s), undefined);
+  assert.equal(r.running, true);
+  assert.deepEqual(s.queue, []);
+  assert.equal(s.compression, undefined);
+});
 
 for (const complete of [true, false]) test('recorded headless steps survive ' + (complete ? 'matching result' : 'synthetic cutoff'), t => {
   const { s, push, finish } = transcript(t);

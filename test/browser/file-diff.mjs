@@ -104,6 +104,9 @@ try {
   await waitFor(() => evaluate('window.fixture.store.getState().loaded'), { what: 'workspace loaded' });
   await evaluate('fixture.store.setState({ panel: false }); fixture.store.openWorktreeOverview(fixture.tab.cwd)');
   await waitFor(() => evaluate('!!fixture.store.getState().git[fixture.store.wtKey(fixture.tab.cwd)]?.status'), { what: 'initial status' });
+  // A progressive preview still owes one stats request. Measure only requests made by the viewer.
+  if (!baseline) await waitFor(() => evaluate('!!fixture.store.getState().git[fixture.store.wtKey(fixture.tab.cwd)]?.status?.totals'),
+    { what: 'initial line counts' });
   const visible = '.tabpanel:not([hidden]) .diff-table [data-k="add"]';
   const snapshot = () => evaluate(`performance.getEntriesByType('resource').map(e => {
     const u = new URL(e.name);

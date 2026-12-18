@@ -86,10 +86,46 @@ export function acpFailureDisposition(result, now = Date.now()) {
   if (status === 403) return { kind: 'permission' };
   if (status === 400 || [-32600, -32601, -32602].includes(failure?.code)) return { kind: 'invalid' };
   if (result.promptSent || result.promptActivity || result.sideEffectPossible) return null;
-  if (status === 429 || [500, 502, 503, 504].includes(status) || result.startTransportFailure) {
+  if (status === 429 || [500, 502, 503, 504].includes(status) || result.startTransportFailure ||
+      failure?.method === 'session/load' && connectionRetry({ rpcFailure: failure }, 1)) {
     return { kind: 'retryable', retryAt: acpRetryAt(failure, now) };
   }
   return null;
+}
+
+// Retry only the handshake. This function never receives a prompt or a tool call.
+const CONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000];
+export function connectionRetry(error, attempt) {
+  // An unresponsive process already has a bounded startup retry that releases its slot.
+  if (!error || error.stopped || error.action || error.credentials || error.errorCode || error.rpcTimedOut ||
+      !Number.isInteger(attempt) || attempt < 1 || attempt > CONNECT_DELAYS.length) return null;
+  const f = error.rpcFailure;
+  if (f) {
+    if (!['initialize', 'session/new', 'session/load'].includes(f.method) || f.retryAfter != null) return null;
+    const status = acpHttpStatus(f);
+    if (![502, 503, 504].includes(status) && !(status == null && f.code === -32603 &&
+        /^Internal error: Connection error\.?$/i.test([f.message, f.details].filter(Boolean).join(': ').trim()))) return null;
+  } else if (!error.transportClosed && !/^(ECONNRESET|EPIPE|ETIMEDOUT)$/.test(error.code ?? '')) return null;
+  return { attempt, limit: CONNECT_DELAYS.length, delayMs: CONNECT_DELAYS[attempt - 1] };
+}
+
+export async function connectAcp(connect, { signal, progress, allow, used = 0 }) {
+  let attempts = used;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      try { return await connect(); }
+      catch (error) {
+        const next = connectionRetry(error, attempts + 1);
+        if (!next || signal.aborted || !allow(error)) throw error;
+        attempts++;
+        progress(next);
+        await delay(next.delayMs, undefined, { signal });
+      }
+    }
+  } finally {
+    if (attempts !== used) progress(null);
+  }
 }
 
 const COMPRESSION_DELAYS = [2000, 5000];
@@ -313,9 +349,27 @@ function historyText(m) {
   return m.text || '';
 }
 
+// Only a standalone successful history page is redundant. Keep errors and appended delivery blocks.
+function historyPageResult(m) {
+  const tool = m.tool;
+  if (m.kind !== 'tool' || m.link || tool?.status !== 'ok' || tool.exitCode || tool.stillRunning || tool.unconfirmed ||
+      tool.isError || tool.observation?.isError || tool.outputTruncated || tool.mcpIdentityConflict || tool.mcpCall ||
+      !/^(?:mcp__harness__|harness\.)read_chat_history$/.test(tool.name) || typeof tool.output !== 'string') return false;
+  try {
+    const page = JSON.parse(tool.output);
+    return Array.isArray(page?.entries) && (page.next === null || typeof page.next === 'string') &&
+      Object.keys(page).length === 2;
+  } catch { return false; }
+}
+
 /** The cursor identifies a stable message and the offset of a bounded chunk inside it. */
-export function pageChatHistory(messages, { scope = 'all', cursor = null } = {}, parentId) {
-  const relevant = scope === 'requirements' ? messages.filter(m => isRequirement(m, parentId)) : messages;
+export function pageChatHistory(messages, { scope = 'all', cursor = null, message_id: messageId } = {}, parentId) {
+  let relevant = scope === 'requirements' ? messages.filter(m => isRequirement(m, parentId)) : messages;
+  if (messageId !== undefined) {
+    const selected = relevant.find(m => m.id === messageId);
+    if (!selected) throw Object.assign(new Error('Сообщение не найдено'), { status: 404 });
+    relevant = [selected];
+  }
   const [id, rawOffset] = String(cursor ?? '').split(':');
   let index = cursor ? relevant.findIndex((m) => m.id === id) : 0;
   let offset = Number(rawOffset || 0);
@@ -324,10 +378,14 @@ export function pageChatHistory(messages, { scope = 'all', cursor = null } = {},
   let budget = 10000;
   for (; index < relevant.length && budget > 0 && entries.length < 24; index++, offset = 0) {
     const m = relevant[index];
-    const text = redactHistory(historyText(m));
+    const omitted = messageId === undefined && offset === 0 && scope === 'all' && historyPageResult(m);
+    const text = omitted ? m.tool.name + '\nok' : redactHistory(historyText(m));
+    // Keep the receipt on a single page. Nonzero offsets resume older, unabridged results.
+    if (omitted && text.length > budget) break;
     if (offset > text.length) throw Object.assign(new Error('Курсор истории устарел'), { status: 409 });
     const part = text.slice(offset, offset + budget);
-    entries.push({ id: m.id, turn: m.turn, at: m.at, kind: m.kind, from: m.from, offset, text: part });
+    entries.push({ id: m.id, turn: m.turn, at: m.at, kind: m.kind, from: m.from, offset, text: part,
+      ...(omitted && { outputOmitted: true }) });
     budget -= part.length;
     if (offset + part.length < text.length) return { entries, next: `${m.id}:${offset + part.length}` };
   }

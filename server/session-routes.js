@@ -4,7 +4,7 @@ import { redactHistory } from './acp-recovery.js';
 import { gigaHookActivity } from './launchers.js';
 import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard, outsideClipboard } from './clipboard-attachments.js';
 import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch, transcriptSkillActivity } from './transcript-view.js';
-import { transcriptTurnEdits, transcriptTurnEditPreview, turnEditDiffReader } from './turn-edits.js';
+import { createTurnEditPager, transcriptTurnEditPreview, turnEditDiffReader } from './turn-edits.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
 import { exactTaskIntent, hasTaskLink } from './task-intent.js';
@@ -171,18 +171,20 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     const session = sessions.get(params.id);
     return gigaHookActivity(session, config.agents[session.agent]);
   });
+  const turnEditPage = createTurnEditPager();
   route('GET', '/api/sessions/:id/turn-edits', async ({ params, query }) => {
     const session = sessions.get(params.id);
     const reader = await turnEditDiffReader();
-    const list = sessions.messages(params.id);
     if (query.message !== undefined) {
+      const list = sessions.messages(params.id);
       const m = list[sessions.messageIndex(params.id, query.message)] ?? fail(404, 'Сообщение не найдено');
       return { lines: transcriptTurnEditPreview(m, query.file, session.cwd, reader) };
     }
     const runningTurn = session.status === 'running' && !session.turnClosing ? session.turnCount : null;
     const live = runningTurn != null && Number(query.live) === runningTurn &&
       Number(query.from) === runningTurn && Number(query.to) === runningTurn;
-    return transcriptTurnEdits(list, query, session.cwd, reader, live ? null : runningTurn) ?? fail(400, 'Некорректный диапазон ходов');
+    return turnEditPage(params.id, query, () => sessions.messages(params.id), session.cwd, reader, live ? null : runningTurn)
+      ?? fail(400, 'Некорректный диапазон ходов');
   });
   route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
     const list = sessions.messages(params.id);

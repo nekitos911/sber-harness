@@ -3,6 +3,7 @@ import test from 'node:test';
 import { transcriptPage } from '../server/transcript-view.js';
 import { transcriptTurnEdits, transcriptTurnEditPreview, turnEditDiffReader } from '../server/turn-edits.js';
 import { registerSessionRoutes } from '../server/session-routes.js';
+import { editorTargets } from '../server/launchers.js';
 
 const reader = await turnEditDiffReader();
 
@@ -122,4 +123,44 @@ test('the projection pages by rows, including a single large tool call', () => {
   assert.deepEqual([first.items.length, second.items.length, third.items.length], [100, 100, 10]);
   assert.equal(third.next, null);
   assert.deepEqual([...first.items, ...second.items, ...third.items].map(row => row.file), paths);
+});
+
+test('a late parallel edit cannot shift a page, and a fresh snapshot includes it', async () => {
+  const pending = write('early', 1, 'early.js', { status: 'running' });
+  const batch = Array.from({ length: 205 }, (_, i) => write('m' + i, 1, i + '.js'));
+  const list = [pending, ...batch];
+  let reads = 0;
+  const sessions = {
+    get: () => ({ cwd, status: 'running', turnCount: 1 }),
+    messages: () => { reads++; return list; },
+  };
+  const routes = new Map();
+  registerSessionRoutes({ route: (method, path, handler) => routes.set(path, handler), sessions, intake: {} });
+  const get = (offset, snapshot, id = 'sample') => routes.get('/api/sessions/:id/turn-edits')({
+    params: { id }, query: { from: '1', to: '1', live: '1', offset: String(offset), snapshot },
+  });
+  const first = await get(0);
+  assert.ok(first.snapshot);
+  pending.tool.status = 'ok';
+  batch[170].tool = { ...batch[170].tool, input: { file_path: 'later.js' } };
+  await assert.rejects(get(100, first.snapshot, 'other'), { status: 409 });
+  await assert.rejects(get(100, 'expired'), { status: 409 });
+  const second = await get(first.next, first.snapshot);
+  assert.equal(second.items[70].file, '170.js');
+  assert.deepEqual(await get(first.next, first.snapshot), second);
+  const last = await get(second.next, first.snapshot);
+  assert.equal(last.next, null);
+  assert.deepEqual(await get(second.next, first.snapshot), last);
+  assert.equal(reads, 1);
+  assert.deepEqual([...first.items, ...second.items, ...last.items].map(r => r.id), batch.map(m => m.id));
+  assert.equal((await get(0)).items[0].id, 'early');
+});
+
+test('End of File is ignored for display only, including CRLF and string inputs', () => {
+  const patch = '*** Begin Patch\n*** Update File: a.js\n@@\n-old\n+new\n*** End of File\n*** Add File: b.js\n+tail\n*** End Patch';
+  for (const input of [patch, { patch }, { input: patch.replaceAll('\n', '\r\n') }, { patchText: patch }]) {
+    const m = write('patch', 1, '', { name: 'apply_patch', input });
+    assert.deepEqual(transcriptTurnEdits([m], { from: 1, to: 1 }, cwd).items.map(r => r.file), ['a.js', 'b.js']);
+    assert.deepEqual(editorTargets('apply_patch', input), []);
+  }
 });

@@ -3,6 +3,7 @@ import { Check, ChevronRight, CircleAlert, CirclePause, GitCompareArrows, GitPul
 import { api, ApiError, errorText } from '../../api'
 import { openScreen, openSession, setState, showPanel, toast, upsertSession, useStore } from '../../store'
 import { useCountdown } from '../../lib/live'
+import { reconnectLabel } from '../../lib/sessionState'
 import { continueInNewChat, NEW_CLI_SESSION_TIP } from '../../lib/sessionActions'
 import type { Message, Session } from '../../types'
 import { Button } from '../ui'
@@ -82,6 +83,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   const compression = recovery && session.lastCompression?.turn === recovery.turn && session.lastCompression.state === 'failed'
     ? compressionDetail(session.lastCompression) : null
   const workingTitle = session.stopping ? 'Останавливаем сверку'
+    : session.acpConnection?.reconnect ? reconnectLabel(session)
     : waitReason === 'memory_sample' ? 'Проверяем доступную память для сверки'
     : waitReason === 'memory' || session.acpConnection?.waitReason === 'memory' ? 'Сверка ждёт свободной памяти'
       : waitReason || session.executionQueued || session.startWait || session.acpConnection?.waiting ? 'Сверка в очереди'

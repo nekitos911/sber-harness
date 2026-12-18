@@ -50,6 +50,15 @@ test('a pending MCP requirement shows the connection and why it is unavailable b
   assert.equal(coordinatorPlanStatus({ status: 'idle', orchestrationPlan: plan(pending, node('running')) }), 'Ожидает исполнителей')
 })
 
+test('only the worker with a coordination question waits for its coordinator', () => {
+  const running = node('running')
+  const sibling = { status: 'running', pid: 1 } as Session
+  const question = { ...sibling, waitingFor: 'answer' as const, pendingPlanQuestions: ['q'] }
+  assert.equal(nodeStatus(running, { ...question, waitingForCoordinator: true }), 'Ждёт координатора')
+  assert.equal(nodeStatus(running, question), 'Ждёт ответа')
+  assert.equal(nodeStatus(running, sibling), 'в работе')
+})
+
 test('only observed workers of running nodes in this plan contribute to the live count', () => {
   const members = new Set(['active', 'starting', 'lost', 'answer', 'reported'])
   const sessions = [

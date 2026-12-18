@@ -46,7 +46,7 @@ import { delegatedSessionId, delegationSource } from './delegation.js';
 import { acpProviderId, createAcp } from './acp.js';
 import { pendingMutations } from './integrations/mutations.js';
 import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
-import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, holdsAcpReceipt } from './delivery.js';
+import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, freshUserInput, holdsAcpReceipt } from './delivery.js';
 import { acpFailureDisposition, acpHookTimedOut, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
 import { addTokenUsage, turnTokenUsage } from './token-usage.js';
@@ -738,13 +738,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   // Assigned workflows and reviews keep their own policy.
   // Adaptive local edits may acquire an actual plan without changing the
   // initial routing role. Only the live owner of that plan can delegate.
-  const adaptivePlanOwner = s => !s.parentId && s.role === 'solo' && s.workRoute?.preference === 'adaptive' &&
+  const adaptivePlanOwner = (s, retryOnly) => !s.parentId && s.role === 'solo' && s.workRoute?.preference === 'adaptive' &&
     s.workRoute.executionMode === 'solo' && !s.workAssessment?.solo && !s.workRoute.assessmentPending &&
-    !!s.orchestrationPlan?.id && s.orchestrationPlan.owner === s.id && !s.orchestrationPlan.settledAt;
-  const projectTeam = s => (teamLead(s) || adaptivePlanOwner(s)) && !!s.workspaceId && !s.atRoot && !s.routingId && !s.taskId &&
+    !!s.orchestrationPlan?.id && s.orchestrationPlan.owner === s.id &&
+    (!s.orchestrationPlan.settledAt || retryOnly && autonomy(s) !== 'consult');
+  const teamProject = (s, retryOnly) => (teamLead(s) || adaptivePlanOwner(s, retryOnly)) && !!s.workspaceId && !s.atRoot && !s.routingId && !s.taskId &&
     !s.readOnly && !s.profile && !s.plan && !s.workflow && !s.origin && !s.continuedTo && !s.continuityRootId &&
     !s.virtual && !s.system && !s.investigationOnly && !s.blindReview && !s.workflowVerifier && !s.sddParticipant &&
-    !s.sddImplementationOwner && !s.targetRepair && !s.reconciliation && !s.acpRecovery && !s.startBlocked;
+    !s.sddImplementationOwner && !s.targetRepair && !s.reconciliation && !s.startBlocked;
+  const projectTeam = (s, retryOnly = false) => !s.acpRecovery && teamProject(s, retryOnly);
   const approvalRestricted = (s) => !!(planning() || teamLead(s) && !projectTeam(s) || s.investigationOnly || documentationOnly(s) || nativeLead(s) ||
     (s.readOnly || s.plan?.access === 'read') && !s.plan?.reviewChecks || s.role === 'reviewer' && !s.reviewAttempt);
 
@@ -854,6 +856,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         ...acp.state(s.id), waiting: wait === 'memory' || wait === 'provider',
         waitReason: wait === 'memory' ? 'memory' : wait === 'provider' ? 'capacity' : null,
         lastEviction: s.acpEvicted?.reason ?? null,
+        ...(rt.get(s.id)?.acpReconnect && { reconnect: rt.get(s.id).acpReconnect }),
         ...(rt.get(s.id)?.acpReload && { reloadReason: rt.get(s.id).acpReload }),
       } } : {}),
       userInputRestriction: userInputRestriction(s),
@@ -954,7 +957,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const active = actor => actor?.kind === 'chat' && !actor.atRoot && !actor.archived && !actor.system &&
       !actor.virtual && !actor.origin && !actor.plan && !actor.orchestrationPlan && !actor.workflow &&
       !actor.blindReview && !actor.workflowVerifier && !actor.sddParticipant && !actor.sddImplementationOwner &&
-      !actor.targetRepair && !actor.continuedTo && !actor.continuityRootId && !actor.acpRecovery && !actor.reconciliation &&
+      !actor.targetRepair && !actor.continuedTo && !actor.continuityRootId && !actor.reconciliation &&
+      (!actor.acpRecovery || actor.id === s.parentId && !actor.acpRecovery.cancelled) &&
       !actor.stopping && !actor.interrupted && !actor.startBlocked && actor.status !== 'stopped' &&
       !actor.readOnly && !actor.investigationOnly && !actor.workRoute?.planId && actor.workRoute?.executionMode !== 'plan' &&
       (!actor.workRoute?.state || actor.workRoute.state === 'ready') &&
@@ -992,12 +996,25 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (item) s.skipTests = item.skipTests;
   }
 
-  function fullTeamAccess(s, forLocalTools = false) {
+  // A transport failure in the lead's chat does not revoke a separate assignment.
+  function currentAssignment(owner, child) {
+    if (!child?.plan || !owner?.orchestrationPlan || child.parentId !== owner.id ||
+        child.plan.planId !== owner.orchestrationPlan.id || child.archived || child.report) return false;
+    const plan = db.orchestrationPlans?.[child.plan.planId];
+    if (!plan || plan.owner !== owner.id || plan.settledAt || plan.revision !== owner.orchestrationPlan.revision) return false;
+    const node = plan.nodes.find(n => n.id === child.plan.nodeId);
+    return !!node && node.state === 'running' && !node.unknown && !node.recovery && node.access === child.plan.access &&
+      node.attemptRevision === child.plan.revision && node.workspaceId === child.workspaceId &&
+      node.attemptId === child.plan.attemptId && node.sessionId === child.id && hooks.delegationOwner?.(child);
+  }
+
+  function fullTeamAccess(s, forLocalTools = false, retryOnly = false) {
     const owner = s?.parentId ? find(s.parentId) : s;
-    if (!owner || planning() || !(routedCoordinator(owner) && owner.atRoot || projectTeam(owner)) ||
+    if (!owner || planning() || !(routedCoordinator(owner) && owner.atRoot || teamProject(owner, retryOnly)) ||
         !FULL_ACCESS_MODES.includes(owner.delegatedApprovalMode ?? owner.approvalMode ?? config.agents[owner.agent]?.approvalMode) || owner.workRoute?.state !== 'ready' ||
         owner.workRoute.executionMode === 'plan' || owner.approvalMode === 'plan' || owner.archived ||
-        owner.interrupted || owner.startBlocked || owner.acpRecovery || owner.stopping || owner.status === 'stopped' ||
+        owner.interrupted || owner.startBlocked || owner.stopping || owner.status === 'stopped' ||
+        owner.acpRecovery && (owner.acpRecovery.cancelled || !currentAssignment(owner, s)) ||
       (owner.workflow && !(forLocalTools && implementationWorkflow(owner))) ||
       owner.investigationOnly || owner.parentId || !chatAccess(owner).trusted) return false;
     if (s === owner) return true;
@@ -2006,9 +2023,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.context = { tokens: ev.contextTokens, at: Date.now(), turn: r.turn, model: s.cliModel ?? null, profile: catalog?.windowProfile(s.agent),
           ...(sessionTransport(s) === 'acp' && { stepMeasured: true }),
           lastTurn: { input: ev.input, output: ev.output, cacheRead: ev.cacheRead } };
-        s.contextLimit = contextLimit(s);
-        if (s.context.tokens < 0.85 * s.contextLimit) s.compressedAtHighUsage = false;
+        const usage = compactionContext(s, sessionTransport(s) === 'acp');
+        s.contextLimit = usage.limit;
+        if (!usage.high) s.compressedAtHighUsage = false;
         store.save();
+        if (usage.checkpoint && !c.contextSaved && !r.recoveringAcp && !r.compressing && !r.stopRequested) {
+          // Persist the transcript and plan once. Never cancel an in-flight call to make room.
+          store.flushTurn(s.id);
+          c.contextSaved = true;
+        }
         publishUsage(s, r);
         break;
       }
@@ -3657,6 +3680,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ? { sessionId: s.externalSessionId, sourceMessageId: source.id } : undefined;
     s.queue.push({ id: newId('q'), from: 'harness', at: Date.now(),
       followThrough: { checks, progress, ...(checkpoint && { checkpoint }), ...(review && { review: true }),
+        ...(r.cur?.writerTools && { writerTools: r.cur.writerTools }),
         ...(workflowStep && { workflowStage: { tool: workflowStep, revision: flow.revision } }),
         ...(dispatch && { dispatch: true }), continuation }, text });
     s.queued = s.queue.length;
@@ -4110,6 +4134,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   const planInbox = createPlanInbox({ store, bus, newId, runtime, emit, hooks, deliveryRecords, settleDeliveryItems });
 
+  // An ACP reload without the original tools would consume the writer's only follow-up.
+  function writerWaiting(s, items = s.queue) {
+    const required = items.find(item => item.from === 'harness' && item.followThrough?.writerTools)?.followThrough.writerTools;
+    if (!required) return false;
+    if (!s.parentId || s.plan?.access !== 'write' || s.plan.attemptId !== required.attemptId) return true;
+    const owner = find(s.parentId);
+    if (!currentAssignment(owner, s)) return true;
+    const allowed = rootToolsFor(s);
+    return required.names.some(name => !allowed.includes(name));
+  }
+
+  function resumeWriters(owner) {
+    for (const node of owner.orchestrationPlan?.nodes ?? []) {
+      if (node.state !== 'running' || !node.sessionId) continue;
+      const child = find(node.sessionId);
+      if (child?.parentId !== owner.id || child.archived || child.stopping || child.status === 'stopped' ||
+          child.interrupted || child.acpRecovery || child.startBlocked || child.report || child.plan?.attemptId !== node.attemptId ||
+          !child.queue?.some(item => item.followThrough?.writerTools)) continue;
+      startTurn(child);
+    }
+  }
+
   async function startTurn(s, grantedLead) {
     if (closed || find(s.id) !== s) return;
     if (s.workerMcpRequest) applyWorkerMcp(s);
@@ -4135,6 +4181,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const recoveryReadOnly = s.startBlocked === 'reconciliation' && !r.recoveringAcp && s.queue?.[0]?.recoveryReadOnly;
     const acpInspection = s.startBlocked === 'reconciliation' && r.recoveringAcp && r.retryItems?.length === 1 && r.retryItems[0].text === RECOVERY_PROMPT;
     if (recoveringPlanChats.has(s.id)) return;
+    if (!recoveryReadOnly && !r.recoveringAcp && writerWaiting(s)) return;
     if ((s.startBlocked && !recoveryReadOnly && !acpInspection) || s.startRetryAt > Date.now() || s.startRetryNotBefore > Date.now() ||
         s.interrupted?.reason === 'unknown_result' || (s.interrupted && s.workerLiveness?.state === 'unverifiable')) return;
     if (closed || r.running || s.modelBlocked || s.sandboxBlocked || worktreeReserved(s) || r.continuing || (s.continuedTo && find(s.continuedTo)) || (s.acpRecovery && !r.recoveringAcp) || !(s.queue?.length || r.retryItems)) return;
@@ -4175,12 +4222,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const direct = admission.isPaused() && manualInput(s);
     const manual = compress ? s.queue.findIndex((it) => !isPeerQuestion(it) && (!direct || it === direct) && it.text.trim() === compress && (!compressionPaused(s) || it.from === 'user')) : -1;
     if (compressionPaused(s) && manual < 0 && !r.recoveringAcp && !recoveryReadOnly) return;
-    const { window, limit, matches, nativeAuto } = compactionContext(s);
+    const { limit, high, nativeAuto } = compactionContext(s, sessionTransport(s) === 'acp');
     s.contextLimit = limit;
-    const high = window?.precision === 'exact' && !window.stale && ['catalogue', 'context-command'].includes(window.source) && matches &&
-      (sessionTransport(s) !== 'acp' || s.context.stepMeasured === true) &&
-      (!s.model || catalogueHit([s.cliModel], s.model)) &&
-      s.context.tokens >= 0.85 * window.limit;
     const proactive = compress && high && !nativeAuto && !s.waitingFor && s.externalSessionId && !s.compressedAtHighUsage && !s.queue.some((it) => it.text.trimStart().startsWith('/'));
     // A standalone chat can become a team on this very turn. Preview the exact batch before admission.
     const queue = s.queue.slice();
@@ -4359,6 +4402,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     let methodContext;
     let attemptedModel;
     let preparingRunSettings = false;
+    let deferredWriter = false;
+    const checkWriter = () => {
+      if (!r.stopRequested && writerWaiting(s, items)) {
+        deferredWriter = true;
+        throw new Error('Продолжение исполнителя ждёт восстановления доступа');
+      }
+    };
     try {
       // Establish a stable include path before the first await: a second user
       // message can arrive while the current prompt is still being prepared.
@@ -4470,6 +4520,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         !request.text.trimStart().startsWith('/') && !r.compressing && !r.recoveringAcp &&
         !s.parentId && !s.plan && !s.workflow && !s.sddParticipant && !s.blindReview && !s.workflowVerifier;
       let humanInput;
+      let peers;
       let legacyAttachments = false;
       let prompt = promptOf(items.map((item) => {
         let executionText = item.agentMessage && !item.answerTo ? `[harness] Сообщение агента:\n${JSON.stringify(steerInput(item))}` :
@@ -4495,8 +4546,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const attachContract = s.origin === 'cli' && s.externalSessionId && s.orchestrationContractVersion !== 1 &&
         (s.role !== 'solo' || s.taskId || s.atRoot);
       if (attachContract) s.orchestrationContractVersion = 1;
-      if (s.lastRecovery?.turn === r.turn - 1 && s.lastRecovery.providerId === s.externalSessionId && !r.recoveringAcp &&
-          !r.compressing && !peerQuestion && !prompt.startsWith('/') && items.some(item => item.from === 'user' && !item.text.trimStart().startsWith('/'))) {
+      const afterInspection = s.lastRecovery?.turn === r.turn - 1 && s.lastRecovery.providerId === s.externalSessionId &&
+        !r.recoveringAcp && !r.compressing && !peerQuestion && !prompt.startsWith('/') &&
+        items.some(item => item.from === 'user' && !item.text.trimStart().startsWith('/'));
+      // On a cold reconnect keep the retired request in read-only history, outside the new instruction.
+      const referenceTurn = retry?.[0]?.resumeAfterInspection?.turn ??
+        (afterInspection && s.acpRecoveryCheckpoint?.turn === r.turn - 2 ? s.acpRecoveryCheckpoint.turn : null);
+      if (afterInspection) {
         prompt = '[harness] Предыдущий ход сверки завершён. Для текущей работы проверь фактический набор разрешённых инструментов. Не повторяй выполненные операции и запросы с неизвестным результатом.\n\n' + prompt;
       }
       if (r.recoveringAcp) {
@@ -4562,8 +4618,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (s.planConversation?.firstTurn === r.turn && s.planConversation.attemptId === s.plan?.attemptId) {
           prompt += '\n\n[harness] ' + PLAN_DIALOGUE;
         }
-        const peers = hooks.peerContext?.(s);
-        if (peers) prompt += '\n\n' + peers;
+        if (!r.compressing) peers = hooks.peerContext?.(s);
         // A resumed CLI retains the initial solo preamble, even after the
         // server has switched to a team. Send the current contract once.
         if (teamRequest && teamLead(s) && hooks.workspaceToolAllowed?.(s, 'submit_plan')) {
@@ -4661,27 +4716,38 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (launcher.id === 'gigacode') turnSession.approvalMode = 'plan';
       }
       if (isAcp && agentCfg.launcher === 'gigacode') turnSession.includeDirs = launchDirectories(turnSession);
+      checkWriter();
       const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access);
+      if (s.plan?.access === 'write' && isAcp && (ctx.rootShell || ctx.rootEditors?.length)) {
+        r.cur.writerTools = { attemptId: s.plan.attemptId,
+          names: [...(ctx.rootShell ? ['run_shell_command'] : []), ...(ctx.rootEditors ?? [])] };
+      }
       // Only a warm follow-up of the same assigned step can reuse setup.
       // Keep user instructions, review gates, changed permissions and retry
       // guidance on every turn, even when the optional examples are identical.
-      const step = s.plan && isAcp ? JSON.stringify([s.id, s.parentId, s.plan.planId, s.plan.nodeId, s.plan.attemptId,
+      const peerLookup = peers?.length > 512 && ctx.workspaceToolAllowed('worktree_peers');
+      const step = (s.plan || peerLookup) && isAcp ? JSON.stringify([s.id, s.parentId, s.plan?.planId, s.plan?.nodeId, s.plan?.attemptId,
         s.agent, s.role, turnSession.approvalMode, turnSession.readOnly, s.model, turnSession.allowedTools,
         turnSession.grantsOnce, ctx.rootShell, ctx.rootEditors, ctx.workspaceToolAllowed('workspace_ops'),
         s.lastCompression?.turn, s.lastRecovery?.turn]) : null;
-      const continuation = step && s.warm && s.externalSessionId && !attachContract && !cmd && !peerQuestion &&
+      const warmStep = step && s.warm && s.externalSessionId && !attachContract && !cmd && !peerQuestion &&
         !r.recoveringAcp && !r.compressing && r.sharedHints?.session === s.externalSessionId &&
-        step === r.sharedHints.step && items.every(item => item.from !== 'user' &&
+        step === r.sharedHints.step;
+      const continuation = warmStep && s.plan && items.every(item => item.from !== 'user' &&
           (item.followThrough || item.afterRefusal || item.report || item.agentMessage));
       const hints = {};
       const skipped = [];
       const stableHint = (key, text) => {
         if (!text || !step) return text;
         hints[key] = createHash('sha256').update(text).digest('hex');
-        if (!continuation || hints[key] !== r.sharedHints[key]) return text;
+        if (!(key === 'peers' ? warmStep : continuation) || hints[key] !== r.sharedHints[key]) return text;
         skipped.push(text);
         return '';
       };
+      if (peers) {
+        const brief = peerLookup ? stableHint('peers', peers) : peers;
+        ctx.prompt = prompt += '\n\n' + (brief || '[harness] Соседи и занятые пути прежние. Перед правкой сверь их через worktree_peers.');
+      }
       if (peerQuestion) ctx.noBuiltinAgent = true;
       if (request?.requestText && !cmd && !documentation && !r.compressing && !r.recoveringAcp &&
           !prompt.startsWith('/') && ctx.workspaceToolAllowed('search_chats')) {
@@ -4856,6 +4922,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         }
       };
       if (r.stopRequested || closed) throw Object.assign(new Error('stopped before start'), { beforeStart: true }); // stopped while waiting for its slot
+      checkWriter();
       startup.queueMs = Math.round(performance.now() - launchQueuedAt);
       preparingRunSettings = !!launcher.settingsChanged;
       if (access !== chatAccess(s)) {
@@ -4898,6 +4965,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           && items.some((item) => item.from === 'user') && !!launcher.acpFollowup
           && (turnSession.approvalMode || agentCfg.approvalMode) !== 'plan';
         handle = acp.turn({
+          reconnect: {
+            used: s.startRetryCount ?? 0,
+            allow: error => !closed && !r.stopRequested && r.turn === deliveryTurn && find(s.id) === s &&
+              !START_FATAL.test([error.message, error.stderrTail].join('\n')) && !launchAccessError(error),
+            progress: next => {
+              if (r.turn !== deliveryTurn || find(s.id) !== s) return;
+              if (next) s.startRetryCount = next.attempt;
+              r.acpReconnect = next;
+              publishSession(s);
+            },
+          },
           compressionRetry: launcher.acpCompression?.command && compress === launcher.acpCompression.command &&
             !r.recoveringAcp && !peerQuestion && !recoveryReadOnly && !s.virtual ? {
             manual: compressing,
@@ -4964,9 +5042,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           providerKey: r.connection.key,
           externalSessionId: s.externalSessionId, prompt, initTimeoutMs: firstEventTimeoutMs, readOnly: planning() || recoveryReadOnly || !!r.recoveringAcp,
           inspectOnDisconnect: config.recovery?.autoResume && !r.recoveringAcp,
-          recoveryReference: r.recoveringAcp || retry?.[0]?.resumeAfterInspection
-            ? recoveryReference(store.messages(s.id), s.acpRecovery?.turn ?? retry[0].resumeAfterInspection.turn, s,
-              retry?.[0]?.resumeAfterInspection && s.lastRecovery?.turn) : undefined,
+          recoveryReference: r.recoveringAcp || referenceTurn != null
+            ? recoveryReference(store.messages(s.id), s.acpRecovery?.turn ?? referenceTurn, s,
+              referenceTurn != null ? s.lastRecovery?.turn : undefined) : undefined,
           policy: JSON.stringify([turnSession.approvalMode || agentCfg.approvalMode, turnSession.allowedTools, turnSession.grantsOnce, turnSession.includeDirs, !!r.recoveringAcp]),
           onEvent, startup,
           observeModels: catalog && (source => catalog.observe(s.agent, source)),
@@ -4980,6 +5058,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             if (!r.running) publishSession(s);
           } } : {}),
           beforePrompt: (providerId) => {
+            checkWriter();
             if (retry?.[0]?.backgroundInspection && !acpInspectionAllowed(s, r)) {
               throw new Error('Состояние чата изменилось до сверки ACP');
             }
@@ -5007,7 +5086,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             if (attempt.items.some(item => item.clientMessageId)) publishSession(s);
           },
           // its CLI session would not load: the new one gets the harness's rules and what this chat was about
-          recap: r.compressing || retry?.[0]?.resumeAfterInspection || (r.recoveringAcp && (s.acpRecovery.idleTimeout || s.acpRecovery.backgroundInspection)) ? undefined
+          recap: r.compressing || referenceTurn != null || (r.recoveringAcp && (s.acpRecovery.idleTimeout || s.acpRecovery.backgroundInspection)) ? undefined
             : () => [hooks.preamble(s), recapText(store.messages(s.id), r.turn)].filter(Boolean).join('\n\n'),
         });
       } else {
@@ -5077,6 +5156,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.releaseSlot?.();
     clearInterval(r.peek);
     if (find(s.id) !== s) return;
+    if (deferredWriter && !res.promptSent && !r.stopRequested && !s.stopping &&
+        db.acpInFlight?.[s.id]?.stage === 'preparing' && db.acpInFlight[s.id].turn === deliveryTurn) {
+      // The batch left the queue before asynchronous preparation. Nothing reached the provider.
+      clearInterval(r.registryTimer);
+      revokeMcpAttempt(s, r);
+      s.queue.unshift(...items.map(item => ({ ...item, recorded: true })));
+      finishDelivery(s, items, deliveryTurn, 'queued');
+      steerState('queued');
+      Object.assign(r, { running: false, cur: null, lastItems: null, handle: null });
+      Object.assign(s, beforeTurn, { phase: null, queued: s.queue.length });
+      emit(s);
+      store.flush();
+      queueMicrotask(() => hooks.turnReleased?.(s));
+      startTurn(s);
+      return;
+    }
     if ((r.compressing || trackedHeadless) && (res.detached || (closed && !handle && !r.stopRequested))) return;
     if (r.compressing && !res.stopped && !r.stopRequested) {
       if (r.compressionError) {
@@ -5276,6 +5371,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       finishTurn(s, res);
       return;
     }
+    if (isAcp ? res.promptSent : res.eventCount) {
+      s.startRetryCount = 0;
+      s.startRetryReason = s.startRetryLimit = null;
+      if (res.eventCount) r.startFails = 0;
+    }
     const interruptedPrompt = isAcp && !closed && !idleTimeout && !sandboxFailure && !r.stopRequested &&
       !s.stopping && !r.compressing && !r.recoveringAcp && !peerQuestion && state === 'unknown_delivery' &&
       res.sessionId === s.externalSessionId && (acpTransportInterrupted(res) ||
@@ -5291,7 +5391,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const cause = s.acpRecovery.idleTimeout ? 'idle' : s.acpRecovery.contextTooLarge ? 'compression' : 'connection';
       const resume = { attemptId, turn: interruptedTurn, providerId: s.externalSessionId };
       const continued = !!(s.acpRecovery.backgroundInspection && s.acpRecovery.settledCalls &&
-        !s.queue.length && !closed && acpInspectionAllowed(s, r) && !r.cur?.unsettledStep &&
+        !closed && continuationQueueAllowed(s) && acpInspectionAllowed(s, r) && !r.cur?.unsettledStep &&
         !asksForDecision(store.messages(s.id).findLast(m => m.turn === r.turn && m.kind === 'assistant')?.text));
       const needsConfirmation = !!(s.acpRecovery.idleTimeout || s.acpRecovery.holdForReconciliation) && !continued;
       s.lastRecovery = { attemptId, reason, turn: r.turn, startedAt: at, verifiedAt: Date.now(), providerId: s.externalSessionId };
@@ -5303,7 +5403,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       addMessage(s, { kind: 'system', recoveryInfo: { status: 'completed', cause, continued, confirmationRequired: needsConfirmation },
         text: needsConfirmation ? 'Сверка ACP завершена. Проверьте исход незавершённых действий и подтвердите продолжение. Очередь сохранена.'
           : continued ? 'Контекст восстановлен. Продолжаю работу.' : 'Сверка завершена. Контекст восстановлен.' });
-      if (continued) r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(), resumeAfterInspection: resume,
+      if (continued && !s.queue.length && !checkingActiveTeam(s)) r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(), resumeAfterInspection: resume,
         text: '[harness] Продолжение после сверки в том же чате. Проверь план, результат сверки и сохранённые файлы. Сохрани ограничения пользователя. Продолжи с первого подтверждённо незавершённого шага. Не повторяй выполненные операции. При неясном результате записи сначала проверь его. Если задача уже выполнена, сообщи итог.' }];
       if (s.lastCompression?.turn === s.acpRecovery.turn && s.compression?.turn === s.acpRecovery.turn && s.compression.state === 'failed') {
         s.compression = null;
@@ -5373,12 +5473,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ? `\nСообщений в очереди: ${s.queue.length} — выберите модель или обновите каталог и отправьте очередь.`
           : `\nСообщений в очереди: ${s.queue.length} — уйдут со следующим сообщением или после смены модели.`;
       }
-    }
-    if (res.eventCount && (!isAcp || !unsent)) {
-      s.startRetryCount = 0; // it started: the next collision gets its retries again
-      s.startRetryReason = null;
-      s.startRetryLimit = null;
-      r.startFails = 0;
     }
     if (res.sawResult && !res.error) r.hookRetried = false; // a good turn: the next hook timeout gets its retry again
     if (r.cur?.localCommit && failedMutation(r.cur) && res.sawResult && !res.error && !res.detached &&
@@ -5747,7 +5841,27 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     s.externalSessionId = null;
   }
 
+  // Recover the lead's read-only context without replaying the plan or stopping its agents.
+  function checkingActiveTeam(s) {
+    if (!s.acpRecovery?.settledCalls || !s.orchestrationPlan || s.orchestrationPlan.settledAt ||
+        !acpIdleWorkScope(s, null, db.nativeWorkflows?.[s.id])) return false;
+    const plan = db.orchestrationPlans?.[s.orchestrationPlan.id];
+    if (!plan || plan.owner !== s.id || plan.settledAt || plan.revision !== s.orchestrationPlan.revision) return false;
+    const active = new Set();
+    for (const node of plan.nodes) {
+      if (node.unknown || node.recovery || node.clarification || node.waitReason === 'clarification' ||
+          node.integration?.outcome?.kind === 'unknown' || node.integrationOutcome?.kind === 'unknown') return false;
+      if (node.state === 'accepted' || node.state === 'pending') continue;
+      const child = find(node.sessionId);
+      if (!currentAssignment(s, child) || child.startBlocked || child.status === 'stopped') return false;
+      active.add(child.id);
+    }
+    return active.size > 0 && !api.children(s.id).some(child => !child.archived && !active.has(child.id) &&
+      (child.status === 'running' || child.turnClosing || child.queued));
+  }
+
   function acpInspectionWorkIdle(s) {
+    if (checkingActiveTeam(s)) return true;
     return acpIdleWorkScope(s, db.orchestrationPlans?.[s.orchestrationPlan?.id ?? s.workRoute?.planId] ??
       s.orchestrationPlan, db.nativeWorkflows?.[s.id]) &&
       !api.children(s.id).some(child => !child.archived && (child.status === 'running' || child.turnClosing || child.queued));
@@ -5763,9 +5877,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         s.pendingContinuityIds?.length || s.reconciliation || s.deferredQuestionCount || s.shellWakes?.length ||
         r.bgHosts?.size || r.selfTurn || s.turnClosing || s.workerMcpRequest || externalCli(s) || providerReserved(s) ||
         worktreeReserved(s) || db.steerInFlight?.[s.id]) return false;
-    if (api.children(s.id).some(child => !child.archived && (child.stopping || child.pid || child.acpRecovery ||
+    if (api.children(s.id).some(child => !child.archived && (child.stopping || child.acpRecovery ||
         child.interrupted || child.workerLiveness?.state === 'unverifiable' || child.bgShells?.length ||
-        runtime(child.id).running || runtime(child.id).bgHosts?.size))) return false;
+        runtime(child.id).bgHosts?.size || (child.pid || runtime(child.id).running) && !currentAssignment(s, child)))) return false;
     try { return !pendingMutations(config).some(receipt => receipt.active); }
     catch { return false; }
   }
@@ -5775,9 +5889,23 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       source.providerId && source.providerId === s.externalSessionId && !s.acpRecovery && acpInspectionAllowed(s, r);
   }
 
+  function continuationQueueAllowed(s) {
+    const records = db.deliveryBySession?.[s.id];
+    return s.queue.every(item => {
+      if (item.from === 'user') return freshUserInput(item, records);
+      const receipt = item.clientMessageId && records?.[deliveryKey(item.clientMessageId)];
+      if (receipt?.state !== 'queued' || receipt.id !== item.id || item.recorded || receipt.via) return false;
+      if (currentPlanReceipt(s, item)) return true;
+      const child = find(item.from);
+      return item.questionWake && item.questionWake === item.agentMessage?.questionId &&
+        item.agentMessage?.senderSessionId === item.from && child?.waitingForCoordinator &&
+        child.pendingPlanQuestions?.includes(item.questionWake) && currentAssignment(s, child);
+    });
+  }
+
   function settledForContinuation(s, r, res) {
     if (!res.closedReadCount || r.cur?.unsettledStep || r.cur?.refusal || failedMutation(r.cur) ||
-        s.queue.length || r.stopRequested || r.flags.reported || r.flags.communicated) return false;
+        !continuationQueueAllowed(s) || r.stopRequested || r.flags.reported || r.flags.communicated) return false;
     const rows = store.messages(s.id).filter(m => m.kind === 'tool' && m.turn === r.turn);
     return rows.length === res.closedReadCount && rows.every(({ tool }) => {
       if (!tool || tool.stillRunning || tool.bgShell || tool.subSessionId || tool.mcpIdentityConflict ||
@@ -6265,6 +6393,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.resumeAfterStop = false;
     if (s.workerMcpRequest) applyWorkerMcp(s);
     if (s.acpRecovery || s.sandboxBlocked || unknownResult || reconcileStop || s.startBlocked === 'reconciliation') return;
+    if (!stopped && s.lastRecovery?.turn === r.turn) resumeWriters(s);
     if (stopped) {
       if (resumeAfterStop && s.queue.length) startTurn(s);
       return;
@@ -6670,6 +6799,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
     currentPlanAdvice(s) {
       const current = rt.get(s.id)?.cur;
+      if (current?.contextSaved && !current.contextReminded && smartEnabled(config, 'advice') &&
+          compactionContext(s, sessionTransport(s) === 'acp').checkpoint) {
+        current.contextReminded = true;
+        return 'Контекст заполняется. Кратко зафиксируй цель, решения и оставшиеся шаги. Читай только нужные фрагменты, большие результаты сохраняй в файлы. Продолжай текущую задачу.';
+      }
       if (current && !current.remindedTeam && teamLead(s) && !s.orchestrationPlan && !s.workRoute?.planId &&
           !s.investigationOnly && !planning() && !s.openQuestionCount && hooks.workspaceToolAllowed?.(s, 'submit_plan')) {
         current.remindedTeam = true;
@@ -6889,8 +7023,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const owner = get(sid);
       const plan = planContinuation && owner.orchestrationPlan;
       if (plan && source?.id && source.queueId && !source.agentMessage && !source.imported &&
-          source.deliveryState === 'completed' && fullTeamAccess(owner) && r.lastItems?.length &&
-          r.lastItems.every(item => currentPlanReceipt(owner, item))) return { ...source, planReceipt: true };
+          source.deliveryState === 'completed' && r.lastItems?.length && r.lastItems.every(item => currentPlanReceipt(owner, item)) &&
+          fullTeamAccess(owner, false, true)) return { ...source, planReceipt: true };
       if (planContinuation && source?.answerTo && source.turn === r.turn && !source.agentMessage &&
           !source.imported && source.queueId && source.deliveryState !== 'cancelled' && fullTeamAccess(get(sid))) {
         const q = history.find(m => m.id === source.answerTo)?.question;
@@ -8259,6 +8393,9 @@ ${note.trim()}` : text });
         if (s.startRetryAt > Date.now()) armStartRetry(s);
         else startTurn(s);
       }
+      if ('approvalMode' in p && FULL_ACCESS_MODES.includes(approvalPolicy(s).requested)) {
+        resumeWriters(s.parentId ? find(s.parentId) ?? s : s);
+      }
       return s;
     },
 
@@ -8699,6 +8836,7 @@ ${note.trim()}` : text });
       try { store.commitDb(); }
       catch { Object.assign(s, previous); fail(503, 'Не удалось сохранить подтверждение. Очередь сохранена.'); }
       emit(s);
+      resumeWriters(s);
       if (s.queue.length) startTurn(s);
       return sessionView(s);
     },

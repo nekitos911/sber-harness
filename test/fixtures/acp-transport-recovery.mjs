@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
-const sessionId = randomUUID();
+let sessionId = randomUUID();
 const { PROBE_LOG, PROBE_RELEASE, PROBE_MODE, PROBE_WRITE, PROBE_WRITE_RESULT } = process.env;
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
 const update = value => send({ method: 'session/update', params: { sessionId, update: value } });
@@ -20,7 +20,29 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     fs.writeFileSync(PROBE_WRITE_RESULT, JSON.stringify(error ?? null));
     return report();
   }
-  if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
+  if (method === 'initialize') {
+    if (PROBE_MODE === 'mixed-startup') {
+      fs.appendFileSync(PROBE_LOG + '.opens', 'x');
+      const count = fs.statSync(PROBE_LOG + '.opens').size;
+      return send({ id, error: { code: count === 2 ? 503 : 500, message: 'Temporary provider error' } });
+    }
+    if (PROBE_MODE === 'startup-reconnect' || PROBE_MODE === 'inspection-reconnect' && fs.existsSync(PROBE_LOG)) {
+      if (!fs.existsSync(PROBE_LOG + '.retry')) {
+        fs.writeFileSync(PROBE_LOG + '.retry', 'failed');
+        return send({ id, error: { code: -32603, message: 'Internal error: Connection error.' } });
+      }
+    }
+    return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: PROBE_MODE === 'reload' }, authMethods: [] } });
+  }
+  if (method === 'session/load' && PROBE_MODE === 'reload') {
+    const first = PROBE_LOG + '.loading';
+    if (!fs.existsSync(first)) fs.writeFileSync(first, String(process.pid));
+    if (fs.readFileSync(first, 'utf8') === String(process.pid)) {
+      return send({ id, error: { code: -32603, message: 'Internal error', data: { details: 'Connection error.' } } });
+    }
+    sessionId = params.sessionId;
+    return send({ id, result: { sessionId } });
+  }
   if (method === 'session/new') return send({ id, result: { sessionId } });
   if (method === 'session/cancel') {
     clearInterval(release);
@@ -57,7 +79,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Работа завершена' } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
-  if (PROBE_MODE === 'settled' || PROBE_MODE === 'closed-write') {
+  if (PROBE_MODE === 'settled' || PROBE_MODE === 'settled-queued' || PROBE_MODE === 'closed-write') {
     if (PROBE_MODE === 'closed-write') {
       update({ sessionUpdate: 'tool_call', title: 'write_file', toolCallId: 'bare-write',
         _meta: { toolName: 'write_file', provenance: 'builtin' }, rawInput: { file_path: PROBE_WRITE } });
@@ -69,9 +91,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     update({ sessionUpdate: 'tool_call', title: 'read_file', toolCallId: 'current-plan',
       _meta: { toolName: 'read_file', provenance: 'builtin' }, rawInput: { file_path: 'docs/plans/feature.md' } });
     update({ sessionUpdate: 'tool_call_update', toolCallId: 'current-plan', status: 'completed', rawOutput: 'SENSITIVE_FILE_CONTENT' });
-    return send({ id, error: { code: -32603, message: 'Internal error: Connection error.' } });
-  }
-  if (!['terminated-clean', 'death-clean'].includes(PROBE_MODE)) {
+    if (PROBE_MODE !== 'settled-queued') return send({ id, error: { code: -32603, message: 'Internal error: Connection error.' } });
+  } else if (!['terminated-clean', 'death-clean'].includes(PROBE_MODE)) {
     update({ sessionUpdate: 'tool_call', toolCallId: 'uncertain', title: 'Synthetic Git operation' });
   }
   if (PROBE_MODE === 'idle') return;
@@ -83,7 +104,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     if (PROBE_MODE === 'connection') return send({ id, error: {
       code: -32603, message: 'Internal error', data: { details: 'Connection error.' }
     } });
-    if (PROBE_MODE === 'connection-single') return send({ id, error: {
+    if (PROBE_MODE === 'connection-single' || PROBE_MODE === 'settled-queued' || PROBE_MODE === 'inspection-reconnect') return send({ id, error: {
       code: -32603, message: 'Internal error: Connection error.'
     } });
     if (PROBE_MODE === 'quota') return send({ id, error: { code: 429, message: 'Quota' } });

@@ -71,7 +71,7 @@
   row-gap: 6px;
 }
 /* Align the visible icon with the first character of assistant messages. */
-.chat-scroll > .chat-col > :is(.tool-run-wrap, .latest-turn-files, .turn-files, .msg-wrap[data-service]:has(.technical-message[data-plan]), .msg-wrap:has(.ask-history, .perm-history, .technical-message),
+.chat-scroll > .chat-col > :is(.tool-run-wrap, .msg-wrap[data-service]:has(.technical-message[data-plan]), .msg-wrap:has(.ask-history, .perm-history, .technical-message),
     :has(> .tool-run, > .msg-thought, > .chat-mail, > .step, > .perm-history, > .technical-message[data-plan], > .tool-agent)) {
   margin-inline-start: 0;
   align-self: stretch;
@@ -320,6 +320,7 @@
 .chat-stall { border-color: color-mix(in srgb, var(--lamp-stall) 45%, var(--rule)); }
 .chat-stall > svg { width: 14px; height: 14px; color: var(--lamp-stall); flex-shrink: 0; }
 
+.chat-scroll > .chat-col > :has(> .turn-files) { margin-inline-start: calc(-1 * var(--event-inset)); }
 .turn-files { border: 1px solid var(--rule); border-radius: var(--r-2); font-size: var(--fs-sm); padding: 3px 4px; min-width: 0; }
 .turn-files-head { display: flex; align-items: center; gap: var(--event-gap); width: 100%; min-height: 29px; padding: 3px calc(var(--event-inset) - 5px); color: var(--ink-2); background: transparent; border: 0; font: inherit; text-align: left; cursor: pointer; border-radius: var(--r-1); }
 .turn-files-head > .turn-file-icon { width: var(--event-icon); }
@@ -968,8 +969,6 @@ button.result-step { cursor: pointer; }
 .chat-col .chat-mail-icon { width: var(--event-icon); background: none; }
 .chat-col .chat-mail-icon svg { width: var(--event-icon); }
 .chat-col .chat-mail-text { margin-inline-start: var(--event-label); }
-.chat-col .turn-files { border-color: transparent; border-inline-start: 0; padding-inline-start: 0; }
-.chat-col .turn-files-head { padding-inline-start: 0; }
 .msg-wrap .technical-message:not([data-plan]) > svg { width: var(--event-icon); }
 .technical-content { min-width: 0; max-width: 80ch; overflow-wrap: anywhere; }
 .technical-content .md { font: inherit; }

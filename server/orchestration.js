@@ -2122,8 +2122,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const member = teamMembership(worker);
     const owner = sessions.find(worker.parentId);
     const lead = teamMembership(owner);
+    const recoveringLead = owner?.acpRecovery && !owner.report && !mailClosed(owner) && sessions.fullTeamAccess(worker, true);
     if (!member?.node || lead?.plan !== member.plan || lead.node || member.plan.settledAt ||
-        !teamMayMessage(owner, lead) || !teamMayMessage(worker, member) || owner.stopping || owner.status === 'stopped' ||
+        (!recoveringLead && !teamMayMessage(owner, lead)) || !teamMayMessage(worker, member) || owner.stopping || owner.status === 'stopped' ||
         owner.archived || owner.startBlocked || worker.startBlocked || worker.role !== 'worker' ||
         worker.plan.access !== member.node.access || member.node.state !== 'running' ||
         member.node.clarification || openWorkConflict(worker) || typeof name !== 'string' || !name.startsWith('mcp__' + server + '__')) return null;
@@ -2202,6 +2203,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     return { to: worker.id, subtype: 'requirements_clarification', expected_turn: worker.turnCount, plan_revision: member.plan.revision };
   }
 
+  function goalPreview(goal) { return truncateBytes(goal, 480); }
+
   function planView(plan, forChat = false) {
     if (!plan) return null;
     const { id, revision, owner, settledAt, targets } = plan;
@@ -2221,7 +2224,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         clarificationFor(owner, sessions.find(sessionId));
       return {
         ...(clarification && { clarification }),
-        id, goal: truncateBytes(goal, 480), state, sessionId, reason: reason && truncateBytes(reason, 800),
+        id, goal: goalPreview(goal), state, sessionId, reason: reason && truncateBytes(reason, 800),
         ...(!forChat && { canMessage: !unknown && !recovery && membership?.node === node && canReceiveMessage(worker, membership),
           ...(node.attemptId && { attemptId: node.attemptId }), ...(node.retryOfAttempt && { retryOfAttempt: node.retryOfAttempt }),
           retryable: repeatableNode(node, plan), ...(!worker && sessionId && { previousChat: 'removed' }),
@@ -4933,10 +4936,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     {
       name: 'read_chat_history',
       description: 'Read prior visible messages in your own Harness chat, including earlier provider attempts. Set scope=requirements for user instructions and answers, including the current WorkRun request. Pass next as cursor until it is null.',
-      inputSchema: obj({ scope: str('all or requirements', { enum: ['all', 'requirements'] }), cursor: str('continuation cursor from the previous page') }),
+      inputSchema: obj({ scope: str('all or requirements', { enum: ['all', 'requirements'] }), cursor: str('continuation cursor from the previous page'),
+        message_id: str('Read only this visible entry by id, including outputOmitted results. Keep message_id when paging.', { minLength: 1 }) }),
       run: (args, caller) => {
         if (!caller) fail(403, 'История доступна только из своего чата');
-        if (Object.keys(args).some((key) => key !== 'scope' && key !== 'cursor')) fail(400, 'Можно указать только scope и cursor');
         return pageChatHistory(sessions.historyForRecovery(caller.id, args.scope), args, caller.parentId);
       },
     },
@@ -5094,6 +5097,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           Object.keys(a).every(key => key === 'skill_query' || key === 'skill_offset');
         const context = work ?? (cataloguePage ? {} : await inspectContext(c, a.task_id, a.team_offset, { skillSearch }));
         if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
+        if (context.team?.nextOffset != null && (context.plan || context.workRun?.plan) && !a.mcp_query && toolAllowed('worktree_peers', c)) {
+          context.team.nextAction = { tool: 'worktree_peers', arguments: { scope: 'team', offset: context.team.nextOffset } };
+        }
         if (c && (a.include_facilities || a.full_facilities ||
           ['workspace_id', 'agent', 'role', 'profile', 'read_only', 'mcp_query', 'requiredMcp', 'known_fact'].some(k => a[k] !== undefined))) {
           context.facilities = inspectFacilities(c, a, true, { scoped, reject });
@@ -5211,7 +5217,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const nodes = validatePlan(input, planProject);
         const targets = scheduler.ownerPlan(c.id)?.targets ?? db.workRuns?.[c.routingId]?.targets ?? c.workRoute?.targets;
         const previous = scheduler.ownerPlan(c.id);
-        const baselines = await routeBaselines(c, input, previous.baselines);
+        const goals = new Map(previous.nodes.map(node => [node.id, node.goal]));
+        for (const node of nodes) {
+          const prior = goals.get(node.id);
+          if (prior && node.goal.endsWith('…') && node.goal === goalPreview(prior)) node.goal = prior;
+        }
+        const baselines = await routeBaselines(c, nodes, previous.baselines);
         checkPlanTasks(c, nodes, targets);
         const verified = native.checkPlan(c, bindBrief(c, sessions.messages(c.id), nodes));
         const outstanding = guardGoalRevision(previous, verified, sessions.messages(c.id), (node) => {
@@ -5646,7 +5657,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             options: m.question.options, optional: m.question.optional === true, authority: m.question.authority,
             ...(!m.question.answered && direct && c && session.parentId === c.id && m.question.authority?.kind !== 'user' && {
               reply: { session_id: session.id, question_id: m.id, expected_turn: m.turn,
-                ...(m.question.authority?.revision != null && { plan_revision: m.question.authority.revision }) } }),
+                ...(m.question.authority?.revision != null && { plan_revision: m.question.authority.kind === 'coordination'
+                  ? teamMembership(session)?.plan.revision : m.question.authority.revision }) } }),
             ...(m.question.answerDelivery && { delivery: m.question.answerDelivery }),
             state: m.question.answered ? m.question.resolved || 'answered' : 'pending',
             ...(m.question.decision?.revision === currentPlan?.revision && m.question.decision &&
@@ -5668,15 +5680,17 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         if (c && blindRoundOpen(worker)) fail(403, 'На вопрос независимого ревьюера отвечает пользователь');
         const duplicate = !!msg.question.answered;
         const authority = msg.question.authority;
+        let planRevision = authority?.revision;
         if (authority?.kind === 'coordination' && c) {
           if (c.id !== authority.owner || c.archived || c.report) fail(409, 'Вопрос уже не относится к этому координатору');
           if (a.expected_turn != null && msg.turn !== a.expected_turn) fail(409, 'Неверный ход исполнителя. Возьми reply из question_list');
           if (worker.plan) {
             const { plan, node } = scheduler.assert({ ...worker.plan, sessionId: worker.id });
-            if (plan.owner !== c.id || plan.revision !== authority.revision || a.plan_revision != null && a.plan_revision !== plan.revision ||
+            if (plan.owner !== c.id || a.plan_revision != null && a.plan_revision !== plan.revision ||
                 msg.question.attemptId !== node.attemptId || !duplicate && !['running', 'verifying'].includes(node.state)) {
               fail(409, 'Назначение или план изменились. Сверь question_list');
             }
+            planRevision = plan.revision;
           }
         }
         if (a.escalate_reason != null) {
@@ -5704,7 +5718,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           }
         }
         const agentMessage = c && mailMetadata(c, 'answer', 'addressed_answer', { originSessionId: worker.id,
-          questionId: msg.id, expectedTurn: msg.turn, planRevision: msg.question.authority?.revision });
+          questionId: msg.id, expectedTurn: msg.turn, planRevision });
         const result = sessions.answerQuestion(worker.id, { questionId: a.question_id, answer: a.answer, expectedTurn: a.expected_turn ?? msg.turn, skip: a.skip },
           c?.id ?? 'user', { agentMessage });
         // Acknowledge queue admission consistently even if startTurn already

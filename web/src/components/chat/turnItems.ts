@@ -1,6 +1,8 @@
 import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
 import type { TurnEditRow } from '../../../../server/turn-edits.js'
+import { chatEditSummary, pathOf } from '../../../../server/chat-diff.js'
+import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { toPerson } from '../../lib/toolcall.ts'
 import { isChatTechnicalNote, isSubagentTool, mcpFailure, obj, reservationOutcome, safeToolText, toolFileKey, toolKind, toolStatus } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
@@ -122,10 +124,77 @@ function repeatedSkill(m: Message, seen: Set<string>) {
   return false
 }
 
+export function confirmedEdit(m: Message) {
+  return m.kind === 'tool' && !!m.tool && !m.tool.stillRunning && toolKind(m.tool.name) === 'edit' && toolStatus(m.tool) === 'ok'
+}
+
+export function liveTurnEdits(tail: Message[], sessionId: string, turn: number | null, clipped: boolean, diagnostic: boolean, editRevision = 0) {
+  const msgs: Message[] = []
+  let needsPage = clipped && tail[0]?.turn === turn
+  for (const m of tail) {
+    if (m.turn !== turn || m.sessionId !== sessionId) continue
+    if (!diagnostic && m.kind === 'user' && m.answerTo) needsPage = true
+    if (!confirmedEdit(m)) continue
+    const tool = m.tool!
+    const input = obj(tool.input)
+    if (!pathOf(input) || /^(apply_patch|multiedit)$/i.test(tool.name) ||
+        [input.paths, input.file_paths, input.absolute_paths, input.files, input.edits].some(Array.isArray) ||
+        /\n(?:diff --git |--- )/.test(tool.output ?? '')) needsPage = true
+    msgs.push(m)
+  }
+  // An earlier parallel call can finish without changing the last edit in the tail.
+  return { msgs, cursor: needsPage ? JSON.stringify([editRevision, ...msgs.map(m => m.id)]) : '' }
+}
+
+export function localEdit(m: Message) {
+  if (!m.tool || !confirmedEdit(m)) return
+  const edit = chatEditSummary(m.tool)
+  const file = edit?.file ?? pathOf(m.tool.input)
+  if (!file || file.length > 2048 || /[\r\n\0]/.test(file) || SERVICE_FILE.test(file)) return
+  return { file, edit }
+}
+
+export function supplementEdits(rows: TurnEditRow[], msgs: Message[]) {
+  const seen = new Set(rows.map(r => r.id))
+  const extra: TurnEditRow[] = []
+  for (const m of msgs) {
+    if (seen.has(m.id)) continue
+    const local = localEdit(m)
+    if (!local) continue
+    const { file, edit } = local
+    seen.add(m.id)
+    extra.push({ sessionId: m.sessionId, turn: rows[0]?.turn ?? m.turn, sourceTurn: m.turn, id: m.id,
+      file: safeToolText(file), added: edit?.added ?? null, removed: edit?.removed ?? null })
+  }
+  return extra.length ? rows.concat(extra) : rows
+}
+
+// History excludes the running turn. Its live projection can move edits from a
+// previous turn onto a linked reply. Keep just one footer for each source.
+export function indexTurnEdits(history: TurnEditRow[], live: TurnEditRow[], runningTurn: number | null) {
+  const groups = new Map<string, TurnEditRow[]>()
+  // Once history includes this closed turn, an offline note cannot revive its older live snapshot.
+  if (runningTurn === null && live.length && history.some(row => row.sessionId === live[0].sessionId && row.turn === live[0].turn)) live = []
+  const moved = new Set(live.map(row => turnFilesKey(row.sessionId, row.sourceTurn)))
+  for (const row of history) {
+    if (moved.has(turnFilesKey(row.sessionId, row.sourceTurn))) continue
+    const key = turnFilesKey(row.sessionId, row.turn)
+    const group = groups.get(key) ?? []
+    group.push(row)
+    groups.set(key, group)
+  }
+  if (live.length) groups.set(turnFilesKey(live[0].sessionId, live[0].turn), live)
+  return groups
+}
+
 export function groupRecordedTurnFiles(rows: readonly TurnEditRow[], cwd: string): TurnEditRow[][] {
   const files = new Map<string, TurnEditRow[]>()
+  const seen = new Set<string>()
   for (const row of rows) {
     const key = toolFileKey(row.file, cwd)
+    const operation = JSON.stringify([row.sessionId, row.id, key])
+    if (seen.has(operation)) continue
+    seen.add(operation)
     const edits = files.get(key) ?? []
     edits.push(row)
     files.set(key, edits)
@@ -181,6 +250,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       continue
     }
     if (m.kind === 'system' && m.recoveryInfo?.status === 'completed') {
+      if (mode !== 'diagnostic' && m.recoveryInfo.continued && !m.recoveryInfo.confirmationRequired) continue
       list.push(m)
       continue
     }
@@ -210,11 +280,10 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   const edits = new Map<string, Message[]>()
   const questionTurns = new Map<string, number>()
   const continuations = new Set<string>()
-  // The socket may be ahead of the saved summary. Keep its edits for turns that
-  // have no projection yet. A continuation can already own the preceding turn.
-  const represented = new Set<string>()
-  if (recorded) for (const rows of recorded.values()) {
-    for (const row of rows) represented.add(turnFilesKey(row.sessionId, row.sourceTurn))
+  // Match by source turn before supplementing a saved summary with newer socket edits.
+  const destinations = new Map<string, string>()
+  if (recorded) for (const [key, rows] of recorded) {
+    for (const row of rows) destinations.set(turnFilesKey(row.sessionId, row.sourceTurn), key)
   }
   for (const message of list) {
     const turn = turnFilesKey(message.sessionId, message.turn)
@@ -226,17 +295,19 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       if (message.answerTo && questionTurns.get(questionKey(message.answerTo)) === message.turn - 1) continuations.add(turn)
       else if (!message.answerTo) continuations.delete(turn)
     }
-    if (message.kind !== 'tool' || !message.tool || represented.has(turn) ||
-        toolKind(message.tool.name) !== 'edit' || toolStatus(message.tool) !== 'ok') continue
-    let rows = edits.get(turn)
+    if (!confirmedEdit(message)) continue
+    const destination = destinations.get(turn) ?? turn
+    let rows = edits.get(destination)
     if (!rows && continuations.has(turn)) {
       const previous = turnFilesKey(message.sessionId, message.turn - 1)
-      rows = edits.get(previous)
-      edits.delete(previous)
+      if (!recorded?.has(previous)) {
+        rows = edits.get(previous)
+        edits.delete(previous)
+      }
     }
     if (!rows) rows = []
     rows.push(message)
-    edits.set(turn, rows)
+    edits.set(destination, rows)
   }
   const footers = new Map<string, number>()
   if (recorded) list.forEach((m, i) => footers.set(turnFilesKey(m.sessionId, m.turn), i))
@@ -248,7 +319,8 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
     if (recorded && footers.get(turn) !== i) return
     const rows = recorded?.get(turn)
     if (rows?.length) {
-      out.push({ kind: 'recorded-files', key: `files-${turn}`, turn: m.turn, rows })
+      const local = edits.get(turn)
+      out.push({ kind: 'recorded-files', key: `files-${turn}`, turn: m.turn, rows: local ? supplementEdits(rows, local) : rows })
     } else if (next?.turn !== m.turn || next?.sessionId !== m.sessionId) {
       const msgs = edits.get(turn)
       if (msgs) out.push({ kind: 'files', key: `files-${turn}`, turn: m.turn, msgs })

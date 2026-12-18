@@ -11,7 +11,7 @@ import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
 
 import { tmpDir, rmrf } from './helpers.js';
-import { acpHookTimedOut, acpTransportInterrupted } from '../server/acp-recovery.js';
+import { acpHookTimedOut, acpTransportInterrupted, connectionRetry } from '../server/acp-recovery.js';
 const stock = fileURLToPath(new URL('../harness.config.json', import.meta.url));
 const peer = fileURLToPath(new URL('./fixtures/acp-transport-recovery.mjs', import.meta.url));
 const input = 'ORIGINAL-NEVER-REPLAY-FIXTURE';
@@ -72,6 +72,83 @@ async function fixture(t, mode, autoResume = true) {
     receipt() { return sessions.readDelivery(chat.id, 'original-001').receipt.state; },
   };
 }
+
+test('only transient handshakes reconnect, with five bounded attempts and no prompt replay', () => {
+  const failure = { method: 'session/new', code: -32603, message: 'Internal error: Connection error.' };
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map(n => connectionRetry({ rpcFailure: failure }, n)?.delayMs),
+    [1000, 2000, 4000, 8000, 15000, undefined]);
+  for (const patch of [{ method: 'session/prompt' }, { httpStatus: 403 }, { httpStatus: 401 },
+    { httpStatus: 400 }, { retryAfter: '80' }, { httpStatus: 429 }, { message: 'Invalid configuration' }]) {
+    assert.equal(connectionRetry({ rpcFailure: { ...failure, ...patch } }, 1), null);
+  }
+  for (const e of [{ credentials: true }, { stopped: true }, { errorCode: 'ACCESS_DENIED' }, { rpcTimedOut: true }]) {
+    assert.equal(connectionRetry({ transportClosed: true, ...e }, 1), null);
+  }
+});
+
+for (const mode of ['startup-reconnect', 'inspection-reconnect', 'stop-reconnect']) {
+  test('ACP reconnects before prompt delivery: ' + mode, async t => {
+    const inspection = mode === 'inspection-reconnect';
+    const f = await fixture(t, inspection ? mode : 'startup-reconnect');
+    if (inspection) {
+      await f.start();
+      f.queue();
+      f.release();
+    } else f.queue();
+    const progress = await until(() => f.sessions.view(f.chat).acpConnection.reconnect ||
+      (inspection ? f.chat.acpRecovery?.state === 'exhausted' : f.chat.status === 'error'),
+      'reconnection scheduled');
+    assert.equal(progress.attempt, 1);
+    assert.equal(progress.limit, 5);
+    assert.equal(f.calls().length, inspection ? 1 : 0);
+    if (mode === 'stop-reconnect') f.sessions.stop(f.chat.id, { byUser: true });
+    await until(() => !f.sessions.isRunning(f.chat.id), 'reconnection settled');
+    assert.equal(f.sessions.view(f.chat).acpConnection.reconnect, undefined);
+    if (mode === 'stop-reconnect') {
+      assert.equal(f.chat.status, 'stopped');
+      assert.equal(f.calls().length, 0);
+    } else if (inspection) {
+      assert.equal(f.receipt(), 'unknown_delivery');
+      assert.equal(f.calls().length, 2);
+      assert.match(f.calls()[1].prompt, /Не меняй файлы/);
+      assert.equal(f.chat.startBlocked, 'reconciliation');
+    } else {
+      assert.equal(f.chat.turnCount, 1);
+      assert.equal(f.calls().length, 1);
+      assert.equal(f.sessions.readDelivery(f.chat.id, 'queued-001').receipt.state, 'completed');
+    }
+  });
+}
+
+test('startup retries and reconnects share a budget when a provider switches 500 to 503 and back', async t => {
+  const f = await fixture(t, 'mixed-startup');
+  f.queue();
+  await until(() => f.chat.startRetryAt, 'provider retry');
+  assert.equal(f.chat.startRetryCount, 1);
+  f.sessions.revive(f.chat.id, { expectedRetryAt: f.chat.startRetryAt });
+  const progress = await until(() => f.sessions.view(f.chat).acpConnection.reconnect, 'connection retry');
+  assert.equal(progress.attempt, 2);
+  await until(() => f.chat.startRetryAt, 'next provider retry');
+  assert.equal(f.chat.startRetryCount, 3);
+  assert.equal(f.chat.queue.length, 1);
+  assert.equal(f.calls().length, 0);
+  f.sessions.stop(f.chat.id, { byUser: true });
+});
+
+test('a transient session/load failure reconnects to the same context instead of falling back to session/new', async t => {
+  const f = await fixture(t, 'reload');
+  f.queue();
+  await until(() => f.calls().length === 1 && !f.sessions.isRunning(f.chat.id), 'initial request');
+  await f.restart();
+  const id = f.chat.id;
+  f.sessions.deliver(id, { text: queued + ' second', clientMessageId: 'queued-002' });
+  await until(() => f.calls().length >= 2 && !f.sessions.isRunning(id), 'loaded request');
+  const calls = f.calls();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].sessionId, calls[1].sessionId);
+  assert.equal(f.sessions.readDelivery(id, 'queued-002').receipt.state, 'completed');
+  assert.doesNotMatch(calls[1].prompt, /прежняя сессия не загрузилась/);
+});
 
 test('only an explicit timeout on this RPC qualifies for hook recovery', () => {
   const timeout = 'Request timed out waiting for hook-execution-response';
@@ -207,6 +284,27 @@ test('a settled local read recovers once with its plan and continues without rep
   assert.equal(notes[0].recoveryInfo.confirmationRequired, false);
   assert.equal(f.receipt(), 'unknown_delivery');
   assert.equal(f.store.messages(f.chat.id).filter(m => m.clientMessageId === 'original-001').length, 1);
+  await f.restart();
+  assert.equal(f.calls().length, 3);
+});
+
+test('a fresh queued user instruction follows a settled read inspection once, without an extra continuation', async t => {
+  const f = await fixture(t, 'settled-queued');
+  await f.start();
+  f.queue();
+  f.release();
+  await until(() => f.chat.startBlocked || f.chat.lastRecovery && f.chat.turnCount >= 3 && f.chat.status === 'idle',
+    'queued input after read inspection');
+  assert.equal(f.chat.startBlocked ?? null, null);
+  assert.equal(f.receipt(), 'unknown_delivery');
+  assert.equal(f.sessions.readDelivery(f.chat.id, 'queued-001').receipt.state, 'completed');
+  assert.equal(f.chat.queue.length, 0);
+  const calls = f.calls();
+  assert.equal(calls.length, 3);
+  assert.match(calls[1].prompt, /Не меняй файлы/);
+  assert.ok(calls[2].prompt.endsWith(queued));
+  assert.doesNotMatch(calls[2].prompt, /Продолжение после сверки|ORIGINAL-NEVER-REPLAY-FIXTURE/);
+  assert.match(JSON.stringify(calls[2].references), /Исход операции не подтверждён/);
   await f.restart();
   assert.equal(f.calls().length, 3);
 });

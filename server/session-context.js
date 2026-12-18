@@ -237,10 +237,17 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     return { key, prompt, actual, accept };
   }
 
-  function compactionContext(s) {
-    const profile = s.cliModel && catalog?.windowProfile(s.agent);
-    const window = contextWindow(s);
-    return { window, limit: compatibleContextLimit(window), matches: matchingContextUsage(s, profile), nativeAuto: nativeContextPolicy(s, profile)?.nativeAuto === true };
+  function compactionContext(s, acp) {
+    const { window, live, policy } = snapshotFor(s);
+    const limit = compatibleContextLimit(window);
+    const measured = !!live && (!acp || live.stepMeasured === true) && window?.precision === 'exact' &&
+      limit > 0 && ['catalogue', 'context-command'].includes(window.source) &&
+      (!s.model || catalogueHit([s.cliModel], s.model));
+    const nativeAuto = policy.nativeAuto === true;
+    const usable = policy.policyScope === 'active' && policy.effective > 0 ? Math.min(limit, policy.effective) : limit;
+    const boundary = nativeAuto && policy.thresholds?.auto > 0 ? Math.min(usable, policy.thresholds.auto) : usable;
+    return { limit, nativeAuto, checkpoint: !!measured && live.tokens >= 0.75 * boundary,
+      high: !!measured && live.tokens >= 0.85 * usable };
   }
 
   return { contextView, contextReport, contextLimit,

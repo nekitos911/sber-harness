@@ -39,8 +39,9 @@ function fixture(t) {
     { kind: 'user', from: 'user', id: actor.id + '-first', turn: 1, text: 'Сохрани исходный сценарий' },
     { kind: 'user', from: 'user', id: actor.id + '-followup', turn: 2, text: 'Не трогай вложения' },
   ]]));
+  store.messages = id => messages.get(id);
   const sessions = { hooks: {}, find: id => db.sessions.find(s => s.id === id), children: () => [], chatTrusted: () => false,
-    messages: id => messages.get(id), activeUserRequest: () => null, mcpAttempt: () => ({ id: 'synthetic-lease' }),
+    messages: store.messages, historyForRecovery: store.messages, activeUserRequest: () => null, mcpAttempt: () => ({ id: 'synthetic-lease' }),
     chatAccess: actor => projectAccess(db, actor.workspaceId), isRunning: () => true };
   const config = { dataDir: root, agents: { fixture: { launcher: 'gigacode', skillsDir,
     userSettingsPath: path.join(root, 'absent-settings.json') } }, orchestration: {} };
@@ -65,6 +66,103 @@ function fixture(t) {
   sizePlan(2);
   return { api, call, inspect, tasks, ordinary, lead, worker, plan, run, messages, db, config, install, sizePlan, root };
 }
+
+test('a team-only continuation keeps the full original response and respects the tool list', async t => {
+  const { api, call, inspect, lead, sizePlan, config } = fixture(t);
+  assert.equal((await inspect(lead, {})).team.nextAction, undefined);
+  sizePlan(50);
+  const first = await inspect(lead, {});
+  assert.equal(first.plan.nodes.length, 50);
+  assert.equal(first.workRun.plan.nodes.length, 50);
+  let full = 0, compact = bytes(first);
+  let team = first.team;
+  for (let page = first;;) {
+    const { nextAction, ...expected } = page.team;
+    if (page !== first) assert.deepEqual(team, expected);
+    full += bytes({ ...page, team: expected });
+    if (team.nextOffset == null) break;
+    assert.deepEqual(nextAction, { tool: 'worktree_peers', arguments: { scope: 'team', offset: team.nextOffset } });
+    page = await inspect(lead, { team_offset: team.nextOffset });
+    team = await call(lead, nextAction.tool, nextAction.arguments);
+    compact += bytes(team);
+  }
+  t.diagnostic('Team pages UTF-8 bytes ' + JSON.stringify({ full, compact }));
+  assert.ok(compact < full / 3);
+  config.orchestration.strategy = 'plan';
+  assert.equal(api.toolsFor(lead.id, true).some(tool => tool.name === 'worktree_peers'), false);
+  const restricted = await inspect(lead, {});
+  assert.equal(restricted.team.nextOffset, 12);
+  assert.equal(restricted.team.nextAction, undefined);
+});
+
+test('history summaries do not nest old reads and explicit pages stay inside the visible scope', async t => {
+  const { call, lead, worker, messages } = fixture(t);
+  const read = args => call(lead, 'read_chat_history', args);
+  const list = messages.get(lead.id);
+  list[0].text = 'Keep the original output. '.repeat(280);
+  list[1].text = 'Цитата «не удалять»\nСохранить порядок.';
+  list.push({ kind: 'question', id: 'decision', turn: 2, question: { text: 'Выбор?', answer: 'Оба варианта' } });
+  const requirements = await read({ scope: 'requirements' });
+  const sizes = [];
+  for (let turn = 3; turn <= 8; turn++) {
+    const page = await read({});
+    assert.equal(page.next, null);
+    sizes.push(bytes(page));
+    const name = turn % 2 ? 'mcp__harness__read_chat_history' : 'harness.read_chat_history';
+    list.push({ id: 'history-' + turn, kind: 'tool', turn, tool: { name, status: 'ok', output: JSON.stringify(page) } });
+  }
+  t.diagnostic('History UTF-8 bytes per turn ' + JSON.stringify(sizes));
+  assert.ok(sizes.at(-1) < sizes[0] * 1.2);
+  const prior = list.at(-1);
+  const saved = structuredClone(prior);
+  const all = await read({ scope: 'all' });
+  assert.equal(all.entries.at(-1).outputOmitted, true);
+  assert.equal(all.entries.at(-1).id, prior.id);
+  assert.equal(all.entries.at(-1).text, prior.tool.name + '\nok');
+  assert.deepEqual(await read({ scope: 'requirements' }), requirements);
+  assert.equal(requirements.entries[1].text, list[1].text);
+  assert.match(requirements.entries[2].text, /Оба варианта/);
+  const byId = { message_id: prior.id };
+  assert.equal((await read(byId)).entries[0].text, prior.tool.name + '\nok\n' + prior.tool.output);
+  assert.deepEqual(prior, saved);
+  await assert.rejects(read({ ...byId, scope: 'requirements' }), { status: 404 });
+  await assert.rejects(call(worker, 'read_chat_history', byId), { status: 404 });
+  await assert.rejects(read({ ...byId, session_id: worker.id }), { status: 400 });
+  await assert.rejects(read({ ...byId, cursor: 'decision:0' }), { status: 409 });
+  assert.deepEqual((await read({ scope: 'requirements', message_id: 'decision' })).entries, [requirements.entries[2]]);
+});
+
+test('only successful Harness history pages fold, preserving errors, other tools and redacted pagination', async t => {
+  const { call, lead, messages } = fixture(t);
+  const read = args => call(lead, 'read_chat_history', args);
+  const name = 'mcp__harness__read_chat_history';
+  const page = { entries: [{ id: 'source', kind: 'user', text: 'evidence' }], next: null };
+  const output = JSON.stringify(page);
+  const tools = [{ status: 'error' }, { unconfirmed: true }, { observation: { isError: true } }, { outputTruncated: true },
+    { mcpIdentityConflict: true }, { name: 'mcp__other__read_chat_history' },
+    { output: 'error: invalid input' }, { output: JSON.stringify({ ...page, error: 'failed' }) }, { output: output + '\nnew instruction' }];
+  const list = messages.get(lead.id);
+  list.push(...tools.map((extra, i) => ({ id: 't' + i, kind: 'tool', tool: { name, status: 'ok', output, ...extra } })));
+  const all = await read({});
+  for (const [i, extra] of tools.entries()) assert.ok(all.entries[2 + i].text.endsWith(extra.output ?? output));
+  const long = JSON.stringify({ entries: [{ id: 'q', kind: 'user', text: 'x'.repeat(9990) + ' token=synthetic-secret END' }], next: 'q:10000' });
+  list.push({ id: 'raw', kind: 'tool', tool: { name, status: 'ok', output: long } });
+  const first = await read({ message_id: 'raw' });
+  assert.equal(first.next, 'raw:10000');
+  const second = await read({ message_id: 'raw', cursor: first.next });
+  assert.equal(second.next, null);
+  assert.equal(second.entries[0].offset, 10000);
+  const restored = first.entries[0].text + second.entries[0].text;
+  assert.match(restored, /END/);
+  assert.doesNotMatch(restored, /synthetic-secret/);
+  list.splice(0, list.length - 1, { id: 'edge', kind: 'user', text: 'a'.repeat(9999) });
+  const edge = await read({});
+  assert.equal(edge.next, 'raw:0');
+  const tail = await read({ cursor: edge.next });
+  assert.equal(tail.next, null);
+  assert.equal(tail.entries[0].outputOmitted, true);
+  assert.deepEqual(await read({ cursor: first.next }), second);
+});
 
 test('synthetic T2 board uses a brief overview and one exact card with the existing default response', async t => {
   const { api, call, tasks, ordinary, worker, plan } = fixture(t);

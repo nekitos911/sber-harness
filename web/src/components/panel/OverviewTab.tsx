@@ -7,7 +7,7 @@ import { checkStatusLabels } from '../../lib/agentChip'
 import { api, errorText, qs } from '../../api'
 import { gsLetter, openChatFile, openChatFileDiff, openRecordedFileDiff, splitPath, useGit, useRelatedWorktrees } from '../../lib/git'
 import { fileEdit, fileEditPath } from '../../lib/toolcall'
-import { dur, teamProgress, sessionVisualState, workflowStage } from '../../lib/sessionState'
+import { answerWaitLabel, dur, teamProgress, sessionVisualState, workflowStage } from '../../lib/sessionState'
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
@@ -373,6 +373,7 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
   const fold = () => { if (!open && !summary) ensureMessages(s.id); setOpen(!open) }
   const place = s.worktreePath || s.cwd
   const end = s.status === 'running' ? now : s.finishedAt ?? s.report?.at ?? s.lastActivityAt
+  const status = answerWaitLabel(s) || (compact && workerGroup(s, sessionVisualState(s)) !== 'run' ? '' : line)
   const model = s.cliModel ?? s.model
   const result = summary || last || s.preview.trim()
   const role = s.virtual ? 'GigaCode' : s.ephemeral ? 'субагент' : s.role !== 'solo' ? ROLE[s.role] : null
@@ -385,7 +386,7 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
         <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)} data-tip={name.details}>
           {!compact && role && <span className="role-tag">{role}</span>}{plan ? name.primary : compact ? subTitle(s.title)?.[1] ?? s.title : s.title}{!compact && s.archived && <span className="muted"> · в архиве</span>}
         </button>
-        <span className="muted num nowrap">{compact && workerGroup(s, sessionVisualState(s)) !== 'run' ? dur(Math.max(0, end - s.createdAt)) : line || dur(Math.max(0, end - s.createdAt))}</span>
+        <span className="muted num nowrap">{status || dur(Math.max(0, end - s.createdAt))}</span>
       </div>
       {open && (
         <div className="ov-sub-body">

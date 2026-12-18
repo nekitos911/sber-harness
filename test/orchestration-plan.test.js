@@ -191,6 +191,26 @@ test('one dispatch per attempt; dependencies wait for both accepted results', as
   assert.equal(plan.nodes[2].waitReason, undefined);
 });
 
+test('a revised plan keeps the accepted attempt when plan_status supplies its default role', async () => {
+  const starts = [];
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    launch(_, node) { starts.push(node.id); return node.id; } });
+  const plan = scheduler.submit('owner', specs.slice(0, 2));
+  await scheduler.drain();
+  const [a, b] = plan.nodes;
+  for (const node of [a, b]) scheduler.settle({ planId: plan.id, nodeId: node.id, attemptId: node.attemptId,
+    sessionId: node.sessionId, outcome: node === a ? 'accepted' : 'failed' });
+  const retry = { ...specs[1], goal: 'updated B' };
+  scheduler.revise('owner', 1, [{ ...specs[0], teamRole: 'researcher' }, retry]);
+  await scheduler.drain();
+  assert.deepEqual(starts, ['a', 'b', 'b']);
+  assert.equal(plan.nodes[0], a);
+  assert.equal(scheduler.revise('owner', 2, [specs[0], retry]).revision, 2);
+  scheduler.revise('owner', 2, [{ ...specs[0], teamRole: 'tester' }, retry]);
+  await scheduler.drain();
+  assert.notEqual(plan.nodes[0].attemptId, a.attemptId);
+});
+
 test('a revised plan preserves unchanged accepted nodes and reopens affected descendants', async () => {
   const starts = [];
   const scheduler = createScheduler({

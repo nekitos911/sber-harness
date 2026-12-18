@@ -39,6 +39,25 @@ async function fixture(t) {
   return { chat, store, sessions, log, setWorkspaceOps: allowed => { workspaceOps = allowed; } };
 }
 
+test('a warm peer list is reused only while its content, access and provider context match', async t => {
+  const { chat, sessions, log } = await fixture(t);
+  let claims;
+  sessions.hooks.peerContext = () => claims;
+  sessions.hooks.workspaceToolAllowed = (_actor, name) => name === 'worktree_peers';
+  const paths = Array.from({ length: 128 }, (_, i) => 'reports/' + i + '-long-report-name.md');
+  for (const [i, name] of ['first', 'a', 'a', 'b', 'b', 'b', 'b'].entries()) {
+    claims = '[harness] ' + name + ' ' + paths.join(' ');
+    if (i === 4) chat.lastCompression = { turn: 4, state: 'completed' };
+    if (i === 6) sessions.hooks.workspaceToolAllowed = () => false;
+    sessions.deliver(chat.id, { from: 'user', text: 'Уточнение ' + i });
+    await waitFor(() => chat.turnCount === i + 1 && !sessions.isRunning(chat.id), { what: 'peer list turn' });
+  }
+  const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(prompts.map(p => p.text.includes(paths[127])), [false, true, false, true, true, false, true]);
+  assert.match(prompts[2].text, /worktree_peers/);
+  assert.ok(Buffer.byteLength(prompts[1].text) - Buffer.byteLength(prompts[2].text) > 2500);
+});
+
 test('revoking workspace_ops removes output advice from a warm ACP prompt', async t => {
   const { chat, sessions, log, setWorkspaceOps } = await fixture(t);
   for (const [i, allowed] of [true, false, true].entries()) {
