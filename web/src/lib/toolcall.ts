@@ -75,18 +75,23 @@ export function fileEdit(input: unknown): FileEdit | null {
 }
 
 /** A top-level coordinator's parent is the user. Prefer the actual delivery receipt. */
-export function mailTarget(to: string, output?: string | null) {
-  if (to !== 'parent' || !output || output.length > 65536) return to
+export function mailDestination(to: string, output?: string | null): { target: string; receiptId?: string } {
+  if (!output || output.length > 65536) return { target: to }
   try {
     const receipt = JSON.parse(output)
-    if (receipt?.accepted === true && typeof receipt.target === 'string' && receipt.target) return receipt.target
+    const target = receipt?.target
+    if (receipt?.accepted === true && typeof target === 'string' && target && (to === 'parent' || to === target)) {
+      const id = receipt.receipt?.clientMessageId
+      return typeof id === 'string' && /^agent-[a-f0-9]{40}$/.test(id) && /^s_[\w-]+$/.test(target)
+        ? { target, receiptId: id } : { target }
+    }
   } catch { /* Older calls can have plain-text output. */ }
-  return to
+  return { target: to }
 }
 
 export function toPerson(tool: { name: string; input?: unknown; status?: string; output?: string | null }): string | null {
   if (!/^(?:mcp__harness__|harness\.)?send_message$/i.test(tool.name) || tool.status !== 'ok') return null
   const input = tool.input
   if (!isObj(input) || typeof input.to !== 'string' || typeof input.body !== 'string') return null
-  return mailTarget(input.to, tool.output) === 'user' ? input.body.trim() || null : null
+  return mailDestination(input.to, tool.output).target === 'user' ? input.body.trim() || null : null
 }

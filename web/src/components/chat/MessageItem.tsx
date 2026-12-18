@@ -38,7 +38,8 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
   const launcher = useStore((s) => m.kind === 'error' || m.kind === 'system' ? s.sessions.find((session) => session.id === m.sessionId)?.launcherId : null)
   const hook = !m.action && !m.link ? hookDiagnostic(m, launcher) : null
   // An `ask` with options (from this agent or a worker) is a question card like the CLI's own question tool.
-  const body = m.outgoingMessage ? <ChatMail source={m.sessionId} text={m.text} targets={m.outgoingMessage.targets} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Передано в очередь'} />
+  const body = m.outgoingMessage ? <ChatMail source={m.sessionId} text={m.text} targets={m.outgoingMessage.targets}
+    receiptId={m.outgoingMessage.receiptId} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Исходящее сообщение'} />
     : hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
       : m.kind === 'system' ? <><SystemNote text={m.text} count={count} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>

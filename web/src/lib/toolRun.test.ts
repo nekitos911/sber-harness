@@ -173,6 +173,32 @@ test('a folded shell preview stays on one redacted line', async () => {
   assert.doesNotMatch(preview, /fixture-private|\n|next/)
 })
 
+test('long shell arguments stay intact in details and clip only after masking', async () => {
+  const { shellCommand, shellPreview } = await import('./toolRun.ts')
+  const long = 'a'.repeat(16_384)
+  const input = { command: 'echo ' + long }
+  assert.equal(shellPreview(input), 'echo ' + 'a'.repeat(94) + '…')
+  assert.equal(shellCommand(input), input.command)
+
+  for (const [command, masked] of [
+    ['echo --token "private ' + long + '" ok', 'echo --token [скрыто] ok'],
+    ['curl https://user:private' + long + ':more@example.test', 'curl https://[скрыто]@example.test'],
+    ['echo MY_API_KEY="private\n' + long + '" ok', 'echo MY_API_KEY=[скрыто] ok'],
+  ]) {
+    assert.equal(shellPreview({ cmd: command }), masked)
+    assert.equal(shellCommand({ cmd: command }), masked)
+  }
+})
+
+test('masking handles long compound keys with and without assignments', async () => {
+  const { safeToolText } = await import('./toolRun.ts')
+  const key = 'X-' + 'token_'.repeat(3000) + 'suffix'
+  assert.equal(safeToolText(key), key)
+  assert.equal(safeToolText('{"' + key + '":"private"}'), '{"' + key + '":[скрыто]}')
+  const url = 'https://user' + ':x'.repeat(8192)
+  assert.equal(safeToolText(url), url)
+})
+
 test('Ошибку Harness извлекаем из ответа, даже если перед ней весь план', () => {
   const name = 'submit_plan'
   const args = { nodes: [{ goal: 'x'.repeat(8500) + ' with response: [не ответ]' }] }

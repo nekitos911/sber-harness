@@ -1,3 +1,4 @@
+import { fail, obj, str } from './orchestration-common.js';
 import { createHash } from 'node:crypto';
 import { redactHistory } from './acp-recovery.js';
 import { hasSkillScope, hiddenSkill, isSddProcedureName, readSddWorkflow, skillDisabledReason, skillDisables,
@@ -182,17 +183,20 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
     let catalog;
     const currentCatalog = () => catalog ??= new Map(taskSkillCatalog(context, { refresh: true })
       .map(entry => [entry.resource.name, entry]));
+    let prior;
+    const withProgress = row => {
+      if (!row.digest) return { ...row, scope };
+      prior ??= Object.entries(record.methodStages ?? {}).filter(([other]) => other.endsWith(':' + recipient.id))
+        .flatMap(([, entries]) => entries).sort((a, b) => (b.contentBytes ?? 0) - (a.contentBytes ?? 0) ||
+          Number(b.state === 'native-observed') - Number(a.state === 'native-observed'));
+      const same = prior.find(item => item.name === row.name && item.source === row.source && item.digest === row.digest &&
+        (item.scope === scope || !item.scope && item.state === 'delivered' && item.phase === row.phase));
+      return same ? { ...row, ...presentMethod(same), phase: row.phase, purpose: row.purpose, scope } : { ...row, scope };
+    };
     const selectRows = () => {
       const current = workflowSkillSelection({ names, phase: phaseName, options: context, catalog: [...currentCatalog().values()] });
       materials = current.materials;
-      const prior = Object.entries(record.methodStages ?? {}).filter(([other]) => other.endsWith(':' + recipient.id))
-        .flatMap(([, entries]) => entries).sort((a, b) => (b.contentBytes ?? 0) - (a.contentBytes ?? 0) ||
-          Number(b.state === 'native-observed') - Number(a.state === 'native-observed'));
-      rows = current.rows.map((row) => {
-        const same = row.digest && prior.find((item) => item.name === row.name && item.source === row.source && item.digest === row.digest &&
-          (item.scope === scope || !item.scope && item.state === 'delivered' && item.phase === row.phase));
-        return same ? { ...row, ...presentMethod(same), phase: row.phase, purpose: row.purpose, scope } : { ...row, scope };
-      });
+      rows = current.rows.map(withProgress);
       // Exact selections already made for this stage can survive a change of
       // intent, provided the same allowed source and digest still resolve.
       for (const item of record.methodStages?.[key] ?? []) {
@@ -224,7 +228,7 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
       const source = entry.resource.file;
       const selected = { name, source, phase: phaseName, scope, state: 'recommended', agentSelected: true,
         digest: material.digest, totalBytes: material.bytes };
-      rows = [...rows.filter(row => row.source !== source), selected];
+      rows = [...rows.filter(row => row.source !== source), withProgress(selected)];
       (materials ??= new Map()).set(source, { ...material, native: entry.native });
       save(rows);
     }
@@ -352,4 +356,60 @@ export function createWorkflowSkillDelivery({ options, lookup, publish }) {
     } : item));
   };
   return offer;
+}
+
+export function createWorkflowSkillTool({ sessions, native }) {
+  return {
+    name: 'workflow_skill',
+    description: 'Load an installed method for this stage. In ordinary chats select its exact name from inspect_context(skill_query) and explain the reason. Use invocation when supplied. For each next page use nextAction, passing offset equal to the returned nextOffset with the same phase, name and digest. Stop when nextOffset is null. Use delivery=inline if the native skill is unavailable. The assigned OpenSpec verifier can read its exact procedure here.',
+    inputSchema: obj({ phase: str('requirements, implementation, review, completion or profile for a startup method'), name: str('method skill name'),
+      reason: str('For an exact installed skill outside recommendations: explain how it helps with this task stage.', { maxLength: 360 }),
+      offset: { type: 'integer', minimum: 0, description: 'Byte offset, equal to nextOffset from the previous page' },
+      nextOffset: { type: 'integer', minimum: 0, description: 'Compatibility alias for offset' },
+      digest: str('digest returned with the previous part'),
+      knownDigest: str('Assigned verifier only: digest of the same procedure whose full text you received. Use with readReceipt to request unchanged instead of full text.', { maxLength: 64 }),
+      readReceipt: str('Assigned verifier only: single-use receipt from the full procedure in this same turn. Omit for full text.', { maxLength: 36 }),
+      delivery: { type: 'string', enum: ['inline'] } }, ['phase', 'name']),
+    cursors: new WeakMap(),
+    async run(args, caller, scoped) {
+      if (caller?.workflowVerifier?.target) fail(409, 'Для этой цели назначена проверка наблюдениями');
+      const { nextOffset, ...request } = args;
+      if (nextOffset !== undefined && request.offset !== undefined && nextOffset !== request.offset) {
+        fail(400, 'offset и nextOffset расходятся. Передайте offset, равный nextOffset из предыдущего ответа.');
+      }
+      request.offset ??= nextOffset;
+      const attempt = sessions.mcpAttempt(caller?.id)?.id;
+      const scope = attempt && JSON.stringify([attempt, caller.turnCount, caller.providerAliases?.at(-1)?.retiredAt,
+        caller.plan?.attemptId, caller.workflowVerifier?.id]);
+      let receipt = scope && this.cursors.get(caller);
+      if (scope && receipt?.scope !== scope) {
+        receipt = { scope, pages: new Map() };
+        this.cursors.set(caller, receipt);
+      }
+      const key = (phase, name) => JSON.stringify([phase, name]);
+      if (request.offset > 0 && request.digest === undefined) {
+        const previous = receipt?.pages.get(key(request.phase, request.name));
+        if (previous?.offset !== request.offset) {
+          fail(400, 'Для продолжения скопируйте вызов workflow_skill из nextAction или промпта. Передайте те же phase, name и digest, а значение nextOffset — в поле offset. Сохраните delivery="inline", если оно указано.');
+        }
+        request.digest = previous.digest;
+      }
+      const result = caller?.workflowVerifier
+        ? await native.verifierMethod(sessions.get(caller.workflowVerifier.owner), { ...request, id: caller.workflowVerifier.id }, caller, scoped)
+        : native.skill(caller, request);
+      if (result.available !== true || !result.text || typeof result.digest !== 'string') return result;
+      const phase = result.phase ?? request.phase;
+      const pageKey = key(phase, result.name);
+      if (result.nextOffset === null) receipt?.pages.delete(pageKey);
+      if (!Number.isSafeInteger(result.nextOffset) || result.nextOffset <= result.offset) return result;
+      const continuation = { phase, name: result.name, offset: result.nextOffset, digest: result.digest,
+        ...(phase !== 'profile' || request.delivery === 'inline' ? { delivery: 'inline' } : {}) };
+      if (receipt) {
+        receipt.pages.delete(pageKey);
+        receipt.pages.set(pageKey, { offset: continuation.offset, digest: continuation.digest });
+        if (receipt.pages.size > 48) receipt.pages.delete(receipt.pages.keys().next().value);
+      }
+      return { ...result, nextAction: 'Вызови workflow_skill(' + JSON.stringify(continuation) + ').' };
+    },
+  };
 }

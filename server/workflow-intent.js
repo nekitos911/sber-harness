@@ -34,10 +34,22 @@ export function workflowContext(workflow) {
 }
 
 export function sddAddresses(text) {
-  const clean = outsideClipboard(text ?? '');
+  // Keep inline code and quoted paths. Only a matching fence can end a block.
+  let fence;
+  const clean = outsideClipboard(text ?? '').split(/\r?\n/).filter(line => {
+    const marker = /^[ \t]*(\x60{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (marker?.[1].startsWith(fence) && !line.slice(marker[0].length).trim()) fence = null;
+      return false;
+    }
+    if (marker) fence = marker[1];
+    return !marker && !/^[ \t]*>/.test(line);
+  }).join('\n');
   const token = /(?<=^|[\s([{])(?:\[[^\]\r\n]+\]\((?:<([^>\r\n]+)>|([^\s<>)]+))\)|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|\u00ab([^\u00bb\r\n]+)\u00bb|<([^>\r\n]+)>|([^\s)\]>"\x60\u00ab\u00bb]+))/gm;
   const files = new Set();
   const directories = new Set();
+  // Anchor at the candidate instead of rescanning every earlier word in the request.
+  const label = /(?<=(?:^|[^\p{L}\p{N}_])SDD(?:[ \t]*:[ \t]*|[ \t]+))/iuy;
   const change = /(?:^|\/)openspec\/changes\/(?!archive(?:\/|$))[a-z0-9][a-z0-9_-]*(?=\/|$)/i;
   let listedEnd = -1;
   for (const match of clean.matchAll(token)) {
@@ -47,8 +59,8 @@ export function sddAddresses(text) {
     const url = /^https?:\/\//i.test(value);
     const address = url ? value : value.replaceAll('\\', '/');
     const pathname = url ? URL.parse(address)?.pathname ?? '' : address;
-    const prefix = clean.slice(0, match.index);
-    const labeled = inline || /(?:^|[^\p{L}\p{N}_])SDD(?:[ \t]*:[ \t]*|[ \t]+)$/iu.test(prefix) ||
+    label.lastIndex = match.index;
+    const labeled = inline || label.test(clean) ||
       listedEnd >= 0 && /^[ \t]*,[ \t]*$/u.test(clean.slice(listedEnd, match.index));
     if (labeled && (url || /\.(?:md|txt)$/i.test(pathname))) {
       files.add(address);
@@ -164,8 +176,10 @@ export function turnBriefIntent(text, { crossRepo } = {}) {
 export function investigationRequest(text) {
   const lead = outsideClipboard(text).replace(/\r\n/g, '\n').replace(attachmentBlock, '').trim().replace(/^пожалуйста[,\s]+/iu, '');
   if (/[\r\n]/u.test(lead)) return false;
-  return /^(?:investigate why|check whether|research why|compare|find where|найди[,\s]+где|проверь[,\s]+какие|сравни|разберись[,\s]+почему|проверь[,\s]+соответствует\s+ли)(?=\s)/iu.test(lead)
-    && !/(?:[,;.!]\s*|\s+(?:и|затем|потом|and|then)\s+)(?:исправь|почини|поправь|внеси|реализуй|fix|implement|change)(?=\s|$)/iu.test(lead);
+  if (!/^(?:investigate why|check whether|research why|compare|find where|найди[,\s]+где|проверь[,\s]+какие|сравни|разберись[,\s]+почему|проверь[,\s]+соответствует\s+ли)(?=\s)/iu.test(lead)) return false;
+  // A pair of operation names in the object of "compare" is not a second instruction.
+  const instructions = lead.replace(/^compare\s+(?:add|update|delete|create|read)\s+and\s+(?:add|update)\b/iu, '');
+  return !/(?:[,;.!]\s*|\s+(?:и|затем|потом|and|then)\s+)(?:исправь|почини|поправь|внеси|реализуй|обнови|добавь|fix|implement|change|update|add)(?=\s|$)/iu.test(instructions);
 }
 
 export function investigationTaskContext(task) {

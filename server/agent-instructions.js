@@ -33,6 +33,7 @@ const SEARCH = 'Инструменты Harness ищи через tool_search «h
 const DISCOVERY = SEARCH + ' Свой MCP сверь через inspect_context(mcp_query) без workspace_id и role. Проверь observedTools, при повторе передай known_fact из factId. Не повторяй неизвестный исход. Отказ HTTP не доказывает отказ MCP. Не извлекай секреты и не проси их раскрыть.';
 const PREVIEW = 'Сверь facilities(workspace_id,role,profile,read_only), схему и ошибки. В requiredMcp для аудита добавь purpose:"report", для условия — expect. Подключение через mcp_enable, шлюз через mcp_search → mcp_describe → mcp_call.';
 const REUSE = 'Уточнения направляй прежнему владельцу через send_message после plan_status и worker_inspect. Проверь квитанцию. Критерии меняет revise_plan.';
+export const PLAN_DIALOGUE = 'План принят. Отвечай в этом чате без повторного запуска задания и worker_done. Для связи с коллегой используй worker_list(scope="contacts") и send_message по ID. Передай полученный ответ, не путай его с квитанцией отправки.';
 const TEAM = 'Сверь inspect_context.team и contracts. Коллеги — worker_list(scope="contacts"), не list_agents. Факты — send_message по ID без переписки. В плане сверяй worktree_peers(scope="team",session_id), для чтения — read_request с ID и plan_revision. Изменения контракта предложи через send_message(contract_proposal) координатору, он подтверждает contract_confirmation. Порядок работ решай через ask(answer_authority:"coordination") и answer_question с ID, ходом и ревизией.';
 const SOURCE_ACCESS = 'Доверенные READ и VALIDATE найди через workflow_read_source(kind:"operations"). Для чтения передай ID операции и точный привязанный адрес, для verify — ID без собственных аргументов. Проверь passed в результате verified. При отказе проверь alternatives и next из discovery; недоступную проверку передай как блокер.';
 export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри harness. ${DISCOVERY} Для делегирования используй mcp__harness__agent или управляемый план. Встроенные agent/fork не запускай. ${COMMON}`;
@@ -154,10 +155,8 @@ export function buildAgentInstructions(s, ctx) {
   ].filter(Boolean).join('\n\n');
   const preference = !s.parentId && (ctx.native || ctx.managed) && executionPreference[ctx.strategy];
   const readonly = s.readOnly || s.role === 'reviewer' || s.plan?.access === 'read';
-  if (s.plan && s.planConversation) return [
-    'План принят. Сейчас обычный диалог. Отвечай на новое сообщение без повторного запуска задания и worker_done.',
-    'Если пользователь просит спросить коллегу, найди его по teamRole или nodeId и задай вопрос через send_message. Ответь отправителю по его ID. Квитанция подтверждает отправку, сам ответ передай пользователю после получения.',
-    TEAM, readonly ? 'Только чтение.' : WORKTREE_RULE, ctx.mcpOff, TEMP_FILES, COMMON,
+  if (s.planConversation && s.planConversation.attemptId === s.plan?.attemptId) return [
+    PLAN_DIALOGUE, readonly ? 'Только чтение.' : WORKTREE_RULE, ctx.mcpOff, TEMP_FILES, COMMON,
   ].filter(Boolean).join('\n\n');
   let protocol = s.plan ? [DISCOVERY, ctx.sourceAccess && SOURCE_ACCESS, TEAM, readonly && 'Исследуй назначенную область только на чтение.', COMMON].filter(Boolean).join(' ')
     : ctx.managed || ctx.native ? SUBAGENT_CONTEXT : '';

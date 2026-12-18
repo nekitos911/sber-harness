@@ -44,8 +44,9 @@ export const clipResult = (text, sid) => (String(text ?? '').length > RESULT_MAX
 export const mailId = (...parts) => 'agent-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 40);
 const mailSubtypes = ['info', 'dependency_result', 'blocking_finding', 'requirements_clarification', 'proposed_change', 'critical_error',
   'read_request', 'contract_proposal', 'contract_confirmation'];
-export const mailClosed = (target) => !target || target.kind !== 'chat' || target.virtual || target.archived ||
-  target.continuedTo || target.continuityRootId || target.stopping || target.status === 'stopped';
+const unavailableChat = target => !target || target.kind !== 'chat' || target.virtual || target.archived ||
+  target.continuedTo || target.continuityRootId;
+export const mailClosed = target => unavailableChat(target) || target.stopping || target.status === 'stopped';
 const idleRecipient = s => !mailClosed(s) && s.status !== 'running' && !s.bgShells?.length && !s.waitingFor && !s.pendingQuestion &&
   !(s.queue?.length ?? s.queued) && !s.acpRecovery && !s.interrupted && !s.startBlocked;
 
@@ -88,25 +89,32 @@ export function createAgentMail({
     return entry;
   }
 
-  function canConverse(session, membership) {
-    return !!membership?.node && !mailClosed(session) && !session.interrupted && !session.acpRecovery &&
-      !session.startBlocked && !session.independentReview && !session.workflowVerifier &&
-      membership.plan.nodes.every(n => n.state === 'accepted');
+  const acceptedPlan = membership => !!membership?.node &&
+    membership.plan.nodes.every(n => n.state === 'accepted' && !n.unknown && !n.recovery);
+
+  function canConverse(session, membership, manual = false) {
+    return !(manual ? unavailableChat(session) : mailClosed(session)) && !session.interrupted && !session.acpRecovery &&
+      !session.startBlocked && !session.independentReview && !session.workflowVerifier && acceptedPlan(membership);
+  }
+
+  function canReceiveMessage(session, membership) {
+    return !!membership && (teamMayMessage(session, membership) || canConverse(session, membership));
   }
 
   function conversationOpen(session, membership = teamMembership(session)) {
     return !!session?.planConversation && !!membership?.node && membership.plan.revision === session.planConversation.revision &&
-      membership.node.attemptId === session.planConversation.attemptId && membership.plan.nodes.every(n => n.state === 'accepted');
+      membership.node.attemptId === session.planConversation.attemptId && acceptedPlan(membership);
   }
 
-  function deliverConversation(session, membership, deliver) {
-    if (!canConverse(session, membership)) fail(409, 'Для продолжения нужен завершённый план и действующий чат исполнителя');
+  function deliverConversation(session, membership, deliver, { manual = false } = {}) {
+    if (!canConverse(session, membership, manual)) fail(409, 'Для продолжения нужен завершённый план и действующий чат исполнителя');
     if (conversationOpen(session, membership)) return deliver();
     sessions.closePlanReplies(session);
     if (session.queue.length || sessions.isRunning(session.id)) fail(409, 'Дождитесь завершения предыдущего хода');
     const previous = session.planConversation;
     try {
-      session.planConversation = { revision: membership.plan.revision, attemptId: membership.node.attemptId };
+      session.planConversation = { revision: membership.plan.revision, attemptId: membership.node.attemptId,
+        firstTurn: session.turnCount + 1 };
       return deliver();
     } catch (error) {
       session.planConversation = previous;
@@ -187,7 +195,7 @@ export function createAgentMail({
     }
     const members = visible.slice(offset, offset + 12).map(({ session, entry }) => {
       const { node } = entry;
-      const canMessage = caller.id !== session.id && (teamMayMessage(session, entry) || canConverse(session, entry));
+      const canMessage = caller.id !== session.id && canReceiveMessage(session, entry);
       const task = session.taskId && tasks.find(session.taskId);
       return { sessionId: session.id, role: session.role, model: session.cliModel ?? null,
         ...(node ? teamRole(node) : { teamRole: 'coordinator', teamRoleLabel: 'Координатор' }),
@@ -653,7 +661,8 @@ export function createAgentMail({
           const targets = result.targets ? result.targets.filter(t => t.accepted || t.receipt).map(t => t.target) : [result.target];
           if (targets.length) {
             const id = mailId('outgoing', c.id, key).replace(/^agent-/, 'm_');
-            sessions.recordOutgoing(c.id, id, a.body, { to: a.to, targets, subtype });
+            const receiptId = !result.targets && result.receipt?.clientMessageId;
+            sessions.recordOutgoing(c.id, id, a.body, { to: a.to, targets, subtype, ...(receiptId && { receiptId }) });
           }
         }
         return result;
@@ -739,7 +748,7 @@ export function createAgentMail({
           if (c && target.blindReview) return false;
           if (!member) return (!team || team.has(target.id)) && (!eligible || eligible(target));
           const recipient = teamMembership(target);
-          return recipient?.plan === member.plan && (teamMayMessage(target, recipient) || canConverse(target, recipient));
+          return recipient?.plan === member.plan && canReceiveMessage(target, recipient);
         });
         const id = idFor(a.to);
         const batches = db.agentMailBatches ||= {};
@@ -771,7 +780,7 @@ export function createAgentMail({
     }
   };
 
-  return { teamMembership, teamMayMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
+  return { teamMembership, teamMayMessage, canReceiveMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
     mailMetadata, countMail, queueAgentMail, relatedMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops };
 }

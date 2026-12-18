@@ -57,6 +57,40 @@ test('analyst requests distinguish analysis, a complete SDD, review and code', (
   }
 });
 
+test('conditional implementation waits for the user even when the condition follows the action', () => {
+  for (const text of [
+    'Подготовь SDD в docs/cache.md и реализуй только после моего разрешения.',
+    'Подготовь SDD в docs/cache.md и реализуй после того, как я подтвержу.',
+    'Подготовь SDD в docs/cache.md, после моего разрешения реализуй его.',
+    'Подготовь SDD,после разрешения реализуй код.',
+    'Обнови SDD и реализуй только с моего согласия.',
+    'Обнови SDD и реализуй по моему разрешению.',
+    'Draft SDD and implement it only after my explicit permission.',
+    'Update OpenSpec and implement it once I approve.',
+    'Draft SDD and implement it only with my confirmation.',
+    'Draft SDD and implement it only if approved.',
+    'Revise OpenSpec, after my approval, implement it.',
+  ]) {
+    const request = analystRequest(text);
+    assert.equal(request?.thenImplement, true, text);
+    assert.equal(request.implementationApprovalRequired, true, text);
+  }
+});
+
+test('examples and quoted commands cannot authorize implementation', () => {
+  for (const text of [
+    'Подготовь SDD в docs/cache.md. Включи текст “сначала проверь, затем реализуй код”.',
+    'Подготовь SDD. Цитата „проверь и реализуй код“.',
+    'Draft SDD. Include ‘review and implement it’.',
+    "Draft SDD. Include 'review and implement it'.",
+    'Draft SDD. Example: review and implement it.',
+  ]) {
+    const request = analystRequest(text);
+    assert.equal(request?.action, 'create', text);
+    assert.equal(request.thenImplement, undefined, text);
+  }
+});
+
 test('implementation and lifecycle requests do not get routed as documentation', () => {
   for (const text of [
     'Реализуй SDD для change cache-fix',
@@ -76,6 +110,7 @@ test('a source link cannot silently change the output from OpenSpec to Markdown'
   const cwd = process.cwd();
   const config = { defaultAgent: 'fixture', agents: { fixture: { launcher: 'mock' } } };
   const route = text => prepareTextWorkflow({ config, opts: {}, text, cwd, workspaces: [] }).workflow;
+  assert.equal(route('Подготовь SDD в docs/cache.md и реализуй только после моего разрешения.').implementationApprovalRequired, true);
   const create = route('Сгенерируй SDD по docs/analysis.md');
   assert.equal(create.documentFormat, 'openspec');
   assert.equal(create.reference, undefined);

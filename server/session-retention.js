@@ -5,11 +5,10 @@ export function workParents(s) {
 }
 
 /** Historical records can outlive a session. Protect only work that can still use its chats. */
-export function retainedWorkSessions(db, { explicit = false } = {}) {
+export function retainedWorkSessions(db, { explicit = false, sessions = new Map(db.sessions.map(s => [s.id, s])) } = {}) {
   const protectedIds = new Set();
   const trees = new Set();
   const tasks = new Map(db.tasks.map((task) => [task.id, task]));
-  const sessions = new Map(db.sessions.map((session) => [session.id, session]));
   const plans = Object.values(db.orchestrationPlans ?? {});
   const planOwners = new Map(plans.map((plan) => [plan.owner, plan]));
   const protect = (...ids) => { for (const id of ids) if (id) protectedIds.add(id); };

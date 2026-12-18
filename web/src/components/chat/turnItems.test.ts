@@ -5,10 +5,22 @@ import test from 'node:test'
 import { historyMessages, parseHistoryFile } from '../../../../server/history.js'
 import { buildItems, groupRecordedTurnFiles, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
 import { mcpFailure, toolStatus } from '../../lib/toolRun.ts'
+import { mailDestination } from '../../lib/toolcall.ts'
 import type { Message } from '../../types'
 
 const file = fileURLToPath(new URL('../../../../test/fixtures/history/HASH/chats/session-2026-11-17T09-12-3f2a.json', import.meta.url))
 const history = historyMessages(parseHistoryFile(file, readFileSync(file, 'utf8')), 'mock')
+
+test('only attach a delivery check to the recipient of an accepted direct message', () => {
+  const receiptId = 'agent-' + 'a'.repeat(40)
+  const output = JSON.stringify({ accepted: true, target: 's_reader', receipt: { clientMessageId: receiptId } })
+  assert.deepEqual(mailDestination('s_reader', output), { target: 's_reader', receiptId })
+  assert.deepEqual(mailDestination('parent', output), { target: 's_reader', receiptId })
+  assert.deepEqual(mailDestination('s_other', output), { target: 's_other' })
+  assert.equal(mailDestination('s_reader', output.replace('true', 'false')).receiptId, undefined)
+  assert.equal(mailDestination('s_reader', output.replace(receiptId, 'unexpected')).receiptId, undefined)
+  assert.equal(mailDestination('s_reader', 'legacy response').receiptId, undefined)
+})
 
 test('обычная лента скрывает только успешные служебные опросы Harness', () => {
   const entries = [

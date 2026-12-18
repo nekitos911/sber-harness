@@ -30,6 +30,21 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   current = id;
   const prompt = params.prompt[0].text;
   fs.appendFileSync(PROBE_LOG, JSON.stringify({ sessionId, prompt, references: params.prompt.slice(1) }) + '\n');
+  if (PROBE_MODE.startsWith('refusal-')) {
+    const [, status, noise] = PROBE_MODE.split('-');
+    if (noise) process.stderr.write('registered event hook-execution-response\n');
+    return setTimeout(() => send({ id, error: { code: -32603, message: 'Internal error',
+      data: { details: 'HTTP ' + status + ' request failed' } } }), 40);
+  }
+  if (PROBE_MODE.startsWith('parallel-')) {
+    for (const toolCallId of PROBE_MODE.slice(9)) {
+      update({ sessionUpdate: 'tool_call', title: 'read_file', toolCallId,
+        _meta: { toolName: 'read_file', provenance: 'builtin' }, rawInput: { file_path: toolCallId } });
+    }
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'completed', rawOutput: 'OK' });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'failed', rawOutput: 'Read failed' });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (prompt.includes('Восстановление прерванной работы')) {
     if (PROBE_MODE === 'unverified') return send({ id, result: { stopReason: 'end_turn' } });
     if (PROBE_MODE === 'death-write') {

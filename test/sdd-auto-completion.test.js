@@ -87,6 +87,24 @@ test('a local OpenSpec change without verify cannot degrade to a checklist', asy
   await assert.rejects(f.flow.beginVerify(f.session), { status: 409, message: /verify/ });
 });
 
+test('quoted and fenced examples do not add mandatory SDD sources during preparation', async t => {
+  const request = [markdown, '  > SDD docs/example.md', '~~~md', 'SDD docs/missing.md', '~~~',
+    '````text', '```', 'openspec/changes/other/tasks.md', '````', '```', 'SDD docs/unfinished.md'].join('\r\n');
+  const f = await fixture(t, request, ['docs/rules.md']);
+  assert.deepEqual(f.session.workflow.requiredSources, ['docs/rules.md']);
+  await f.prepare();
+  assert.equal(f.session.nativeWorkflow.phase, 'implementing');
+});
+
+test('explicit SDD paths and links survive quoted examples and matching fences', () => {
+  const text = ['Реализуй по SDD «docs/План работ.md», `docs/other.md`', '> openspec/changes/example',
+    '```md', 'SDD docs/example.md', '~~~~', 'SDD docs/still-example.md', '```',
+    'SDD: [rules](<docs/rules file.md>)', 'SDD "docs\\windows.md"', 'openspec/changes/real'].join('\n');
+  const workflow = select(text);
+  assert.deepEqual(workflow.requiredSources, ['docs/План работ.md', 'docs/other.md', 'docs/rules file.md', 'docs/windows.md']);
+  assert.deepEqual(workflow.requiredChangePaths, ['openspec/changes/real']);
+});
+
 test('plain Markdown still takes the criterion-evidence route', async t => {
   const f = await fixture(t, markdown, ['docs/rules.md']);
   await f.prepare();

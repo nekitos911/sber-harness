@@ -156,6 +156,57 @@ test('a plan worker can recover only its own exact criteria, attempt and assigne
   await assert.rejects(h.call(w.id, 'plan_status'), { status: 409 });
 });
 
+test('review access ends with the assigned checks for every read-only role, including tester', t => {
+  const h = fixture(t);
+  h.store.db.workspaces.push({ id: 'ws', path: h.cwd });
+  Object.assign(h.owner, { approvalMode: 'auto', workRoute: { state: 'ready', executionMode: 'team' } });
+  const profile = { launcher: 'gigacode', approvalMode: 'auto', transport: 'acp', userSettingsPath: path.join(h.cwd, 'absent') };
+  const workers = ['reviewer', 'auditor', 'tester', 'writer'].map(role => {
+    const readOnly = role !== 'writer';
+    const w = h.member(role, { approvalMode: 'auto', readOnly });
+    const node = h.plan.nodes.at(-1);
+    node.teamRole = readOnly ? role : 'tester';
+    if (readOnly) w.plan.reviewChecks = true;
+    else node.access = w.plan.access = 'write';
+    return w;
+  });
+  h.owner.orchestrationPlan = h.plan;
+  for (const w of workers) {
+    const tools = () => h.sessions.rootToolsFor(w, profile);
+    if (!w.readOnly) {
+      assert.ok(tools().includes('run_shell_command'));
+      continue;
+    }
+    assert.deepEqual(tools(), ['run_shell_command'], w.id);
+    h.plan.nodes.find(n => n.id === w.id).state = 'accepted';
+    assert.deepEqual(tools(), [], w.id);
+  }
+});
+
+test('accepted chats agree on delivery in plan_status, contacts and send_message', async t => {
+  const h = fixture(t);
+  const w = h.member('worker', { status: 'done', report: { status: 'done' } });
+  const node = h.plan.nodes[0];
+  node.state = 'accepted';
+  h.plan.settledAt = Date.now();
+  const check = async expected => {
+    const status = (await h.call('lead', 'plan_status')).nodes[0];
+    assert.equal(status.canMessage, expected);
+    assert.equal(status.clarification, undefined);
+    const { contacts } = await h.call('lead', 'worker_list', { scope: 'contacts' });
+    assert.equal(contacts.some(c => c.sessionId === w.id), expected);
+  };
+  await check(true);
+  assert.equal((await h.call('lead', 'send_message', { to: w.id, body: 'Explain your result' })).accepted, true);
+  assert.equal(w.queue.length, 1);
+  assert.equal(node.state, 'accepted');
+  w.archived = true;
+  await check(false);
+  w.archived = false;
+  node.attemptId = 'different';
+  await check(false);
+});
+
 test('a live clarification can omit its revision only for a matching initial attempt', async t => {
   const h = fixture(t);
   const w = h.member('worker', { status: 'running' });

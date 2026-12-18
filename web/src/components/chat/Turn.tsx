@@ -77,9 +77,10 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const active = verified + liveCalls
   const running = active > 0
   const unknown = uncertain + pendingShells.length - verified
-  const commands = shellOnly(tools)
+  const commands = msgs.length > 1 && shellOnly(tools)
   const Icon = commands ? SquareTerminal : Wrench
-  const preview = commands && shellPreview((foregroundLive[0] ?? tools.at(-1))?.tool?.input)
+  const previewInput = commands ? (foregroundLive[0] ?? tools.at(-1))?.tool?.input : undefined
+  const preview = useMemo(() => previewInput == null ? '' : shellPreview(previewInput), [previewInput])
   const firstOpen = useRef(false)
   if (msgs.length === 1) firstOpen.current = open
   return (

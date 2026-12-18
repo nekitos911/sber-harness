@@ -4,11 +4,29 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../server/index.js';
+import { createSessions } from '../server/sessions.js';
+import { createStore } from '../server/store.js';
 import { CODE_ROOT } from '../server/config.js';
 import { startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
 
 const root = tmpDir();
 after(() => rmrf(root));
+
+test('auto-archive scans the session list a bounded number of times per batch', async t => {
+  const store = createStore(path.join(root, 'batch'));
+  const sessions = createSessions({ store, config: { root, agents: { mock: { launcher: 'mock' } }, sessions: { autoArchiveDays: 1 } },
+    bus: { send() {} } });
+  t.after(async () => { await sessions.close(); store.close(); });
+  const rows = Array.from({ length: 100 }, (_, i) => ({ id: 's_' + i, agent: 'mock', kind: 'chat',
+    role: 'solo', status: 'idle', turnCount: 1, queue: [], finishedAt: 1, lastActivityAt: 1 }));
+  let visits = 0;
+  store.db.sessions = new Proxy(rows, { get(target, prop, receiver) {
+    if (typeof prop === 'string' && /^\d+$/.test(prop)) visits++;
+    return Reflect.get(target, prop, receiver);
+  } });
+  assert.equal(sessions.autoArchive(), rows.length);
+  assert.ok(visits < rows.length * 20, String(visits));
+});
 
 test('archive: refused while working unless stop; virtual sub-agents follow; unarchive; delete needs force while working', async () => {
   const h = await startTestServer({ orchestration: { subagents: 'builtin' } });
@@ -59,6 +77,8 @@ test('auto-archive on start: only idle, unwaited, uninterrupted sessions without
   });
   const sessions = [
     chat('s_old'),
+    chat('s_finished', { status: 'done', finishedAt: old }),
+    chat('s_recent_child', { parentId: 's_finished', role: 'worker', status: 'done', lastActivityAt: Date.now() }),
     chat('s_recent', { lastActivityAt: Date.now() }),
     chat('s_waiting', { waitingFor: 'answer' }),
     chat('s_interrupted', { status: 'running' }), // cut by this restart: «прервана», waits for the person
@@ -76,7 +96,7 @@ test('auto-archive on start: only idle, unwaited, uninterrupted sessions without
   try {
     const st = await (await fetch(`${srv.url}/api/state`, { headers: { 'x-harness-token': srv.token } })).json();
     const archived = st.sessions.filter((s) => s.archived).map((s) => s.id).sort();
-    assert.deepEqual(archived, ['s_old', 's_stale', 's_term']);
+    assert.deepEqual(archived, ['s_finished', 's_old', 's_stale', 's_term']);
     assert.equal((await (await fetch(`${srv.url}/api/settings`, { headers: { 'x-harness-token': srv.token } })).json()).sessions.autoArchiveDays, 7);
   } finally {
     await srv.close();

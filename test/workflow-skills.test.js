@@ -222,6 +222,18 @@ test('development receives complete stage material without granting orchestratio
   assert.equal(early.status, 200);
   assert.equal(early.body.phase, 'requirements');
   assert.match(early.body.text, /CACHE-SIGNAL-729/);
+  assert(early.body.text.includes(projectRule));
+  assert.match(early.body.text, /second DAG/);
+  assert.match(early.body.instruction, /разрешённые для текущей роли инструменты Harness/);
+  assert.doesNotMatch(early.body.text, /WRONG-PROFILE-77/);
+  assert(Buffer.byteLength(early.body.text) <= SKILL_CONTEXT_LIMIT);
+  const next = JSON.parse(early.body.nextAction.match(/workflow_skill\((.*)\)/)[1]);
+  assert.equal(next.phase, 'requirements');
+  const continued = await method(id, 'workflow_skill', next);
+  assert.equal(continued.status, 200);
+  assert.equal(continued.body.offset, early.body.nextOffset);
+  assert.match(continued.body.text, new RegExp(lateRule));
+  assert.ok(!continued.body.text.includes(projectRule));
   const prepare = { sources: [], criteria: ['TTL сохранён'], paths: ['README.md'] };
   const result = await method(id, 'workflow_prepare', prepare);
   assert.equal(result.status, 200, JSON.stringify(result.body));
@@ -230,17 +242,10 @@ test('development receives complete stage material without granting orchestratio
   const selected = await choose('signal-map');
   assert.equal(selected.status, 200, JSON.stringify(selected.body));
   assert.equal(selected.body.name, 'signal-map');
-  assert(selected.body.text.includes(projectRule));
-  assert.match(selected.body.text, /second DAG/);
-  assert.match(selected.body.instruction, /разрешённые для текущей роли инструменты Harness/);
-  assert.doesNotMatch(selected.body.text, /WRONG-PROFILE-77/);
-  assert(Buffer.byteLength(selected.body.text) <= SKILL_CONTEXT_LIMIT);
+  assert.equal(selected.body.digest, early.body.digest);
+  assert.equal(selected.body.alreadyDelivered, true);
+  assert.equal(selected.body.text, undefined);
   assert.equal(frames(id).length, 1, 'method delivery must not start another CLI process');
-  const continuation = await choose('signal-map', { offset: selected.body.nextOffset, digest: selected.body.digest });
-  assert.equal(continuation.status, 200);
-  assert.match(continuation.body.text, new RegExp(lateRule));
-  assert.ok(!continuation.body.text.includes(projectRule));
-  assert.equal(continuation.body.offset, selected.body.nextOffset);
   assert.equal((await method(id, 'inspect_context', {})).body.methodContext, undefined);
   const repeat = await choose('signal-map');
   assert.equal(repeat.body.alreadyDelivered, true);
@@ -414,6 +419,30 @@ test('saved review selections keep reviewer and author methods in separate phase
   });
   assert.deepEqual(offer(owner, reviewer, 'review', 'prompt').recommendations.map(r => r.name), ['envelope']);
   assert.deepEqual(offer(owner, owner, 'review-feedback', 'prompt').recommendations.map(r => r.name), ['reply-card']);
+});
+
+test('same explicit method across stages is delivered once per context, without ignoring access', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-exact-stages-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  install(cwd, 'desk-note', 'Check the number of entries.');
+  const owner = { id: 'dev' };
+  const record = { method: { skillsByPhase: {} } };
+  let contextEpoch = 1;
+  const offer = createWorkflowSkillDelivery({
+    options: () => ({ cwd, homeDir: path.join(cwd, 'absent'), agentCfg: { skillsDir: cwd }, role: 'implementer', contextEpoch }),
+    lookup: () => record, publish() {},
+  });
+  const read = phase => offer(owner, owner, phase, 'workflow-skill', { name: 'desk-note', phase, reason: 'Audit', delivery: 'inline' });
+  const initial = read('implementation');
+  assert.ok(initial.text);
+  initial.confirm();
+  for (const phase of ['review', 'completion']) {
+    const result = read(phase);
+    assert.equal(result.alreadyDelivered, true);
+    assert.equal(result.text, undefined);
+  }
+  contextEpoch++;
+  assert.equal(read('review').text, initial.text);
 });
 
 test('an exact skill chosen on a saved task remains accessible after stage intents are recomputed', t => {

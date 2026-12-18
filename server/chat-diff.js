@@ -13,8 +13,9 @@ export function safeToolText(text) {
   return text
     .replace(/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/gi, '[скрытый закрытый ключ]')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9+=_./-]+/gi, '$1 [скрыто]')
-    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[скрыто]@')
-    .replace(/((?:[\w-]*(?:password|passwd|passphrase|token|secret|credential|authorization|cookie|api[-_]?key|private[-_]?key|session[-_]?key)[\w-]*)["']?\s*[:=]\s*|--(?:password|passwd|passphrase|token|secret|api[-_]?key)\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&}]+)/gi, '$1[скрыто]')
+    .replace(/(https?:\/\/)[^\s/@][^\s/@:]*:[^\s/@]+@/gi, '$1[скрыто]@')
+    // Test each whole key once, even if it contains many sensitive words but no assignment.
+    .replace(/((?<![\w-])(?=[\w-]*(?:password|passwd|passphrase|token|secret|credential|authorization|cookie|api[-_]?key|private[-_]?key|session[-_]?key))[\w-]+["']?\s*[:=]\s*|--(?:password|passwd|passphrase|token|secret|api[-_]?key)\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&}]+)/gi, '$1[скрыто]')
 }
 
 const MAX_TEXT = 512 * 1024

@@ -2,14 +2,14 @@ import { StopCommand } from './StopActivity'
 import { commandPreview } from '../../lib/commandPreview'
 import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
-import { createContext, memo, useContext, useRef, useState, type ReactNode } from 'react'
+import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
 import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, toolStatus, webQuery } from '../../lib/toolRun'
-import { emptyInput, mailTarget, summarizeInput } from '../../lib/toolcall'
+import { emptyInput, mailDestination, summarizeInput } from '../../lib/toolcall'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import type { Message, ToolCall } from '../../types'
@@ -248,7 +248,7 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const shellResult = shell ? shellDetails(t, 'summary') : undefined
   const detail = shellResult ?? { status: toolStatus(t), exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
   const { status, exitCode, durationMs } = detail
-  const { icon, text } = stepLine(t.status === status ? t : { ...t, status })
+  const { icon, text } = useMemo(() => stepLine(t.status === status ? t : { ...t, status }), [t, status])
   const mode = useContext(ChatModeContext)
   const mcp = toolKind(t.name) === 'mcp'
   const failure = mcp ? mcpFailure(t) : null
@@ -261,10 +261,10 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const sub = subChat(t)
   const input = obj(t.input)
   if (/^(?:mcp__harness__|harness\.)?send_message$/i.test(t.name) && typeof input.body === 'string' && typeof input.to === 'string' && mode !== 'diagnostic') {
-    const target = mailTarget(input.to, t.output)
+    const { target, receiptId } = mailDestination(input.to, t.output)
     if (target !== 'user') return <ChatMail text={input.body} targets={[target]} source={m.sessionId}
       label={unknown ? 'Отправка не подтверждена' : running ? 'Отправка' : status === 'ok' ? 'Исходящее сообщение' : 'Не отправлено'}
-      receipt={detail.output} />
+      receipt={detail.output} receiptId={status === 'ok' && !unknown ? receiptId : undefined} />
   }
   const duration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0
     ? durationMs < 1000 ? `${Math.round(durationMs)} мс` : longDur(durationMs)

@@ -1,3 +1,5 @@
+import { createPlanChat } from './plan-chat.js';
+import { createWorkflowSkillTool } from './workflow-skills.js';
 // Agent-facing orchestration API (tools for coordinator/worker agents), worker start (shared with the UI's
 // assign/start), ports into extra target branches, preambles, escalation, notifications, commit/PR prefill.
 import { checkArgs } from './tool-arguments.js';
@@ -2082,13 +2084,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       key: authority.key, sources: evidence.sources };
   };
 
-  const { teamMembership, teamMayMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
+  const { teamMembership, teamMayMessage, canReceiveMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
     mailMetadata, countMail, queueAgentMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops } = createAgentMail({
     config, store, tasks, sessions, scheduler, native, gitCfg, findWs, writeClaims,
     notify, openWorkConflict, freshMcpAttempt, releaseCall, descendants,
   });
 
+  const { forwardPlanClarification, userPlanMessage } = createPlanChat({
+    store, sessions, scheduler, native, nativeWork, newId, mailId, teamMembership, deliverConversation,
+  });
   const related = createRelatedChats({ store, sessions, findWs, mailId, mailMetadata, queueAgentMail, countMail,
     enabled: () => smartEnabled(config, 'context'), followThrough: () => smartEnabled(config, 'followThrough') });
   sessions.hooks.peerChoice = related.choose;
@@ -2208,18 +2213,19 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const resourceWait = waits && waits[sessionId ?? `plan:${plan.id}:${id}`];
       const summary = forChat && !node.clarification && typeof node.evidence?.summary === 'string'
         ? truncateBytes(redactHistory(node.evidence.summary), 480) : null;
-      const boundWorker = !forChat && node.requiredMcp?.some(req => req.artifactPath) && sessionId && sessions.find(sessionId);
+      const worker = !forChat && sessionId && sessions.find(sessionId);
+      const membership = worker && teamMembership(worker);
+      const boundWorker = worker && node.requiredMcp?.some(req => req.artifactPath) && worker;
       const facts = boundWorker ? readMcpFacts(node, boundWorker, true) : node.mcpRequirements;
       const clarification = !forChat && !settledAt && state === 'running' && !recovery && !unknown && sessionId &&
         clarificationFor(owner, sessions.find(sessionId));
       return {
         ...(clarification && { clarification }),
         id, goal: truncateBytes(goal, 480), state, sessionId, reason: reason && truncateBytes(reason, 800),
-        ...(!forChat && { canMessage: !!sessionId && state === 'running' && !unknown && !recovery &&
-          !!sessions.find(sessionId) && teamMayMessage(sessions.find(sessionId), { plan, node }),
+        ...(!forChat && { canMessage: !unknown && !recovery && membership?.node === node && canReceiveMessage(worker, membership),
           ...(node.attemptId && { attemptId: node.attemptId }), ...(node.retryOfAttempt && { retryOfAttempt: node.retryOfAttempt }),
-          retryable: repeatableNode(node, plan), ...(!sessions.find(sessionId) && sessionId && { previousChat: 'removed' }),
-          ...(sessions.find(sessionId)?.archived && { previousChat: 'archived' }) }),
+          retryable: repeatableNode(node, plan), ...(!worker && sessionId && { previousChat: 'removed' }),
+          ...(worker?.archived && { previousChat: 'archived' }) }),
         ...teamRole(node),
         dependencies, taskId, workspaceId, workspace: findWs(workspaceId)?.name, ...(node.agent && { agent: node.agent }),
         ...(waitReason && { waitReason }), ...(resourceWait && { resourceWait }), ...(attemptRevision && { attemptRevision }),
@@ -4325,75 +4331,6 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
   }
 
-  function forwardPlanClarification(plan, event) {
-    if (event.forwarded) return;
-    const owner = sessions.find(plan.owner);
-    const worker = sessions.find(event.workerId);
-    if (!owner || !worker || worker.continuedTo || worker.continuityRootId || owner.continuedTo || owner.continuityRootId) return;
-    const receipt = sessions.readDelivery(worker.id, event.clientMessageId, event.routeKey)?.receipt;
-    if (!receipt || receipt.state === 'cancelled') return;
-    const text = `[harness] Уточнение пользователя в чате ${worker.id}, узел ${event.nodeId}, сообщение ${receipt.id}, ревизия плана ${event.revision}.\n` +
-      `Пересмотри затронутые узлы в рамках утверждённой работы. Уточнение само по себе не даёт разрешения на смену области, публикацию или перезапуск исполнителя.\n\n${event.text}`;
-    try {
-      for (const node of plan.nodes) {
-        if (node.clarification !== event.id || !event.affected.includes(node.id)) continue;
-        const current = node.sessionId && sessions.find(node.sessionId);
-        if (nativeWork(current)) native.invalidateForClarification(current, plan.id, event.revision);
-      }
-      if (nativeWork(owner)) native.invalidateForClarification(owner, plan.id, event.revision);
-      const sent = sessions.readDelivery(owner.id, event.id, event.routeKey) ??
-        sessions.deliver(owner.id, { from: 'harness', text, internalDeliveryId: event.id, routeKey: event.routeKey,
-          report: owner.archived || owner.status === 'stopped' });
-      if (sent.receipt || sent.recorded) {
-        event.forwarded = true;
-        store.save();
-      }
-    } catch { /* the saved addressed event is retried at startup */ }
-  }
-
-  function userPlanMessage(worker, input) {
-    const meta = { ...worker.plan, sessionId: worker.id };
-    const intent = input.intent ?? 'info';
-    const clientMessageId = input.clientMessageId ?? newId('u', 8);
-    const deliveryMode = input.deliveryMode ?? 'steer';
-    if (!['queue', 'steer'].includes(deliveryMode)) fail(400, 'deliveryMode: нужно queue или steer');
-    const routeKey = mailId('plan-user-input', meta.planId, meta.attemptId, intent);
-    const args = { ...input, clientMessageId, deliveryMode, routeKey };
-    const prior = sessions.readDelivery(worker.id, clientMessageId);
-    const eventId = mailId('user-clarification', worker.id, clientMessageId, meta.attemptId);
-    if (prior) {
-      sessions.recordUserRequest(worker.id, { ...args, replayOnly: true });
-      const plan = db.orchestrationPlans[meta.planId];
-      const event = intent === 'clarification' && plan?.clarifications?.[eventId];
-      if (event) forwardPlanClarification(plan, event);
-      return sessions.finishPlanNote(worker.id, clientMessageId);
-    }
-    const { plan, node } = scheduler.assert(meta);
-    if (intent === 'conversation') return deliverConversation(worker, teamMembership(worker), () =>
-      sessions.deliver(worker.id, { ...args, from: 'user', humanSteer: true }));
-    const inProgress = ['running', 'verifying'].includes(node.state);
-    const active = inProgress && !worker.report;
-    if (!active && input.cut) fail(409, 'У завершённого узла нет хода для прерывания');
-    let event = plan.clarifications?.[eventId];
-    if (event && (event.text !== input.text || event.routeKey !== routeKey)) fail(409, 'Уточнение уже принято с другим содержимым');
-    let commitPlanInput;
-    const planReceiptFields = { coordinatorSessionId: plan.owner };
-    if (intent === 'clarification') {
-      if (!event && !inProgress && node.state !== 'accepted') fail(409, 'Попытка узла уже завершена. Обратитесь к координатору');
-      planReceiptFields.coordinatorAccepted = true;
-      if (!event) commitPlanInput = () => {
-        event = scheduler.clarify(meta, {
-          id: eventId, workerId: worker.id, nodeId: node.id, attemptId: meta.attemptId, clientMessageId, routeKey, text: input.text,
-        });
-      };
-    }
-    Object.assign(args, { planReceiptFields, commitPlanInput });
-    const result = !active
-      ? sessions.recordUserRequest(worker.id, { ...args, stagePlanNote: true })
-      : sessions.deliver(worker.id, { ...args, from: 'user', humanSteer: true, planUserInput: intent });
-    if (intent === 'clarification' && event) forwardPlanClarification(plan, event);
-    return active ? result : sessions.finishPlanNote(worker.id, clientMessageId);
-  }
   sessions.hooks.forwardQuestion = forwardQuestion;
 
   /**
@@ -4858,58 +4795,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         delivery: str('inline if the native invocation is unavailable', { enum: ['inline'] }) }, ['stage', 'kind', 'name']),
       run: (args, caller) => procedures.select(caller, args),
     },
-    {
-      name: 'workflow_skill',
-      description: 'Load an installed method for this stage. In ordinary chats select its exact name from inspect_context(skill_query) and explain the reason. Use invocation when supplied. For each next page use nextAction, passing offset equal to the returned nextOffset with the same phase, name and digest. Stop when nextOffset is null. Use delivery=inline if the native skill is unavailable. The assigned OpenSpec verifier can read its exact procedure here.',
-      inputSchema: obj({ phase: str('requirements, implementation, review, completion or profile for a startup method'), name: str('method skill name'),
-        reason: str('For an exact installed skill outside recommendations: explain how it helps with this task stage.', { maxLength: 360 }),
-        offset: { type: 'integer', minimum: 0, description: 'Byte offset, equal to nextOffset from the previous page' },
-        nextOffset: { type: 'integer', minimum: 0, description: 'Compatibility alias for offset' },
-        digest: str('digest returned with the previous part'),
-        knownDigest: str('Assigned verifier only: digest of the same procedure whose full text you received. Use with readReceipt to request unchanged instead of full text.', { maxLength: 64 }),
-        readReceipt: str('Assigned verifier only: single-use receipt from the full procedure in this same turn. Omit for full text.', { maxLength: 36 }),
-        delivery: { type: 'string', enum: ['inline'] } }, ['phase', 'name']),
-      cursors: new WeakMap(),
-      async run(args, caller, scoped) {
-        if (caller?.workflowVerifier?.target) fail(409, 'Для этой цели назначена проверка наблюдениями');
-        const { nextOffset, ...request } = args;
-        if (nextOffset !== undefined && request.offset !== undefined && nextOffset !== request.offset) {
-          fail(400, 'offset и nextOffset расходятся. Передайте offset, равный nextOffset из предыдущего ответа.');
-        }
-        request.offset ??= nextOffset;
-        const attempt = sessions.mcpAttempt(caller?.id)?.id;
-        const scope = attempt && JSON.stringify([attempt, caller.turnCount, caller.providerAliases?.at(-1)?.retiredAt,
-          caller.plan?.attemptId, caller.workflowVerifier?.id]);
-        let receipt = scope && this.cursors.get(caller);
-        if (scope && receipt?.scope !== scope) {
-          receipt = { scope, pages: new Map() };
-          this.cursors.set(caller, receipt);
-        }
-        const key = name => JSON.stringify([request.phase, name]);
-        if (request.offset > 0 && request.digest === undefined) {
-          const previous = receipt?.pages.get(key(request.name));
-          if (previous?.offset !== request.offset) {
-            fail(400, 'Для продолжения скопируйте вызов workflow_skill из nextAction или промпта. Передайте те же phase, name и digest, а значение nextOffset — в поле offset. Сохраните delivery="inline", если оно указано.');
-          }
-          request.digest = previous.digest;
-        }
-        const result = caller?.workflowVerifier
-          ? await native.verifierMethod(sessions.get(caller.workflowVerifier.owner), { ...request, id: caller.workflowVerifier.id }, caller, scoped)
-          : native.skill(caller, request);
-        if (result.available !== true || !result.text || typeof result.digest !== 'string') return result;
-        const pageKey = key(result.name);
-        if (result.nextOffset === null) receipt?.pages.delete(pageKey);
-        if (!Number.isSafeInteger(result.nextOffset) || result.nextOffset <= result.offset) return result;
-        const continuation = { phase: request.phase, name: result.name, offset: result.nextOffset, digest: result.digest,
-          ...(request.phase !== 'profile' || request.delivery === 'inline' ? { delivery: 'inline' } : {}) };
-        if (receipt) {
-          receipt.pages.delete(pageKey);
-          receipt.pages.set(pageKey, { offset: continuation.offset, digest: continuation.digest });
-          if (receipt.pages.size > 48) receipt.pages.delete(receipt.pages.keys().next().value);
-        }
-        return { ...result, nextAction: 'Вызови workflow_skill(' + JSON.stringify(continuation) + ').' };
-      },
-    },
+    createWorkflowSkillTool({ sessions, native }),
     {
       name: 'workflow_begin_verify',
       description: 'Arrange independent review if required and verify the current snapshot. reviewOnly requests the same certified Harness review without opening final verification.',

@@ -1,3 +1,4 @@
+import { createPlanInbox, planDeliveryFields } from './plan-chat.js';
 import { retainedWorkSessions, settledWorkSession, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
@@ -46,10 +47,10 @@ import { acpProviderId, createAcp } from './acp.js';
 import { pendingMutations } from './integrations/mutations.js';
 import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
 import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, holdsAcpReceipt } from './delivery.js';
-import { acpFailureDisposition, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
+import { acpFailureDisposition, acpHookTimedOut, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
 import { addTokenUsage, turnTokenUsage } from './token-usage.js';
-import { ASSESS, capabilityHint, SKILLS, teamPlanGuide } from './agent-instructions.js';
+import { ASSESS, capabilityHint, PLAN_DIALOGUE, SKILLS, teamPlanGuide } from './agent-instructions.js';
 import { isPeerQuestion } from './related-chats.js';
 import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
 import { assertPlainAccess, autonomyDirective, autonomyModes, autonomyProposal, nativeScratchRoot, workspaceAreas, workspaceAttempt, workspaceFenced } from './workspace-operations.js';
@@ -1003,7 +1004,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const node = s.plan && owner.orchestrationPlan?.nodes.find(n => n.id === s.plan.nodeId);
     const review = s.plan?.reviewChecks && s.plan.access === 'read' && node &&
       ['reviewer', 'auditor', 'tester'].includes(node.teamRole) && node.state === 'running' && FULL_ACCESS_MODES.includes(s.approvalMode);
-    return !!(node && (review || !['reviewer', 'auditor'].includes(node.teamRole)) && s.role === 'worker' && !s.archived && !s.stopping && !s.interrupted && !s.startBlocked &&
+    const reviewOnly = s.plan?.reviewChecks || ['reviewer', 'auditor'].includes(node?.teamRole);
+    return !!(node && (!reviewOnly || review) && s.role === 'worker' && !s.archived && !s.stopping && !s.interrupted && !s.startBlocked &&
       !s.acpRecovery && !s.investigationOnly && !s.sddParticipant && !s.blindReview && !s.workflowVerifier &&
       !s.independentReview && (!s.workflow || forLocalTools && implementationWorkflow(s)) &&
       (!s.profile || review || s.plan.access === 'write' && FULL_ACCESS_MODES.includes(s.approvalMode)) && s.approvalMode !== 'plan' && s.agent === owner.agent &&
@@ -2337,6 +2339,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
               m && m.tool.status !== 'running') break;
         }
         if (m?.tool.status === 'skipped') break;
+        if (m) c.lastCompletedTool = m;
         const rawInput = c.rawEditorInputs?.has(m) ? c.rawEditorInputs.get(m) : m?.tool.input;
         const wasRunning = m?.tool.status === 'running';
         const nativeDenial = wasRunning && ev.isError && !ev.unconfirmed && s.launcherId === 'gigacode' && gigaNativeRefusal(m.tool, ev.output);
@@ -3227,6 +3230,21 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     store.save();
   }
 
+  function setArchived(s, archived, source, ignored) {
+    delete s.sidebarHidden;
+    Object.assign(s, { archived, archivedAt: archived ? Date.now() : null, archiveSource: archived ? source : null });
+    if (archived) {
+      cancelPending(s);
+      hooks.sessionGone?.(s, 'archived');
+      if (!ignored) ignoreCli(s);
+      else if (s.externalSessionId && !ignored.has(s.externalSessionId)) {
+        ignored.add(s.externalSessionId);
+        (db.cliIgnored ??= []).push(s.externalSessionId);
+      }
+    }
+    emit(s);
+  }
+
   /**
    * `result` arrived: the turn is over for the user now, although the CLI may linger for many seconds (MCP servers
    * shutting down, chat recording, telemetry). The process stays tracked (turnClosing) and the next turn waits for it.
@@ -3646,7 +3664,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   const HOOK_TIMEOUT = /hook-execution-response/i;
-  const hookTimedOut = (res) => HOOK_TIMEOUT.test(`${res.error || ''}\n${res.stderrTail || ''}`);
   /** «Хук … не ответил»: the stderr line that names the hook (event or command) when there is one. */
   function hookText(s, res) {
     const line = String(res.stderrTail || '').split('\n').map((l) => l.trim()).filter((l) => /hook/i.test(l) && !HOOK_TIMEOUT.test(l)).at(-1);
@@ -4091,63 +4108,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     });
   }
 
-  function planDeliveryFields(receipt) {
-    return {
-      ...(receipt?.planDelivery && { planDelivery: receipt.planDelivery }),
-      ...(receipt?.coordinatorSessionId && { coordinatorSessionId: receipt.coordinatorSessionId }),
-      ...(receipt?.coordinatorAccepted && { coordinatorAccepted: true }),
-    };
-  }
-
-  function writePlanInput(s, fields) {
-    const existing = store.messages(s.id).find(message => message.queueId === fields.queueId);
-    const message = { id: newId('m', 5), sessionId: s.id, at: Date.now(), tool: null, turn: runtime(s.id).turn,
-      ...existing, ...fields };
-    return store.putMessage(s.id, message);
-  }
-
-  function publishPlanInput(s, msg) {
-    bus.send({ t: 'msg', sessionId: s.id, msg, position: store.messageIndex(s.id, msg.id) });
-  }
-
-  function preserveUnreadPlanInputs(s) {
-    // Frozen attempts cannot consume ordinary agent mail either. Answers and
-    // reports have separate delivery protocols and must not be reclassified.
-    const inputs = s.queue.filter(item => item.from === 'user' ? item.planUserInput :
-      item.agentMessage?.kind === 'message' && item.agentMessage.senderSessionId === item.from &&
-      !item.answerTo && !item.report && !item.recorded && !item.questionWake);
-    if (!inputs.length) return;
-    const records = deliveryRecords(s.id);
-    const coordinatorSessionId = db.orchestrationPlans?.[s.plan.planId]?.owner ?? s.parentId;
-    const fields = { planDelivery: 'not_received', coordinatorSessionId };
-    const oldQueue = s.queue;
-    const prior = new Map();
-    const messages = [];
-    try {
-      for (const item of inputs) {
-        const key = item.clientMessageId && deliveryKey(item.clientMessageId);
-        const receipt = key && records[key];
-        if (receipt && receipt.state !== 'queued') continue;
-        messages.push(writePlanInput(s, { kind: 'user', from: item.from, text: item.text, queueId: item.id, clientMessageId: item.clientMessageId,
-          ...(item.agentMessage && { agentMessage: item.agentMessage, teamIntent: 'message', at: item.at }),
-          ...(item.displayText && { displayText: item.displayText }), ...(item.reply && { reply: item.reply }),
-          ...planDeliveryFields(receipt), ...fields, deliveryState: 'not_received' }));
-        if (receipt) prior.set(key, receipt);
-      }
-      store.commitTranscript(s.id);
-      for (const [key, receipt] of prior) records[key] = { ...receipt, ...fields, state: 'not_received' };
-      s.queue = oldQueue.filter(item => !inputs.includes(item));
-      s.queued = s.queue.length;
-      store.commitDb();
-    } catch {
-      for (const [key, receipt] of prior) records[key] = receipt;
-      s.queue = oldQueue;
-      s.queued = oldQueue.length;
-      return;
-    }
-    for (const msg of messages) publishPlanInput(s, msg);
-    emit(s);
-  }
+  const planInbox = createPlanInbox({ store, bus, newId, runtime, emit, hooks, deliveryRecords, settleDeliveryItems });
 
   async function startTurn(s, grantedLead) {
     if (closed || find(s.id) !== s) return;
@@ -4598,6 +4559,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const hint = command && launcher.defaults.commandHint?.(command);
         if (pre) prompt = prompt.startsWith('/') ? [prompt, hint, pre].filter(Boolean).join('\n\n') : `${pre}\n\n${prompt}`;
       } else {
+        if (s.planConversation?.firstTurn === r.turn && s.planConversation.attemptId === s.plan?.attemptId) {
+          prompt += '\n\n[harness] ' + PLAN_DIALOGUE;
+        }
         const peers = hooks.peerContext?.(s);
         if (peers) prompt += '\n\n' + peers;
         // A resumed CLI retains the initial solo preamble, even after the
@@ -5148,7 +5112,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (isAcp && res.promptSent && !res.sawResult && !res.stopped) {
       if (!res.promptFailure) res.sideEffectPossible = true;
       if (res.promptFailure && !rejectedQuota && !rejectedModel && !res.promptActivity && !acpRecoveryReason(res) && !acpFailureDisposition(res) &&
-          !hookTimedOut(res) && !CONTEXT_OVERFLOW.test(`${res.promptFailure.message ?? ''}\n${res.promptFailure.details ?? ''}`) &&
+          !acpHookTimedOut(res) && !CONTEXT_OVERFLOW.test(`${res.promptFailure.message ?? ''}\n${res.promptFailure.details ?? ''}`) &&
           !modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
         res.sideEffectPossible = true;
       }
@@ -5359,7 +5323,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const retryCount = s.startRetryCount ?? 0;
     if (unsent && items.some(retryableInput) && !res.stopped && !r.stopRequested && !closed && !giveUp &&
         !res.permanentFailure && !res.action && !START_FATAL.test(failureText) &&
-        (busy || disposition?.kind === 'retryable' || res.startFailure && hookTimedOut(res)) && retryCount < retryDelays.length) {
+        (busy || disposition?.kind === 'retryable' || res.startFailure && acpHookTimedOut(res)) && retryCount < retryDelays.length) {
       const due = Math.max(Date.now() + retryDelays[retryCount] * 1000, disposition?.retryAt ?? 0);
       const itemsToRetry = items.filter(retryableInput);
       s.queue.unshift(...itemsToRetry.map((item) => ({ ...item, recorded: true })));
@@ -5927,7 +5891,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!r.lastItems?.some(item => item.from === 'user' && !item.agentMessage && !item.recoveryReadOnly ||
         item.afterRefusal || item.followThrough)) return false;
     const calls = [...r.cur.tools.values()];
-    return (calls.at(-1)?.tool.status === 'error' || r.lastItems[0].afterRefusal?.fileRead) &&
+    return (r.cur.lastCompletedTool?.tool.status === 'error' || r.lastItems[0].afterRefusal?.fileRead) &&
       !calls.some(m => m.tool.subSessionId || m.tool.status === 'running');
   }
 
@@ -5938,7 +5902,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         r.cur.acpConflicts?.size || r.cur.acpOrphans?.size || r.cur.receivedCorrection || !missingToolReply(s, r)) return false;
     const calls = [...r.cur.tools.values()];
     const tracker = config.integrations?.tasks;
-    if (sourceReadKind(calls.at(-1)?.tool, config.integrations?.pr) !== 'file') return false;
+    if (sourceReadKind(r.cur.lastCompletedTool?.tool, config.integrations?.pr) !== 'file') return false;
     return calls.every(({ tool }) => {
       if (tool.unconfirmed || tool.stillRunning || tool.bgShell || tool.mcpIdentityConflict || tool.mcpArtifact || mutationTool(tool)) return false;
       if (!tool.mcpCall) {
@@ -6134,7 +6098,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     } else if (unadopted && !res.sawResult) {
       // the saved pid is gone or now belongs to another process: what the file had is shown, the rest is lost
       if (s.interrupted?.reason !== 'unknown_result') markInterrupted(s);
-    } else if (s.startBlocked !== 'reconciliation' && !res.sandboxFailure && !r.compressing && hookTimedOut(res) && res.promptFailure && !res.promptActivity && !res.sideEffectPossible &&
+    } else if (s.startBlocked !== 'reconciliation' && !res.sandboxFailure && !r.compressing && acpHookTimedOut(res) && res.promptFailure && !res.promptActivity && !res.sideEffectPossible &&
         !r.hookRetried && r.lastItems && !r.requeued) {
       // a hook of the person's GigaCode did not answer (often a loaded machine at start): said so, which hook if stderr
       // names it, and the turn once more on a fresh process — nothing is switched off behind the person's back
@@ -6143,7 +6107,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       addMessage(s, { kind: 'system', text: `⚠ ${hookText(s, res)} Повторяю ход на новом процессе агента.` });
       r.retryItems = r.lastItems; // a prompt hook that hangs: the prompt never reached the model — the same messages again
     } else if (res.error) {
-      const hook = hookTimedOut(res) ? `\n${hookText(s, res)} Если он мешает только запускам из харнесса — agents.${s.agent}.userHooks: false отключит хуки в них.` : '';
+      const hook = acpHookTimedOut(res) ? `\n${hookText(s, res)} Если он мешает только запускам из харнесса — agents.${s.agent}.userHooks: false отключит хуки в них.` : '';
       addMessage(s, { kind: 'error', text: `${res.error}${hook}${tail(res.stderrTail)}`, ...(res.action ? { action: res.action } : {}),
         ...(res.errorCode && { errorCode: res.errorCode, attemptId: `${s.id}:${r.turn}` }) });
       status = 'error';
@@ -6281,7 +6245,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.cur?.refusal === 'missing_reply' && !reviving && !stopped && !steered && !paused && !reconnecting &&
         status === 'idle' && s.incompleteTurn !== s.turnCount && missingToolReply(s, r)) {
       s.incompleteTurn = s.turnCount;
-      const last = turnTools.at(-1);
+      const last = r.cur.lastCompletedTool?.tool;
       const args = s.launcherId === 'gigacode' && last?.status === 'error' &&
         sourceReadKind(last, config.integrations?.pr) === 'file' && gigaFileArgumentsRejected(last.output);
       s.incompleteReason = args ? 'file_arguments' : 'tool_error';
@@ -6369,11 +6333,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     return x;
   }
+  // An unknown result belongs to its own chat. A parent cannot confirm it by resuming.
+  const recoveryOwner = s => !s.virtual && (s.interrupted?.reason === 'unknown_result' || hooks.planRecoveryOwner?.(s))
+    ? s : leadOf(s);
+
   /** Interrupted sessions grouped under their leads: { lead, subs } (subs: interrupted descendants of the lead). */
-  function recoveryGroups(cut, ownPlanRows = false) {
+  function recoveryGroups(cut, individual = false) {
     const by = new Map();
     for (const s of cut) {
-      const lead = ownPlanRows && hooks.planRecoveryOwner?.(s) ? s : leadOf(s);
+      const lead = individual ? recoveryOwner(s) : leadOf(s);
       const g = by.get(lead.id) || { lead, subs: [] };
       if (s.id !== lead.id) g.subs.push(s);
       by.set(lead.id, g);
@@ -7358,22 +7326,7 @@ ${note.trim()}` : text });
       store.flush();
     },
 
-    closePlanReplies(s) {
-      if (!s.plan || !s.queue?.length || !hooks.frozenPlanAttempt?.(s)) return;
-      preserveUnreadPlanInputs(s);
-      const stale = s.queue.filter(item => {
-        if (!item.answerTo || item.from === 'user' || item.from !== s.parentId || item.agentMessage?.subtype !== 'addressed_answer') return false;
-        const q = store.messages(s.id).find(m => m.id === item.answerTo)?.question;
-        return q?.authority?.kind === 'coordination' && q.attemptId === s.plan.attemptId &&
-          q.answeredBy === item.from && q.answerDelivery === 'queued';
-      });
-      if (!stale.length) return;
-      settleDeliveryItems(s.id, stale, 'cancelled');
-      s.queue = s.queue.filter(item => !stale.includes(item));
-      s.queued = s.queue.length;
-      store.flush();
-      emit(s);
-    },
+    closePlanReplies: planInbox.closePlanReplies,
     answerQuestion(sid, { questionId, answer, expectedTurn, skip = false }, from = 'user', { agentMessage } = {}) {
       const s = get(sid);
       if (from !== 'user' && from !== s.parentId) fail(403, 'На вопрос может ответить пользователь или координатор этого чата');
@@ -7543,26 +7496,7 @@ ${note.trim()}` : text });
     },
 
     finishPlanNote(sid, clientMessageId) {
-      const s = get(sid);
-      const key = deliveryKey(clientMessageId);
-      const records = deliveryRecords(sid);
-      const receipt = records[key];
-      if (receipt?.pendingPlanNote) {
-        const { pendingPlanNote, ...rest } = receipt;
-        let message;
-        try {
-          message = writePlanInput(s, { ...pendingPlanNote, ...planDeliveryFields(receipt), planDelivery: 'note' });
-          store.commitTranscript(sid);
-          records[key] = { ...rest, state: 'completed', planDelivery: 'note' };
-          store.commitDb();
-        } catch {
-          records[key] = receipt;
-          fail(503, 'Заметка принята. Повторите отправку, чтобы завершить сохранение в истории.');
-        }
-        publishPlanInput(s, message);
-      } else if (s.plan && hooks.frozenPlanAttempt?.(s)) {
-        preserveUnreadPlanInputs(s);
-      }
+      planInbox.finishPlanNote(get(sid), clientMessageId);
       return api.readDelivery(sid, clientMessageId);
     },
 
@@ -8153,14 +8087,7 @@ ${note.trim()}` : text });
         const settledParent = settledWorkSession(s) || (s.status === 'idle' && !!s.finishedAt);
         const held = archived && source !== 'parent' && source !== 'management' && settledParent && !s.waitingFor && !s.queue?.length && !s.openQuestionCount
           ? retainedWorkSessions(db) : null;
-        if (s.sidebarHidden) delete s.sidebarHidden;
-        Object.assign(s, { archived, archivedAt: archived ? Date.now() : null, archiveSource: archived ? source : null });
-        if (archived) {
-          cancelPending(s);
-          hooks.sessionGone?.(s, 'archived');
-          ignoreCli(s);
-        }
-        emit(s);
+        setArchived(s, archived, source);
         if (held) for (const child of db.sessions) {
           const owners = workParents(child);
           if (owners.length === 1 && owners[0] === sid) api.archiveSettled(child.id, { source: 'parent', held });
@@ -8207,13 +8134,17 @@ ${note.trim()}` : text });
       const days = Number(config.sessions?.autoArchiveDays ?? 7);
       if (!(days > 0)) return 0;
       const cutoff = now - days * 86400000;
-      const held = retainedWorkSessions(db);
+      const byId = new Map(db.sessions.map(s => [s.id, s]));
+      const held = retainedWorkSessions(db, { sessions: byId });
+      const ignored = new Set(db.cliIgnored);
       let n = 0;
-      for (const s of db.sessions.filter((x) => !x.archived && !x.virtual && (x.lastActivityAt || 0) < cutoff)) {
-        const r = runtime(s.id);
-        const idle = s.kind === 'terminal' ? s.status === 'exited' && !r.pty : !r.running && s.status !== 'running';
-        if (!idle || held.has(s.id) || workParents(s).some(id => find(id) && !find(id).archived)) continue;
-        api.archive(s.id, true, { source: 'inactivity' });
+      for (const s of byId.values()) {
+        if (s.archived || s.virtual || (s.lastActivityAt || 0) >= cutoff || held.has(s.id)) continue;
+        const r = rt.get(s.id);
+        if (r?.running || r?.pty || r?.closedEarly || s.kind === 'terminal' && s.status !== 'exited') continue;
+        if (workParents(s).some(id => byId.has(id) && !byId.get(id).archived)) continue;
+        // Only manual archiving cascades. Each child has its own inactivity deadline.
+        setArchived(s, true, 'inactivity', ignored);
         n++;
       }
       if (n) console.log(`[harness] auto-archived ${n} inactive session(s)`);
@@ -8634,7 +8565,7 @@ ${note.trim()}` : text });
           if (runtime(s.id).running || admission.waiting(s.id)) return { resumed: [s.id] };
         }
       }
-      const wanted = new Set(selected.map((s) => hooks.planRecoveryOwner?.(s) ? s.id : leadOf(s).id));
+      const wanted = new Set(selected.map(s => recoveryOwner(s).id));
       // the lead's cut descendants, and a background sub-agent the crash left running (it has no result to wait for now)
       const managed = hooks.resumePlanRecovery?.(selected) ?? [];
       const cut = () => db.sessions.filter((s) => hooks.planRecoveryOwner?.(s)
@@ -8773,8 +8704,8 @@ ${note.trim()}` : text });
     },
     recoveryDismiss(ids, acknowledgeUnknown = false) {
       if (!Array.isArray(ids) || ids.some((x) => typeof x !== 'string')) fail(400, 'sessionIds: нужен массив id сессий');
-      const leads = new Set(ids.map(get).map(leadOf).map((x) => x.id));
-      const list = db.sessions.filter((s) => s.interrupted && (hooks.planRecoveryOwner?.(s) ? ids.includes(s.id) : leads.has(leadOf(s).id)));
+      const leads = new Set(ids.map(id => recoveryOwner(get(id)).id));
+      const list = db.sessions.filter(s => s.interrupted && leads.has(recoveryOwner(s).id));
       for (const s of list) {
         if (s.interrupted.reason === 'unknown_result') {
           if (!acknowledgeUnknown || !ids.includes(s.id)) continue;
@@ -8783,7 +8714,7 @@ ${note.trim()}` : text });
         emit(s);
       }
       store.flush();
-      return { dismissed: [...leads].filter((id) => !list.some((s) => leadOf(s).id === id && s.interrupted && !s.interrupted.dismissedAt)) };
+      return { dismissed: [...leads].filter(id => !list.some(s => s.interrupted && !s.interrupted.dismissedAt && recoveryOwner(s).id === id)) };
     },
 
     /** Harness shutdown: agent turns keep running (re-attached on the next start); terminals are closed. */

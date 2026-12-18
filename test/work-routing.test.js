@@ -86,7 +86,11 @@ test('a failed writer keeps its card across revision and an accepted sibling kee
   assert.deepEqual(revised.nodes.map(n => n.state), ['accepted', 'accepted'], JSON.stringify(revised.nodes));
   assert.equal(revised.nodes[0].taskId, first.nodes[0].taskId);
   assert.notEqual(revised.nodes[0].sessionId, first.nodes[0].sessionId);
-  assert.deepEqual(revised.nodes[1], first.nodes[1]);
+  // The attempt is unchanged. Direct chat opens only when the entire plan is accepted.
+  assert.equal(first.nodes[1].canMessage, false);
+  assert.deepEqual(revised.nodes[1], { ...first.nodes[1], canMessage: true });
+  const contacts = await tool(owner.id, 'worker_list', { scope: 'contacts' });
+  assert.ok(contacts.body.contacts.some(c => c.sessionId === first.nodes[1].sessionId));
   assert.deepEqual((await state()).tasks.map(t => t.id), cards);
 });
 

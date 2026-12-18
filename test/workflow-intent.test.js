@@ -3,10 +3,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
-import { authorizesInvestigationEdit, investigationRequest, writeSddDocument } from '../server/workflow-intent.js';
+import { authorizesInvestigationEdit, executionChoice, investigationRequest, sddAddresses, writeSddDocument } from '../server/workflow-intent.js';
 import { initializeOpenSpecFixtureProject, installOpenSpecFixture } from './fixtures/synthetic-openspec.js';
 
 const URL = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
+test('SDD labels belong to the immediately following path or comma-separated list', () => {
+  const text = 'Read SDD :  a.md, b.md and skip c.md. ' + 'other '.repeat(5000) +
+    'NOTSDD other.md, ignored.txt. SDD:d.md. SDD\t"extra notes.md"';
+  assert.deepEqual(sddAddresses(text).files, ['a.md', 'b.md', 'd.md', 'extra notes.md']);
+});
+
+test('comparison followed by requested edits keeps multi-project execution available', () => {
+  for (const text of ['Compare alpha and beta and update both projects', 'Compare both APIs, then add coverage',
+    'Сравни проекты и обнови оба', 'Сравни модели, затем добавь проверки']) {
+    const investigating = investigationRequest(text);
+    assert.equal(executionChoice(text, { investigating, workspaceCount: 2 }).executionMode, 'team', text);
+  }
+  for (const text of ['Compare the update policies', 'Compare both and do not update them',
+    'Сравни проекты и не обновляй файлы', 'Compare add and update operations']) assert.ok(investigationRequest(text), text);
+});
 test('one line of a composite request cannot decide the permissions of the whole turn', () => {
   assert.equal(investigationRequest('Compare the two APIs.\nThen fix the implementation.'), false);
   assert.equal(investigationRequest('Сравни контракты.\n\nВложения:\n1. example.yaml'), true);

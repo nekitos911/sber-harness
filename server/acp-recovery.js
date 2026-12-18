@@ -62,6 +62,15 @@ export function acpHttpStatus(failure) {
   return Number.isInteger(status) && status >= 400 && status < 600 ? status : null;
 }
 
+// stderr can contain hook registrations from other requests in the same process.
+export function acpHookTimedOut(result) {
+  const failure = result.promptFailure ?? result.startFailure;
+  if (!failure || result.permanentFailure || acpHttpStatus(failure) || result.credentials || result.permissionRejected) return false;
+  if (result.promptFailure && (failure.method !== 'session/prompt' || failure.sessionId !== result.sessionId)) return false;
+  return [failure.details, failure.message].some(value =>
+    /^(?:Internal error:\s*)?Request timed out waiting for hook-execution-response\.?$/i.test(String(value ?? '').trim()));
+}
+
 export function acpRetryAt(failure, now = Date.now()) {
   const header = failure?.retryAfter;
   const seconds = /^\d+$/.test(String(header)) ? Number(header) : null;

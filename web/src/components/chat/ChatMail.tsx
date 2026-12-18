@@ -3,6 +3,7 @@ import { ArrowRight, Bot, ChevronRight, ClipboardList, MessageCircleQuestion, Tr
 import { openSession, useStore } from '../../store'
 import { safeToolText } from '../../lib/toolRun'
 import { plainInline } from '../../lib/overview'
+import { readDelivery } from '../../lib/outbox'
 import { planRole, workerPlan } from '../../lib/workerName'
 import { Markdown } from '../Markdown'
 import './ChatMail.css'
@@ -32,8 +33,28 @@ function Peer({ id, source, link }: { id: string; source?: string; link?: boolea
   </span>
 }
 
-export function ChatMail({ text, targets, label, incoming, source, receipt }: {
-  text: string; targets: string[]; label: string; incoming?: boolean; source?: string; receipt?: string
+function MailReceipt({ target, id }: { target: string; id: string }) {
+  const [status, setStatus] = useState('')
+  const [checking, setChecking] = useState(false)
+  async function check() {
+    setChecking(true)
+    const result = await readDelivery(target, id).catch(() => null)
+    const state = result?.receipt?.state
+    setStatus(state ? ({
+      queued: 'В очереди', dispatching: 'Доставка пока не подтверждена', cli_activity: 'Получатель начал отвечать',
+      completed: 'Ход с сообщением завершён', cancelled: 'Отменено до передачи',
+      not_received: 'Получатель не получил сообщение', unknown_delivery: 'Результат доставки неизвестен',
+    })[state] : 'Квитанция недоступна')
+    setChecking(false)
+  }
+  return <div className="chat-mail-peers">
+    <button className="link" type="button" disabled={checking} onClick={() => void check()}>Проверить доставку</button>
+    <span role="status">{checking ? 'Проверяем…' : status}</span>
+  </div>
+}
+
+export function ChatMail({ text, targets, label, incoming, source, receipt, receiptId }: {
+  text: string; targets: string[]; label: string; incoming?: boolean; source?: string; receipt?: string; receiptId?: string
 }) {
   const [open, setOpen] = useState(targets.includes('user'))
   const [full, setFull] = useState(false)
@@ -69,6 +90,8 @@ export function ChatMail({ text, targets, label, incoming, source, receipt }: {
         {targets.length > 1 && <div className="chat-mail-peers">
           {targets.map(target => <Peer key={target} id={target} source={source} link />)}
         </div>}
+        {!incoming && targets.length === 1 && receiptId &&
+          <MailReceipt key={receiptId} target={targets[0]} id={receiptId} />}
         {receipt && <details><summary>Ответ инструмента</summary><pre>{safeToolText(receipt)}</pre></details>}
       </>}
     </div>

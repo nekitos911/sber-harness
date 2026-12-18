@@ -479,7 +479,7 @@ export interface PlanDelivery {
 }
 
 export interface Message extends PlanDelivery {
-  outgoingMessage?: { to: string; targets: string[]; subtype: string }
+  outgoingMessage?: { to: string; targets: string[]; subtype: string; receiptId?: string }
   errorCode?: string
   attemptId?: string
   reply?: MessageReply

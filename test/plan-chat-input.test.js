@@ -160,7 +160,8 @@ test('a standalone plan chat receives user input and records accepted notes with
 test('after acceptance a user can ask one worker to contact a second and receive a reply without reopening the plan', async t => {
   const tmp = tmpDir();
   const repo = makeRepo(path.join(tmp, 'repo'));
-  const h = await startTestServer({ workspaces: { repos: [repo] } });
+  const calls = path.join(tmp, 'calls.jsonl');
+  const h = await startTestServer({ workspaces: { repos: [repo] }, agents: { mock: { env: { MOCK_AGENT_ARGV_FILE: calls } } } });
   t.after(async () => { await h.close(); rmrf(tmp); });
   const state = async () => (await h.api('GET', '/api/state')).body;
   const call = async (id, name, args) => {
@@ -192,6 +193,27 @@ test('after acceptance a user can ask one worker to contact a second and receive
   await received(a.id, b.id, 'Проверены оба файла');
   assert.equal((await post(b.id, 'Покажи вывод')).status, 200);
   await received(b.id, 'user', 'Покажи вывод');
+  assert.ok((await call(owner.id, 'plan_status', {})).nodes.every(n => n.state === 'accepted'));
+  const prompts = id => fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse)
+    .filter(row => row.env.HARNESS_SESSION_ID === id && row.argv.includes('--resume'))
+    .map(row => row.argv[row.argv.indexOf('-p') + 1]);
+  for (const id of [a.id, b.id]) {
+    const turns = await waitFor(() => prompts(id).length >= 2 && prompts(id));
+    assert.match(turns[0], /План принят.*worker_done/);
+    assert.doesNotMatch(turns[1], /План принят.*worker_done/);
+  }
+  const again = (text, clientMessageId) => h.api('POST', '/api/sessions/' + a.id + '/messages',
+    { intent: 'conversation', text, clientMessageId });
+  assert.equal((await again('#hang 15000', 'pause-conversation')).status, 200);
+  await waitFor(() => prompts(a.id).some(text => text.includes('#hang 15000')));
+  const stop = await h.api('POST', '/api/sessions/' + a.id + '/stop', {});
+  assert.equal(stop.status, 200);
+  await waitFor(async () => (await child('author')).status === 'stopped');
+  const mail = await h.api('POST', '/api/agent/send_message', { to: a.id, body: 'Do not wake' }, { 'x-harness-session': owner.id });
+  assert.equal(mail.status, 409);
+  const resume = await again('Explain the final result', 'manual-resume');
+  assert.equal(resume.status, 200, JSON.stringify(resume.body));
+  await received(a.id, 'user', 'Explain the final result');
   assert.ok((await call(owner.id, 'plan_status', {})).nodes.every(n => n.state === 'accepted'));
 });
 

@@ -109,14 +109,17 @@ test('sender sees accepted recipients and technical-looking text once per operat
   const { worker, add, send, outgoing, frames } = fixture(t);
   const child = add('child', { parentId: worker.id });
   const body = 'Модель: mock';
-  await send(child.id, body, 'one');
+  const first = await send(child.id, body, 'one');
   await send(child.id, body, 'one');
   await send(child.id, body, 'two');
   await assert.rejects(send('missing', body, 'three'), { status: 404 });
   assert.equal(outgoing().length, 2);
   assert.equal(worker.queue.length, 0);
   assert.equal(outgoing()[0].text, body);
-  assert.deepEqual(outgoing()[0].outgoingMessage, { to: child.id, targets: [child.id], subtype: 'info' });
+  assert.ok(first.receipt.clientMessageId);
+  assert.deepEqual(outgoing()[0].outgoingMessage, { to: child.id, targets: [child.id], subtype: 'info',
+    receiptId: first.receipt.clientMessageId });
+  assert.notEqual(outgoing()[1].outgoingMessage.receiptId, first.receipt.clientMessageId);
   assert.equal(frames.filter(f => f.t === 'msg' && f.msg.outgoingMessage).length, 2);
   await send('user', 'password=secret123 client_secret=secret123', 'four');
   assert.doesNotMatch(outgoing().at(-1).text, /secret123/);

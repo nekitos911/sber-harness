@@ -11,7 +11,7 @@ import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
 
 import { tmpDir, rmrf } from './helpers.js';
-import { acpTransportInterrupted } from '../server/acp-recovery.js';
+import { acpHookTimedOut, acpTransportInterrupted } from '../server/acp-recovery.js';
 const stock = fileURLToPath(new URL('../harness.config.json', import.meta.url));
 const peer = fileURLToPath(new URL('./fixtures/acp-transport-recovery.mjs', import.meta.url));
 const input = 'ORIGINAL-NEVER-REPLAY-FIXTURE';
@@ -72,6 +72,67 @@ async function fixture(t, mode, autoResume = true) {
     receipt() { return sessions.readDelivery(chat.id, 'original-001').receipt.state; },
   };
 }
+
+test('only an explicit timeout on this RPC qualifies for hook recovery', () => {
+  const timeout = 'Request timed out waiting for hook-execution-response';
+  const failure = { method: 'session/prompt', sessionId: 'live', code: -32603, details: timeout };
+  const result = { sessionId: 'live', promptFailure: failure, stderrTail: timeout };
+  assert.equal(acpHookTimedOut(result), true);
+  assert.equal(acpHookTimedOut({ startFailure: { method: 'session/new', details: timeout } }), true);
+  for (const change of [{ details: 'registered event hook-execution-response' }, { httpStatus: 500 },
+    { code: 403 }, { sessionId: 'other' }]) {
+    assert.equal(acpHookTimedOut({ ...result, promptFailure: { ...failure, ...change } }), false);
+  }
+});
+
+for (const status of [403, 500]) for (const noise of ['', '-stderr']) {
+  test(`HTTP ${status}${noise} is not evidence that a hook timed out`, async t => {
+    const f = await fixture(t, 'refusal-' + status + noise, false);
+    await f.start();
+    await until(() => !f.sessions.isRunning(f.chat.id) && f.chat.finishedAt, 'final refusal');
+    assert.equal(f.calls().length, 1);
+    assert.equal(f.receipt(), 'unknown_delivery');
+    if (status === 403) assert.equal(f.chat.startBlocked, 'permission');
+  });
+}
+
+for (const order of ['ab', 'ba']) test('parallel tools report the last completion, start order ' + order, async t => {
+  const f = await fixture(t, 'parallel-' + order, false);
+  await f.start();
+  await until(() => !f.sessions.isRunning(f.chat.id) && f.chat.finishedAt, 'parallel read results');
+  assert.equal(f.calls().length, 1);
+  assert.equal(f.chat.incompleteReason, 'tool_error');
+});
+
+test('resuming a lead does not clear an unconfirmed outcome in a child chat', async t => {
+  const { sessions, chat, store } = await fixture(t, 'idle', false);
+  sessions.pauseExecution(true);
+  const child = { ...chat, id: 's_child', parentId: chat.id, role: 'worker', queue: [],
+    interrupted: { at: Date.now(), reason: 'unknown_result' } };
+  store.db.sessions.push(child);
+  chat.interrupted = { at: Date.now(), reason: 'unknown_result' };
+  sessions.recoveryResume([chat.id], 'Inspect');
+  assert.equal(chat.startBlocked, 'reconciliation');
+  assert.equal(child.interrupted?.reason, 'unknown_result');
+  sessions.deliver(child.id, { text: 'Follow up', clientMessageId: 'pending-child' });
+  assert.equal(child.interrupted?.reason, 'unknown_result');
+  assert.ok(sessions.recoveryList().sessions.some(s => s.id === child.id));
+  assert.deepEqual(sessions.recoveryResume([child.id], 'Inspect').resumed, [child.id]);
+  assert.equal(child.startBlocked, 'reconciliation');
+  assert.equal(child.queue[0].recoveryReadOnly, true);
+  assert.equal(child.queue[1].text, 'Follow up');
+});
+
+test('dismissing a child inspection leaves a separate parent interruption visible', async t => {
+  const { sessions, chat, store } = await fixture(t, 'idle', false);
+  const child = { ...chat, id: 's_child', parentId: chat.id, role: 'worker',
+    interrupted: { at: Date.now(), reason: 'unknown_result' } };
+  store.db.sessions.push(child);
+  chat.interrupted = { at: Date.now(), reason: 'crash' };
+  assert.deepEqual(sessions.recoveryDismiss([child.id], true).dismissed, [child.id]);
+  assert.equal(chat.interrupted?.reason, 'crash');
+  assert.ok(child.interrupted.dismissedAt);
+});
 
 function priorPlan(f, shape) {
   const { chat, store } = f;

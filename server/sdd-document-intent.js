@@ -33,7 +33,7 @@ const analystVerbs = {
   составь: 'составить', обнови: 'обновить', дополни: 'дополнить', продолжи: 'продолжить',
   исследуй: 'исследовать', проанализируй: 'проанализировать', изучи: 'изучить', проверь: 'проверить',
 };
-const codeAfterDocument = /(?:[,;.!]\s*|\s+(?:и|а|and)\s+|\n\s*)(?:(?:затем|потом|после\s+этого|then|после\s+(?:моего\s+)?(?:согласования|подтверждения|одобрения))[\s,]+)*(?:реализуй(?:те)?|реализовать|приступи\s+к\s+реализации|переходи\s+к\s+реализации|implement)(?=$|[\s.!;,])/iu;
+const codeAfterDocument = /(?:[,;.!]\s*|\s+(?:и|а|and)\s+|\n\s*)(?:(?:затем|потом|после\s+этого|then|после\s+(?:моего\s+)?(?:согласования|подтверждения|одобрения|разрешения|согласия))[\s,]+)*(?:реализуй(?:те)?|реализовать|приступи\s+к\s+реализации|переходи\s+к\s+реализации|implement)(?=$|[\s.!;,])/iu;
 
 /** Match an instruction to the analyst. Keep the original text for the agent, receipts and evidence. */
 export function analystRequest(text) {
@@ -47,9 +47,9 @@ export function analystRequest(text) {
     return matches.length === 1 ? matches[0][0] : word;
   });
   // Only an instruction in the user's opening line can authorize a second stage.
-  const firstLine = normalized.split(/[\r\n]/u, 1)[0].split(/\x60|[«"]|\s(?:описание|пример|цитата)\s*:/iu, 1)[0];
+  const firstLine = normalized.split(/[\r\n]/u, 1)[0].split(/[\x60«"“„‘]|(?<!\p{L})'|\s(?:описание|пример|цитата|description|example|quote)\s*:/iu, 1)[0];
   const sequence = codeAfterDocument.exec(firstLine);
-  const directive = sequence ? firstLine.slice(0, sequence.index).trim() : normalized.split(/[\r\n]/u, 1)[0];
+  const directive = sequence ? firstLine.slice(0, sequence.index).trim() : firstLine;
   if (implementationOrLifecycle.test(directive) || slashLifecycle.test(directive)) return null;
   const stageHint = artifactStage(directive);
   const subject = directive.split(/[!?\n;]/u, 1)[0].slice(0, 320);
@@ -69,7 +69,10 @@ export function analystRequest(text) {
   const stage = { analyse: 'explore', review: 'explore', create: 'propose', update: 'update', continue: 'continue' }[action];
   const thenImplement = !!sequence && ['create', 'continue', 'update'].includes(action) &&
     !/(?:не\s+(?:реализуй|переходи|трогай\s+код|меняй\s+код)|без\s+реализации|только\s+документаци[яю]|do not implement|documentation only)/iu.test(normalized);
-  const approval = /(?:после\s+(?:(?:моего|явного|ручного)\s+)?(?:подтверждения|согласования|одобрения)|только\s+с\s+моего\s+(?:согласия|разрешения)|after\s+(?:my\s+)?approval)/iu.test(normalized);
+  const approval = /(?<!\p{L})(?:после|до|без|с|дождись|моего)\s+(?:(?:явного|ручного)\s+)?(?:подтверждения|согласования|одобрения|согласия|разрешения)/iu.test(normalized) ||
+    /(?<!\p{L})(?:я\s+(?:подтвержу|согласую|одобрю|разрешу|дам\s+(?:согласие|разрешение|добро))|по\s+моему\s+(?:разрешению|подтверждению|согласованию))/iu.test(normalized) ||
+    /\b(?:after|with|without|until|await|wait for|my)\s+(?:explicit\s+)?(?:approval|permission|confirmation|consent|go-ahead)\b/iu.test(normalized) ||
+    /\b(?:I\s+(?:approve|confirm|give\s+(?:you\s+)?permission)|(?:if|once)\s+approved)\b/iu.test(normalized);
   return { action, stage, ...(changeId ? { changeId } : {}),
     ...(thenImplement ? { thenImplement: true, ...(approval ? { implementationApprovalRequired: true } : {}) } : {}) };
 }
