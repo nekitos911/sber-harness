@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { deriveMcpToken } from '../server/mcp-lease.js';
+import { createOrchestration } from '../server/orchestration.js';
 import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 async function openTurn(t, { strategy = 'adaptive', solo = false, approvalMode = 'default', summary = false } = {}) {
@@ -114,6 +115,47 @@ for (const summary of [false, true]) test('adaptive retry keeps accepted work on
   assert.equal(after.nodes[0].attemptId, before.nodes[0].attemptId);
   assert.equal(after.nodes[1].retryOfAttempt, before.nodes[1].attemptId);
   assert.equal(after.nodes[0].sessionId, before.nodes[0].sessionId);
+});
+
+test('a user stop invalidates the active lead request, including an in-flight retry and its summary', async t => {
+  const definition = { id: 'check', access: 'read', workspaceId: 'ws', goal: 'check', acceptance: ['checked'], dependencies: [] };
+  const node = { ...definition, state: 'running', attemptId: 'attempt', attemptRevision: 1, sessionId: 'worker' };
+  const plan = { id: 'plan', owner: 'owner', revision: 1, nodes: [node], signature: JSON.stringify([definition]) };
+  const base = { kind: 'chat', agent: 'mock', approvalMode: 'auto', workspaceId: 'ws', turnCount: 1, status: 'running' };
+  const owner = { ...base, id: plan.owner, role: 'coordinator', orchestrationPlan: plan,
+    workRoute: { state: 'ready', executionMode: 'team', preference: 'team', workspaceIds: ['ws'] } };
+  const worker = { ...base, id: node.sessionId, role: 'worker', parentId: owner.id,
+    plan: { nodeId: node.id, planId: plan.id, attemptId: node.attemptId, revision: 1, access: node.access } };
+  const db = { sessions: [owner, worker], workspaces: [{ id: 'ws', isGit: true }], orchestrationPlans: { plan }, tasks: [], prefs: {} };
+  let request = { id: 'original', turn: 1 };
+  const sessions = { hooks: {}, activeUserRequest: () => request, find: id => db.sessions.find(s => s.id === id),
+    isRunning: id => sessions.find(id)?.status === 'running', stoppingBackgroundHost: () => false,
+    children: () => [], messages: () => [], closePlanReplies() {}, readDelivery: () => null, deliver: () => ({ recorded: true }),
+    update: (id, fields) => Object.assign(sessions.find(id), fields) };
+  const config = { agents: { mock: { launcher: 'mock' } }, git: {}, orchestration: { strategy: 'team' } };
+  const api = createOrchestration({ config, sessions, store: { db, save() {}, commitDb() {}, messages: () => [] },
+    bus: { send() {} }, tasks: { find() {} }, routing: { reflectPlan() {} } });
+  t.after(() => api.closeWaits());
+  const status = () => api.call('plan_status', {}, owner.id, true);
+  const retry = () => api.call('retry_plan_nodes', { revision: 1, node_ids: [node.id] }, owner.id, true);
+  const pending = retry();
+  sessions.hooks.stopRequested(worker, { byUser: true });
+  worker.status = 'stopped';
+  sessions.hooks.turnEnded(worker, { stopped: true, turn: 1, queueEmpty: true });
+  await assert.rejects(pending, { status: 409 });
+  for (const planReceipt of [false, true]) {
+    request = { ...request, planReceipt };
+    const view = await status();
+    assert.equal(view.nodes[0].state, 'cancelled');
+    assert.equal(view.nodes[0].retryable, false);
+    assert.equal(view.retry, undefined);
+    await assert.rejects(retry(), { status: 409 });
+    assert.equal(plan.revision, 1);
+    owner.turnCount++;
+  }
+  request = { id: 'new', turn: owner.turnCount };
+  assert.deepEqual((await status()).retry.node_ids, [node.id]);
+  assert.equal((await retry()).revision, 2);
 });
 
 test('adaptive local edit can submit one newly discovered fix in the same live turn', async t => {

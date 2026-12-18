@@ -9,7 +9,7 @@ async function run(t, scenario, prompt, acpMaxWarm) {
   const temp = tmpDir();
   const root = path.join(temp, 'projects');
   fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
-  const count = scenario === 'batch' ? 8 : 1;
+  const count = ['batch', 'lost', 'unknown'].includes(scenario) ? 8 : 1;
   const repos = Array.from({ length: count }, (_, i) => makeRepo(path.join(root, 'project' + i)));
   const shim = path.join(temp, 'provider.cmd');
   fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
@@ -45,10 +45,20 @@ async function run(t, scenario, prompt, acpMaxWarm) {
     await waitFor(async () => {
       latest = (await h.api('GET', '/api/state')).body.sessions;
       const lead = latest.find(s => s.id === body.id);
-      if (latest.some(s => s.status === 'error' || s.openQuestionCount || s.waitingFor === 'permission')) throw Error('unexpected stop');
-      if (events().some(e => e.event === 'error')) throw Error('bridge rejected the request');
+      const current = events();
+      if (latest.some(s => s.openQuestionCount || s.waitingFor === 'permission' ||
+          s.status === 'error' && !(current.some(e => e.event === 'lost' && s.plan?.attemptId === e.attempt) &&
+            !s.pid && !s.report))) throw Error('unexpected stop');
+      if (current.some(e => e.event === 'error')) throw Error('bridge rejected the request');
       if (!lead.orchestrationPlan) return false;
       const plan = lead.orchestrationPlan;
+      if (scenario === 'unknown' && current.filter(e => e.event === 'lost').length === 2) {
+        const held = plan.nodes.filter(n => n.id === 'service0' || n.id === 'service3');
+        if (held.every(n => latest.find(s => s.id === n.sessionId)?.acpRecovery)) {
+          assert.ok(held.every(n => n.state === 'recovering' && n.recovery === 'unknown'));
+          return plan.nodes.filter(n => n.state === 'accepted').length === 6;
+        }
+      }
       if (plan.nodes.every(n => n.state === 'blocked')) throw Error('all nodes blocked');
       if (scenario !== 'stalled' && plan.nodes.some(n => n.id === 'api' && ['failed', 'blocked'].includes(n.state))) throw Error('lost checkpoint');
       return plan.nodes.every(n => n.state === 'accepted') && lead.status !== 'running' && !lead.queued &&
@@ -73,7 +83,7 @@ async function run(t, scenario, prompt, acpMaxWarm) {
   assert.equal(lead.workRoute.executionMode, 'team');
   assert.equal(events().filter(e => e.event === 'accepted-plan').length, 1);
   assert.ok(latest.every(s => !s.waitingFor && !s.openQuestionCount));
-  return { root, lead, events: events(), sessions: latest };
+  return { root, lead, events: events(), sessions: latest, api: h.api };
 }
 
 test('one user prompt dispatches eight projects, retries only a failed attempt and finishes the dependent review', async t => {
@@ -86,6 +96,52 @@ test('one user prompt dispatches eight projects, retries only a failed attempt a
   for (let i = 0; i < 8; i++) {
     assert.equal(fs.readFileSync(path.join(root, 'reports/service' + i + '/result.txt'), 'utf8'), 'checked service' + i);
   }
+});
+
+test('one request survives a lost ACP worker after reads, keeping the other seven services and their progress', async t => {
+  const { root, lead, events, sessions, api } = await run(t, 'lost', 'Распредели восемь сервисов между исполнителями и проверь общий результат.');
+  const lost = events.filter(e => e.event === 'lost');
+  assert.equal(lost.length, 1);
+  assert.deepEqual(events.filter(e => e.event === 'retry').map(e => e.retried), [['service3']]);
+  assert.equal(lead.orchestrationPlan.revision, 2);
+  assert.equal(lead.orchestrationPlan.nodes.length, 9);
+  const member = key => sessions.find(s => s.id === lead.orchestrationPlan.nodes.find(n => n.id === key).sessionId);
+  const replacement = member('service3');
+  assert.notEqual(replacement.plan.attemptId, lost[0].attempt);
+  const previous = sessions.find(s => s.plan?.attemptId === lost[0].attempt);
+  assert.equal(previous.turnCount, 1);
+  assert.notEqual(replacement.id, previous.id);
+  assert.equal(previous.workerLiveness.attemptId, lost[0].attempt);
+  assert.ok(['owned_process_exited', 'obsolete_lease'].includes(previous.workerLiveness.reason));
+  const stale = await api('POST', '/api/agent/worker_done', { status: 'done', summary: 'Запоздалый отчёт',
+    attemptId: lost[0].attempt, criteria: ['Готов результат service3'] }, { 'x-harness-session': previous.id });
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  const current = (await api('GET', '/api/state')).body.sessions.find(s => s.id === lead.id).orchestrationPlan;
+  assert.deepEqual(current.nodes, lead.orchestrationPlan.nodes);
+  const keys = Array.from({ length: 8 }, (_, i) => 'service' + i);
+  assert.deepEqual(events.filter(e => e.event === 'reviewed').map(e => e.sources), [keys]);
+  assert.deepEqual(events.filter(e => e.event === 'saved').map(e => e.key).sort(), keys);
+  for (const key of keys) {
+    const parts = events.filter(e => e.event === 'checkpoint' && e.key === key);
+    assert.deepEqual(parts.map(e => e.part), [1, 2, 3]);
+    assert.ok(parts.every(e => e.attempt === member(key).plan.attemptId));
+    assert.equal(fs.readFileSync(path.join(root, 'reports', key, 'result.txt'), 'utf8'), 'checked ' + key);
+  }
+});
+
+test('two interrupted uncertain workers keep their claims but leave slots for six independent projects', async t => {
+  const { root, lead, events, api } = await run(t, 'unknown', 'Проверь все сервисы и собери общий отчёт.');
+  assert.equal(lead.orchestrationPlan.revision, 1);
+  assert.deepEqual(events.filter(e => e.event === 'lost').map(e => e.key).sort(), ['service0', 'service3']);
+  assert.equal(events.filter(e => ['reviewed', 'retry'].includes(e.event)).length, 0);
+  const status = (await api('POST', '/api/agent/plan_status', {}, { 'x-harness-session': lead.id })).body;
+  assert.equal(status.nodes.find(n => n.id === 'verify').state, 'pending');
+  for (const id of ['service0', 'service3']) {
+    const node = status.nodes.find(n => n.id === id);
+    assert.equal(node.recovery, 'unknown');
+    assert.equal(node.retryable, false);
+  }
+  assert.equal(fs.readFileSync(path.join(root, 'reports/service3/part-1.txt'), 'utf8'), 'partial');
 });
 
 test('rereading an old checkpoint does not renew a worker indefinitely or discard independent work', async t => {

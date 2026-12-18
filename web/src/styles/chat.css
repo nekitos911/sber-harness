@@ -84,6 +84,10 @@
   border-inline-start: 0;
   box-shadow: none;
 }
+.tool-steps > li { display: block; min-width: 0; }
+.chat-scroll .tool-run-wrap .tool-steps[data-numbered] { padding-inline-start: 4ch; }
+.tool-steps[data-numbered] > li:not([data-note]) { display: list-item; }
+.tool-steps > li::marker { color: var(--ink-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .chat-scroll > .chat-col > .msg-wrap[data-kind="assistant"] { gap: 0; }
 /* a long chat: what is off screen is neither styled nor laid out on every streamed word (the live end always is) */
 .chat-scroll > .chat-col > :not(.chat-older):not(:nth-last-child(-n+4)) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
@@ -216,7 +220,9 @@
 .tool-run > .disclosure-head .disclosure-toggle { display: flex; align-items: center; gap: 7px; min-height: 26px; height: auto; min-width: 0; }
 .tool-run-overview { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 1px 9px; min-width: 0; padding-block: 4px; }
 .tool-run-text { color: var(--ink-2); font-weight: 400; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tool-run-text[data-summary] { white-space: normal; text-align: left; }
 .tool-run > .disclosure-head .tool-run-overview { flex: 1 1 auto; }
+.tool-run-wrap > .tool-run > .disclosure-head .disclosure-toggle { min-height: 29px; }
 .tool-run-fail { color: var(--lamp-fail); font-size: 11.5px; white-space: nowrap; }
 .tool-run-preview { flex: 0 1 auto; min-width: 0; max-width: 65%; color: var(--ink-3); font-family: var(--font-mono); font-size: 11.5px; }
 .tool.tool-run > .disclosure-head .chev { opacity: 0.65; }
@@ -722,6 +728,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
   .tool-run > .disclosure-head .step-meta { grid-column: 2; grid-row: 2; max-width: none; justify-content: flex-start; padding-block: 0; }
   .tool-run > .disclosure-head .chev { grid-column: 3; grid-row: 1; }
   .tool-run-overview .tool-run-preview { display: none; }
+  .tool-run-wrap[data-growing] > .tool-run > .disclosure-head > .disclosure-toggle { display: flex; padding-block: 0; }
+  .tool-run-wrap[data-growing] > .tool-run > .disclosure-head .step-meta { max-width: 55%; justify-content: flex-end; }
 }
 .step-meta .num { white-space: nowrap; }
 .step-approval { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 12px; height: 12px; color: color-mix(in srgb, var(--full-access) 65%, var(--ink-3)); }

@@ -60,6 +60,15 @@ export function reviewModels({ available, preferred, writer, completed, cross, s
 
 export const ACP_RECOVERY_TOOLS = new Set(['read_chat_history', 'whoami', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect', 'question_list']);
 
+// Only these Harness lookups can account for a completed read on a broken transport.
+export const ACP_LOOKUPS = new Set(['inspect_context', 'workflow_skill', 'read_chat_history', 'whoami', 'question_list']);
+export function acpLookup(name) {
+  if (typeof name !== 'string') return false;
+  const tool = name.startsWith('mcp__harness__') ? name.slice('mcp__harness__'.length)
+    : name.startsWith('harness.') ? name.slice('harness.'.length) : null;
+  return ACP_LOOKUPS.has(tool);
+}
+
 const SAFE_TOOLS = new Set([
   'whoami', 'worktree_peers', 'task_list', 'task_get', 'workspace_list', 'worker_list', 'worker_inspect',
   'send_message', 'ask', 'worker_done', 'plan_status', 'inspect_context', 'read_chat_history', 'question_list', 'answer_question',

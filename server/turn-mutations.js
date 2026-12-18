@@ -1,14 +1,84 @@
-import { pullRequestKeys } from './integrations/pr.js';
+import { confirmedCommitLookup, pullRequestKeys } from './integrations/pr.js';
 import { commandName, gitShellName } from './command-tools.js';
+import { commandExecutable, commandInvocation, commandSegments } from './check-policy.js';
+
+/*
+ * Git subcommand parsing and effect-free refusal tracking adapted from stablyai/orca
+ * e6d4994, git-command-classification.ts and effect-free-refusal.ts.
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 Lovecast Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
+  '-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path',
+]);
+
+function findGitSubcommandIndex(args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (GIT_GLOBAL_OPTIONS_WITH_VALUE.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (!arg.startsWith('-')) return index;
+  }
+  return -1;
+}
+
+function gitWrite(argv, depth = 0) {
+  const { command, args, nested } = commandInvocation(argv);
+  if (nested) return depth >= 5 || nested.some(words => gitWrite(words, depth + 1));
+  let gitArgs = args;
+  if (command !== 'git') {
+    if (command !== 'sudo' && command !== 'wsl') return false;
+    const index = args.findIndex(arg => commandExecutable(arg) === 'git');
+    if (index < 0) return false;
+    gitArgs = args.slice(index + 1);
+  }
+  const action = gitArgs[findGitSubcommandIndex(gitArgs)]?.toLowerCase();
+  return action === 'commit' || action === 'push';
+}
+
+function mayWriteGit(input) {
+  const cmd = input?.command ?? input?.cmd;
+  const argv = input?.argv ?? (Array.isArray(cmd) ? cmd : null);
+  if (Array.isArray(argv) && argv.every(arg => typeof arg === 'string') && gitWrite(argv)) return true;
+  if (typeof cmd !== 'string' || !cmd.toLowerCase().includes('git')) return false;
+  return commandSegments(cmd).some(args => gitWrite(args));
+}
+
+// Old transports can only hint at a possible write. This never establishes a successful write.
+const writeActions = ['commit', 'push', 'create_pull_request', 'merge_pull_request', 'close_pull_request',
+  'decline_pull_request', 'update_pull_request', 'transition', 'set_status', 'change_status'];
 
 // Errors stay in the transcript. Only a later confirmation of the same
 // operation can settle a failed attempt for this turn.
 export function mutationTool(tool) {
   if (!tool || tool.status === 'skipped') return false;
-  const name = String(tool.name ?? '').split(/__|[.:]/u).at(-1).replace(/([a-z])([A-Z])/g, '$1_$2');
-  if (/(?:^|_)(?:commit|push|(?:create|merge|close|decline|update)_pull_request|transition|set_status|change_status)(?:_|$)/i.test(name)) return true;
-  return (tool.execution || commandName(name)) &&
-    /\bgit\s+(?:[^\n;&|]*?\s)?(?:commit|push)\b/i.test(tool.input?.command ?? tool.input?.cmd ?? '');
+  const raw = String(tool.name ?? '');
+  const name = raw.split(/__|[.:]/u).at(-1).replace(/([a-z])([A-Z])/g, '$1_$2');
+  const token = '_' + name.toLowerCase() + '_';
+  return writeActions.some(action => token.includes('_' + action + '_')) ||
+    (!!tool.execution || commandName(name)) && mayWriteGit(tool.input);
 }
 
 // Only simple invocations. Do not infer success from a pipeline, a dry run,
@@ -53,9 +123,14 @@ function gitAttempt(tool) {
     add === 'git ' + repo + 'add -A' ? '' : add, operation, target]) };
 }
 
-export function recordGitResult(turn, message, confirmed, prConfig) {
+export function recordGitResult(turn, message, confirmed, prConfig, observation) {
   const tool = message.tool;
-  if (!confirmed || tool.bgShell || tool.stillRunning) return;
+  if (!confirmed || tool.unconfirmed || tool.bgShell || tool.stillRunning) return;
+  if (confirmedCommitLookup(tool, prConfig, observation)) {
+    // Keep the original error in history. Evidence belongs only to this turn and immutable call instance.
+    (turn.effectFree ??= new WeakSet()).add(tool);
+    return;
+  }
   if (tool.status !== 'error' && (tool.status !== 'ok' || !turn.gitFailures?.size)) return;
   const keys = pullRequestKeys(tool, prConfig);
   if (!keys.length) {
@@ -80,7 +155,9 @@ export function recordGitResult(turn, message, confirmed, prConfig) {
 export function failedMutation(turn, completed = true) {
   let failure;
   for (const { tool } of turn?.tools?.values() ?? []) {
-    if (tool?.status !== 'error' || !mutationTool(tool)) continue;
+    if ((!tool?.unconfirmed && tool?.status !== 'error') || !mutationTool(tool)) continue;
+    if (completed && !tool.unconfirmed && !tool.mcpIdentityConflict && !turn.unsettledStep &&
+        !turn.acpConflicts?.size && turn.effectFree?.has(tool)) continue;
     const retry = completed && turn.recoveredGit?.get(tool);
     if (!retry || retry.message.tool !== retry.proof || turn.tools.get(retry.proof.id) !== retry.message) failure = tool;
   }

@@ -6,8 +6,23 @@ test('assessment examples include real IDs and checking for relevant skills prec
   const prompt = ASSESS('m_real_42');
   const example = JSON.parse(prompt.match(/\{"finding":"answer"[^}]*\}/)?.[0] ?? '{}');
   assert.deepEqual(example, { finding: 'answer', source_message_id: 'm_real_42' });
+  assert.match(prompt, /независим.*проект.*independent_parts.*submit_plan/i);
+  assert.match(prompt, /одинаков.*процедур.*лимит.*параллел/i);
+  assert.match(prompt, /явном требовании работать одному.*delegation="solo"/);
   assert.match(SKILLS, /аудит/);
-  assert.doesNotMatch(SKILLS, /superpowers|ponytail|full-task/i);
+  assert.doesNotMatch(SKILLS, /superpowers|ponytail|full-task|graphify/i);
+});
+
+test('a code graph belongs to the selected checkout, not its shared parent or another worktree', () => {
+  for (const actor of [{ role: 'solo' }, { role: 'coordinator', atRoot: true }, { role: 'worker', parentId: 'lead', plan: { access: 'read' } }]) {
+    const text = buildAgentInstructions(actor, { skillSelection: true, managed: true });
+    assert.match(text, /граф.*рабочей копии/i);
+    assert.match(text, /общую папку целиком/i);
+    assert.match(text, /после правок обнови/i);
+    assert.match(text, /только при разрешённой записи/i);
+    assert.match(text, /план навыка.*назначения/i);
+    assert.equal(text.split(SKILLS).length, 2);
+  }
 });
 
 test('the capability hint depends only on access and publishes no connection names', () => {

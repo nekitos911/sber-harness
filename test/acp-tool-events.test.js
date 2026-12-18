@@ -35,12 +35,13 @@ function transcript(t, agent = {}) {
   const rows = new Map();
   const s = { id: 'chat', kind: 'chat', agent: 'synthetic', launcherId: 'gigacode', transport: 'acp',
     externalSessionId: 'peer', turnCount: 0, phase: null, status: 'idle', queue: [] };
-  const db = { sessions: [s], workspaces: [], tasks: [] };
+  const db = { sessions: [s], workspaces: [], tasks: [], agentMeta: {} };
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-acp-events-'));
   const store = { db, dataDir, save() {}, flush() {}, flushTurn() {}, messages: () => [...rows.values()],
     putMessage: (_, message) => rows.set(message.id, message),
     messageIndex: (_, id) => [...rows.keys()].indexOf(id) };
-  const api = createSessions({ config: { agents: { synthetic: agent } }, store, bus: { send() {} } });
+  const config = { agents: { synthetic: agent }, integrations: { pr: { server: 'fixture' } } };
+  const api = createSessions({ config, store, bus: { send() {} } });
   const observed = [];
   api.hooks.observeTool = (_, tool) => observed.push(tool);
   t.after(async () => {
@@ -188,6 +189,64 @@ test('only post-announcement ACP input can prove a probe or installed procedure 
     assert.equal(messages[0].tool.mcpReceipt, undefined);
     assert.deepEqual(tr.observed[0].input, confirmed ? input : null);
   }
+});
+
+test('ordinary ACP preserves a commit lookup refusal but never hides conflicting identity or outcome', t => {
+  const meta = { toolName: 'git_get_commit', provenance: 'mcp', serverId: 'fixture' };
+  const input = { repository: 'sample' };
+  const refusal = { error: 'missing commitSha' };
+  const content = [{ type: 'content', content: { type: 'text', text: JSON.stringify(refusal) } }];
+  for (const [extra, uncertain] of [
+    [{}, false], [{ _meta: { ...meta, serverId: 'other' } }, true],
+    [{ _meta: { ...meta, serverId: 'other', toolName: 'check' } }, true],
+    [{ rawOutput: { execution: 'unknown' } }, true], [{ rawOutput: { timedOut: true } }, true],
+  ]) {
+    const tr = transcript(t);
+    tr.push({ sessionUpdate: 'tool_call', toolCallId: 'lookup', rawInput: input, _meta: meta });
+    tr.push(change('lookup', { status: 'failed', rawOutput: refusal, content, ...extra }));
+    tr.finish();
+    assert.equal(tr.tools()[0].status, 'error');
+    assert.equal(tr.tools()[0].output, JSON.stringify(refusal));
+    assert.equal(tr.tools()[0].observation, undefined);
+    assert.equal(tr.session.interrupted?.reason, uncertain ? 'unknown_result' : undefined, JSON.stringify(extra));
+    if (extra._meta) assert.equal(tr.tools()[0].mcpIdentityConflict, true);
+  }
+});
+
+test('a late MCP input can complete an announced lookup but an early input cannot certify it', t => {
+  const _meta = { toolName: 'git_get_commit', provenance: 'mcp', serverId: 'fixture' };
+  const input = change('lookup', { status: 'in_progress', _meta, rawInput: { repository: 'sample' } });
+  for (const early of [false, true]) {
+    const tr = transcript(t);
+    if (early) tr.push(input);
+    tr.push({ sessionUpdate: 'tool_call', toolCallId: 'lookup', rawInput: {}, _meta });
+    if (!early) tr.push(input);
+    tr.push(change('lookup', { status: 'failed', rawOutput: { error: 'missing commitSha' } }));
+    tr.finish();
+    assert.equal(tr.session.interrupted?.reason, early ? 'unknown_result' : undefined);
+  }
+});
+
+test('contradictory ACP shell results cannot settle a failed push even with exit code zero', t => {
+  for (const patch of [null, { timedOut: true }, { signal: 'SIGTERM' }, { error: 'failed' },
+    { outcome: 'cancelled' }, { execution: 'not_executed' }]) {
+    const tr = transcript(t);
+    for (const id of ['first', 'retry']) {
+      tr.push({ ...shell, toolCallId: id, rawInput: { command: 'git push origin main' } });
+      tr.push({ ...shellResult, toolCallId: id, content: [], rawOutput: { ...shellResult.rawOutput,
+        ...(id === 'first' ? { exitCode: 1 } : patch) } });
+    }
+    tr.finish();
+    assert.equal(tr.session.interrupted?.reason, patch ? 'unknown_result' : undefined, JSON.stringify(patch));
+  }
+  const tr = transcript(t);
+  const command = 'git push origin main';
+  tr.push({ ...shell, rawInput: { command } });
+  const text = shellResult.content[0].content.text.replace(shellInput.rawInput.command, command)
+    .replace('Exit Code: 0', 'Exit Code: 1');
+  tr.push({ ...shellResult, content: [{ type: 'content', content: { type: 'text', text } }] });
+  tr.finish();
+  assert.equal(tr.session.interrupted?.reason, 'unknown_result');
 });
 
 test('a late protected MCP identity drops the preview and cannot bind its early arguments', t => {

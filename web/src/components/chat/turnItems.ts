@@ -19,7 +19,7 @@ export type Item =
   | { kind: 'msg'; key: string; m: Message; until?: number | null; count?: number } // until: when a thought ended; count: a repeated ⚠
   | { kind: 'technical'; key: string; msgs: Message[] }
   | { kind: 'thoughts'; key: string; msgs: Message[]; until: number | null }
-  | { kind: 'tools'; key: string; msgs: Message[] }
+  | { kind: 'tools'; key: string; anchor: string; growing: boolean; msgs: Message[] }
   | { kind: 'head'; key: string; start: number; end: number | null }
   | { kind: 'files'; key: string; turn: number; msgs: Message[] }
   | { kind: 'recorded-files'; key: string; turn: number; rows: TurnEditRow[] }
@@ -400,11 +400,14 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn &&
         (isGroupable(list[i + 1]) || autoNote(list[i + 1]))) i++
       const run = list.slice(start, i + 1)
-      const call = run.find(isGroupable)
+      // A late approval or poll can disappear without taking the group's key and scroll anchor with it.
+      const call = (mode === 'normal' && run.find(row => isGroupable(row) && !routinePoll(row, true))) || run.find(isGroupable)
       if (!call) {
         for (const note of run) out.push({ kind: 'msg', key: note.id, m: note })
       } else out.push(run.length > 1 || toolKind(call.tool!.name) !== 'edit'
-        ? { kind: 'tools', key: `tools-${call.id}`, msgs: run } : { kind: 'msg', key: m.id, m })
+        ? { kind: 'tools', key: `tools-${call.id}`, anchor: call.id, msgs: run,
+          growing: mode === 'normal' && m.turn === runningTurn && i === list.length - 1 }
+        : { kind: 'msg', key: m.id, m })
     } else if (m.kind === 'thought') {
       const first = i
       while (list[i + 1]?.kind === 'thought' && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn) i++

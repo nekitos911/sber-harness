@@ -372,14 +372,15 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
 
 /** Expanded rows stay in transcript order, with independent disclosure for each result. */
 export function StepList({ msgs, live, firstOpen, reveal }: { msgs: Message[]; live: boolean; firstOpen?: boolean; reveal?: string }) {
+  const normal = useContext(ChatModeContext) === 'normal'
   return (
-    <div className="tool-steps">
-      {msgs.map((m, i) => {
-        if (!m.tool) return <div className="step" key={m.id} data-mid={m.id}><AutomaticPermission text={m.text} /></div>
-        if (m.tool.bgShell) return <div key={m.id} data-mid={m.id}><BackgroundShellStep message={m} reveal={m.id === reveal ? reveal : undefined} /></div>
-        return <ToolStep key={m.id} m={m} live={live} defaultOpen={i === 0 && firstOpen} />
-      })}
-    </div>
+    <ol className="tool-steps" data-numbered={normal || undefined}>
+      {msgs.map((m, i) => <li key={m.id} data-note={!m.tool || undefined}>
+        {!m.tool ? <div className="step" data-mid={m.id}><AutomaticPermission text={m.text} /></div>
+          : m.tool.bgShell ? <div data-mid={m.id}><BackgroundShellStep message={m} reveal={m.id === reveal ? reveal : undefined} /></div>
+            : <ToolStep m={m} live={live} defaultOpen={i === 0 && firstOpen} />}
+      </li>)}
+    </ol>
   )
 }
 

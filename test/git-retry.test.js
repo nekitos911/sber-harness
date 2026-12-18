@@ -59,6 +59,78 @@ async function attempt(t, transport, steps, fixtures, initRepo = makeRepo) {
   return { session, receipt, messages, state, send, api: h.api };
 }
 
+for (const transport of ['acp', 'headless']) test(transport + ': a rejected commit lookup is not a failed write', async t => {
+  const tool = 'mcp__sourcecontrol__git_get_commit';
+  const { session, receipt, messages } = await attempt(t, transport, [
+    [{ repository: 'sample' }, 1, tool, { error: 'missing commitSha' }],
+    [{ repository: 'sample', commitSha: 'abc' }, 0, tool, { commitSha: 'abc' }],
+    [{ repository: 'sample' }, 1, 'mcp__sourcecontrol__git_get_branch_protection', { error: '403' }],
+  ]);
+  assert.equal(session.interrupted?.reason, undefined);
+  assert.equal(session.status, 'idle');
+  assert.equal(receipt.state, 'completed');
+  assert.deepEqual(messages.filter(m => m.tool).map(m => m.tool.status), ['error', 'ok', 'error']);
+});
+
+test('a read-like name alone cannot conceal a write or an uncertain outcome', () => {
+  for (const name of ['git_get_commit', 'getCommit', 'readCommit', 'api.show_commit', 'mcp__other__get_push',
+    'git_commit', 'push', 'commitChanges', 'git_get_commit_and_push', 'commit_get_commit',
+    'get_or_create_pull_request', 'mcp__git__git_create_commit', 'git_commit_status']) {
+    assert.equal(mutationTool({ name, status: 'error' }), true, name);
+  }
+  for (const uncertain of [{ unconfirmed: true }, { execution: true }, { mcpIdentityConflict: true },
+    { status: 'running' }, { mcpCall: 'mcp__external__commit' }]) {
+    assert.equal(mutationTool({ name: 'git_get_commit', status: 'error', ...uncertain }), true);
+  }
+});
+
+test('only the resolved lookup on the configured provider, on the same recorded call, can close a read failure', () => {
+  const server = 'repository';
+  const name = 'mcp__repository__git_get_commit';
+  const attempt = (patch, confirmed = true) => {
+    const tool = { id: 'check', name, mcpCall: name, status: 'error', input: { repository: 'sample' },
+      output: JSON.stringify({ error: 'missing commitSha' }), ...patch };
+    const message = { tool };
+    const turn = { tools: new Map([[tool.id, message]]) };
+    recordGitResult(turn, message, confirmed, { server });
+    return { tool, turn, message };
+  };
+  for (const spelling of [name, 'git_get_commit']) {
+    const { turn, message, tool } = attempt({ name: spelling });
+    assert.equal(failedMutation(turn), undefined);
+    assert.equal(failedMutation(turn, false), tool);
+    message.tool = { ...tool };
+    assert.equal(failedMutation(turn), message.tool);
+  }
+  for (const patch of [{ mcpCall: null }, { mcpIdentityConflict: true }, { name: 'commit' }, { mcpCall: 'mcp__other__git_get_commit' },
+    { mcpArtifact: true }, { timedOut: true }, { execution: true }, { unconfirmed: true }, { stillRunning: true },
+    { input: { command: 'git push origin main' } }, { output: '{"execution":"unknown","timeout":true}' }]) {
+    const { turn, tool } = attempt(patch);
+    assert.equal(failedMutation(turn), tool, JSON.stringify(patch));
+  }
+  const missing = attempt({}, false);
+  assert.equal(failedMutation(missing.turn), missing.tool);
+  const lost = attempt({ name: 'git_push', status: 'ok', unconfirmed: true }, false);
+  assert.equal(failedMutation(lost.turn), lost.tool);
+});
+
+test('use the Git subcommand, not a quoted filename or an option value, to detect writes', () => {
+  const check = command => mutationTool({ name: 'run_shell_command', input: { command } });
+  for (const line of ['git log --grep push', 'git show HEAD -- commit', 'git -C push status', 'git diff -- push',
+    "git log --grep='git push'", 'git log --grep "git push"', 'echo "git push"', 'echo git push',
+    'bash -c "echo hello" "git push"', 'git status && git log --grep=commit']) {
+    assert.equal(check(line), false, line);
+  }
+  for (const line of ['git -C "a b" push', 'git -c color.ui=false commit -m "m"', 'cd /d x && git push',
+    'git status && git push', 'cmd /c "git push"', 'git.exe --git-dir=x commit -m x', 'git --no-pager push',
+    "git -c user.name='Foo Bar' commit -m x", "git --git-dir='.git' push origin main", 'cd /d C:\\repo & git commit -m "done"',
+    'bash -lc "git -C app push"', 'pwsh -Command "cd repo; git commit -m update"', '"C:\\Git\\bin\\git.exe" push',
+    'sudo -u deploy git -C app push', 'wsl.exe -- git push', 'bash -lc "git push" --', '(git push)',
+    ['bash', '-c', 'git push', 'argument']]) {
+    assert.equal(check(line), true, line);
+  }
+});
+
 test('свежий список открытых PR снимает сомнение после ответа без второго хода или повторной записи', async t => {
   const fixtures = tmpDir();
   t.after(() => rmrf(fixtures));
@@ -389,4 +461,20 @@ test('квитанция чтения списка подтверждает ро
   start('', { project, repository }, list)(0, response);
   assert.equal(failedMutation(turn), undefined);
   assert.equal(failedMutation(turn, false), first);
+});
+
+test('a commit read needs a definite refusal rather than an empty or ambiguous transport response', () => {
+  const name = 'mcp__fixture__git_get_commit';
+  for (const [output, rejected] of [
+    [undefined, false], ['', false], ['{}', false], ['null', false], ['timeout', false],
+    ['{"error":"timeout"}', false], ['{"code":"UNKNOWN_OUTCOME"}', false],
+    ['{"execution":"not_executed","code":"INVALID_ARGUMENTS"}', true],
+    ["params must have required property 'commitSha'", true], ['{"error":"missing commitSha"}', true],
+  ]) {
+    const tool = { id: 'lookup', name, mcpCall: name, status: 'error', input: { repository: 'sample' }, output };
+    const message = { tool };
+    const turn = { tools: new Map([[tool.id, message]]) };
+    recordGitResult(turn, message, true, { server: 'fixture' });
+    assert.equal(failedMutation(turn), rejected ? undefined : tool, output);
+  }
 });

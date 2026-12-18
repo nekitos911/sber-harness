@@ -2739,6 +2739,21 @@ async function verifyCommandScroll(server, evaluate, call) {
     const end = () => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop);
     const arrow = () => !!find('.to-bottom');
     const group = '.tool-run > .disclosure-head button';
+    const original = store.getState().sessions.find(s => s.id === id);
+    const show = async (session, items) => {
+      store.setState(s => ({ sessions: s.sessions.map(row => row.id === id ? session : row), messages: { ...s.messages, [id]: items } }));
+      await frame(); await frame();
+    };
+    const active = { ...original, status: 'running', turnCount: 1, phase: 'streaming', turnStartedAt: at };
+    await show(active, [commands[0]]);
+    const first = find(group);
+    const height = first.getBoundingClientRect().height;
+    await show(active, [commands[0], { ...commands[1], tool: { ...commands[1].tool, status: 'running', output: null } }]);
+    const stable = first === find(group) && first.getBoundingClientRect().height === height && first.textContent.includes('Инструменты');
+    await show(active, commands);
+    const between = first === find(group) && !first.textContent.includes('Готово');
+    await show(original, rows);
+    const settled = first === find(group) && first.textContent.includes('28 команд');
     const sample = async sel => {
       const button = find(sel);
       const positions = new Set(), sizes = new Set();
@@ -2752,7 +2767,6 @@ async function verifyCommandScroll(server, evaluate, call) {
       } while (performance.now() < deadline);
       return { positions: positions.size, sizes: sizes.size, shift: Math.round(button.getBoundingClientRect().top - start), end: end(), arrow: arrow() };
     };
-    publish(rows);
     for (let i = 0; i < 10; i++) await frame();
     el.scrollTop = el.scrollHeight;
     await frame();
@@ -2777,8 +2791,9 @@ async function verifyCommandScroll(server, evaluate, call) {
     publish([commands[1]]);
     for (let i = 0; i < 6; i++) await frame();
     const short = await sample('.step-standalone .disclosure-toggle');
-    return { open, nested, close, live, near, reading, drift, returned, short };
+    return { stable, between, settled, open, nested, close, live, near, reading, drift, returned, short };
   }, id);
+  assert.ok(result.stable && result.between && result.settled, 'one tool header across updates ' + JSON.stringify(result));
   assert.ok(result.open.sizes <= 2 && result.open.positions <= 2, 'one layout on open ' + JSON.stringify(result));
   assert.ok(result.open.arrow && result.open.end > 50);
   assert.ok(result.nested.sizes <= 2 && Math.abs(result.nested.shift) <= 1, 'nested command stays under the pointer');

@@ -919,7 +919,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
                 <ThoughtBlock m={it.msgs[0]} continuation={it.msgs.length > 1 ? it.msgs.slice(1) : undefined} until={it.until}
                   reveal={it.msgs.some((message) => message.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
               </div>
-              case 'tools': return <ToolRun key={`${it.key}:${mode}`} msgs={it.msgs} cwd={session.cwd} live={it.msgs[0].sessionId === session.id && it.msgs[0].turn === runningTurn} fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
+              case 'tools': return <ToolRun key={`${it.key}:${mode}`} anchor={it.anchor} msgs={it.msgs} cwd={session.cwd}
+                live={it.msgs[0].sessionId === session.id && it.msgs[0].turn === runningTurn}
+                growing={it.growing && !after && it.msgs[0].sessionId === session.id}
+                fresh={it.msgs[0].at > shownAt.current} reveal={jumpTarget && it.msgs.some((m) => m.id === jumpTarget.id) ? jumpTarget : null} />
               case 'head': return <TurnHead key={it.key} start={it.start} end={it.end} />
               case 'files': return it.turn === runningTurn && it.msgs.at(-1)?.sessionId === id ? null :
                 <div key={it.key} className={!after && it.turn === latestTurn ? 'latest-turn-files' : undefined}>

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createMemoryPressure } from './execution-admission.js';
-import { ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
+import { acpLookup, ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
 import { acpCacheRead, editorTargets, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed } from './launchers.js';
@@ -612,8 +612,7 @@ function compressionTools() {
       if (!ev.id || pending.has(ev.id) || finished.has(ev.id)) unmatched = true;
       else {
         const meta = update?._meta;
-        const lookup = meta?.provenance === 'mcp' && meta.serverId === 'harness' && meta.toolName === ev.name &&
-          /^(?:mcp__harness__|harness\.)(?:inspect_context|workflow_skill|read_chat_history|whoami|question_list)$/.test(ev.name);
+        const lookup = meta?.provenance === 'mcp' && meta.serverId === 'harness' && meta.toolName === ev.name && acpLookup(ev.name);
         pending.set(ev.id, { name: ev.name, read, lookup, ...(read && { announcement: update,
           input: isEmptyInput(update.rawInput) ? null : update.rawInput }) });
       }

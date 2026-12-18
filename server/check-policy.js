@@ -30,29 +30,46 @@ export function directPolicyEvidence(text, instruction) {
 // commit messages, filenames, search patterns or echoed output.
 function segments(command) {
   const parts = [[]];
-  for (const [part] of command.matchAll(/"[^"]*"|'[^']*'|[;&|\r\n]+|[^\s"';&|]+/g)) {
-    if (/^[;&|\r\n]/.test(part)) parts.push([]);
-    else parts.at(-1).push(/^["']/.test(part) ? part.slice(1, -1) : part);
+  let end = -1;
+  for (const match of command.matchAll(/"[^"]*"|'[^']*'|[();&|\r\n]+|[^\s"'();&|]+/g)) {
+    const part = match[0];
+    if (/^[();&|\r\n]/.test(part)) {
+      parts.push([]);
+      continue;
+    }
+    // Adjacent fragments such as name="two words" form one argument.
+    const args = parts.at(-1), word = /^["']/.test(part) ? part.slice(1, -1) : part;
+    if (match.index === end) args[args.length - 1] += word;
+    else args.push(word);
+    end = match.index + part.length;
   }
   return parts.filter(args => args.length);
 }
 
 const executable = token => path.win32.basename(token).replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase();
+export { segments as commandSegments, executable as commandExecutable };
 const testTask = /^tests?(?:$|[:._-])/i;
+
+export function commandInvocation(argv) {
+  let index = 0;
+  while (/^(?:\w+=.*|call|env|command|exec|cross-env|corepack|time)$/i.test(argv[index])) index++;
+  const command = executable(argv[index] ?? ''), args = argv.slice(index + 1);
+  if (/^(?:cmd|powershell|pwsh|sh|bash)$/.test(command)) {
+    const pos = args.findIndex(arg => /^(?:\/[ck]|-(?:command|l?c))$/i.test(arg));
+    if (pos >= 0) {
+      const nested = args.slice(pos + 1);
+      // sh -c receives a script followed by its positional arguments.
+      const script = nested.length === 1 || (command === 'sh' || command === 'bash') && nested.length > 0;
+      return { command, args, nested: script ? segments(nested[0]) : [nested] };
+    }
+  }
+  return { command, args };
+}
 
 function runsTests(argv, cwd, seen, depth) {
   if (depth > 5) return false;
-  let index = 0;
-  while (/^(?:[\w]+=\S*|call|env|command|exec|cross-env|corepack)$/i.test(argv[index])) index++;
-  if (!argv[index]) return false;
-  const command = executable(argv[index]), args = argv.slice(index + 1);
-  if (/^(?:cmd|powershell|pwsh|sh|bash)$/.test(command)) {
-    const pos = args.findIndex(arg => /^(?:\/[ck]|-(?:command|l?c))$/i.test(arg));
-    if (pos < 0) return false;
-    const nested = args.slice(pos + 1);
-    return nested.length === 1 ? segments(nested[0]).some(words => runsTests(words, cwd, seen, depth + 1))
-      : runsTests(nested, cwd, seen, depth + 1);
-  }
+  const { command, args, nested } = commandInvocation(argv);
+  if (nested) return nested.some(words => runsTests(words, cwd, seen, depth + 1));
   if (/^(?:npm|pnpm|yarn|bun)$/.test(command)) {
     let i = 0;
     function nextArgument() {

@@ -23,12 +23,18 @@ test('restart keeps the start-backoff deadline and counter and does not restore 
   const data = path.join(root, 'durable-backoff');
   let h = await harness(data, { recovery: { autoResume: true } });
   const lookup = (id) => h.state().then(({ sessions }) => sessions.find((session) => session.id === id));
+  const control = async (action) => {
+    const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+    assert.equal((await h.api('POST', '/api/runtime/' + action, { instanceId })).status, 200);
+  };
   try {
+    // Admit the initial sends only. Under load a three-second retry can fire before the other chats start.
+    await control('pause');
     const retries = await Promise.all(['resume', 'stop', 'cancel'].map(async (operation) => {
       const { body: { id } } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd });
       const text = `#busy backoff-${operation}-${Date.now()} 1 привет`;
       const clientMessageId = 'backoff-' + operation;
-      await h.api('POST', `/api/sessions/${id}/messages`, { text, clientMessageId });
+      await h.api('POST', `/api/sessions/${id}/messages`, { text, clientMessageId, manualSend: true });
       const state = await waitFor(async () => { const s = await lookup(id); return s.startRetryAt && s; });
       return { id, operation, due: state.startRetryAt, count: state.startRetryCount };
     }));
@@ -40,6 +46,7 @@ test('restart keeps the start-backoff deadline and counter and does not restore 
     const restored = await lookup(resume.id);
     assert.equal(restored.startRetryAt, resume.due);
     assert.equal(restored.startRetryCount, resume.count);
+    await control('resume');
     await waitFor(async () => (await h.messages(resume.id)).some((message) =>
       message.kind === 'assistant' && message.at >= resume.due), { what: 'one retry after the original deadline' });
     assert.equal((await h.messages(resume.id)).filter((message) => message.clientMessageId === 'backoff-resume').length, 1);

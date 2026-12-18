@@ -7,10 +7,11 @@ import { createOrchestration } from '../server/orchestration.js';
 import { projectAccess } from '../server/project-hooks.js';
 import { createTasks } from '../server/tasks.js';
 import { createWorkRouting } from '../server/work-routing.js';
+import { checkArgs } from '../server/tool-arguments.js';
 
 const bytes = value => Buffer.byteLength(JSON.stringify(value));
 
-function fixture(t) {
+function fixture(t, projectSettings) {
   const tmp = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(tmp, 'synthetic-context-'));
   t.after(() => {
@@ -41,13 +42,14 @@ function fixture(t) {
   ]]));
   store.messages = id => messages.get(id);
   const sessions = { hooks: {}, find: id => db.sessions.find(s => s.id === id), children: () => [], chatTrusted: () => false,
+    flag(id, name) { (sessions.find(id).turnFlags ??= {})[name] = true; },
     messages: store.messages, historyForRecovery: store.messages, activeUserRequest: () => null, mcpAttempt: () => ({ id: 'synthetic-lease' }),
-    chatAccess: actor => projectAccess(db, actor.workspaceId), isRunning: () => true };
+    chatAccess: actor => projectAccess(db, actor.workspaceId), isRunning: () => true, cliLive: () => false };
   const config = { dataDir: root, agents: { fixture: { launcher: 'gigacode', skillsDir,
     userSettingsPath: path.join(root, 'absent-settings.json') } }, orchestration: {} };
   const tasks = createTasks({ store, bus });
   const routing = createWorkRouting({ store, sessions, config });
-  const api = createOrchestration({ config, store, bus, tasks, sessions, routing });
+  const api = createOrchestration({ config, store, bus, tasks, sessions, routing, projectSettings });
   t.after(() => api.closeWaits());
   const call = (actor, name, args) => api.call(name, args, actor.id, true);
   const inspect = (actor, args) => call(actor, 'inspect_context', args);
@@ -249,6 +251,18 @@ test('a mixed work and skill query retains the latest source message and matchin
   assert.equal(mixed.workAssessment.sourceMessageId, 'lead-followup');
   assert.deepEqual(mixed.matchingSkills, (await inspect(lead, { skill_query: 'exact-lookup' })).matchingSkills);
   assert.equal(mixed.fullContext, undefined);
+  const partial = await inspect(lead, { ...query, include_checks: true });
+  assert.deepEqual(partial.workAssessment, mixed.workAssessment);
+  assert.deepEqual(partial.matchingSkills, mixed.matchingSkills);
+  assert.deepEqual(partial.unavailable, ['checks']);
+  assert.equal(partial.checks, undefined);
+  const search = await inspect(lead, { include_work: true, include_checks: true, mcp_query: 'not-listed',
+    skill_query: '*', skill_offset: 0 });
+  assert.deepEqual(search.workAssessment, mixed.workAssessment);
+  assert.deepEqual(search.unavailable, ['checks']);
+  assert.equal(search.facilities.catalogMatch, false);
+  assert.deepEqual(search.matchingSkills.map(row => row.name), ['exact-lookup']);
+  await assert.rejects(inspect(lead, { ...query, include_checks: true, check_paths: ['src/x.js'] }), { status: 403 });
   const combined = await inspect(lead, { include_work: true, include_procedures: true, skill_query: '*' });
   assert.equal(combined.workAssessment.sourceMessageId, 'lead-followup');
   assert.deepEqual(combined.matchingSkills, (await inspect(lead, { skill_query: '*' })).matchingSkills);
@@ -260,6 +274,53 @@ test('a mixed work and skill query retains the latest source message and matchin
   assert.deepEqual(staleSchema.matchingSkills, mixed.matchingSkills);
   assert.deepEqual(staleSchema.sessions.map(row => row.id), [lead.id]);
   assert.equal(staleSchema.fullContext, undefined);
+});
+
+test('work, checks and skill pages stay in the current project and MCP attempt', async t => {
+  const { ordinary, worker, inspect, config, messages, install, api } = fixture(t);
+  config.orchestration.strategy = 'adaptive';
+  ordinary.turnCount = 2;
+  ordinary.workRoute = { preference: 'adaptive', executionMode: 'solo', state: 'ready', assessmentPending: true };
+  Object.assign(messages.get(ordinary.id).at(-1), { queueId: 'q', requestText: 'Проверь проект' });
+  for (let i = 0; i < 14; i++) install('unit-' + i);
+  install('hidden-role', 'role: reviewer\n');
+  const args = { include_work: true, include_checks: true, skill_query: '*' };
+  const first = await inspect(ordinary, args);
+  assert.equal(first.workAssessment.sourceMessageId, 'ordinary-followup');
+  assert.deepEqual(first.checks, (await inspect(ordinary, { include_checks: true })).checks);
+  assert.equal(first.nextSkillOffset, 12);
+  assert.ok(first.matchingSkills.every(skill => !skill.source));
+  assert.deepEqual(Object.keys(first).sort(), ['checks', 'matchingSkills', 'nextSkillOffset', 'workAssessment']);
+  const tail = await inspect(ordinary, { ...args, skill_offset: first.nextSkillOffset });
+  assert.equal(tail.matchingSkills.length, 2);
+  const exact = await inspect(ordinary, { ...args, skill_query: 'unit-13' });
+  assert.deepEqual(exact.matchingSkills, (await inspect(ordinary, { skill_query: 'unit-13' })).matchingSkills);
+  await assert.rejects(inspect(worker, args), { status: 403 });
+  await assert.rejects(inspect(ordinary, { ...args, workspace_id: 'other' }), { status: 400 });
+  await assert.rejects(inspect(ordinary, { ...args, check_paths: ['../outside'] }), { status: 409 });
+  await assert.rejects(api.call('inspect_context', args, ordinary.id, true, () => false), { status: 403 });
+});
+
+test('forced solo still gets its own Git project checks and skills without requesting an assessment', async t => {
+  const projectSettings = { gitRules: { projectFor: cwd => cwd === ordinary.cwd ? db.workspaces[0] : null },
+    configuredCheck: () => 'synthetic check' };
+  const { api, db, ordinary, config, inspect, install } = fixture(t, projectSettings);
+  db.workspaces[0].isGit = true;
+  config.orchestration = { strategy: 'solo', smartFeatures: { advice: false } };
+  ordinary.workRoute = { preference: 'solo', executionMode: 'solo', state: 'ready' };
+  install('exact-lookup');
+  const args = { include_work: true, include_checks: true, skill_query: '*' };
+  const cached = api.toolsFor(ordinary.id, true).find(tool => tool.name === 'inspect_context').inputSchema;
+  for (const turn of [1, 2]) {
+    ordinary.turnCount = turn;
+    const schema = api.toolsFor(ordinary.id, true).find(tool => tool.name === 'inspect_context').inputSchema;
+    checkArgs('inspect_context', cached, args);
+    checkArgs('inspect_context', schema, args);
+    const result = await inspect(ordinary, { ...args, skill_query: turn === 1 ? '*' : 'exact-lookup' });
+    assert.deepEqual(result.unavailable, ['workAssessment']);
+    assert.equal(result.checks.required, true);
+    assert.deepEqual(result.matchingSkills.map(row => row.name), ['exact-lookup']);
+  }
 });
 
 test('named pages retain role filters, exact manual hints and mixed context', async t => {

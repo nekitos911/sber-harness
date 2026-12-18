@@ -534,7 +534,10 @@ export function createAgentMail({
         try {
           if (!sessions.readDelivery(owner.id, id)) {
             const metadata = mailMetadata(worker, 'report', 'worker_stopped', { status: 'stopped' });
-            const result = queueAgentMail(owner, worker, `Исполнитель ${worker.id} остановлен. Состояние фоновых команд проверь через worker_inspect.`,
+            const text = worker.independentReview && owner.changeReview?.reviewerId === worker.id
+              ? `Независимое ревью ${worker.id} остановлено, вердикт не получен. В очереди: ${worker.queue?.length ?? 0}. Самопроверка автора не заменяет отчёт ревьюера.`
+              : `Исполнитель ${worker.id} остановлен. Состояние фоновых команд проверь через worker_inspect.`;
+            const result = queueAgentMail(owner, worker, text,
               metadata, id, { report: true });
             if (!result?.receipt && !result?.recorded) throw new Error('Нет квитанции остановки');
           }
@@ -575,6 +578,7 @@ export function createAgentMail({
     const at = Date.now();
     const turn = s.turnCount;
     const handoff = target && { target: target.id, scope: reportScope(s, target),
+      ...(s.independentReview && target.changeReview?.reviewerId === s.id && { reviewTurn: target.changeReview.turn }),
       id: mailId(s.id, target.id, 'helper-report', turn, at) };
     const previous = { report: s.report, askedParent: s.askedParent };
     sessions.update(s.id, { report: { ...result, turn, at, ...(handoff ? { handoff } : {}) }, askedParent });
@@ -586,7 +590,7 @@ export function createAgentMail({
   }
 
   /** Queue a saved result after the original wait was released. The queue's receipt closes the handoff. */
-  function reportToAsker(s) {
+  function reportToAsker(s, reconcilingOwner) {
     if (!s?.askedParent || !s.report || !s.ephemeral || s.plan || s.blindReview || s.continuedTo || s.continuityRootId) return;
     const target = s.parentId && sessions.find(s.parentId);
     if (!target || target.kind !== 'chat' || target.virtual || target.continuedTo || target.continuityRootId || target.blindReview) return;
@@ -599,8 +603,20 @@ export function createAgentMail({
     const needsReconciliation = (session) => session.acpRecovery || session.interrupted?.reason === 'unknown_result' ||
       session.startBlocked === 'reconciliation';
     const blockedTarget = openWorkConflict(target) || nativeWork(target) && ['blocked', 'failed'].includes(native.state(target).phase);
-    if (!persisted && (s.stopping || s.status === 'stopped' || needsReconciliation(s) ||
-        target.stopping || needsReconciliation(target) || blockedTarget)) return;
+    if (!persisted && (s.stopping || s.status === 'stopped' || needsReconciliation(s) || target.stopping || blockedTarget)) return;
+    // Older reports may predate the review turn stored with the handoff.
+    if (!persisted && handoff && target.startBlocked === 'reconciliation' && s.independentReview &&
+        target.changeReview?.reviewerId === s.id && handoff.reviewTurn == null) {
+      handoff.reviewTurn = target.changeReview.turn;
+      store.save();
+    }
+    if (!persisted && handoff?.reviewTurn != null && (s.archived || turn !== s.turnCount ||
+        target.changeReview?.reviewerId !== s.id || target.changeReview.turn !== handoff.reviewTurn)) return;
+    if (reconcilingOwner) {
+      if (target !== reconcilingOwner || !handoff || persisted) return;
+      return () => reportToAsker(s);
+    }
+    if (!persisted && needsReconciliation(target)) return;
     const receipt = persisted || reportMail(s, target, summary || 'Ход завершён без отчёта', { status, deliveryId: id, routeKey });
     if (receipt?.receipt || receipt?.recorded) sessions.update(s.id, { askedParent: false });
     return receipt;

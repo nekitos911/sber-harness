@@ -6,7 +6,7 @@ const active = new Map();
 
 export async function teamRun({ text, sessionId, call, update, log }) {
   const scenario = process.env.MOCK_TEAM_CASE;
-  const feature = scenario !== 'batch';
+  const feature = !['batch', 'lost', 'unknown'].includes(scenario);
   const review = 'verify';
   const ids = feature ? ['api', 'ui', 'data'] : Array.from({ length: 8 }, (_, i) => 'service' + i);
   const say = value => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } });
@@ -67,7 +67,23 @@ export async function teamRun({ text, sessionId, call, update, log }) {
     return 'end_turn';
   };
   const ops = (action, path, extra = {}) => call('workspace_ops', { action, zone: 'output', path, ...extra });
-  if (key === 'service3' && !text.includes('повтор незавершённого шага')) {
+  if (scenario === 'unknown' && (key === 'service0' || key === 'service3')) {
+    if (key === 'service0') {
+      // Announce a command without a result. The fixture never executes it.
+      update({ sessionUpdate: 'tool_call', toolCallId: 'unsettled', status: 'pending', kind: 'execute',
+        _meta: { toolName: 'run_shell_command', provenance: 'builtin' }, rawInput: { command: 'node build.js' } });
+    } else {
+      await ops('write', resultPath(key, 'part-1'), { text: 'partial' });
+    }
+    log({ event: 'lost', key, attempt: member.attempt });
+    process.exit(23);
+  }
+  if (key === 'service3' && !member.part && !text.includes('повтор незавершённого шага')) {
+    if (scenario === 'lost') {
+      // The ACP process disappears after its only call, a completed whoami. No worker_done.
+      log({ event: 'lost', key, attempt: member.attempt });
+      process.exit(23);
+    }
     return complete('failed', 'Остановлен до начала работы.');
   }
   if (key === review || key === 'assemble') {
@@ -93,7 +109,7 @@ export async function teamRun({ text, sessionId, call, update, log }) {
     if (previous?.content !== 'completed part 1') throw Error('lost previous output');
     log({ event: 'resumed', key, version: previous.version });
   }
-  if (key === 'api' && scenario === 'feature' && member.part < 3) {
+  if ((key === 'api' && scenario === 'feature' || scenario === 'lost' && ids.includes(key)) && member.part < 3) {
     const part = ++member.part;
     if (part > 1 && !text.includes('worker_done')) throw Error('wrong continuation');
     const saved = await ops('write', resultPath(key, 'part-' + part), { text: 'completed part ' + part });

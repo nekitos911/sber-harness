@@ -48,7 +48,9 @@ function TurnHeadView({ start, end }: { start: number; end: number | null }) {
 // ---------- tool runs ----------
 
 /** A collapsed group keeps every consecutive tool call accessible in its original order. */
-function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd: string; live: boolean; fresh?: boolean; reveal?: { id: string } | null }) {
+function ToolRunView({ msgs, cwd, live, anchor, growing = false, fresh, reveal }: {
+  msgs: Message[]; cwd: string; live: boolean; anchor?: string; growing?: boolean; fresh?: boolean; reveal?: { id: string } | null
+}) {
   const mode = useContext(ChatModeContext)
   const [open, setOpen] = useState(!!reveal || (mode !== 'normal' && msgs.length > 1) || mode === 'diagnostic')
   const [previous, setPrevious] = useState(reveal)
@@ -66,36 +68,39 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
         shells.filter((s) => !backgroundDifference(s) && (s.state === 'failed' || (s.exitCode != null && s.exitCode !== 0))).length,
       uncertain: foreground.filter((m) => missingToolResult(m.tool!, live)).length + shells.filter((s) => s.state === 'lost').length,
       cancelled: shells.some((s) => ['killed', 'cancelled', 'canceled'].includes(s.state)),
-      summary: toolRunSummary(tools, live, cwd, true),
+      summary: growing ? '' : toolRunSummary(tools, live, cwd, true),
     }
-  }, [msgs, live, cwd])
+  }, [msgs, live, cwd, growing])
   const now = Date.now()
   const verified = connected ? pendingShells.filter((s) => !s.goneAt && backgroundActivityRunning({ verifiedAt: s.verifiedAt ?? null }, now)).length : 0
   useElapsed(now, verified > 0)
   const liveCalls = foregroundLive.length
-  const doing = liveCalls ? toolRunSummary(foregroundLive, true, cwd) : verified ? 'Выполняется в фоне' : ''
+  const doing = growing ? '' : liveCalls ? toolRunSummary(foregroundLive, true, cwd) : verified ? 'Выполняется в фоне' : ''
   const active = verified + liveCalls
   const running = active > 0
   const unknown = uncertain + pendingShells.length - verified
-  const commands = msgs.length > 1 && shellOnly(tools)
+  const commands = !growing && shellOnly(tools)
   const Icon = commands ? SquareTerminal : Wrench
   const previewTool = commands ? (foregroundLive[0] ?? tools.at(-1))?.tool : undefined
   const previewInput = previewTool?.input ?? previewTool?.displayInput
   const preview = useMemo(() => previewInput == null ? '' : shellPreview(previewInput), [previewInput])
   const firstOpen = useRef(false)
   if (msgs.length === 1) firstOpen.current = open
+  // Keep the same disclosure when a live run finishes with just one call.
+  const [startedLive] = useState(growing && !msgs[0].tool?.bgShell)
+  const single = msgs.length === 1 && !startedLive && (!growing || msgs[0].tool?.bgShell)
   return (
-    <div className="tool-run-wrap" data-mid={msgs[0].id} data-enter={fresh || undefined}>
-      {msgs.length === 1 && msgs[0].tool?.bgShell ? <BackgroundShellStep message={msgs[0]} reveal={reveal?.id} /> : msgs.length === 1 ? <ToolStep m={msgs[0]} standalone live={live} open={open} onToggle={setOpen} /> : <Disclosure
+    <div className="tool-run-wrap" data-mid={anchor ?? msgs[0].id} data-enter={fresh || undefined} data-growing={growing || undefined}>
+      {single && msgs[0].tool?.bgShell ? <BackgroundShellStep message={msgs[0]} reveal={reveal?.id} /> : single ? <ToolStep m={msgs[0]} standalone live={live} open={open} onToggle={setOpen} /> : <Disclosure
         className="msg tool tool-run"
         open={open}
         onToggle={setOpen}
         chevron="end"
         summary={<>
-          <Icon className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
+          <Icon className="tool-st" data-s={growing || running ? 'running' : undefined} aria-hidden />
           <span className="tool-run-overview">
-            <span className="tool-run-text" data-live={running || undefined} data-tip={summary} data-tip-trunc>
-              {commands ? toolRunSummary(tools, running, cwd) : summary}
+            <span className="tool-run-text" data-live={growing || running || undefined} data-summary={mode === 'normal' && !growing && !commands || undefined} data-tip={summary || undefined} data-tip-trunc>
+              {growing ? <>Инструменты · <span className="num">{tools.length}</span></> : commands ? toolRunSummary(tools, running, cwd) : summary}
             </span>
             {preview ? <span className="tool-run-preview step-command">{preview}</span>
               : doing && <span className="tool-run-preview ellipsis">{doing}</span>}
@@ -103,11 +108,11 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
           <span className="step-meta">
             {!open && tools.every(m => m.tool?.autoApproved) && <AutoApproval />}
             {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}
-            {liveCalls > 0 && <OperationStatus state="running" label={`В работе: ${liveCalls}`} />}
+            {liveCalls > 0 && (!growing || liveCalls > 1) && <OperationStatus state="running" label={`В работе: ${liveCalls}`} />}
             {unknown > 0 && <OperationStatus state="unknown" label={`Итог неизвестен: ${unknown}`} />}
             {failed > 0 && <OperationStatus state="error" label={`${failed} ${plural(failed, 'ошибка', 'ошибки', 'ошибок')}`} />}
             {skipped > 0 && <OperationStatus state="skipped" label={`Пропущено: ${skipped}`} />}
-            {!running && !failed && !unknown && !skipped && <OperationStatus state={cancelled ? 'stopped' : 'ok'} />}
+            {(!growing || cancelled) && !running && !failed && !unknown && !skipped && <OperationStatus state={cancelled ? 'stopped' : 'ok'} />}
           </span>
         </>}
       >
@@ -499,5 +504,5 @@ export function StallBanner({ session }: { session: Session }) {
 // every block of the chat re-rendered ~12 times a second while one agent streamed
 const sameMsgs = (a: Message[], b: Message[]) => a === b || (a.length === b.length && a.every((m, i) => m === b[i]))
 export const TurnHead = memo(TurnHeadView)
-export const ToolRun = memo(ToolRunView, (p, n) => p.cwd === n.cwd && p.live === n.live && p.fresh === n.fresh && p.reveal === n.reveal && sameMsgs(p.msgs, n.msgs))
+export const ToolRun = memo(ToolRunView, (p, n) => p.cwd === n.cwd && p.live === n.live && p.growing === n.growing && p.anchor === n.anchor && p.fresh === n.fresh && p.reveal === n.reveal && sameMsgs(p.msgs, n.msgs))
 export const TurnFiles = memo(TurnFilesView, (p, n) => p.cwd === n.cwd && p.scopeNote === n.scopeNote && sameMsgs(p.msgs, n.msgs))

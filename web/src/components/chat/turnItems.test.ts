@@ -88,6 +88,46 @@ test('служебный вызов не мигает в ленте активн
   assert.ok(items([variant({ name: 'harness.send_message', input: { to: 'peer', body: 'Готово' } })]).length)
 })
 
+test('a late poll and its permission do not own the following tool group or its scroll position', () => {
+  const search: Message = { id: 'search', sessionId: 'owner', turn: 1, at: 2, kind: 'tool', text: '',
+    tool: { id: 's', name: 'grep_search', status: 'ok', input: { pattern: 'total' }, output: 'found' } }
+  const poll: Message = { ...search, id: 'poll', tool: { id: 'p', name: 'harness.plan_status',
+    status: 'running', input: {}, output: null } }
+  const note: Message = { ...search, id: 'permission', kind: 'system', tool: null, systemInfo: 'auto-permission',
+    autoPermissionToolId: 'p', text: 'Разрешено автоматически: harness.plan_status' }
+  for (const prefix of [[], [note, poll], [note, { ...poll, tool: { ...poll.tool!, status: 'ok' as const, output: '{}' } }]]) {
+    const [item] = buildItems([...prefix, search], 1, null)
+    assert.ok(item.kind === 'tools')
+    assert.equal(item.anchor, 'search')
+    assert.equal(item.key, 'tools-search')
+    assert.ok(item.msgs.some(m => m.id === search.id))
+  }
+})
+
+test('only the final normal run stays live between calls and retains all its steps on completion', () => {
+  const search: Message = { id: 's', sessionId: 'owner', turn: 1, at: 1, kind: 'tool', text: '',
+    tool: { id: 's', name: 'grep_search', status: 'ok', input: { pattern: 'total' }, output: 'found' } }
+  const command: Message = { ...search, id: 'c', tool: { id: 'c', name: 'run_shell_command',
+    status: 'running', input: { command: 'node check.js' }, output: null } }
+  const error: Message = { ...command, tool: { ...command.tool!, status: 'error', output: 'failed' } }
+  const answer: Message = { ...search, id: 'a', kind: 'assistant', tool: null, text: 'Продолжаю' }
+  for (const list of [[search], [search, command], [search, error]]) {
+    const [item] = buildItems(list, 1, null)
+    assert.ok(item.kind === 'tools' && item.growing)
+    assert.equal(item.anchor, search.id)
+    assert.equal(item.key, 'tools-s')
+    assert.deepEqual(item.msgs, list)
+  }
+  const list = [search, error, answer, command]
+  const runs = buildItems(list, 1, null).filter(item => item.kind === 'tools')
+  assert.deepEqual(runs.map(item => [item.anchor, item.growing]), [['s', false], ['c', true]])
+  for (const mode of ['normal', 'detailed', 'diagnostic'] as const) {
+    const [item] = buildItems([search, error], mode === 'normal' ? null : 1, null, 0, undefined, undefined, mode)
+    assert.ok(item.kind === 'tools' && !item.growing)
+    assert.deepEqual(item.msgs, [search, error])
+  }
+})
+
 test('обычная лента скрывает подтверждённый резерв и опрос соседей, сохраняя конфликты и предупреждения', () => {
   const tool = (id: string, output: string, name = 'mcp__harness__worktree_claim'): Message => ({
     id, sessionId: 'owner', turn: 1, at: 1, kind: 'tool', text: '', tool: { id, name, status: 'ok', output },

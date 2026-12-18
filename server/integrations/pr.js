@@ -62,7 +62,33 @@ export function sourceReadKind(tool, cfg) {
   if (!tool.mcpCall.startsWith(prefix)) return null;
   const name = tool.mcpCall.slice(prefix.length);
   if (tool.name !== tool.mcpCall && tool.name !== name) return null;
+  if (name === 'git_get_commit' && cfg?.server && cfg.enabled !== false && name !== cfg.tool) return 'commit';
   return name === 'git_get_file_content' ? 'file' : name === 'git_get_pull_request' ? 'pull' : null;
+}
+
+/** A provider-bound commit lookup cannot write. An ambiguous call never has this exemption. */
+export function confirmedCommitLookup(tool, cfg, observation = tool.observation) {
+  if (!tool.id || tool.status !== 'error' || tool.unconfirmed || tool.execution || tool.timedOut ||
+      tool.bgShell || tool.stillRunning || tool.outputTruncated || sourceReadKind(tool, cfg) !== 'commit') return false;
+  const input = tool.input;
+  const fields = ['project', 'repository', 'commitSha'];
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length ||
+      !Object.keys(input).every(key => fields.includes(key) && typeof input[key] === 'string')) return false;
+  // Only definite refusals count. ACP can carry a different human-readable message alongside the raw result.
+  function refused(result) {
+    if (result?.timeout || result?.timedOut || result?.code === 'UNKNOWN_OUTCOME' || result?.ok === true ||
+        result?.success === true || result?.isError === false || result?.execution && result.execution !== 'not_executed') return false;
+    if (result?.execution === 'not_executed' || result?.code === -32602) return true;
+    const reason = typeof result === 'string' ? result : result?.error;
+    return fields.some(field => !Object.hasOwn(input, field) &&
+      (reason === 'missing ' + field || reason === "params must have required property '" + field + "'"));
+  }
+  if (typeof tool.output !== 'string' || !tool.output.trim()) return false;
+  let output = tool.output.trim();
+  if (output.startsWith('{') || output.startsWith('"')) {
+    try { output = JSON.parse(output); } catch { return false; }
+  }
+  return refused(output) && (observation == null || refused(observation));
 }
 
 async function listPulls(cfg, mcp, args) {

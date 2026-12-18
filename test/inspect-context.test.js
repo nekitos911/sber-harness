@@ -179,6 +179,25 @@ test('root denials communicate only safe reasons and a usable next step without 
   assert.equal(lead.readOnly, true);
 });
 
+test('root catalogue queries retain current MCP and skill results without opening a project', async t => {
+  const { inspect, lead, api } = fixture(t);
+  lead.providerCommands = { turn: 1, names: Array.from({ length: 40 }, (_, i) => 'example:long-catalogue-command-' + i) };
+  const query = { mcp_query: 'validateSpec', skill_query: '*', skill_offset: 0, include_git: true, include_checks: true };
+  for (const extra of [{ workspace_id: 'api' }, { role: 'worker' }, { agent: 'demo' }, { check_paths: ['outside'] }]) {
+    await assert.rejects(inspect({ ...query, ...extra }), e => [400, 403].includes(e.status));
+  }
+  await assert.rejects(api.call('inspect_context', query, lead.id, true, () => false), { status: 403 });
+  const first = await inspect(query);
+  assert.deepEqual(first.unavailable, ['git', 'checks']);
+  assert.deepEqual(first.matchingSkills, []);
+  assert.deepEqual(first.facilities.mcp[0].observedTools, ['mcp__catalog0__validateSpec']);
+  assert.equal(first.facilities.unchanged, undefined);
+  assert.equal(first.checks, undefined);
+  assert.equal(first.git, undefined);
+  assert.equal(first.sessions, undefined);
+  assert.equal((await inspect(query)).facilities.unchanged, true);
+});
+
 test('a focused search preserves the observed tool and next action even with a large catalogue', async t => {
   const { inspect, lead } = fixture(t);
   lead.providerCommands = { turn: 1, names: Array.from({ length: 40 }, (_, i) => 'example:long-catalogue-command-' + i) };

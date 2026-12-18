@@ -153,6 +153,7 @@ worker_start(task_id | spec, worktree?: "current" | "new-child" | "new-top-level
   deliberate fan-out.
 - Need their state without waiting: `worker_inspect(session_id)` (status, activity, branch, diff stat, last text,
   report) or `worker_list` (all of yours, incl. other worktrees).
+- При `worker_run(review_changes:true)` со статусом `background` дождись независимого отчёта. Заверши текущий ход, если других действий нет. Ведущий получит отчёт отдельно. Не вызывай `worker_stop` ради получения ответа. При `review_pending` оставь ревьюеру время и не дублируй уточнения. Самопроверка автора не заменяет вердикт.
 - При `worker_checkpoint` сверьте первоначальное задание, цель, ветку и результат через `worker_inspect`. Пропустите устаревшее сообщение или нормальную работу. Повтор и долгое молчание сами по себе не доказывают ошибку.
 - Если курс нужно изменить, отправьте одну конкретную поправку `send_message(to, body, subtype="requirements_clarification", expected_turn=turn, plan_revision=planRevision)`. Для обычного исполнителя без плана опустите `plan_revision`. При явном риске или продолжении ошибочных правок после поправки примените `worker_stop(session_id, expected_turn, plan_revision?)` только к этому исполнителю. Сверьте его состояние и фоновые команды до перераспределения. При 409 обновите сведения.
 - `agent` only if the user named one; `model` only as a grade, never as a model id.

@@ -97,6 +97,93 @@ test('обычный чат оценивает действительную пр
   assert.equal(fs.readFileSync(yaml, 'utf8'), 'cache:\n  ttl: 45\n');
 });
 
+async function backgroundReview(t, spec) {
+  const cwd = makeRepo(tmpDir());
+  const h = await startTestServer();
+  t.after(async () => { await h.close(); rmrf(cwd); });
+  const ws = (await h.api('POST', '/api/workspaces', { path: cwd })).body;
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', workspaceId: ws.id })).body;
+  fs.writeFileSync(path.join(cwd, 'server.js'), 'export const limit = 45;\n');
+  const call = (tool, args, caller = owner.id) =>
+    h.api('POST', '/api/agent/' + tool, args, { 'x-harness-session': caller });
+  const state = async () => (await h.api('GET', '/api/state')).body.sessions;
+  const messages = async id => (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+  const reviewer = await call('worker_run', { review_changes: true, spec });
+  assert.equal(reviewer.status, 200, JSON.stringify(reviewer.body));
+  const id = reviewer.body.sessionId;
+  assert.ok(id);
+  const lookup = async () => (await state()).find(s => s.id === id);
+  await waitFor(async () => { const s = await lookup(); return s.status === 'running' && s.turnCount > 0; });
+  const release = await h.api('GET', '/api/agent/worker_wait?sessionId=' + id + '&timeoutMs=0&release=1', undefined,
+    { 'x-harness-session': owner.id });
+  assert.equal(release.body.status, 'background', JSON.stringify(release.body));
+  return { h, id, owner, call, messages, state, lookup, release: release.body };
+}
+
+test('фоновое ревью получает уточнение и вердикт без остановки или повторного запуска', async t => {
+  const { id, owner, call, release, state, lookup, messages } = await backgroundReview(t, 'Проверь предел\n#hang 2400');
+  const queued = await call('send_message', { to: id, body: 'Сверь границу. #done Проверил предел 45', client_op_id: 'review-boundary' });
+  assert.equal(queued.body.receipt?.state, 'queued', JSON.stringify(queued.body));
+  const stopped = await call('worker_stop', { session_id: id });
+  assert.equal(stopped.body.stopped, false, JSON.stringify(stopped.body));
+  assert.equal(stopped.body.status, 'review_pending');
+  assert.equal(stopped.body.queued, 1);
+  assert.ok(release.summary.includes(id));
+  const checked = await call('worker_inspect', {});
+  assert.equal(checked.body.id, id, JSON.stringify(checked.body));
+  assert.equal(checked.body.report, null);
+  await waitFor(async () => (await lookup()).report?.status === 'done', { timeout: 15000 });
+  const parent = (await state()).find(s => s.id === owner.id);
+  assert.equal(parent.changeReview.state, 'reported');
+  assert.equal((await state()).filter(s => s.parentId === owner.id).length, 1);
+  assert.equal((await messages(id)).filter(m => m.kind === 'user' && m.text.includes('Сверь границу')).length, 1);
+  assert.equal((await lookup()).queued, 0);
+  await waitFor(async () => (await messages(owner.id)).some(m => m.from === id && m.text.includes('Проверил предел 45')));
+});
+
+test('фоновый ревьюер без отчёта получает один запрос вердикта в своём чате', async t => {
+  const { id, owner, state, lookup, messages } = await backgroundReview(t, 'Проверь предел\n#hang 500');
+  const finished = await waitFor(async () => {
+    const s = await lookup();
+    return s.report && !s.pid && !s.turnClosing && s;
+  }, { timeout: 15000 });
+  assert.equal(finished.report.status, 'no_report');
+  assert.equal(finished.turnCount, 2);
+  const inputs = (await messages(id)).filter(m => m.kind === 'user');
+  assert.equal(inputs.length, 2);
+  assert.match(inputs[1].text, /worker_done/);
+  assert.doesNotMatch(inputs[1].text, /#hang/);
+  assert.equal((await state()).find(s => s.id === owner.id).changeReview.state, 'failed');
+});
+
+test('фоновому ревьюеру с незакрытым вызовом не отправляется запрос вердикта', async t => {
+  const { id, lookup, messages } = await backgroundReview(t, 'Проверь предел\n#notoolresult\n#hang 500');
+  const finished = await waitFor(async () => {
+    const s = await lookup();
+    return s.finishedAt && !s.pid && !s.turnClosing && s;
+  });
+  const history = await messages(id);
+  assert.ok(history.some(m => m.tool?.id === 'lost_1' && m.tool.status !== 'ok'));
+  assert.equal(finished.turnCount, 1);
+  assert.equal(finished.queued, 0);
+  assert.equal(history.filter(m => m.kind === 'user').length, 1);
+});
+
+test('явная остановка ревью по текущему ходу не подписывается от лица пользователя', async t => {
+  const { id, owner, call, lookup, messages, state } = await backgroundReview(t, '#slow');
+  const turn = (await lookup()).turnCount;
+  assert.equal((await call('worker_stop', { session_id: id, expected_turn: turn + 1 })).status, 409);
+  const stop = await call('worker_stop', { session_id: id, expected_turn: turn });
+  assert.equal(stop.body.stopped, true, JSON.stringify(stop.body));
+  await waitFor(async () => (await lookup()).status === 'stopped' && !(await lookup()).stopping);
+  const notes = (await messages(id)).filter(m => m.kind === 'system').map(m => m.text);
+  assert.ok(notes.includes('Остановлено ведущим агентом'), JSON.stringify(notes));
+  assert.ok(!notes.includes('Остановлено пользователем'));
+  assert.equal((await state()).find(s => s.id === owner.id).changeReview.state, 'failed');
+  await waitFor(async () => (await messages(owner.id)).some(m =>
+    m.agentMessage?.subtype === 'worker_stopped' && m.text.includes('вердикт не получен')));
+});
+
 test('поздний отчёт старого ревью не меняет исход новой попытки в том же чате', async t => {
   const root = tmpDir();
   const cwd = makeRepo(path.join(root, 'repo'));
@@ -183,4 +270,101 @@ test('перезапуск завершает прерванную оценку 
     assertChangeReview(sessions.find(s => s.id === assessing.id), 0, 'failed');
     assertChangeReview(sessions.find(s => s.id === running.id), 0, 'failed', reviewerId);
   } finally { await restarted.close(); }
+});
+
+test('после сверки ведущий получает сохранённый вердикт ровно один раз', async t => {
+  const { createSessions } = await import('../server/sessions.js');
+  const { createOrchestration } = await import('../server/orchestration.js');
+  const { createStore } = await import('../server/store.js');
+  const root = tmpDir();
+  const config = { root, agents: { mock: { launcher: 'mock' } }, git: {}, orchestration: {} };
+  const bus = { send() {} };
+  let store, sessions, api;
+  const open = () => {
+    store = createStore(path.join(root, 'data'));
+    store.db.runtimePaused = true;
+    sessions = createSessions({ store, config, bus });
+    api = createOrchestration({ config, store, sessions, bus, tasks: { find() {} } });
+  };
+  const close = async () => { api.closeWaits(); await sessions.close(); store.close(); };
+  open();
+  t.after(async () => { await close(); rmrf(root); });
+  const report = (id, status) => api.call('worker_done', { status, summary: 'Проверено' }, id, true);
+  const base = { cwd: root, kind: 'chat', agent: 'mock', workspaceId: 'ws', status: 'idle', turnCount: 1 };
+  for (const id of ['current', 'failed', 'stopped', 'replaced', 'moved']) {
+    const reviewer = { ...base, id: 'review-' + id, role: 'worker', parentId: id, queue: [],
+      independentReview: true, ephemeral: true, readOnly: true, askedParent: true };
+    const owner = { ...base, id, role: 'solo', queue: [], startBlocked: 'reconciliation',
+      changeReview: { reviewerId: reviewer.id, turn: 1, state: 'running' } };
+    store.db.sessions.push(owner, reviewer);
+    const status = id === 'failed' ? 'failed' : 'done';
+    await report(reviewer.id, status);
+    assert.equal(owner.queue.length, 0);
+    assert.equal(reviewer.askedParent, true);
+    if (id === 'stopped') owner.status = 'stopped';
+    if (id === 'replaced') owner.changeReview = { reviewerId: 'another', turn: 2, state: 'running' };
+    if (id === 'moved') owner.workspaceId = 'new';
+    assert.throws(() => sessions.confirmReconciliation(id, 'stale'), { status: 409 });
+    const revision = sessions.view(owner).reconciliationRevision;
+    if (id === 'current') {
+      const fault = t.mock.method(store, 'commitDb', () => { throw new Error('test'); });
+      assert.throws(() => sessions.confirmReconciliation(id, revision, true), { status: 503 });
+      fault.mock.restore();
+      assert.equal(owner.queue.length, 0);
+      assert.equal(reviewer.askedParent, true);
+    }
+    sessions.confirmReconciliation(id, revision, id === 'current' || id === 'stopped');
+    const expected = id === 'current' || id === 'failed';
+    assert.deepEqual(owner.queue.map(item => item.from), expected ? [reviewer.id] : []);
+    if (expected) {
+      assert.equal(owner.queue[0].clientMessageId, reviewer.report.handoff.id);
+      assert.equal(owner.queue[0].agentMessage.status, status);
+      assert.equal(reviewer.askedParent, false);
+      await report(reviewer.id, status);
+      assert.equal(owner.queue.length, 1);
+      reviewer.askedParent = true; // Crash after committing the receipt but before clearing the flag.
+    }
+  }
+  store.commitDb();
+  await close();
+  open();
+  api.resumeWaits();
+  for (const id of ['current', 'failed']) {
+    assert.equal(sessions.get(id).queue.length, 1);
+    assert.equal(sessions.get('review-' + id).askedParent, false);
+  }
+  for (const id of ['stopped', 'replaced', 'moved']) assert.equal(sessions.get(id).queue.length, 0);
+  const parallel = { ...base, id: 'parallel', parentId: 'current', role: 'worker', queue: [],
+    independentReview: true, ephemeral: true, readOnly: true, askedParent: true };
+  store.db.sessions.push(parallel);
+  await report(parallel.id, 'done');
+  assert.deepEqual(sessions.get('current').queue.map(m => m.from), ['review-current', 'parallel']);
+
+  // The reviewer can finish while the owner is still recovering, before a reconciliation prompt exists.
+  const afterRecovery = ['new-reviewer', 'new-turn', 'same'];
+  for (const id of afterRecovery) {
+    const reviewer = { ...base, id: 'acp-' + id, role: 'worker', parentId: id, queue: [],
+      independentReview: true, ephemeral: true, readOnly: true, askedParent: true };
+    const owner = { ...base, id, role: 'solo', queue: [], acpRecovery: { state: 'required' },
+      changeReview: { reviewerId: reviewer.id, turn: 1, state: 'running' } };
+    store.db.sessions.push(owner, reviewer);
+    await report(reviewer.id, 'done');
+    assert.equal(owner.queue.length, 0);
+    owner.acpRecovery = null;
+    if (id === 'new-reviewer') owner.changeReview = { reviewerId: 'another', turn: 1, state: 'running' };
+    if (id === 'new-turn') {
+      owner.turnCount = 2;
+      owner.changeReview = { reviewerId: reviewer.id, turn: 2, state: 'running' };
+    }
+  }
+  store.commitDb();
+  await close();
+  open();
+  api.resumeWaits();
+  for (const id of afterRecovery) {
+    const reviewer = sessions.get('acp-' + id);
+    await report(reviewer.id, 'done');
+    assert.deepEqual(sessions.get(id).queue.map(m => m.from), id === 'same' ? [reviewer.id] : []);
+    assert.equal(reviewer.report.handoff.reviewTurn, 1);
+  }
 });
