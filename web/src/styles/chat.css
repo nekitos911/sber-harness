@@ -59,8 +59,8 @@
 .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; }
 .chat-col { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 960px; min-width: 0; margin: 0 auto; padding: 20px clamp(12px, 2.4vw, 24px); }
 :root {
-  --event-inset: 6px; --event-icon: 26px; --event-gap: 9px; --event-arrow: 16px;
-  --event-start: calc(var(--event-inset) + var(--event-icon) + var(--event-gap));
+  --event-inset: 6px; --event-icon: 14px; --event-gap: 6px; --event-arrow: 16px;
+  --event-label: calc(var(--event-icon) + var(--event-gap));
   --event-end: calc(var(--event-inset) + var(--event-arrow) + var(--event-gap));
 }
 .chat-col .msg-assistant { overflow-wrap: anywhere; max-width: 100%; }
@@ -69,12 +69,11 @@
 .chat-scroll > .chat-col {
   max-width: 984px;
   row-gap: 6px;
-  padding-inline-start: calc(var(--event-start) + 7px);
 }
-/* Keep icons in the gutter, including when off-screen rows have paint containment. */
+/* Align the visible icon with the first character of assistant messages. */
 .chat-scroll > .chat-col > :is(.tool-run-wrap, .latest-turn-files, .turn-files, .msg-wrap[data-service]:has(.technical-message[data-plan]), .msg-wrap:has(.ask-history, .perm-history, .technical-message),
     :has(> .tool-run, > .msg-thought, > .chat-mail, > .step, > .perm-history, > .technical-message[data-plan], > .tool-agent)) {
-  margin-inline-start: calc(-1 * var(--event-start));
+  margin-inline-start: 0;
   align-self: stretch;
   width: auto;
   max-width: none;
@@ -83,10 +82,9 @@
   margin-inline-start: 0;
   padding-inline-start: 0;
   border-inline-start: 0;
-  box-shadow: inset 1px 0 var(--rule-soft);
+  box-shadow: none;
 }
 .chat-scroll > .chat-col > .msg-wrap[data-kind="assistant"] { gap: 0; }
-.tool-run-wrap > .step > .disclosure > .disclosure-head { padding-inline-start: var(--event-inset); }
 /* a long chat: what is off screen is neither styled nor laid out on every streamed word (the live end always is) */
 .chat-scroll > .chat-col > :not(.chat-older):not(:nth-last-child(-n+4)) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .chat-scroll > .chat-col > .tool-run-wrap:not(:nth-last-child(-n+4)) { contain-intrinsic-size: auto 29px; }
@@ -617,13 +615,12 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .mode-select.mode-access .select-chev { color: var(--full-access); }
 
 /* Built-in sub-agent (agent/fork tool): a bordered block with its live feed and the verdict. */
-.tool-agent { border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--deck); }
-.tool-agent > .disclosure-head { position: relative; min-height: 34px; margin: 0; padding: 0 calc(var(--event-end) - 1px) 0 calc(var(--event-inset) - 1px); border-radius: var(--r-2); color: var(--ink-2); }
+.tool-agent > .disclosure-head { position: relative; min-height: 34px; margin: 0; padding: 0 var(--event-end) 0 0; border-radius: var(--r-2); color: var(--ink-2); }
 .tool-agent .agent-state { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 40%; margin-inline-start: auto; }
 .tool-agent .agent-state > :first-child { width: 14px; height: 14px; flex: none; }
 .tool-agent > .disclosure-head > .disclosure-toggle { flex: 1; position: static; min-width: 0; padding-inline: 0; gap: var(--event-gap); }
 .tool-agent > .disclosure-head > .disclosure-toggle > .chev {
-  position: absolute; inset-inline-end: calc(var(--event-inset) - 1px); width: var(--event-arrow); height: 14px;
+  position: absolute; inset-inline-end: var(--event-inset); width: var(--event-arrow); height: 14px;
 }
 .tool-agent > .disclosure-head:hover { background: var(--deck-2); }
 .tool-agent[data-open="true"] > .disclosure-head { border-bottom: 1px solid var(--rule-soft); border-radius: var(--r-2) var(--r-2) 0 0; }
@@ -937,8 +934,8 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 .result-step .muted { max-width: 44%; font-size: var(--fs-xs); }
 .result-step .chev { margin-inline-start: auto; flex: 0 0 var(--event-arrow); }
 button.result-step { cursor: pointer; }
-.technical-tasks small { display: block; padding: 0 5px 4px 41px; }
-.plan-result-details { margin: 5px 6px 6px 41px; padding: 8px 12px; background: var(--deck-2); border-radius: var(--r-2); }
+.technical-tasks small { display: block; padding: 0 5px 4px var(--event-label); }
+.plan-result-details { margin: 5px 6px 6px var(--event-label); padding: 8px 12px; background: var(--deck-2); border-radius: var(--r-2); }
 @container plan-result (max-width: 420px) {
   .plan-result-text { flex-wrap: wrap; gap: 0 4px; }
   .plan-result-text .num { flex-basis: 100%; margin-inline-start: 0; }
@@ -964,7 +961,15 @@ button.result-step { cursor: pointer; }
 :root[data-motion="economy"] { .msg-wrap > .msg-actions { transition: opacity 140ms steps(3, end); } }
 .technical-message { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.5; }
 .technical-message > svg { width: 15px; height: 15px; margin-top: 2px; color: var(--ink-3); flex: none; }
-.msg-wrap .technical-message:not([data-plan]) { padding-inline-start: var(--event-inset); gap: var(--event-gap); }
+.msg-wrap .technical-message:not([data-plan]) { gap: var(--event-gap); }
+.chat-col :is(.step, .msg-thought, .tool-run, .ask-history, .perm-history) > .disclosure-head > .disclosure-toggle,
+.chat-col .step > .disclosure > .disclosure-head,
+.chat-col :is(.technical-plan-head, .result-step, .chat-mail-head) { padding-inline-start: 0; }
+.chat-col .chat-mail-icon { width: var(--event-icon); background: none; }
+.chat-col .chat-mail-icon svg { width: var(--event-icon); }
+.chat-col .chat-mail-text { margin-inline-start: var(--event-label); }
+.chat-col .turn-files { border-color: transparent; border-inline-start: 0; padding-inline-start: 0; }
+.chat-col .turn-files-head { padding-inline-start: 0; }
 .msg-wrap .technical-message:not([data-plan]) > svg { width: var(--event-icon); }
 .technical-content { min-width: 0; max-width: 80ch; overflow-wrap: anywhere; }
 .technical-content .md { font: inherit; }

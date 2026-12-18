@@ -31,10 +31,28 @@ const autoNote = (m: Message) => m.kind === 'system' && m.systemInfo === 'auto-p
 
 // Keep the event in the journal and detailed views. Actions, tool errors,
 // permissions and calls still in progress must stay visible in every mode.
-const routinePoll = (m: Message) => m.kind === 'tool' && m.tool?.status === 'ok' && !m.permission &&
-  !m.question && !m.action && !m.outgoingMessage && !m.link && !m.options?.length &&
-  (/^(?:mcp__harness__|harness\.)(?:check_in|plan_status|inspect_context|whoami|read_chat_history|worker_list|worker_inspect|workspace_list)$/i.test(m.tool.name) ||
-    reservationOutcome(m.tool) === 'quiet')
+const routineTools = new Set([
+  'check_in', 'plan_status', 'inspect_context', 'whoami', 'read_chat_history',
+  'worker_list', 'worker_inspect', 'workspace_list', 'task_list', 'task_get',
+  'approval_list', 'question_list', 'assess_work', 'set_test_policy', 'mcp_search', 'mcp_describe',
+])
+
+function routinePoll(m: Message) {
+  const tool = m.tool
+  if (m.kind !== 'tool' || !tool || tool.status !== 'ok' || m.permission || m.question || m.action ||
+      m.outgoingMessage || m.link || m.options?.length || m.deliveryState === 'unknown_delivery' ||
+      tool.exitCode != null && tool.exitCode !== 0) return false
+  const name = /^(?:mcp__harness__|harness\.)(\w+)$/i.exec(tool.name)?.[1].toLowerCase()
+  if (name === 'worktree_claim' || name === 'worktree_peers') return reservationOutcome(tool) === 'quiet'
+  if (!routineTools.has(name ?? '') && !['tool_search', 'list_agents'].includes(tool.name) &&
+      !(name === 'workspace_ops' && ['areas', 'list_results'].includes(String(obj(tool.input).action)))) return false
+  if (tool.outputTruncated || !tool.output?.trimStart().startsWith('{')) return true
+  try {
+    const result = obj(JSON.parse(tool.output))
+    return result.ok !== false && result.success !== false && !result.isError && !result.error && !result.warning &&
+      (!result.warnings || Array.isArray(result.warnings) && !result.warnings.length)
+  } catch { return false }
+}
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
 const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&

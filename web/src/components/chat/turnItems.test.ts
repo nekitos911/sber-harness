@@ -160,6 +160,35 @@ test('protocol residue stays in diagnostics while ordinary examples remain visib
   assert.match(JSON.stringify(buildItems([{ ...fragment, toolSyntaxError: false }], null, null)), /DSML/)
 })
 
+test('служебная настройка и поиск скрыты только в обычной ленте, проблемы и действия остаются', () => {
+  const tool = (id: string, name: string, output = '{"ok":true}', input = {}): Message => ({
+    id, sessionId: 'owner', turn: 1, at: 1, kind: 'tool', text: '',
+    tool: { id, name, status: 'ok', output, input },
+  })
+  const hidden = [
+    tool('lookup', 'tool_search'), tool('cli', 'list_agents'),
+    tool('policy', 'harness.set_test_policy'), tool('assess', 'mcp__harness__assess_work'),
+    tool('meta', 'mcp__harness__workspace_ops', '{}', { action: 'areas' }),
+    tool('tools', 'mcp__harness__mcp_describe'), tool('tasks', 'harness.task_list'),
+  ]
+  const visible = [
+    tool('warn', 'harness.assess_work', '{"warnings":["missing"]}'),
+    tool('bad', 'harness.assess_work', '{"ok":false}'),
+    tool('write', 'mcp__harness__workspace_ops', '{}', { action: 'write' }),
+    tool('external', 'mcp__other__assess_work'), tool('shell', 'run_shell_command'),
+    tool('call', 'harness.mcp_call'), tool('edit', 'harness.task_update'),
+    tool('failure', 'harness.assess_work'), tool('running', 'tool_search'),
+  ]
+  visible[7].tool!.status = 'error'
+  visible[8].tool!.status = 'running'
+  const rows = [...hidden, ...visible]
+  for (const mode of ['normal', 'detailed', 'diagnostic'] as const) {
+    const ids = buildItems(rows, 1, null, 0, undefined, undefined, mode)
+      .flatMap(row => row.kind === 'tools' ? row.msgs.map(m => m.id) : [row.key])
+    assert.deepEqual(ids, (mode === 'normal' ? visible : rows).map(m => m.id))
+  }
+})
+
 test('skill receipts and identical pages are folded only after a matching page in this chat', () => {
   const skill = (id: string, patch: object, phase = 'implementation'): Message => ({
     id, sessionId: 'owner', turn: 1, at: 5, text: '', kind: 'tool',
