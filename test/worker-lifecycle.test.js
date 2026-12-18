@@ -32,6 +32,152 @@ function fixture(t, maxActiveWorkers) {
     create: (prompt, options) => sessions.create({ agent: 'mock', role: 'worker', cwd: dataDir, prompt, ...options }) };
 }
 
+test('worker visibility starts once after success, keeps history and reopens for follow-up', async t => {
+  const { sessions, store, create } = fixture(t, 1);
+  const lead = await create(undefined, { role: 'solo' });
+  const s = await create(undefined, { parentId: lead.id });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  assert.equal(sessions.view(lead).workerKeepOpen, undefined);
+  assert.equal(sessions.view(s).workerKeepOpen, false);
+  assert.throws(() => sessions.patch(lead.id, { workerKeepOpen: true }), { status: 400 });
+  assert.throws(() => sessions.patch(s.id, { workerKeepOpen: 1 }), { status: 400 });
+  const report = { status: 'done', turn: 1, at: Date.now(), summary: 'OK' };
+  sessions.update(s.id, { status: 'done', turnCount: 1, report, turnClosing: true });
+  assert.ok(!s.workerClosesAt);
+  sessions.update(s.id, { turnClosing: false });
+  const end = Date.now() + 120000;
+  assert.equal(s.workerClosesAt, end);
+  t.mock.timers.tick(119999);
+  sessions.update(s.id, { report: { ...report } });
+  assert.equal(s.workerClosesAt, end);
+  assert.ok(!s.sidebarHidden);
+  t.mock.timers.tick(1);
+  assert.equal(s.workerAutoClosed, true);
+  assert.equal(s.sidebarHidden, true);
+  assert.ok(!s.workerClosesAt && !s.archived);
+  assert.equal(sessions.find(s.id), s);
+  assert.deepEqual(s.report, report);
+  assert.equal(store.db.sessions.length, 2);
+  sessions.update(s.id, { report: null, status: 'running', turnCount: 2 });
+  assert.ok(!s.workerAutoClosed && !s.sidebarHidden);
+  sessions.update(s.id, { status: 'idle', report: { ...report, turn: 2, at: Date.now() } });
+  assert.equal(s.workerClosesAt, Date.now() + 120000);
+});
+
+test('worker visibility preserves the original deadline and a keep-open decision on restart', async t => {
+  const dir = tmpDir();
+  const config = { agents: { fixture: {} }, git: {}, orchestration: {} };
+  let sessions, store;
+  const open = () => {
+    store = createStore(dir);
+    sessions = createSessions({ store, config, bus: { send() {} } });
+  };
+  const close = async () => { await sessions.close(); store.close(); };
+  open();
+  t.after(async () => { await close(); rmrf(dir); });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const parent = { id: 'parent', kind: 'chat', agent: 'fixture', role: 'solo', cwd: dir, queue: [], status: 'idle' };
+  const child = { ...parent, parentId: parent.id, role: 'worker', status: 'done', turnCount: 1, queue: [],
+    report: { status: 'done', turn: 1, at: Date.now(), summary: 'OK' } };
+  store.db.sessions.push(parent, { ...child, id: 'child' }, { ...child, id: 'kept' });
+  sessions.update('child', {});
+  sessions.patch('kept', { workerKeepOpen: true });
+  const due = Date.now() + 120000;
+  store.commitDb();
+  await close();
+  t.mock.timers.tick(85000);
+  open();
+  assert.equal(sessions.get('child').workerClosesAt, due);
+  t.mock.timers.tick(35000);
+  assert.equal(sessions.get('child').workerAutoClosed, true);
+  assert.equal(sessions.get('kept').workerKeepOpen, true);
+  assert.ok(!sessions.get('kept').workerClosesAt && !sessions.get('kept').sidebarHidden);
+  sessions.update('child', { sidebarHidden: false });
+  assert.ok(!sessions.get('child').workerAutoClosed);
+  assert.equal(sessions.get('child').workerKeepOpen, true);
+  t.mock.timers.tick(120001);
+  assert.ok(!sessions.get('child').sidebarHidden);
+});
+
+test('a dedicated service worker stays open by default while a helper can be kept for later', async t => {
+  const { sessions, create } = fixture(t, 1);
+  const lead = await create(undefined, { role: 'solo' });
+  const service = await create(undefined, { parentId: lead.id, persistent: true });
+  const helper = await create(undefined, { parentId: service.id, ephemeral: true });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const done = { status: 'done', report: { status: 'done', at: Date.now() } };
+  sessions.update(service.id, done);
+  sessions.update(helper.id, done);
+  assert.equal(sessions.view(service).workerKeepOpen, true);
+  assert.equal(sessions.view(helper).workerKeepOpen, false);
+  t.mock.timers.tick(120000);
+  assert.ok(!service.sidebarHidden && !service.workerClosesAt);
+  assert.equal(helper.workerAutoClosed, true);
+  sessions.patch(service.id, { workerKeepOpen: false });
+  sessions.patch(helper.id, { workerKeepOpen: true });
+  t.mock.timers.tick(120000);
+  assert.equal(service.workerAutoClosed, true);
+  assert.ok(!helper.sidebarHidden && !helper.workerClosesAt);
+  assert.equal(service.persistent, true);
+});
+
+test('worker keep-open wins just before expiry and survives subsequent turns', async t => {
+  const { sessions, create } = fixture(t, 1);
+  const lead = await create(undefined, { role: 'coordinator' });
+  const s = await create(undefined, { role: 'reviewer', parentId: lead.id });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const done = { status: 'done', report: { status: 'done', verdict: 'APPROVED', at: Date.now() } };
+  sessions.update(s.id, done);
+  t.mock.timers.tick(119999);
+  sessions.patch(s.id, { workerKeepOpen: true });
+  t.mock.timers.tick(300000);
+  sessions.update(s.id, { status: 'running', report: null });
+  sessions.update(s.id, done);
+  t.mock.timers.tick(300000);
+  assert.ok(s.workerKeepOpen && !s.sidebarHidden && !s.workerClosesAt);
+  sessions.patch(s.id, { workerKeepOpen: false });
+  assert.equal(s.workerClosesAt, Date.now() + 120000);
+  t.mock.timers.tick(120000);
+  assert.equal(s.sidebarHidden, true);
+  sessions.patch(s.id, { workerKeepOpen: true });
+  assert.ok(s.workerKeepOpen && !s.workerAutoClosed && !s.sidebarHidden);
+});
+
+test('worker visibility rechecks outstanding work, permissions and the same plan attempt at close', async t => {
+  const { sessions, store, config, create } = fixture(t, 1);
+  const lead = await create(undefined, { role: 'solo' });
+  const s = await create(undefined, { parentId: lead.id });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const done = { status: 'done', report: { status: 'done', at: Date.now() } };
+  for (const patch of [{ status: 'failed' }, { status: 'stopped' }, { status: 'running' }, { pinnedAt: 1 },
+    { askedParent: true }, { waitingFor: 'permission' }, { queue: [{}] }, { openQuestionCount: 1 },
+    { acpRecovery: { state: 'required' } }, { interrupted: { reason: 'unknown_result' } }, { bgShells: [{}] },
+    { workerLiveness: { state: 'unverifiable' } }, { startBlocked: 'reconciliation' }, { workerMcpRequest: {} },
+    { report: { status: 'failed' } }, { report: { status: 'done', verdict: 'INCONCLUSIVE' } }]) {
+    sessions.update(s.id, done);
+    assert.ok(s.workerClosesAt);
+    const saved = { ...s };
+    Object.assign(s, patch);
+    t.mock.timers.tick(120000);
+    assert.ok(!s.workerClosesAt && !s.sidebarHidden, JSON.stringify(patch));
+    for (const key of Object.keys(patch)) s[key] = saved[key];
+  }
+  config.orchestration.showFinishedSubagents = true;
+  sessions.update(s.id, done);
+  assert.ok(!s.workerClosesAt);
+  config.orchestration.showFinishedSubagents = false;
+  const node = { id: 'step', sessionId: s.id, state: 'running', attemptId: 'v1' };
+  store.db.orchestrationPlans = { plan: { owner: lead.id, nodes: [node] } };
+  sessions.update(s.id, { ...done, plan: { planId: 'plan', nodeId: 'step', attemptId: 'v1' } });
+  assert.ok(!s.workerClosesAt);
+  node.state = 'accepted';
+  sessions.update(s.id, {});
+  assert.equal(s.workerClosesAt, Date.now() + 120000);
+  node.attemptId = 'v2';
+  t.mock.timers.tick(120000);
+  assert.ok(!s.workerAutoClosed && !s.sidebarHidden);
+});
+
 for (const mode of ['resolve', 'headless', 'acp']) {
   test('missing executable emits one error per explicit attempt, keeps input and never schedules a retry: ' + mode, async t => {
     const { sessions, store, config, bus, create } = fixture(t, 1);

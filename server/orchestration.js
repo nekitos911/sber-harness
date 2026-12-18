@@ -4471,6 +4471,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       waitingFor: w.waitingFor ?? null, report: w.report ?? null, updatedAt: w.lastActivityAt };
     if ((!caller || sharesActivity(caller)) && sharesActivity(w) && (!w.plan || teamMembership(w))) {
       Object.assign(out, workerActivity(w, store));
+      out.liveness = w.workerLiveness ?? null;
+      out.lastEventAt = w.lastEventAt ?? null;
     }
     const last = sessions.messages(w.id).filter((m) => m.kind === 'assistant').at(-1);
     out.lastAssistant = last ? last.text.slice(-2000) : null;
@@ -6002,22 +6004,43 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         const duplicate = c.report?.turn != null && c.report.turn === c.turnCount && !(assigned && delivery.sourceChanged(assigned));
         if (!c.plan && duplicate) return { ok: true, duplicate: true };
         if (c.plan) {
-          const { node } = scheduler.assert({ ...c.plan, sessionId: c.id });
+          const attempt = { ...c.plan, sessionId: c.id };
+          const { node } = scheduler.assert(attempt);
           if (a.attemptId !== c.plan.attemptId) fail(409, 'отчёт не относится к текущей попытке плана');
           if (a.status === 'done' && node.clarification) fail(409, 'Нужен пересмотр требований координатором');
           if (duplicate) return { ok: true, duplicate: true };
-          if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) return { ok: true, duplicate: true, state: node.state };
+          const terminal = () => ['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state);
+          const priorResult = () => ({ ok: true, duplicate: true, state: node.state });
+          if (terminal()) return priorResult();
+          const { turnCount, report: previousReport } = c;
+          const { state } = node;
+          // Stop or a concurrent report may win while evidence is being collected.
+          // scheduler.settle leaves terminal nodes intact, but cannot protect the session report.
+          const alreadyReported = () => {
+            assertTaskOwner();
+            assertWorkUnblocked(c);
+            if (stillAuthorized && !stillAuthorized() || c.stopping || c.status === 'stopped' ||
+                c.interrupted?.reason === 'unknown_result' || c.startBlocked === 'reconciliation' ||
+                c.turnCount !== turnCount || c.plan?.attemptId !== attempt.attemptId ||
+                c.plan.planId !== attempt.planId || c.plan.nodeId !== attempt.nodeId || c.plan.revision !== attempt.revision ||
+                scheduler.assert(attempt).node !== node) fail(409, 'Попытка изменилась во время проверки');
+            if (terminal() || node.state === 'verifying' && (state !== node.state || c.report !== previousReport)) return true;
+            if (node.state !== state) fail(409, 'Состояние узла изменилось во время проверки');
+            return false;
+          };
           if (a.status === 'done' && !node.acceptance.every(rule => a.criteria?.includes(rule))) {
             const missing = node.acceptance.flatMap((rule, index) => a.criteria?.includes(rule) ? [] : [index + 1]);
             fail(409, 'В отчёте отсутствуют обязательные критерии № ' + missing.join(', ') +
               '. Вызови plan_status({}) и сверь assignment.criteria. Если всё выполнено, повтори только worker_done с точными строками и assignment.attemptId. Не повторяй реализацию.');
           }
-          if (a.status === 'done') a = await reviewedMcpReport(c, node, a);
+          if (a.status === 'done') {
+            a = await reviewedMcpReport(c, node, a);
+            if (alreadyReported()) return priorResult();
+          }
           if (a.status === 'failed') settlePlan(c, 'failed', null, a.summary);
           else if (node.access === 'read') {
             const current = await projectEvidence(findWs(node.workspaceId), c.cwd).catch(() => null);
-            assertTaskOwner();
-            assertWorkUnblocked(c);
+            if (alreadyReported()) return priorResult();
             if (!current || current.fingerprint !== c.plan.baseline?.fingerprint) {
               sessions.flag(c.id, 'reported');
               const reason = 'Снимок чтения изменился во время работы';
@@ -6054,12 +6077,11 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
                   fail(409, reason);
                 }
                 const candidate = await projectEvidence(findWs(node.workspaceId), c.cwd);
+                if (alreadyReported()) return priorResult();
                 await scopedCandidate(c, node, { cwd: c.cwd, ...candidate });
                 if (await parentBaseline(c.cwd, gitCfg().excludeFromCommit) !== node.writerBase) fail(409, 'Изменилось дерево задания.');
-                assertTaskOwner();
-                assertWorkUnblocked(c);
-                if (scheduler.assert({ ...c.plan, sessionId: c.id }).node !== node || stillAuthorized && !stillAuthorized() ||
-                    node.state !== 'running' || c.stopping || c.status === 'stopped' || checkTargets(assigned, c).some(t => t.command)) {
+                if (alreadyReported()) return priorResult();
+                if (node.state !== 'running' || checkTargets(assigned, c).some(t => t.command)) {
                   fail(409, 'Условия приёмки изменились.');
                 }
                 const outputs = { binding: observed.binding,
@@ -6073,8 +6095,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
                 return { ok: true, state: 'accepted', verifiedFiles: outputs.files.length };
               }
               localReview = await reviewSnapshot(c, assigned, node);
-              assertTaskOwner();
-              assertWorkUnblocked(c);
+              if (alreadyReported()) return priorResult();
               if (!localReview) {
                 const reason = 'Нет подтверждённых изменений для ревью. Сверьте результат в назначенной папке или используйте проверку проекта.';
                 sessions.flag(c.id, 'reported');
@@ -6084,17 +6105,17 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             }
             if (node.writePaths || node.plainBaseline) {
               try {
-                await scopedCandidate(c, node, localReview?.candidate ?? { cwd: c.cwd, ...await projectEvidence(findWs(node.workspaceId), c.cwd) }, true, a.integrationChoice);
+                const candidate = localReview?.candidate ?? { cwd: c.cwd, ...await projectEvidence(findWs(node.workspaceId), c.cwd) };
+                if (alreadyReported()) return priorResult();
+                await scopedCandidate(c, node, candidate, true, a.integrationChoice);
               } catch (error) {
-                assertTaskOwner();
+                if (alreadyReported()) return priorResult();
                 sessions.flag(c.id, 'reported');
                 settlePlan(c, 'blocked', null, error.message);
                 return { ok: true, state: 'blocked', reason: error.message };
               }
             }
-            assertTaskOwner();
-            if (stillAuthorized && !stillAuthorized() || c.stopping || c.status === 'stopped' ||
-                scheduler.assert({ ...c.plan, sessionId: c.id }).node !== node) fail(409, 'Попытка изменилась во время проверки');
+            if (alreadyReported()) return priorResult();
             if (localReview && checkOf(c.workspaceId)) localReview = null;
             settlePlan(c, 'verifying');
           }

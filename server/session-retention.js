@@ -1,5 +1,84 @@
 export const settledWorkSession = (s) => ['done', 'failed', 'stopped'].includes(s.status) || (s.status === 'idle' && !!s.report);
 
+const WORKER_GRACE_MS = 2 * 60_000;
+
+export function managedWorkerChat(s) {
+  return s.kind === 'chat' && !!s.parentId && ['worker', 'reviewer'].includes(s.role) &&
+    !s.virtual && !s.system && !s.archived && s.origin !== 'cli' && !s.continuedTo && !s.continuityRootId;
+}
+
+// A dedicated workspace has its own ongoing conversation. An explicit
+// preference changes visibility without changing the worker's assignment.
+export const keepsWorkerOpen = s => s.workerKeepOpen ?? !!s.persistent;
+
+// Hiding a worker is purely visual. Keep ownership, reports, mail, tabs in other
+// projects and the working tree independent of the archive/purge lifecycle.
+export function workerVisibility({ db, config, find, busy, changed }) {
+  const timers = new Map();
+  const keepFinished = () => config.orchestration?.showFinishedSubagents ?? config.orchestration?.subagentRetention === 'keep';
+  function settled(s) {
+    if (!managedWorkerChat(s) || keepFinished() || keepsWorkerOpen(s) || s.pinnedAt ||
+        !['done', 'idle'].includes(s.status) || s.report?.status !== 'done' ||
+        s.report.turn != null && s.report.turn !== s.turnCount ||
+        s.report.verdict && s.report.verdict !== 'APPROVED' || s.askedParent || s.awaitedBy ||
+        s.stopping || s.turnClosing || s.pid || s.waitingFor || s.openQuestionCount || s.pendingQuestion ||
+        s.deferredQuestionCount || s.queued || s.queue?.length || s.bgShells?.length || s.shellWakes?.length ||
+        s.interrupted || s.acpRecovery || s.startBlocked || s.reconciliation || s.startRetryAt || s.revive?.due ||
+        s.workerLiveness && s.workerLiveness.state !== 'settled' ||
+        s.workerMcpRequest || db.acpInFlight?.[s.id] || db.headlessInFlight?.[s.id] || db.steerInFlight?.[s.id] ||
+        busy(s) || !find(s.parentId)) return false;
+    if (!s.plan) return true;
+    const plan = db.orchestrationPlans?.[s.plan.planId];
+    const node = plan?.nodes.find(n => n.id === s.plan.nodeId);
+    return plan?.owner === s.parentId && node?.state === 'accepted' && !node.unknown && !node.recovery &&
+      node.sessionId === s.id && node.attemptId === s.plan.attemptId;
+  }
+  function cancel(s) {
+    clearTimeout(timers.get(s.id));
+    timers.delete(s.id);
+    delete s.workerClosesAt;
+    delete s.workerCloseRun;
+  }
+  function sync(s) {
+    if (!s.parentId && !s.workerClosesAt && !s.workerAutoClosed) return;
+    const run = JSON.stringify([s.parentId, s.turnCount, s.plan?.attemptId]);
+    if (!settled(s)) {
+      if (s.workerAutoClosed) {
+        delete s.workerAutoClosed;
+        delete s.sidebarHidden;
+      }
+      cancel(s);
+      return;
+    }
+    if (s.sidebarHidden) return cancel(s);
+    if (s.workerCloseRun !== run || !Number.isFinite(s.workerClosesAt)) {
+      cancel(s);
+      s.workerCloseRun = run;
+      s.workerClosesAt = Date.now() + WORKER_GRACE_MS;
+    }
+    if (timers.has(s.id)) return;
+    const wake = setTimeout(() => {
+      if (timers.get(s.id) !== wake) return;
+      timers.delete(s.id);
+      if (find(s.id) !== s) return;
+      // Recheck identity and admission at expiry. A stale timer can never
+      // close a replacement attempt or a worker which has resumed work.
+      if (s.workerCloseRun === run && Date.now() >= s.workerClosesAt && !s.sidebarHidden && settled(s)) {
+        cancel(s);
+        s.sidebarHidden = s.workerAutoClosed = true;
+      } else sync(s);
+      changed(s);
+    }, Math.max(0, Math.min(WORKER_GRACE_MS, s.workerClosesAt - Date.now())));
+    wake.unref?.();
+    timers.set(s.id, wake);
+  }
+  return {
+    sync,
+    restore() { for (const s of db.sessions) if (s.workerClosesAt || s.workerAutoClosed) sync(s); },
+    close() { for (const timer of timers.values()) clearTimeout(timer); timers.clear(); },
+  };
+}
+
 export function workParents(s) {
   return [...new Set([s.parentId, s.sddParticipant?.owner, s.sddImplementationOwner].filter(id => typeof id === 'string' && id && id !== s.id))];
 }

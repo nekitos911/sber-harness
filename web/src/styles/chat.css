@@ -7,6 +7,13 @@
   border-bottom: 1px solid var(--rule-soft); font-size: 12px; min-width: 0;
 }
 .chat-head .count { margin-left: 2px; }
+.worker-close-notice {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; flex: none;
+  gap: 3px 8px; padding: 3px 10px 3px 14px; border-bottom: 1px solid var(--rule-soft);
+  color: var(--ink-2); background: var(--deck); font-size: 12px;
+}
+.worker-close-notice [role="timer"] { color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.worker-close-notice .btn { margin-left: auto; }
 .chat-session-head {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, max-content) auto; gap: 8px;
   padding: 3px 8px 3px 12px; background: var(--ground); border-bottom-color: var(--rule);
@@ -1179,6 +1186,13 @@ button.result-step { cursor: pointer; }
 .cq-body { flex: 1; min-width: 0; }
 .cq-index { font-size: 12px; color: var(--ink-3); }
 .cq-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; }
+.cq-preview { display: flex; align-items: flex-start; gap: 4px; }
+.cq-preview .cq-text { flex: 1; min-width: 0; }
+.cq-expand { order: 1; }
+.cq-text[data-full] {
+  display: block; -webkit-line-clamp: unset; max-height: min(132px, 18dvh); overflow-y: auto; overscroll-behavior: contain;
+  line-height: 1.5; user-select: text;
+}
 .cq-actions { gap: 2px; }
 .cq-files { gap: 3px; font-size: 12px; color: var(--ink-2); }
 .cq-files svg { width: 14px; height: 14px; }

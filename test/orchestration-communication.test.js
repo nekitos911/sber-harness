@@ -1,16 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { createOrchestration } from '../server/orchestration.js';
 import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
+import { plainFolderEvidence } from '../server/plain-folder-evidence.js';
 import { makeRepo, rmrf, tmpDir } from './helpers.js';
 
 // Real queue and durable receipts, with execution paused throughout. No provider process.
-function fixture(t) {
+function fixture(t, { plain = false } = {}) {
   const root = tmpDir();
-  const cwd = makeRepo(path.join(root, 'repo'));
+  const cwd = path.join(root, 'repo');
+  if (plain) fs.mkdirSync(cwd);
+  else makeRepo(cwd);
   const config = { root, agents: { mock: { launcher: 'mock' } }, git: {}, orchestration: { askWaitMin: 0 } };
   const bus = { send() {} };
   let store, sessions, api;
@@ -18,7 +22,7 @@ function fixture(t) {
     store = createStore(path.join(root, 'data'));
     sessions = createSessions({ store, config, bus });
     sessions.pauseExecution(true);
-    api = createOrchestration({ config, store, sessions, bus, tasks: { find() {} } });
+    api = createOrchestration({ config, store, sessions, bus, tasks: { find: id => store.db.tasks.find(task => task.id === id), list: () => [] } });
   };
   const close = async () => { api.closeWaits(); await sessions.close(); store.close(); };
   t.after(async () => { await close(); rmrf(root); });
@@ -154,6 +158,77 @@ test('a plan worker can recover only its own exact criteria, attempt and assigne
   assert.equal(h.plan.nodes[0].state, 'running');
   w.plan.attemptId = 'outdated';
   await assert.rejects(h.call(w.id, 'plan_status'), { status: 409 });
+});
+
+async function reportFixture(t, access = 'read') {
+  const h = fixture(t, { plain: true });
+  const ws = { id: 'ws', path: h.cwd, isGit: false };
+  h.store.db.workspaces.push(ws);
+  const worker = h.member('worker');
+  const node = h.plan.nodes[0];
+  node.access = worker.plan.access = access;
+  node.acceptance = ['checked'];
+  worker.plan.baseline = await plainFolderEvidence(ws, h.cwd, [], { files: true });
+  const report = (summary, status = 'done', authorized) => h.call(worker.id, 'worker_done', {
+    status, summary, attemptId: 'worker', criteria: ['checked'],
+  }, authorized);
+  return { ...h, worker, node, report };
+}
+
+test('worker_done rechecks authority after a snapshot, including Stop and attempt replacement', async t => {
+  for (const mode of ['stop', 'stopping', 'revoked', 'replacement', 'new turn', 'write review', 'write scope']) {
+    const writer = mode.startsWith('write');
+    const h = await reportFixture(t, writer ? 'write' : 'read');
+    if (writer) {
+      h.worker.writerRoot = h.cwd;
+      h.node.taskId = h.worker.taskId = 'task';
+      h.store.db.tasks.push({ id: 'task', assigneeSessionId: h.worker.id, ports: [] });
+      h.node.plainBaseline = h.worker.plan.baseline;
+      if (mode === 'write scope') h.node.writePaths = ['result.txt'];
+    }
+    let active = true;
+    // The empty project has one readdir per snapshot. The writer also verifies its scope.
+    let remaining = mode === 'write scope' ? 2 : 1;
+    const original = fs.promises.readdir;
+    const gate = t.mock.method(fs.promises, 'readdir', async (file, ...args) => {
+      if (file === h.cwd && --remaining === 0) {
+        gate.mock.restore();
+        if (mode === 'stop') h.sessions.stop(h.worker.id, { byUser: true });
+        if (mode === 'stopping') h.worker.stopping = true;
+        if (mode === 'revoked' || writer) active = false;
+        if (mode === 'replacement') h.node.attemptId = h.worker.plan.attemptId = 'new';
+        if (mode === 'new turn') h.worker.turnCount++;
+      }
+      return original(file, ...args);
+    });
+    await assert.rejects(h.report('late', 'done', () => active), { status: 409 }, mode);
+    assert.equal(remaining, 0, mode);
+    assert.equal(h.node.state, mode === 'stop' ? 'cancelled' : 'running');
+    assert.equal(h.worker.report, undefined);
+    assert.ok(!h.worker.turnFlags?.reported);
+  }
+});
+
+test('concurrent worker_done keeps the winning report and only one delivery for a plan attempt', async t => {
+  for (const access of ['read', 'write']) {
+    const h = await reportFixture(t, access);
+    const late = h.report('late');
+    await h.report('failure', 'failed');
+    assert.deepEqual(await late, { ok: true, duplicate: true, state: 'failed' });
+    assert.equal(h.node.state, 'failed');
+    assert.equal(h.worker.status, 'failed');
+    assert.equal(h.worker.report.summary, 'failure');
+    assert.equal(h.owner.queue.length, 1);
+  }
+});
+
+test('concurrent successful worker_done and a retry preserve the original accepted read evidence', async t => {
+  const h = await reportFixture(t);
+  const replies = await Promise.all([h.report('one'), h.report('two')]);
+  assert.equal(replies.filter(r => r.duplicate).length, 1);
+  assert.ok(replies.every(r => r.state === 'accepted'));
+  assert.deepEqual(await h.report('retry'), { ok: true, duplicate: true, state: 'accepted' });
+  assert.equal(h.worker.report.summary, h.node.evidence.summary);
 });
 
 test('review access ends with the assigned checks for every read-only role, including tester', t => {

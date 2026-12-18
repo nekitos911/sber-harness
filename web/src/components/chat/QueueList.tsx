@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronDown, ChevronUp, Clipboard, CornerDownRight, FileText, GripVertical, Image, Pencil, Trash2 } from 'lucide-react'
 import { closestCorners, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
@@ -23,6 +23,48 @@ type Queued = NonNullable<Session['queue']>[number] & {
 }
 type Move = (id: string, targetId: string) => void
 type Restore = (id: string, body: string, reply: MessageReply | undefined, cancel: () => Promise<boolean>) => Promise<void>
+
+function queuedQuote(reply: MessageReply) {
+  // Whole-message replies can contain a flattened attachment list or a cut-off paste reference.
+  const text = showPastes(reply.text).text.replace(/\[\[harness-paste:[^\]]*$/, '«Вставленный текст»')
+  return reply.author === 'user' && !reply.excerpt ? text.replace(/(?:^|\s)Вложения:\s+1\.\s[\s\S]*$/, ' «Вложения»').trim() : text
+}
+
+function QueuedText({ text, reply, index }: { text: string; reply?: MessageReply; index: number }) {
+  const id = useId()
+  const body = useRef<HTMLDivElement>(null)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const [clipped, setClipped] = useState(false)
+  const [open, setOpen] = useState(false)
+  const quote = reply && queuedQuote(reply)
+  useLayoutEffect(() => {
+    const node = body.current
+    if (!node || open) return
+    node.scrollTop = 0
+    const measure = () => setClipped(node.scrollHeight > node.clientHeight)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [text, quote, open])
+
+  const label = open ? 'Свернуть текст' : 'Показать полный текст'
+  return <div className="cq-preview" onKeyDown={e => {
+    if (open && e.key === 'Escape') {
+      e.stopPropagation()
+      setOpen(false)
+      toggle.current?.focus()
+    }
+  }}>
+    {(clipped || open) && <button type="button" ref={toggle} className="icon-btn cq-expand"
+      aria-label={label + ' сообщения №' + (index + 1)} data-tip={label} aria-controls={id} aria-expanded={open}
+      onClick={() => setOpen(!open)}>{open ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}</button>}
+    <div id={id} ref={body} className="cq-text" data-full={open || undefined} tabIndex={open ? 0 : undefined}
+      role={open ? 'region' : undefined} aria-label={open ? 'Сообщение №' + (index + 1) : undefined}>
+      {text}{quote && <span className="muted">{text && '\n'}Цитата: «{quote}»</span>}
+    </div>
+  </div>
+}
 
 function AttachmentCounts({ paths, clips, open, toggle }: {
   paths: string[]; clips: number; open: boolean; toggle: () => void
@@ -195,7 +237,7 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
       const current = await api<Session>('POST', `/sessions/${session.id}/queue/send`,
         { interrupt: false, ...(targetId ? { targetId, expectedTurn: session.turnCount ?? 0, manualSend: true } : {}) }, { timeoutMs: 5000, allowDisconnected: true })
       if (current?.id !== session.id) throw new Error('Состояние очереди не подтверждено.')
-      setState(st => st.sessions.find(s => s.id === session.id)?.queue === all ? { sessions: upsertSession(st.sessions, current) } : {})
+      setState(st => ({ sessions: upsertSession(st.sessions, current, session) }))
       if (!targetId) setFeedback('Запрос возобновления принят.', 'info')
     } catch (e) {
       setFeedback(e instanceof ApiError && e.responseLost ? 'Ответ потерян. Проверьте очередь перед повтором.' : errorText(e))
@@ -209,7 +251,7 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
     try {
       const current = await api<Session>('DELETE', `/sessions/${session.id}/queue/${id}`, undefined, { timeoutMs: 5000, allowDisconnected: true })
       if (current?.id !== session.id || current.queue?.some(item => item.id === id)) throw new Error('Отмена не подтверждена.')
-      setState((st) => ({ sessions: upsertSession(st.sessions, current) }))
+      setState(st => ({ sessions: upsertSession(st.sessions, current, session) }))
       return true
     } catch (e) {
       const observed = clientId ? await readDelivery(session.id, clientId).catch(() => null) : null
@@ -267,9 +309,9 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
           const content = <>
             {queue.length > 1 && <span className="cq-index num">{index + 1}</span>}
             <div className="cq-body">
-              {(!item || preview) && <span className="cq-text" data-tip={(preview ?? q.text).slice(0, 600)} data-tip-trunc>
-                {item || q.answerTo ? preview : agentLine(q.text, q.from)}
-              </span>}
+              {item && !q.answerTo && !q.questionWake && !q.agentMessage && !q.recoveryReadOnly && !q.options
+                ? (preview || q.reply) && <QueuedText text={preview ?? ''} reply={q.reply} index={index} />
+                : <span className="cq-text">{item || q.answerTo ? preview : agentLine(q.text, q.from)}</span>}
               {q.cut && wait === 'turn' && <span className="cq-steer muted">{q.priorityTurn != null
                 ? q.inBandTurn === q.priorityTurn ? 'При ближайшем ответе инструмента' : 'Первым после ответа'
                 : 'После текущего действия'}</span>}

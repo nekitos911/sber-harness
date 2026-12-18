@@ -1,6 +1,6 @@
 import { createPlanInbox, planDeliveryFields } from './plan-chat.js';
 import { checkShellName, commandTool, gitShellName } from './command-tools.js';
-import { retainedWorkSessions, settledWorkSession, workParents } from './session-retention.js';
+import { keepsWorkerOpen, managedWorkerChat, retainedWorkSessions, settledWorkSession, workerVisibility, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
 import { acpLookup } from './orchestration-policy.js';
@@ -19,9 +19,9 @@ import path from 'node:path';
 import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
 import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat-inputs.js';
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedPushRetry } from './turn-mutations.js';
-import { pullRequestKeys, sourceReadKind } from './integrations/pr.js';
+import { contradictsReadRefusal, pullRequestKeys, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
-import { gigaBackgroundFlag, gigaShellReceipt, implementationWorkflow } from './launchers.js';
+import { conflictingMcpIdentity, gigaBackgroundFlag, gigaShellReceipt, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills, startupSkillPrompt } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
@@ -377,6 +377,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const hooks = { preamble: () => '', turnEnded: () => {}, turnClosed: () => {}, midTurn: () => {} };
 
   const find = (sid) => db.sessions.find((s) => s.id === sid);
+  const visibility = workerVisibility({ db, config, find,
+    busy(s) {
+      const r = rt.get(s.id);
+      return r?.running || r?.selfTurn || r?.retryItems || r?.bgHosts?.size || admission.waiting(s.id);
+    },
+    changed(s) { store.save(); publishSession(s); },
+  });
   const get = (sid) => find(sid) || fail(404, `сессия ${sid} не найдена`);
   function userInputRestriction(s) {
     if (s.virtual) return 'Внутренний субагент GigaCode: писать можно в родительский чат.';
@@ -385,12 +392,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return null;
   }
   // An unset child follows the nearest explicit choice, including after reload.
-  function autonomy(s) {
+  function autonomy(s, parents) {
     const seen = new Set();
     while (s && !seen.has(s.id)) {
       if (autonomyModes.has(s.autonomy)) return s.autonomy;
       seen.add(s.id);
-      s = s.parentId && find(s.parentId);
+      s = s.parentId && (parents ? parents.get(s.parentId) : find(s.parentId));
     }
     return 'independent';
   }
@@ -530,6 +537,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   admission.setPaused(db.runtimePaused === true);
 
   function emit(s) {
+    visibility.sync(s);
     if (s.warm && !rt.get(s.id)?.running) acp.changed();
     const r = rt.get(s.id);
     const active = !!(r?.running && !r.closedEarly && !r.executionSuspended);
@@ -821,7 +829,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return [admissionEpoch, s.id, s.turnCount, s.lastActivityAt ?? 0, r?.admissionRevision ?? 0].join(':');
   }
 
-  function sessionView(s, batch) {
+  function sessionView(s, batch, snapshot) {
     if (s.kind !== 'chat' || s.virtual) return s;
     const r = rt.get(s.id);
     const liveTokenDays = r?.running && !r.closedEarly && s.status === 'running'
@@ -840,9 +848,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const preparing = db.acpInFlight?.[s.id];
     const cancellable = preparing?.stage === 'preparing' && !s.stopping && preparing.turn === rt.get(s.id)?.turn
       ? preparing.items.filter(item => item.clientMessageId && !deliveryCancelled(s.id, item)).map(item => item.clientMessageId) : [];
-    const assignment = s.taskId && db.tasks.find(t => t.id === s.taskId && t.planAssignment);
+    const assignment = s.taskId && (snapshot ? snapshot.assignments.get(s.taskId) : db.tasks.find(t => t.id === s.taskId && t.planAssignment));
     const round = assignment?.review;
-    return { ...s, ...(assignment && { taskId: null, assignmentId: assignment.id,
+    return { ...s, ...(managedWorkerChat(s) && { workerKeepOpen: keepsWorkerOpen(s) }),
+      ...(assignment && { taskId: null, assignmentId: assignment.id,
       ...(round?.workerSessionId === s.id && { assignmentReview: { state: round.state, attempt: round.attempt, reviewerSessionId: round.reviewerSessionId } }) }),
       steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
       ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s, batch),
@@ -853,7 +862,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ...(pushReviewRevision && { pushReviewRevision }),
       ...(liveTokenDays && { liveTokenDays }),
       ...(cancellable.length && { cancellableDeliveryIds: cancellable }),
-      openQuestionRefs, autonomy: autonomy(s), autonomyInherited: !!s.parentId && !autonomyModes.has(s.autonomy),
+      openQuestionRefs, autonomy: autonomy(s, snapshot?.parents), autonomyInherited: !!s.parentId && !autonomyModes.has(s.autonomy),
       approvalPolicy: approvalPolicy(s), executionQueued: admission.waiting(s.id),
       ...(s.kind === 'chat' && !s.virtual && sessionTransport(s) === 'acp' ? { acpConnection: {
         ...acp.state(s.id), waiting: wait === 'memory' || wait === 'provider',
@@ -1307,9 +1316,35 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   const createsPull = tool => /^(?:mcp__[^\s]+__)?git_create_pull_request$/i.test(tool?.name ?? '');
 
+  // ACP can announce only ToolCall and supply the actual MCP identity later.
+  // The provider update or the local permission check must identify this call.
+  function bindCommitRead(tool, mcpCall) {
+    if (!mcpCall || tool.mcpCall || tool.status !== 'running' || tool.execution || tool.mcpArtifact ||
+        tool.mcpIdentityConflict || tool.displayInput != null || tool.name !== 'tool' && tool.name !== mcpCall) return;
+    if (sourceReadKind({ name: mcpCall, mcpCall }, config.integrations?.pr) !== 'commit') return;
+    tool.name = tool.mcpCall = mcpCall;
+  }
+
+  function recordWorkspaceDenial(s, c, entry, reason, externalName) {
+    (c.deniedTools ??= new Map()).set(entry, reason);
+    if (externalName) bindCommitRead(entry.tool, externalName);
+    entry.tool = { ...entry.tool, status: 'error', output: reason };
+    // Only the local permission gate can certify a veto before dispatch.
+    if (externalName && !entry.tool.autoApproved && externalName === entry.tool.mcpCall &&
+        sourceReadKind(entry.tool, config.integrations?.pr) === 'commit') {
+      (c.effectFree ??= new WeakSet()).add(entry.tool);
+    }
+    updateMessage(s, entry);
+  }
+
   function failedMutation(turn, completed = true) {
-    return turn?.prIdentityConflict ?? [...(turn?.tools?.values() ?? [])].findLast(({ tool }) =>
-      createsPull(tool) && (tool.status === 'running' || tool.mcpIdentityConflict))?.tool ?? failedToolMutation(turn, completed);
+    // Both the prompt result and process exit pass this gate. A final answer
+    // can arrive before a write's receipt, even on a clean exit.
+    const calls = [...(turn?.tools?.values() ?? [])];
+    return turn?.prIdentityConflict ?? calls.findLast(({ tool }) =>
+      createsPull(tool) && (tool.status === 'running' || tool.mcpIdentityConflict))?.tool ??
+      failedToolMutation(turn, completed) ?? calls.findLast(({ tool }) => tool?.status === 'running' &&
+        mutationTool(tool) && !turn.cancelledBeforeApproval?.has(tool) && !sourceReadKind(tool, config.integrations?.pr))?.tool;
   }
 
   function recordMutationResult(turn, message, confirmed, observation) {
@@ -1375,7 +1410,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const text = s.interrupted.reason !== 'unknown_result' ? INTERRUPTED
       : cause?.status === 'error' ? 'Инструмент сообщил об ошибке. Проверьте, выполнилось ли действие, прежде чем повторять его.'
       : 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.';
-    addMessage(s, { kind: 'system', text });
+    addMessage(s, { kind: 'system', text,
+      ...(s.interrupted.reason === 'unknown_result' && { systemInfo: 'operation-review' }) });
     return text;
   }
   const INTERRUPTED = 'Harness перезапущен, ход прерван — отправьте сообщение, чтобы продолжить (контекст сохраняется через --resume)';
@@ -2076,10 +2112,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           c.reportCorrection = reason + reportAfterDenial;
         }
         if (entry?.tool?.status === 'running') {
-          (c.deniedTools ??= new Map()).set(entry, reason);
-          entry.tool = { ...entry.tool, status: 'error', output: reason };
-          updateMessage(s, entry);
-        } else addMessage(s, { kind: 'system', text: reason });
+          recordWorkspaceDenial(s, c, entry, reason, ev.external && ev.tool);
+        } else {
+          // request_permission may precede the first ACP announcement. Never carry a veto across turns or reused IDs.
+          if (!entry && ev.id && sessionTransport(s) === 'acp' && !c.acpAnnouncements?.has(ev.id)) {
+            const pending = c.earlyReadDenials ??= new Map();
+            const read = ev.external && sourceReadKind({ name: ev.tool, mcpCall: ev.tool }, config.integrations?.pr) === 'commit';
+            pending.set(ev.id, read && (!pending.has(ev.id) || pending.get(ev.id)?.name === ev.tool)
+              ? { name: ev.tool, reason } : null);
+          }
+          addMessage(s, { kind: 'system', text: reason });
+        }
         break;
       }
       case 'plan': { // ACP plan updates: one message per turn, kept current
@@ -2202,6 +2245,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       case 'tool_call': {
         const acpCall = sessionTransport(s) === 'acp';
         const previous = c.tools.get(ev.id);
+        const veto = acpCall && !c.acpOrphans?.has(ev.id) && c.earlyReadDenials?.get(ev.id);
+        c.earlyReadDenials?.delete(ev.id);
         let earlyInput = null;
         if (acpCall) {
           const announcements = c.acpAnnouncements ??= new Map();
@@ -2267,6 +2312,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ...(conflict && { mcpIdentityConflict: true }),
           ...(c.autoApproved?.delete(ev.id) ? { autoApproved: true } : {}),
           ...(evidenceLease ? { evidenceLease } : {}), ...(sub ? { subSessionId: sub } : {}) } }));
+        if (veto && !conflict && !c.acpConflicts?.has(ev.id) && !protectedCall &&
+            (ev.mcpCall === veto.name || !ev.mcpCall && ev.name === 'tool' && ev.input == null && !ev.execution)) {
+          c.refusal = 'mcp';
+          recordWorkspaceDenial(s, c, c.tools.get(ev.id), veto.reason, veto.name);
+          break;
+        }
         if (s.plan?.access === 'write' && !r.recoveringAcp) hooks.beforePlanCommand?.(s, c.tools.get(ev.id).tool);
         if (!r.recoveringAcp && !s.readOnly && !s.investigationOnly && !s.atRoot && s.workspaceId &&
             !s.parentId && !s.workflow && !s.orchestrationPlan && fullAccess(s) && chatAccess(s).trusted) {
@@ -2299,8 +2350,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (!m) break;
         const runningCall = m.tool.status === 'running' && m.tool.evidenceLease && m.tool.evidenceLease === s.mcpLease?.id;
         // A conflicting provider invalidates any call, even outside a leased verification.
-        if (ev.mcpCall && m.tool.mcpCall && m.tool.mcpCall !== ev.mcpCall) m.tool.mcpIdentityConflict = true;
+        if (conflictingMcpIdentity(m.tool.mcpCall, ev)) m.tool.mcpIdentityConflict = true;
         else if (ev.mcpCall && runningCall) m.tool.mcpCall = ev.mcpCall;
+        else if (acpCall) bindCommitRead(m.tool, ev.mcpCall);
+        if (acpCall && c.effectFree?.has(m.tool)) {
+          if (ev.input != null && !isDeepStrictEqual(m.tool.input, ev.input)) c.effectFree.delete(m.tool);
+          break;
+        }
+        // A replayed title cannot rename the failed lookup after its refusal proof was revoked.
+        if (acpCall && m.tool.status === 'error' && !ev.mcpCall && sourceReadKind(m.tool, config.integrations?.pr) === 'commit') break;
         const name = m.tool.mcpIdentityConflict && mutationTool(m.tool) ? m.tool.name : ev.name || m.tool.name;
         const protectedCall = artifactMcpCall(s, m.tool.mcpCall) || artifactMcpCall(s, ev.mcpCall);
         if (protectedCall) m.tool.mcpArtifact = true;
@@ -2373,10 +2431,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             }
             break;
           }
+          // A denied call is already terminal. A contradictory late frame can
+          // invalidate the refusal, but it cannot grant permission or rerun it.
+          if (m && c.effectFree?.has(m.tool) && (!ev.isError || ev.unconfirmed ||
+              conflictingMcpIdentity(m.tool.mcpCall, ev) || contradictsReadRefusal(ev.observation) ||
+              contradictsReadRefusal(ev.output) || ev.resultBlocks?.some(block =>
+                contradictsReadRefusal((block?.type === 'content' ? block.content : block)?.text)))) c.effectFree.delete(m.tool);
           if (c.acpConflicts?.has(ev.id) || c.acpOrphans?.get(ev.id)?.message ||
               m && m.tool.status !== 'running') break;
         }
         if (m?.tool.status === 'skipped') break;
+        if (conflictingMcpIdentity(m?.tool.mcpCall, ev)) m.tool.mcpIdentityConflict = true;
         if (m) c.lastCompletedTool = m;
         const rawInput = c.rawEditorInputs?.has(m) ? c.rawEditorInputs.get(m) : m?.tool.input;
         // A missing input would otherwise match a probe registered with {}.
@@ -3882,6 +3947,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
         !s || !r?.running || !lease || r.closedEarly || r.selfTurn || r.compressing || r.recoveringAcp ||
         s.waitingFor || s.interrupted || s.acpRecovery || r.cur?.yielding || db.steerInFlight?.[sid]) return null;
+    if (!discardStaleCheckpoints(s, r)) return null;
     const target = s.queue.find(item => item.interruptTurn === r.turn || item.priorityTurn === r.turn);
     if (r.cutTimer && target?.id !== r.cutTarget) return null;
     const calls = [...(r.cur?.tools?.values() ?? [])].map(m => m.tool).filter(call => call.status === 'running' &&
@@ -4211,6 +4277,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
   }
 
+  // An inspection request may outlive its worker while the lead waits for admission.
+  function discardStaleCheckpoints(s, r) {
+    const stale = item => item.agentMessage?.subtype === 'worker_checkpoint' && item.agentMessage.kind === 'message' &&
+      item.agentMessage.senderSessionId === item.from && !item.report && item.clientMessageId &&
+      db.deliveryBySession?.[s.id]?.[deliveryKey(item.clientMessageId)]?.id === item.id &&
+      hooks.workerCheckpointCurrent?.(s, item) === false;
+    for (let i = s.queue.length - 1; i >= 0; i--) {
+      const item = s.queue[i];
+      if (!stale(item)) continue;
+      try { cancelDelivery(s, item.clientMessageId, i); }
+      catch { return false; } // Never dispatch an alert whose cancellation could not be committed.
+    }
+    const retired = r.retryItems?.filter(stale);
+    if (retired?.length) {
+      settleDeliveryItems(s.id, retired, 'cancelled');
+      r.retryItems = r.retryItems.filter(item => !retired.includes(item));
+      if (!r.retryItems.length) r.retryItems = null;
+      store.save();
+    }
+    return true;
+  }
+
   async function startTurn(s, grantedLead) {
     if (closed || find(s.id) !== s) return;
     if (s.workerMcpRequest) applyWorkerMcp(s);
@@ -4267,6 +4355,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       return;
     }
+    if (!discardStaleCheckpoints(s, r) || !s.queue.length && !r.retryItems) return;
     clearTimeout(r.steerTimer);
     r.steerTimer = null;
     r.steerWake = null;
@@ -6259,8 +6348,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!r.running || (res.turn != null && res.turn !== r.turn)) return;
     if (r.cur?.usage?.reported && !r.cur.acpUsage) settleUsage(s, r.cur, r.cur.usage.total(null, true));
     if (s.role === 'worker' && !r.unadopted) {
-      s.workerLiveness = { state: res.sawResult || res.stopped || s.report ? 'settled' : 'lost',
-        reason: res.sawResult || s.report ? 'result' : res.stopped ? 'stopped' : 'owned_process_exited', attemptId: attemptIdentity(s) };
+      const result = res.sawResult || workerReported(s);
+      s.workerLiveness = { state: result || res.stopped ? 'settled' : 'lost',
+        reason: result ? 'result' : res.stopped ? 'stopped' : 'owned_process_exited', attemptId: attemptIdentity(s) };
     }
     mcpCheck(s, r);
     revokeMcpAttempt(s, r);
@@ -6613,26 +6703,70 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return true;
   }
 
+  // A rework turn retains the previous report. Legacy reports without a turn still count.
+  function workerReported(s) {
+    return !!s.report && !(s.role === 'worker' && s.status === 'running' &&
+      Number.isSafeInteger(s.report.turn) && s.report.turn < s.turnCount);
+  }
+
+  // Use the existing sweep, not a second poller or a model call per worker.
+  // A missing process is evidence to inspect, never a license to rerun a write.
+  function observeQuietWorker(s, r, since, toolRunning, now, period) {
+    if (r.checkingWorker || r.lastWorkerCheck?.turn === r.turn && now - r.lastWorkerCheck.at < period) return;
+    const turn = r.turn;
+    const attempt = attemptIdentity(s);
+    const owner = s.parentId;
+    r.lastWorkerCheck = { turn, at: now };
+    r.checkingWorker = true;
+    void reconcileWorker(s).then(live => {
+      if (closed || find(s.id) !== s || r.turn !== turn || attempt !== attemptIdentity(s) || s.parentId !== owner ||
+          !r.running || r.stopRequested || s.status !== 'running' || workerReported(s) || s.stopping || s.turnClosing ||
+          s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.phase === 'auth' || s.bgShells?.length ||
+          s.interrupted || s.acpRecovery || s.startBlocked || hooks.waits?.(s) || hooks.delegationOwner?.(s) === false ||
+          !live || live.attemptId !== attempt || live.state === 'settled') return;
+      const current = Math.max(s.lastEventAt || s.lastActivityAt, s.pidStartedAt || 0, r.silencePausedAt || 0);
+      if (since !== current || r.supervisedTurn === turn) return;
+      const wake = reviveCfg().stallWakeMin;
+      const quietMs = Date.now() - since;
+      const threshold = toolRunning ? wake : Math.min(10, wake);
+      if (!wake || live.state !== 'lost' && quietMs < threshold * 60000) return;
+      if (hooks.workerProgress?.(s, 'stall', { toolRunning, quietMs })) r.supervisedTurn = turn;
+    }).catch(() => { /* An unavailable probe cannot prove process exit. */ })
+      .finally(() => { r.checkingWorker = false; });
+  }
+
   // Silence is a signal to inspect. A live provider may still be running a command or waiting on MCP.
   const stallTimer = setInterval(() => {
     const limit = (Number(config.session?.stallSec) || 300) * 1000;
+    const now = Date.now();
+    const period = Math.min(60000, limit);
+    const wake = reviveCfg().stallWakeMin;
     for (const s of db.sessions) {
       if (s.kind !== 'chat' || s.virtual) continue;
+      if (s.status !== 'running' || !s.pid || s.stopping) {
+        if (s.stalled) { s.stalled = false; emit(s); }
+        continue;
+      }
       const r = rt.get(s.id);
-      const waiting = s.waitingFor || s.openQuestionCount || s.pendingQuestion || s.bgShells?.length ||
-        hooks.waits?.(s) || s.lastEventKind === 'tool_running' ||
-        [...(r?.cur?.tools?.values() ?? [])].some((m) => m.tool?.status === 'running');
+      const waiting = s.waitingFor || s.phase === 'auth' || s.openQuestionCount || s.pendingQuestion ||
+        s.bgShells?.length || hooks.waits?.(s);
+      if (waiting && r) r.silencePausedAt = now;
       // Preparing the context can take longer than the silence threshold before a process even exists.
-      const quietMs = Date.now() - Math.max(s.lastEventAt || s.lastActivityAt, s.pidStartedAt || 0);
-      const stalled = !!(s.status === 'running' && s.phase !== 'auth' && !s.stopping && !waiting && s.pid && quietMs > limit && isAlive(s.pid));
+      const since = Math.max(s.lastEventAt || s.lastActivityAt, s.pidStartedAt || 0, r?.silencePausedAt || 0);
+      const quietMs = now - since;
+      const toolRunning = s.lastEventKind === 'tool_running' || !!r?.cur?.tools?.size &&
+        [...r.cur.tools.values()].some(m => m.tool?.status === 'running');
+      const supervised = s.parentId && s.role === 'worker' && r?.running && !workerReported(s) && !s.turnClosing &&
+        !s.interrupted && !s.acpRecovery && !s.startBlocked && !s.investigationOnly;
+      if (supervised && !waiting && quietMs >= period) observeQuietWorker(s, r, since, toolRunning, now, period);
+      const stalled = !!(!waiting && !toolRunning && quietMs > limit && isAlive(s.pid));
       if (!!s.stalled !== stalled) {
         s.stalled = stalled;
         emit(s);
       }
-      const wake = reviveCfg().stallWakeMin;
       if (stalled && wake && r?.running && r.stallNotifiedTurn !== r.turn && quietMs >= wake * 60000) {
         r.stallNotifiedTurn = r.turn;
-        hooks.workerProgress?.(s, 'stall');
+        if (!supervised) hooks.workerProgress?.(s, 'stall');
         hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null,
           text: 'Агент давно не присылал событий. Откройте чат, чтобы проверить ход.', actions: ['open'] });
       }
@@ -6653,15 +6787,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   async function reconcileWorker(s) {
     const r = runtime(s.id);
+    const turn = r.turn;
+    const status = s.status;
+    const stopping = s.stopping;
+    const report = s.report;
+    const started = s.pidStartedAt;
     const attemptId = attemptIdentity(s);
     const handle = r.handle;
     const pid = handle?.pid || s.pid;
     const owner = hooks.delegationOwner?.(s) !== false;
-    const state = !owner ? 'unverifiable' : s.report ? 'settled'
-      : pid ? await trackBackgroundUpdate(() => processIdentity(pid, s.pidStartedAt, !!handle?.pid && !r.unadopted))
+    const reported = workerReported(s);
+    const state = !owner ? 'unverifiable' : reported ? 'settled'
+      : pid ? await trackBackgroundUpdate(() => processIdentity(pid, started, !!handle?.pid && !handle.reattached && !r.unadopted))
         : s.workerLiveness?.state || (!r.running && s.finishedAt && !s.interrupted ? 'settled' : 'unverifiable');
-    if (!find(s.id) || attemptId !== attemptIdentity(s) || handle !== r.handle || pid !== (r.handle?.pid || s.pid)) return s.workerLiveness;
-    const reason = !owner ? 'obsolete_lease' : s.report ? 'report' : pid ?
+    if (closed || find(s.id) !== s || r.turn !== turn || s.status !== status || s.stopping !== stopping ||
+        s.report !== report || started !== s.pidStartedAt ||
+        owner !== (hooks.delegationOwner?.(s) !== false) || attemptId !== attemptIdentity(s) ||
+        handle !== r.handle || pid !== (r.handle?.pid || s.pid)) return s.workerLiveness;
+    const reason = !owner ? 'obsolete_lease' : reported ? 'report' : pid ?
       state === 'verified_running' ? 'verified_pid' : state === 'lost' ? 'process_missing_or_reused' : 'identity_unavailable'
       : s.workerLiveness?.reason || (state === 'settled' ? 'finished' : 'no_process_evidence');
     if (s.workerLiveness?.state !== state || s.workerLiveness?.attemptId !== attemptId || s.workerLiveness?.reason !== reason) {
@@ -6977,11 +7120,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     children: (sid) => db.sessions.filter((s) => s.parentId === sid),
     view: s => sessionView(s),
     views() {
-      // Share model discovery only within this synchronous state snapshot.
+      // Reuse lookups only inside this synchronous response. Assignment and
+      // parent changes must be visible to the next request.
       const byAgent = new Map();
+      const snapshot = { parents: new Map(), assignments: new Map() };
+      for (const s of db.sessions) snapshot.parents.set(s.id, s);
+      for (const task of db.tasks ?? []) if (task.planAssignment) snapshot.assignments.set(task.id, task);
       return db.sessions.map(s => {
         if (!byAgent.has(s.agent)) byAgent.set(s.agent, {});
-        return sessionView(s, byAgent.get(s.agent));
+        return sessionView(s, byAgent.get(s.agent), snapshot);
       });
     },
     stopTerminals: body => requestTerminalStops(body, rt, find),
@@ -7270,6 +7417,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
     update(sid, patch) {
       const s = get(sid);
+      if (s.workerAutoClosed && patch.sidebarHidden === false) s.workerKeepOpen = true;
       Object.assign(s, patch);
       return emit(s);
     },
@@ -8191,6 +8339,7 @@ ${note.trim()}` : text });
     },
     reserveSteerReply,
 
+    workerReported,
     workerLiveness: (sid) => reconcileWorker(get(sid)),
 
     /** harness-mcp of this session asked for its tools: GigaCode connected the harness's MCP server. */
@@ -8418,6 +8567,9 @@ ${note.trim()}` : text });
     /** strict false (internal callers): an includeDirs entry that no longer exists is dropped, not a 400. */
     patch(sid, p, { strict = true } = {}) {
       const s = get(sid);
+      if ('workerKeepOpen' in p && (!managedWorkerChat(s) || typeof p.workerKeepOpen !== 'boolean')) {
+        fail(400, 'Настройка доступна только для чата исполнителя. Укажите true или false.');
+      }
       if ('autonomy' in p) {
         if (s.kind !== 'chat' || s.virtual) fail(403, 'Самостоятельность доступна только в чате Harness');
         if (!autonomyModes.has(p.autonomy) && !(s.parentId && p.autonomy === 'inherit')) fail(400, 'Самостоятельность: consult, independent или no_questions');
@@ -8451,6 +8603,7 @@ ${note.trim()}` : text });
       if ('dismissed' in p) s.dismissedAt = p.dismissed ? Date.now() : null;
       // «Закрепить вверху»: the sidebar's «Закреплённые», in the order they were pinned
       if ('pinned' in p) s.pinnedAt = p.pinned ? Date.now() : null;
+      if ('workerKeepOpen' in p) s.workerKeepOpen = p.workerKeepOpen;
       if ('archived' in p) api.archive(sid, p.archived, { stop: p.stop === true });
       if (p.title?.trim()) {
         s.title = p.title.trim();
@@ -8963,6 +9116,7 @@ ${note.trim()}` : text });
       admission.wake();
       clearInterval(stallTimer);
       clearInterval(archiveTimer);
+      visibility.close();
       acp.close();
       const gone = [];
       for (const r of rt.values()) {
@@ -8974,6 +9128,7 @@ ${note.trim()}` : text });
       await Promise.all(gone);
     },
   };
+  visibility.restore();
   return api;
 
   function clearRuntimeTimers(r) {

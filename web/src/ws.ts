@@ -1,5 +1,5 @@
 import { api, ApiError, errorText, qs, resumeVisibleHistory, wsUrl } from './api'
-import { activeTabOfView, batch, closeSessionTab, getState, hasFeature, reconcileTabs, setState, toast, upsert, without, wtKey } from './store'
+import { activeTabOfView, batch, closeSessionTab, getState, hasFeature, receiveSession, reconcileTabs, setState, toast, upsert, without, wtKey } from './store'
 import { desktopNotify } from './lib/notify'
 import { saveDraft } from './lib/draft'
 import { StreamBatch } from './lib/streamBatch'
@@ -158,7 +158,8 @@ async function refreshState(ws: WebSocket): Promise<number> {
   try {
     const st = await api<AppState>('GET', '/state', undefined, { timeoutMs: 20_000 })
     if (socket !== ws) return -1
-    const sessions = arr(st.sessions)
+    const previous = new Map(getState().sessions.map(s => [s.id, s]))
+    const sessions = arr(st.sessions).map(s => receiveSession(previous.get(s.id), s))
     const liveIds = new Set(sessions.map((s) => s.id))
     const workspaces = arr(st.workspaces)
     setState((s) => {
@@ -406,11 +407,12 @@ function apply(ev: Frame | UiAvailable) {
     case 'execution.budget':
       setState({ executionBudget: withMemorySampleWaitReasons(ev.budget) })
       break
-    case 'session':
+    case 'session': {
       noteStart(ev.session)
+      const previous = getState().sessions.find((session) => session.id === ev.session.id)
+      const session = receiveSession(previous, ev.session)
       setState((s) => {
-        const previous = s.sessions.find((session) => session.id === ev.session.id)
-        const sessions = upsert(s.sessions, ev.session)
+        const sessions = upsert(s.sessions, session)
         return (previous && (previous.cwd !== ev.session.cwd || previous.worktreePath !== ev.session.worktreePath ||
           !previous.archived && ev.session.archived)) || ev.session.continuityRootId
           ? { sessions, ...reconcileTabs(s, sessions) }
@@ -422,6 +424,7 @@ function apply(ev: Frame | UiAvailable) {
       }
       wakeReceiptChecks(ev.session.id)
       break
+    }
     case 'session.del':
       loading.delete(ev.id)
       reloadAfterDisconnect.delete(ev.id)

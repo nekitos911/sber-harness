@@ -13,7 +13,7 @@ import { createMemoryPressure } from './execution-admission.js';
 import { acpLookup, ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
-import { acpCacheRead, editorTargets, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed } from './launchers.js';
+import { acpCacheRead, editorTargets, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed, withProviderIdentity } from './launchers.js';
 import { isDeepStrictEqual } from 'node:util';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
@@ -468,8 +468,8 @@ export function acpEvents(update) {
       const settled = update.status === 'completed' || update.status === 'failed';
       const output = settled ? textOf(update.content) || (update.rawOutput != null ? JSON.stringify(update.rawOutput) : '') : '';
       if (update.status === 'failed' && /\[tool_call bridge refused\]\s*params must NOT have additional properties/i.test(output)) {
-        return [{ type: 'tool_result', id: update.toolCallId, isError: true,
-          output: 'GigaCode tool_call отклонил обёртку: в params есть лишнее поле. Провайдер не подтвердил вызов MCP. Заново обнаружь инструмент и проверь схему обёртки и вложенные arguments.' }];
+        return [withProviderIdentity({ type: 'tool_result', id: update.toolCallId, isError: true,
+          output: 'GigaCode tool_call отклонил обёртку: в params есть лишнее поле. Провайдер не подтвердил вызов MCP. Заново обнаружь инструмент и проверь схему обёртки и вложенные arguments.' }, update._meta)];
       }
       // the call came with rawInput {} (announced before the model finished it); the real input follows in an update
       const call = acpToolCall(update);
@@ -492,6 +492,7 @@ export function acpEvents(update) {
           ...(Array.isArray(update.content) && update.content.length > 1 && { resultBlocks: update.content }),
           ...(update.rawOutput && typeof update.rawOutput === 'object' ? { observation: update.rawOutput } : {}) });
       }
+      for (const event of out) withProviderIdentity(event, update._meta);
       return out;
     }
     case 'plan':

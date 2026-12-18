@@ -244,6 +244,10 @@ test('a live terminal keeps drain open; confirmed shutdown closes its owned proc
   const f = await fixture(t);
   const term = (await f.api('POST', '/api/sessions', { kind: 'terminal', cwd: f.root })).data;
   assert.equal(term.status, 'idle');
+  assert.deepEqual((await f.status()).activeTerminals, [{ id: term.id, pid: term.pid }]);
+  const blocked = await f.command('shutdown', { forUpdate: true });
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.data.error, /Ресурсы → Терминалы/);
   assert.equal((await f.command('shutdown')).status, 409);
   assert.match((await f.command('drain')).data.blockedReason, /терминал/);
   assert.equal((await f.command('shutdown', { stopActive: true, confirmed: true })).status, 200);

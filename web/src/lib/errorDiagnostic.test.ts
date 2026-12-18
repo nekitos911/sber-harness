@@ -18,6 +18,16 @@ test('identical launcher failures keep the latest anchor and all record IDs with
   assert.equal(groupLauncherErrors([first, { ...last, text: 'ENOENT' }, last]).length, 3)
 })
 
+test('only the current request for reconciliation remains in the normal transcript', () => {
+  const notice = { id: 'm1', kind: 'system', at: 5, systemInfo: 'operation-review', text: 'Сверьте результат.' } as Message
+  const warning = { ...notice, id: 'm2', systemInfo: undefined }
+  const active = { ...notice, id: 'm3', at: 20 }
+  const original = [notice, warning, active]
+  assert.deepEqual(groupLauncherErrors(original, 20), [warning, active])
+  assert.deepEqual(groupLauncherErrors(original, null), [warning])
+  assert.equal(original.length, 3)
+})
+
 test('startup warnings stay readable in details and do not replace the error', () => {
   const note = '\x1b[33m⚠ Warning: --experimental-acp is deprecated. Use --acp.\x1b[0m\n[perf] acp agent event loop stall: max=11173ms'
   const result = errorDiagnostic({ at: 1, text: note + '\n\nstderr:\nHTTP 403: access denied' })

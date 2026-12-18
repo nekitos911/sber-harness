@@ -242,6 +242,9 @@ export interface Session {
   canManagePlan?: boolean
   outputProposal?: { id: string; path: string } | null
   sidebarHidden?: boolean
+  workerClosesAt?: number
+  workerKeepOpen?: boolean // explicitly false when this worker supports automatic closing
+  workerAutoClosed?: boolean
   chatManagement?: { id: string; state: 'pending'; action: 'archive' | 'restore' | 'delete' | 'hide' | 'show'; at: number
     items: { id: string; title: string; kind: 'worker' | 'chat'; archived: boolean; blocked?: string; nodeId?: string; taskId?: string; lastActivityAt?: number }[]
   } | { id: string; state: 'applying' | 'applied' | 'partial' | 'cancelled' }
@@ -490,7 +493,7 @@ export interface Message extends PlanDelivery {
   attemptId?: string
   reply?: MessageReply
   planTasks?: { id: string; title: string; role?: string; project?: string; sessionId?: string; verification?: string }[]
-  systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission'
+  systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission' | 'operation-review'
   toolSyntaxError?: boolean
   autoPermissionToolId?: string
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'

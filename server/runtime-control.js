@@ -100,6 +100,9 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
     const chats = db.sessions.filter(s => !s.archived);
     const queued = chats.reduce((total, s) => total + (s.queue?.length ?? 0), 0);
     const activeAgents = chats.filter(s => s.kind === 'chat' && !s.virtual && s.status === 'running' && activeSessions.has(s.id)).length;
+    // An idle interactive prompt still owns a live PTY. Never infer that it can be killed.
+    const activeTerminals = chats.filter(s => s.kind === 'terminal' && activeSessions.has(s.id))
+      .map(s => ({ id: s.id, pid: s.pid ?? null }));
     const admittedPlans = currentPlans();
     const acceptedGoals = admittedPlans.reduce((total, plan) => total + plan.nodes.length, 0);
     const waitingTasks = pendingNodes(admittedPlans);
@@ -111,7 +114,7 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
     let blockedReason = storageError;
     if (!blockedReason && mode === 'draining') {
       if (chats.some(s => s.waitingFor)) blockedReason = 'Ожидается ответ или разрешение';
-      else if (chats.some(s => s.kind === 'terminal' && activeSessions.has(s.id))) blockedReason = 'Открыт терминал';
+      else if (activeTerminals.length) blockedReason = terminalBlocker(activeTerminals);
       else if (chats.some(s => s.bgShells?.length)) blockedReason = 'Ожидается завершение фоновой команды';
       else if (unknown) blockedReason = 'Требуется сверка результата операции';
       else if (!active && execution.waitingForMemory) blockedReason = 'Ожидается свободная память для принятой работы';
@@ -120,15 +123,20 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
       else if (!active && chats.some(s => s.revive?.due || s.startRetryAt || s.acpRecovery)) blockedReason = 'Ожидается восстановление исполнителя';
       else if (!active && queued) blockedReason = 'В очереди остаются сообщения';
     }
-    return { ...identity(), mode, active, queued, unknown, blockedReason, activeAgents, acceptedGoals, waitingTasks, waitingForUser, ...execution,
+    return { ...identity(), mode, active, queued, unknown, blockedReason, activeAgents, activeTerminals, acceptedGoals, waitingTasks, waitingForUser, ...execution,
       attention: db.notifications.filter(n => !n.read).length,
       ...(withNotifications && { notifications: db.notifications.slice(-50).reverse().map(({ id, kind, text, sessionId, taskId, read }) =>
         ({ id, kind, text, sessionId, taskId, read })) }) };
   }
 
+  function terminalBlocker(terminals) {
+    return `Открытых терминалов — ${terminals.length}. Проверьте их в меню «Ресурсы → Терминалы».`;
+  }
+
   function updateBlocker() {
     if (closed || mode === 'draining') return 'Harness уже завершает работу';
     const state = status();
+    if (state.activeTerminals.length && state.active === state.activeTerminals.length) return terminalBlocker(state.activeTerminals);
     if (state.active || reads || jsonRequests || measuringUntil !== null || state.activeWorkers || state.executionQueued ||
         state.waitingForMemory || state.waitingForBuild) return 'Есть активные операции или работа ожидает допуска';
     const autoResume = config.recovery?.autoResume;

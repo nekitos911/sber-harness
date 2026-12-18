@@ -39,6 +39,10 @@ const routineTools = new Set([
   'approval_list', 'question_list', 'assess_work', 'set_test_policy', 'mcp_search', 'mcp_describe',
 ])
 
+// Keep only the already verified output string, never its parsed payload.
+// The cache disappears with the tool, and all live flags are checked first.
+const quietOutput = new WeakMap<NonNullable<Message['tool']>, string>()
+
 export function routinePoll(m: Message, live = false, rootChat = false) {
   const tool = m.tool
   const pending = live && tool?.status === 'running'
@@ -59,10 +63,13 @@ export function routinePoll(m: Message, live = false, rootChat = false) {
   if (!placeholder && !routineTools.has(name ?? '') && !['tool_search', 'list_agents'].includes(tool.name) &&
       !(name === 'workspace_ops' && ['areas', 'list_results'].includes(String(obj(tool.input).action)))) return false
   if (!tool.output?.trimStart().startsWith('{')) return true
+  if (quietOutput.get(tool) === tool.output) return true
   try {
     const result = obj(JSON.parse(tool.output))
-    return result.ok !== false && result.success !== false && result.accepted !== false && !result.isError && !result.error && !result.warning &&
+    const quiet = result.ok !== false && result.success !== false && result.accepted !== false && !result.isError && !result.error && !result.warning &&
       (!result.warnings || Array.isArray(result.warnings) && !result.warnings.length)
+    if (quiet) quietOutput.set(tool, tool.output)
+    return quiet
   } catch { return false }
 }
 
@@ -233,7 +240,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   const approvals = new Set<string>()
   const noticesById = new Set<string>()
   const scope = (m: Message) => turnFilesKey(m.sessionId, m.turn)
-  for (const m of messages) {
+  if (messages.some(autoNote)) for (const m of messages) {
     if (m.autoPermissionToolId && autoNote(m)) noticesById.add(scope(m) + ':id:' + m.autoPermissionToolId)
     if (!m.tool || (!isGroupable(m) && !(mode === 'normal' && m.kind === 'tool' && m.tool.id))) continue
     approvals.add(scope(m) + ':id:' + m.tool.id)

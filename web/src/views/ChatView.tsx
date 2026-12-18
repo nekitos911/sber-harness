@@ -5,7 +5,7 @@ import type { MessageReply } from '../types'
 import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, ApiError, errorText, qs, tryApi } from '../api'
 import type { TurnEditRow, TurnEditsPage } from '../../../server/turn-edits.js'
-import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, setState, showPanel, sessionContinuityId, toast, useFeature, useStore, upsertSession } from '../store'
+import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, showPanel, sessionContinuityId, toast, useFeature, useStore } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
 import { isHistoryAsk, mergePages, pageCapacity, PAGE_SIZE, pendingMessage, prefetchEdge, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, fullTime, normPath, plural } from '../lib/format'
@@ -42,7 +42,8 @@ import { CopyTextButton, MessageActions } from '../components/chat/MessageAction
 import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { readTurnEditPages } from '../lib/turnEditPages'
 import { changeReviewLabel, missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
-import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, unseenDone, unseenReply } from '../lib/sessionActions'
+import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, tryPatchSession, unseenDone, unseenReply, WorkerCloseNotice } from '../lib/sessionActions'
+import { canKeepWorker } from '../lib/finishedSubagents'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
 import { CompressionActivity, ContextCommandStatus } from '../components/chat/ContextDivider'
 import { Composer } from '../components/chat/Composer'
@@ -327,7 +328,11 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     return saved === 'detailed' || saved === 'diagnostic' ? saved : 'normal'
   })
   const revealError = !!jumpTarget && list.some(m => m.id === jumpTarget.id && m.kind === 'error')
-  const displayList = useMemo(() => mode === 'normal' && !revealError ? groupLauncherErrors(list) : list, [list, mode, revealError])
+  // During reconciliation the live card already shows the next action.
+  // Do not republish every earlier interruption when that check starts.
+  const reviewSince = session?.interrupted?.reason === 'unknown_result' ? session.interrupted.at : null
+  const displayList = useMemo(() => mode === 'normal' && !revealError ? groupLauncherErrors(list, reviewSince) : list,
+    [list, mode, revealError, reviewSince])
   const [firstEditTurn, lastEditTurn] = useMemo(() => {
     let first = Infinity, last = -Infinity
     for (const m of list) {
@@ -801,6 +806,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     <ChatModeContext.Provider value={mode}><ActiveToolTurnContext.Provider value={activeToolTurn}><div className="chat" ref={chatRoot} data-new={fresh || undefined} data-find={find > 0 || undefined}>
       <ChatHeader active={active} mode={mode} onMode={(value) => { setMode(value); saveDraft(`events:${id}`, value) }} session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || cliLive}
         onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
+      {active && canKeepWorker(session) && <WorkerCloseNotice session={session} hasDraft={hasDraft || !!reply} />}
       <SddStrip cwd={session.cwd} sessionId={session.id} />
       {session.workRoute?.state === 'selection_required' && !session.workRoute.questionId && <ResumeChoices route={session.workRoute} />}
       {session.workRoute?.targetId && <button type="button" className="btn btn-ghost"
@@ -1227,8 +1233,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
     if (!t || t === session.title) { setTitle(session.title); return }
     setTitleSaves(count => count + 1)
     try {
-      const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { title: t })
-      if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+      await tryPatchSession(session.id, { title: t })
     } finally { setTitleSaves(count => count - 1) }
   }
 
@@ -1361,8 +1366,7 @@ function IncludeDirs({ session, title, onClose }: { session: Session; title: str
     if (busy) return
     setBusy(true)
     try {
-      const updated = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { includeDirs: next })
-      if (updated) setState((st) => ({ sessions: upsertSession(st.sessions, updated) }))
+      await tryPatchSession(session.id, { includeDirs: next })
     } finally { setBusy(false) }
   }
   if (picking) return <FolderPicker title="Подключить папку к чату" initial={session.cwd} submitLabel="Подключить папку"

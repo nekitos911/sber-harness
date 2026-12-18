@@ -37,6 +37,22 @@ function fixture(t, { probes = true } = {}) {
   return { db, effects, active, execution, activity, call, status, runtime, req };
 }
 
+test('an update identifies the open terminals, never closes them and succeeds after their exit', t => {
+  const f = fixture(t);
+  f.db.sessions.push({ id: 'one', kind: 'terminal', status: 'idle', pid: 33, command: 'secret' },
+    { id: 'two', kind: 'terminal', status: 'running', pid: 45 },
+    { id: 'past', kind: 'terminal', status: 'exited' });
+  f.active.push('one', 'two');
+  const update = () => f.call('shutdown', { forUpdate: true });
+  assert.deepEqual(f.status().activeTerminals, [{ id: 'one', pid: 33 }, { id: 'two', pid: 45 }]);
+  assert.throws(update, { status: 409, message: /2.*Ресурсы.*Терминалы/ });
+  assert.deepEqual(f.effects, []);
+  f.active.length = 0;
+  f.db.sessions[1].status = 'exited';
+  assert.deepEqual(f.status().activeTerminals, []);
+  assert.equal(update().mode, 'shutting_down');
+});
+
 test('update handoff refuses work and invalid options without changing runtime state', async t => {
   const f = fixture(t);
   const update = body => f.call('shutdown', { forUpdate: true, ...body });

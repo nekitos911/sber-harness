@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { loadDraft } from './lib/draft.ts'
+import { canKeepWorker, protectWorker } from './lib/finishedSubagents.ts'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
 import type { PrObservations } from './lib/prStateModel'
 import type { AgentGitJob } from './lib/agentGit'
@@ -397,9 +398,18 @@ export const without = <T extends { id: string }>(list: T[], id: string) => list
  * A session from an HTTP answer: kept only if not older than what WS already delivered (a slow response to «send»
  * or «start» must not put a finished turn back to «running»).
  */
-export function upsertSession(list: Session[], s: Session): Session[] {
+export function upsertSession(list: Session[], s: Session, snapshot?: Session): Session[] {
   const cur = list.find((x) => x.id === s.id)
-  return cur && cur.lastActivityAt > s.lastActivityAt ? list : upsert(list, s)
+  // Visibility, queue and preference events can all share the same activity timestamp.
+  if (snapshot && cur !== snapshot) return list
+  return cur && cur.lastActivityAt > s.lastActivityAt ? list : upsert(list, localSession(s))
+}
+
+export async function updateExistingSession(id: string, request: () => Promise<Session | undefined>) {
+  const snapshot = getState().sessions.find(s => s.id === id)
+  if (!snapshot) return
+  const saved = await request()
+  if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved, snapshot) }))
 }
 
 // ---------- navigation: screens, worktrees, tabs ----------
@@ -652,6 +662,19 @@ export function closeTab(cwd: string, key: string, force = false) {
 export function closeSessionTab(id: string) {
   const key = tabKey({ kind: 'session', id })
   for (const e of Object.values(state.wt)) if (e.tabs.some((t) => tabKey(t) === key)) closeTab(e.cwd, key)
+}
+
+// Apply local exceptions once on receipt, not on every sidebar render.
+function localSession(s: Session) {
+  return s.workerAutoClosed && s.sidebarHidden && protectWorker(s, state) ? { ...s, sidebarHidden: false } : s
+}
+
+// Only the edge closes a tab. Opening a hidden worker from its team or history is deliberate.
+export function receiveSession(previous: Session | undefined, current: Session) {
+  const session = localSession(current)
+  if (previous && !previous.workerAutoClosed && session.workerAutoClosed && session.sidebarHidden &&
+      canKeepWorker(session)) closeSessionTab(session.id)
+  return session
 }
 
 /** Folder the workspace panel and «new chat here» are bound to: the worktree on screen. */

@@ -31,10 +31,17 @@ function jsonObject(raw: string) {
 const missingLauncher = /^(?:Не удалось запустить агента:\s*)?Лаунчер GigaCode не найден:/iu
 
 // Only coalesce identical adjacent records. A timestamp or a turn alone is not an attempt ID.
-export function groupLauncherErrors(list: Message[]): Message[] {
+export function groupLauncherErrors(list: Message[], reviewSince: number | null = null): Message[] {
   let grouped: Message[] | undefined
   for (let i = 0; i < list.length; i++) {
     const first = list[i]
+    // Keep the original warning in diagnostics without presenting an old turn
+    // as a new failure after the user has completed reconciliation.
+    if (first.kind === 'system' && first.systemInfo === 'operation-review' &&
+        (reviewSince === null || first.at < reviewSince) && !first.action && !first.link && !first.options?.length) {
+      grouped ??= list.slice(0, i)
+      continue
+    }
     if (first.kind === 'error' && !first.action && !first.link && missingLauncher.test(first.text)) {
       const start = i
       while (i + 1 < list.length) {

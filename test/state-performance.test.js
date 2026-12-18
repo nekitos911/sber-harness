@@ -26,6 +26,45 @@ test('one model snapshot per agent, refreshed on the next state request', async 
   assert.equal(first[0].contextLimit, 100);
 });
 
+test('one state response indexes parent sessions and plan tasks once without reusing stale data', async t => {
+  const dataDir = tmpDir();
+  const db = { sessions: [], tasks: [], agentMeta: {} };
+  const sessions = createSessions({ config: { agents: { fixture: {} } }, store: { db, dataDir, save() {} }, bus: { send() {} } });
+  t.after(async () => { await sessions.close(); rmrf(dataDir); });
+  for (let i = 0; i < 128; i++) {
+    db.sessions.push({ id: String(i), agent: 'fixture', kind: 'chat', parentId: i ? '0' : null,
+      role: i ? 'worker' : 'coordinator', queue: [], taskId: 't' + i });
+    db.tasks.push({ id: 't' + i, planAssignment: !!i });
+  }
+  const expected = db.sessions.map(sessions.view);
+  let scans = 0;
+  for (const list of [db.tasks, db.sessions]) list.find = function (...args) {
+    scans++;
+    return Array.prototype.find.apply(this, args);
+  };
+  assert.deepEqual(sessions.views(), expected);
+  assert.equal(scans, 0);
+  db.sessions[0].autonomy = 'consult';
+  db.tasks[1].planAssignment = false;
+  const next = sessions.views();
+  assert.equal(next[1].taskId, 't1');
+  assert.equal(next[1].autonomy, 'consult');
+  assert.equal(next[2].assignmentId, 't2');
+});
+
+test('a liveness sweep skips finished chats without searching the team for each one', async t => {
+  const dataDir = tmpDir();
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  const db = { sessions: [], tasks: [], agentMeta: {} };
+  const sessions = createSessions({ config: { agents: {} }, store: { db, dataDir, save() {} }, bus: { send() {} } });
+  t.after(async () => { await sessions.close(); rmrf(dataDir); });
+  for (let i = 0; i < 1600; i++) db.sessions.push({ id: String(i), kind: 'chat', status: 'idle' });
+  let queries = 0;
+  sessions.hooks.waits = () => { queries++; return false; };
+  t.mock.timers.tick(15000);
+  assert.equal(queries, 0);
+});
+
 test('blocked requests share capacity reads only until a worker starts', async () => {
   let scans = 0;
   const active = ['other'];

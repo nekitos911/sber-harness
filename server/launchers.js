@@ -127,12 +127,32 @@ export function gigaShellReceipt(row, shell, displayed) {
     status.slice(0, -7) + '.output' === shell.outputFile.replaceAll('/', '\\');
 }
 
+const qualifiedMcp = /^mcp__([\w.-]{1,96}?)__([\w.-]{1,128})$/;
+
 // Only a provider's tool identity can certify an MCP call. Wrapper input and display titles are user-controlled.
 export function providerMcpName(name, meta) {
   if (typeof name !== 'string' || (meta?.provenance && meta.provenance !== 'mcp')) return null;
   if (meta?.provenance === 'mcp' && typeof meta.serverId === 'string' && !name.startsWith('mcp__')) name = 'mcp__' + meta.serverId + '__' + name;
-  const match = /^mcp__([\w.-]{1,96}?)__([\w.-]{1,128})$/.exec(name);
+  const match = qualifiedMcp.exec(name);
   return match && match[1] !== 'harness' && (!meta?.serverId || meta.serverId === match[1]) ? name : null;
+}
+
+// Update metadata can contradict a binding, never establish one. Keep it off persisted events.
+const updateIdentity = new WeakMap();
+export function withProviderIdentity(event, meta) {
+  if (meta) updateIdentity.set(event, { toolName: meta.toolName, serverId: meta.serverId, provenance: meta.provenance });
+  return event;
+}
+
+export function conflictingMcpIdentity(bound, event) {
+  if (!bound) return false;
+  if (event.mcpCall) return event.mcpCall !== bound;
+  const meta = updateIdentity.get(event);
+  if (!meta) return false;
+  const match = qualifiedMcp.exec(bound);
+  return !match || meta.provenance !== undefined && meta.provenance !== 'mcp' ||
+    meta.serverId !== undefined && meta.serverId !== match[1] ||
+    meta.toolName !== undefined && meta.toolName !== bound && meta.toolName !== match[2];
 }
 
 function contentText(c) {
@@ -241,7 +261,9 @@ export function normalize(o, state = {}) {
     }
     case 'user':
       for (const b of Array.isArray(o.message?.content) ? o.message.content : []) {
-        if (b?.type === 'tool_result') body.push({ type: 'tool_result', id: String(b.tool_use_id ?? ''), output: contentText(b.content), ...(Array.isArray(b.content) && b.content.length > 1 && { resultBlocks: b.content }), isError: b.is_error === true });
+        if (b?.type === 'tool_result') body.push(withProviderIdentity({ type: 'tool_result', id: String(b.tool_use_id ?? ''),
+          output: contentText(b.content), ...(Array.isArray(b.content) && b.content.length > 1 && { resultBlocks: b.content }),
+          isError: b.is_error === true }, b._meta));
       }
       break;
     case 'stream_event': {
@@ -278,14 +300,14 @@ export function normalize(o, state = {}) {
       break;
     }
     case 'tool_result':
-      body.push({
+      body.push(withProviderIdentity({
         type: 'tool_result',
         id: String(o.tool_id ?? o.tool_use_id ?? ''),
         output: contentText(o.output ?? o.content ?? o.error?.message ?? ''),
         ...(Array.isArray(o.output ?? o.content) && (o.output ?? o.content).length > 1 && { resultBlocks: o.output ?? o.content }),
         isError: o.status === 'error' || o.status === 'failed' || o.is_error === true || !!o.error,
         ...(!['success', 'completed', 'error', 'failed'].includes(o.status) && o.is_error === undefined && { unconfirmed: true }),
-      });
+      }, o._meta));
       break;
     case 'error':
       body.push({ type: 'error', text: asText(o.message ?? o.error?.message ?? o.error ?? 'error') });

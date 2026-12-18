@@ -143,7 +143,8 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     if (!tray) return;
     const counts = status ? 'Агенты: ' + (status.activeAgents ?? 'нет данных') + ' · Задачи в очереди: ' + (status.waitingTasks ?? 'нет данных') +
       ' · Чаты ждут ответа: ' + (status.waitingForUser ?? 'нет данных') : 'Подключение к серверу';
-    const key = counts + status?.mode + status?.blockedReason + status?.instanceId;
+    const terminals = status?.activeTerminals ?? [];
+    const key = counts + status?.mode + status?.blockedReason + status?.instanceId + JSON.stringify(terminals);
     if (lastMenu === key) return;
     const draining = status?.mode === 'draining';
     const paused = status?.mode === 'paused';
@@ -153,6 +154,11 @@ export function desktopLifecycle({ api, runtime, icon, show }) {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Открыть Harness', click: () => open() },
       { label: 'Агенты', click: () => open({ screen: 'agents' }) },
+      ...(terminals.length ? [{ label: 'Открытые терминалы (' + terminals.length + ')',
+        submenu: terminals.map(({ id, pid }, i) => ({
+          label: 'Терминал ' + (i + 1) + (pid ? ' · PID ' + pid : ''),
+          click: () => open({ sessionId: id }),
+        })) }] : []),
       { label: counts, enabled: false }, { type: 'separator' },
       ...(status?.blockedReason ? [{ label: status.blockedReason, enabled: false }] : []),
       { label: paused ? 'Возобновить запуски' : 'Приостановить новые запуски', enabled: !!status && !draining, click: () => run(paused ? 'resume' : 'pause') },

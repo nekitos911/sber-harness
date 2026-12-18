@@ -55,6 +55,9 @@ export function fillTemplate(tpl, vars) {
 
 const readTool = (mcp, ...args) => (mcp.callReadTool || mcp.callTool).call(mcp, ...args);
 
+// These SourceControl reads share the same commit identity and validation rules.
+const commitLookups = new Set(['git_get_commit', 'git_list_commit_statuses']);
+
 // A provider-bound read, never a tool title or a name supplied by the model.
 export function sourceReadKind(tool, cfg) {
   if (!tool?.mcpCall || tool.mcpIdentityConflict || tool.mcpArtifact) return null;
@@ -62,8 +65,21 @@ export function sourceReadKind(tool, cfg) {
   if (!tool.mcpCall.startsWith(prefix)) return null;
   const name = tool.mcpCall.slice(prefix.length);
   if (tool.name !== tool.mcpCall && tool.name !== name) return null;
-  if (name === 'git_get_commit' && cfg?.server && cfg.enabled !== false && name !== cfg.tool) return 'commit';
+  if (cfg?.server && cfg.enabled !== false && name !== cfg.tool && commitLookups.has(name)) return 'commit';
   return name === 'git_get_file_content' ? 'file' : name === 'git_get_pull_request' ? 'pull' : null;
+}
+
+export function contradictsReadRefusal(result) {
+  // ACP may put a structured outcome in a text block instead of rawOutput.
+  if (typeof result === 'string') {
+    result = result.trim();
+    if (result.startsWith('{') || result.startsWith('"')) {
+      try { result = JSON.parse(result); } catch { return false; }
+    }
+    if (result === 'timeout') return true;
+  }
+  return !!(result?.timeout || result?.timedOut || result?.code === 'UNKNOWN_OUTCOME' || result?.ok === true ||
+    result?.success === true || result?.isError === false || result?.execution && result.execution !== 'not_executed');
 }
 
 /** A provider-bound commit lookup cannot write. An ambiguous call never has this exemption. */
@@ -72,14 +88,17 @@ export function confirmedCommitLookup(tool, cfg, observation = tool.observation)
       tool.bgShell || tool.stillRunning || tool.outputTruncated || sourceReadKind(tool, cfg) !== 'commit') return false;
   const input = tool.input;
   const fields = ['project', 'repository', 'commitSha'];
-  if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length ||
-      !Object.keys(input).every(key => fields.includes(key) && typeof input[key] === 'string')) return false;
+  // ACP can announce the provider and call ID without exposing any arguments.
+  // Only an explicit schema rejection can settle such a call, never a preview.
+  const hidden = input === null && tool.displayInput == null;
+  if (!hidden && (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length ||
+      !Object.keys(input).every(key => fields.includes(key) && typeof input[key] === 'string'))) return false;
   // Only definite refusals count. ACP can carry a different human-readable message alongside the raw result.
   function refused(result) {
-    if (result?.timeout || result?.timedOut || result?.code === 'UNKNOWN_OUTCOME' || result?.ok === true ||
-        result?.success === true || result?.isError === false || result?.execution && result.execution !== 'not_executed') return false;
+    if (contradictsReadRefusal(result)) return false;
     if (result?.execution === 'not_executed' || result?.code === -32602) return true;
     const reason = typeof result === 'string' ? result : result?.error;
+    if (hidden) return reason === "params must have required property 'commitSha'";
     return fields.some(field => !Object.hasOwn(input, field) &&
       (reason === 'missing ' + field || reason === "params must have required property '" + field + "'"));
   }

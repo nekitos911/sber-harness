@@ -12,13 +12,14 @@ const sessionsUrl = new URL('../server/sessions.js', import.meta.url).href;
 const hook = registerHooks({
   load(url, context, next) {
     const result = next(url, context);
-    if (url === acpUrl) return { ...result, source: String(result.source) + '\nexport { compressionTools, workspaceQuestion };' };
+    if (url === acpUrl) return { ...result, source: String(result.source) + '\nexport { compressionTools, workspaceQuestion, externalPermissionTool };' };
     if (url !== sessionsUrl) return result;
     return { ...result, source: String(result.source).replace('  return api;',
       '  return { ...api, applyEvent, runtime, finishTurn, settledForContinuation };') };
   },
 });
-const { acpEvents, acpToolCall, autoApprove, compressionTools, workspaceQuestion } = await import(acpUrl);
+const { acpEvents, acpToolCall, autoApprove, compressionTools, workspaceQuestion, externalPermissionTool } = await import(acpUrl);
+const { normalize } = await import('../server/launchers.js');
 const { createSessions, UNFINISHED_TOOL } = await import(sessionsUrl);
 hook.deregister();
 
@@ -210,6 +211,187 @@ test('ordinary ACP preserves a commit lookup refusal but never hides conflicting
     assert.equal(tr.tools()[0].observation, undefined);
     assert.equal(tr.session.interrupted?.reason, uncertain ? 'unknown_result' : undefined, JSON.stringify(extra));
     if (extra._meta) assert.equal(tr.tools()[0].mcpIdentityConflict, true);
+  }
+});
+
+test('only explicit provider contradictions invalidate an existing MCP identity on either transport', t => {
+  const capture = name => fs.readFileSync(new URL('./fixtures/' + name + '.ndjson', import.meta.url), 'utf8')
+    .trim().split(/\r?\n/).map(JSON.parse);
+  const [use, reply] = capture('gigacode.slash').filter(row =>
+    row.message?.content?.some(block => (block.id ?? block.tool_use_id) === 'call_get_1'));
+  const flat = capture('gemini.stream').find(row => row.type === 'tool_result' && row.status === 'error');
+  const terminal = updatesFor('call_wrapper6').at(-1);
+  const refusal = "params must have required property 'commitSha'";
+  const input = { repository: 'sample' };
+  // Recorded headless results have no _meta. Inject the recorded ACP identity fields only as negative checks.
+  for (const transport of ['acp', 'headless', 'blocks']) {
+    for (const method of ['git_get_commit', 'git_list_commit_statuses']) {
+      const name = 'mcp__fixture__' + method;
+      const meta = { ...terminal._meta, toolName: name, serverId: 'fixture' };
+      for (const [_meta, conflict] of [
+        [undefined, false], [{ toolName: method, provenance: 'mcp' }, false], [meta, false],
+        [{ ...meta, toolName: 'other' }, true], [{ ...meta, serverId: 'other' }, true],
+        [{ ...meta, provenance: 'builtin' }, true], [{ serverId: 'other' }, true],
+      ]) {
+        const tr = transcript(t);
+        const emit = frame => normalize(frame).forEach(tr.emit);
+        if (transport === 'acp') {
+          tr.push({ sessionUpdate: 'tool_call', toolCallId: terminal.toolCallId, status: 'pending', rawInput: input, _meta: meta });
+          tr.push({ ...terminal, status: 'failed', _meta, content: [{ type: 'content', content: { type: 'text', text: refusal } }] });
+        } else {
+          tr.session.transport = 'headless';
+          if (transport === 'blocks') {
+            emit({ ...use, message: { content: [{ ...use.message.content[0], name, input }] } });
+            emit({ ...reply, message: { content: [{ ...reply.message.content[0], content: refusal, _meta }] } });
+          } else {
+            emit({ type: 'tool_use', tool_id: flat.tool_id, tool_name: name, parameters: input });
+            emit({ ...flat, error: { ...flat.error, message: refusal }, _meta });
+          }
+        }
+        tr.finish();
+        const [tool] = tr.tools();
+        const label = JSON.stringify({ transport, method, _meta });
+        assert.equal(tool.mcpCall, name, label);
+        assert.equal(!!tool.mcpIdentityConflict, conflict, label);
+        assert.equal(tr.session.interrupted?.reason, conflict ? 'unknown_result' : undefined, label);
+        for (const key of ['_meta', 'serverId', 'provenance', 'toolName']) assert.ok(!Object.hasOwn(tool, key), label);
+      }
+    }
+  }
+  const native = transcript(t);
+  native.session.transport = 'headless';
+  normalize({ type: 'tool_use', tool_id: flat.tool_id, tool_name: 'git_get_commit', parameters: input }).forEach(native.emit);
+  normalize({ ...flat, error: { ...flat.error, message: refusal },
+    _meta: { ...terminal._meta, serverId: 'fixture', toolName: 'git_get_commit' } }).forEach(native.emit);
+  native.finish();
+  assert.equal(native.tools()[0].mcpCall, undefined);
+  assert.equal(native.session.interrupted?.reason, 'unknown_result');
+});
+
+test('a provider-bound CI validator rejection can omit rawInput, a title or a timeout cannot certify it', t => {
+  const toolName = 'mcp__fixture__git_list_commit_statuses';
+  const error = fs.readFileSync(new URL('./fixtures/gigacode.commit-status-arguments.txt', import.meta.url), 'utf8').trim();
+  for (const [announcement, reason, blocked] of [
+    [{ _meta: { toolName } }, error, false],
+    [{ _meta: { toolName } }, 'timeout', true],
+    [{ title: toolName }, error, true],
+    [{ _meta: { toolName }, rawInput: { commitSha: 'present' } }, error, true],
+    [{ _meta: { toolName }, rawInput: { command: 'git push' } }, error, true],
+  ]) {
+    const tr = transcript(t);
+    tr.push({ sessionUpdate: 'tool_call', toolCallId: 'list', ...announcement });
+    tr.push(change('list', { status: 'failed', content: [{ type: 'content', content: { type: 'text', text: reason } }] }));
+    tr.push({ sessionUpdate: 'tool_call', toolCallId: 'retry', _meta: { toolName } });
+    tr.push(result('retry', { statuses: [], pagination: { total_items: 0 } }));
+    tr.finish();
+    assert.deepEqual(tr.tools().map(tool => tool.status), ['error', 'ok']);
+    if (!announcement.rawInput) assert.equal(tr.tools()[0].input, null);
+    assert.equal(tr.session.interrupted?.reason, blocked ? 'unknown_result' : undefined, reason);
+  }
+});
+
+test('a late CI identity from an ACP wrapper can prove a refusal without a lease, but a conflicting result revokes it', t => {
+  const toolName = 'mcp__fixture__git_list_commit_statuses';
+  const [start] = updatesFor('call_wrapper6');
+  const text = fs.readFileSync(new URL('./fixtures/gigacode.commit-status-arguments.txt', import.meta.url), 'utf8').trim();
+  const unknown = { type: 'content', content: { type: 'text', text: JSON.stringify({ execution: 'unknown', timedOut: true }) } };
+  for (const [mode, late] of [['schema'], ['veto'], ['schema', { rawOutput: { timedOut: true } }],
+    ['schema', { content: [unknown] }], ['veto', { content: [unknown] }],
+    ['schema', { rawOutput: 'timeout' }], ['veto', { rawOutput: 'timeout' }],
+    ['veto', { content: [{ type: 'content', content: { type: 'text', text: 'cancelled' } }, unknown] }],
+    ['schema', { _meta: { serverId: 'other' } }], ['veto', { rawOutput: { execution: 'unknown' } }]]) {
+    const tr = transcript(t);
+    tr.push(start);
+    const id = start.toolCallId;
+    assert.equal(tr.tools()[0].mcpCall, undefined);
+    if (mode === 'veto') tr.emit({ type: 'workspace_denied', id, tool: toolName, external: true });
+    tr.push(change(id, { status: 'failed', _meta: { toolName, provenance: 'mcp', serverId: 'fixture' },
+      content: [{ type: 'content', content: { type: 'text', text: mode === 'schema' ? text : 'cancelled' } }] }));
+    if (late) {
+      tr.push(change(id, { status: 'failed', ...late }));
+      tr.push(change(id, { status: 'failed', title: 'mcp__fixture__list_files', rawOutput: 'cancelled' }));
+    }
+    tr.push({ sessionUpdate: 'tool_call', toolCallId: 'retry', _meta: { toolName } });
+    tr.push(result('retry', { statuses: [], pagination: { total_items: 0 } }));
+    tr.finish();
+    assert.equal(tr.tools()[0].status, 'error');
+    assert.equal(tr.tools()[0].name, toolName);
+    assert.equal(tr.tools()[0].mcpCall, toolName);
+    assert.equal(tr.tools()[0].id, id);
+    assert.equal(tr.tools()[0].input, null);
+    assert.equal(tr.session.interrupted?.reason, late ? 'unknown_result' : undefined, JSON.stringify({ mode, late }));
+    assert.equal(tr.tools()[0].evidenceLease, undefined);
+  }
+});
+
+test('only a same-turn external permission veto can precede the ACP wrapper announcement', t => {
+  const [start] = updatesFor('call_wrapper6');
+  const id = start.toolCallId;
+  const toolName = 'mcp__fixture__git_list_commit_statuses';
+  const request = frames.find(p => p.toolCall?.toolCallId === id).toolCall;
+  const external = externalPermissionTool(new Map(), { ...request, _meta: { toolName } });
+  assert.equal(external.name, toolName);
+  for (const mode of ['veto', 'native', 'older turn', 'other id', 'other server', 'timeout', 'success', 'push', 'approved']) {
+    const tr = transcript(t);
+    if (mode === 'approved') tr.emit({ type: 'permission_auto', toolId: id, tool: toolName });
+    tr.emit({ type: 'workspace_denied', id: mode === 'other id' ? 'other' : id, tool: external.name, external: mode !== 'native' });
+    if (mode === 'older turn') tr.begin();
+    tr.push(start);
+    const _meta = { toolName, provenance: 'mcp', serverId: 'fixture' };
+    tr.push(change(id, { status: 'failed', _meta, rawOutput: 'cancelled' }));
+    if (mode === 'timeout') tr.push(change(id, { status: 'failed', rawOutput: { timedOut: true } }));
+    if (mode === 'success') tr.push(result(id));
+    if (mode === 'other server') tr.push(change(id, { status: 'failed', _meta: { serverId: 'other' } }));
+    if (mode === 'push') tr.push({ ...shell, toolCallId: 'write', rawInput: { command: 'git push origin main' } });
+    tr.push(change(id, { status: 'failed', _meta, rawOutput: 'cancelled' }));
+    tr.finish();
+    assert.equal(tr.tools()[0].input, null);
+    assert.equal(tr.session.interrupted?.reason, mode === 'veto' ? undefined : 'unknown_result', mode);
+  }
+});
+
+test('a completed ACP prompt does not settle a pending write or undo a pre-dispatch cancellation', t => {
+  for (const [command, mode, blocked] of [
+    ['git push origin main', 'pending', true], ['git commit -m example', 'pending', true],
+    ['git status', 'pending', false], ['git push origin main', 'cancelled', false],
+    ['git push origin main', 'stopped', true], ['git push origin main', 'failed', true],
+  ]) {
+    const tr = transcript(t);
+    tr.push({ ...shell, rawInput: { command } });
+    if (mode === 'cancelled') {
+      tr.emit({ type: 'permission', id: 'p', toolId: shell.toolCallId, tool: 'run_shell_command', input: { command }, options: [] });
+      tr.emit({ type: 'permission_cancelled' });
+    }
+    if (mode === 'failed') tr.push(change(shell.toolCallId, { status: 'failed' }));
+    tr.finish(mode === 'stopped');
+    assert.equal(tr.session.interrupted?.reason, blocked ? 'unknown_result' : undefined, command + ' ' + mode);
+  }
+  const tr = transcript(t);
+  tr.push({ sessionUpdate: 'tool_call', toolCallId: 'read', _meta: { toolName: 'mcp__fixture__git_get_commit' } });
+  tr.finish();
+  assert.equal(tr.session.interrupted, undefined);
+});
+
+test('a local ACP veto of a status read needs no reconciliation, even with a late rejection', t => {
+  const toolName = 'git_list_commit_statuses';
+  const qualified = 'mcp__fixture__' + toolName;
+  for (const [tool, external, followup, blocked] of [
+    [qualified, true, null, false],
+    [qualified, true, { status: 'failed', rawOutput: 'cancelled' }, false],
+    [qualified, true, { status: 'failed', rawOutput: { execution: 'unknown' } }, true],
+    [qualified, true, { status: 'completed', rawOutput: { ok: true } }, true],
+    [qualified, false, null, true],
+    ['mcp__other__' + toolName, true, null, true],
+  ]) {
+    const tr = transcript(t);
+    tr.push({ sessionUpdate: 'tool_call', toolCallId: 'ci', _meta: { toolName, serverId: 'fixture', provenance: 'mcp' },
+      rawInput: { project: 'PROJ', repository: 'sample', commitSha: 'b'.repeat(40) } });
+    tr.emit({ type: 'workspace_denied', id: 'ci', tool, external });
+    if (followup) tr.push(change('ci', followup));
+    tr.finish();
+    assert.equal(tr.tools()[0].status, 'error');
+    assert.equal(tr.session.interrupted?.reason, blocked ? 'unknown_result' : undefined, JSON.stringify(followup));
+    assert.equal(tr.messages().some(m => m.kind === 'system' && m.text.includes('Инструмент сообщил об ошибке')), blocked);
   }
 });
 
@@ -423,4 +605,163 @@ test('ACP fences an unfinished ID in the same provider session and accepts ordin
   tr.push(call('unfinished'));
   tr.push(result('unfinished'));
   assert.equal(tr.tools().at(-1).status, 'ok');
+});
+
+// Use the same instrumented session runtime as the ACP transcript tests.
+const { createOrchestration } = await import('../server/orchestration.js');
+const { createStore } = await import('../server/store.js');
+const { spawnSync } = await import('node:child_process');
+const { setImmediate: afterProbe } = await import('node:timers/promises');
+
+function quietWorker(t, { command, session, pid = process.pid, waitingFor } = {}) {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-watch-'));
+  const config = { root, agents: { fixture: { launcher: 'mock' } }, git: {}, orchestration: {}, session };
+  const bus = { send() {} };
+  const store = createStore(root);
+  const sessions = createSessions({ config, store, bus });
+  sessions.pauseExecution(true);
+  const orch = createOrchestration({ config, store, sessions, bus, tasks: { find() {}, list: () => [] } });
+  t.after(async () => { orch.closeWaits(); await sessions.close(); store.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const owner = { id: 'lead', role: 'coordinator', status: 'idle', kind: 'chat', agent: 'fixture', cwd: root, turnCount: 1, queue: [] };
+  const worker = { ...owner, id: 'worker', parentId: 'lead', role: 'worker', queue: [], status: 'running',
+    turnStartedAt: now, lastEventAt: now, pid, pidStartedAt: now, awaitedBy: 'lead', waitingFor,
+    lastEventKind: command ? 'tool_running' : 'thinking' };
+  store.db.sessions.push(owner, worker);
+  const h = { owner, sessions, store, orch };
+  const r = h.sessions.runtime(worker.id);
+  Object.assign(r, { running: true, turn: 1, handle: { pid, detach() {} } });
+  if (command) r.cur = { tools: new Map([['x', { tool: { status: 'running', name: 'run_shell_command',
+    input: { command: 'secret-command' } } }]]) };
+  const tick = async ms => {
+    // Let each scheduled probe settle before advancing to the next sweep.
+    for (let left = ms; left > 0; left -= 15000) {
+      t.mock.timers.tick(Math.min(left, 15000));
+      await afterProbe();
+    }
+  };
+  return { h, worker, r, tick };
+}
+
+for (const command of [false, true]) test('quiet worker wakes its waiting lead once, ' + (command ? 'command' : 'model'), async t => {
+  const { h, worker, tick } = quietWorker(t, { command });
+  await tick(60000);
+  assert.equal(worker.workerLiveness?.state, 'verified_running');
+  await tick((command ? 14 : 9) * 60000 - 1);
+  assert.equal(h.owner.queue.length, 0);
+  await tick(1);
+  const alert = h.owner.queue[0];
+  assert.equal(h.owner.queue.length, 1);
+  assert.equal(alert.agentMessage.status, 'stall');
+  assert.match(alert.text, /worker_inspect.*session_id.*worker/);
+  assert.doesNotMatch(alert.text, /secret-command/);
+  assert.equal(worker.awaitedBy, null);
+  assert.equal(worker.askedParent, true);
+  assert.equal(worker.status, 'running');
+  assert.equal(!!worker.stalled, !command);
+  assert.ok(!worker.report);
+  await tick(1800000);
+  assert.equal(h.owner.queue.length, 1);
+  assert.equal(h.store.db.sessions.length, 2);
+});
+
+function supervisedPlan(h, worker) {
+  const node = { id: 'step', sessionId: worker.id, workspaceId: 'ws', state: 'verifying', attemptId: 'first', attemptRevision: 1 };
+  const plan = { id: 'plan', owner: h.owner.id, revision: 1, nodes: [node] };
+  h.store.db.orchestrationPlans[plan.id] = plan;
+  h.owner.orchestrationPlan = plan;
+  worker.workspaceId = node.workspaceId;
+  worker.plan = { planId: plan.id, nodeId: node.id, attemptId: node.attemptId, revision: 1 };
+  return node;
+}
+
+test('a report from the previous round does not hide a quiet plan rework turn', async t => {
+  const { h, worker, r, tick } = quietWorker(t, { command: true });
+  supervisedPlan(h, worker);
+  worker.turnCount = r.turn = 2;
+  worker.report = { status: 'done', turn: 1, summary: 'first round' };
+  await tick(900000);
+  assert.equal(worker.workerLiveness?.state, 'verified_running');
+  assert.equal(h.owner.queue[0]?.agentMessage.expectedTurn, 2);
+  assert.equal(worker.report.turn, 1);
+  await assert.rejects(h.orch.call('send_message', { to: worker.id, body: 'retask' }, h.owner.id, true), { status: 409 });
+  assert.equal(worker.queue.length, 0);
+  await tick(900000);
+  assert.equal(h.owner.queue.length, 1);
+});
+
+for (const mode of ['stop', 'replacement', 'owner', 'result', 'current']) test('queued worker checkpoint at admission: ' + mode, async t => {
+  const { h, worker, r, tick } = quietWorker(t, { command: true });
+  const node = supervisedPlan(h, worker);
+  await tick(900000);
+  const { clientMessageId } = h.owner.queue[0];
+  if (mode === 'stop') {
+    r.handle.stop = () => {};
+    h.sessions.stop(worker.id, { byUser: true });
+  }
+  if (mode === 'replacement') node.attemptId = worker.plan.attemptId = 'second';
+  if (mode === 'owner') worker.parentId = 'other';
+  if (mode === 'result') {
+    r.cur.subTools = new Map();
+    h.sessions.applyEvent(worker, { type: 'tool_result', id: 'x', output: 'finished', isError: false });
+  }
+  // Admission stays paused. A parallel report requests a fresh queue selection.
+  h.sessions.deliver(h.owner.id, { from: 'harness', text: 'summary', report: true, internalDeliveryId: 'plan-summary' });
+  await afterProbe();
+  assert.equal(h.sessions.readDelivery(h.owner.id, clientMessageId).receipt.state, mode === 'current' ? 'queued' : 'cancelled');
+  assert.equal(h.sessions.readDelivery(h.owner.id, 'plan-summary').receipt.state, 'queued');
+  assert.deepEqual(h.owner.queue.map(m => m.clientMessageId), mode === 'current' ? [clientMessageId, 'plan-summary'] : ['plan-summary']);
+  assert.equal(h.owner.turnCount, 1);
+});
+
+test('a late report prevents a queued checkpoint from entering the active MCP reply', async t => {
+  const { h, worker, tick } = quietWorker(t, { command: true });
+  const lead = h.sessions.runtime(h.owner.id);
+  Object.assign(h.owner, { status: 'running', mcpLease: { id: 'lease', expiresAt: Date.now() + 1800000 } });
+  const call = { id: 'a', name: 'mcp__harness__whoami', status: 'running', input: {} };
+  Object.assign(lead, { running: true, mcpActive: true, cur: { tools: new Map([[call.id, { tool: call }]]) } });
+  await tick(900000);
+  const checkpoint = h.owner.queue[0];
+  assert.equal(checkpoint.inBandTurn, lead.turn);
+  worker.report = { status: 'done', turn: worker.turnCount };
+  assert.equal(h.sessions.reserveSteerReply(h.owner.id, 'whoami', {}, true), null);
+  assert.equal(h.sessions.readDelivery(h.owner.id, checkpoint.clientMessageId).receipt.state, 'cancelled');
+});
+
+test('a disappeared process during a tool call prompts inspection without restarting the write', async t => {
+  const pid = spawnSync(process.execPath, ['-e', '']).pid;
+  assert.ok(pid > 0);
+  const { h, worker, tick } = quietWorker(t, { command: true, pid });
+  await tick(60000);
+  assert.equal(worker.workerLiveness?.state, 'lost');
+  assert.equal(h.owner.queue.length, 1);
+  assert.match(h.owner.queue[0].text, /не найден/);
+  assert.equal(worker.status, 'running');
+  assert.ok(!worker.stalled && !worker.report && !worker.revive);
+  assert.equal(h.store.db.sessions.length, 2);
+});
+
+test('no wake on a pending question or a retired attempt after stop', async t => {
+  const { h, worker, r, tick } = quietWorker(t, { waitingFor: 'answer' });
+  await tick(1800000);
+  assert.equal(h.owner.queue.length, 0);
+  worker.waitingFor = null;
+  worker.lastEventAt = Date.now();
+  t.mock.timers.tick(900000);
+  r.turn++;
+  worker.turnCount++;
+  worker.status = 'stopped';
+  await afterProbe();
+  assert.equal(h.owner.queue.length, 0);
+  assert.equal(worker.workerLiveness, undefined);
+});
+
+test('disabled wake still permits checking a worker without starting another turn', async t => {
+  const { h, worker, tick } = quietWorker(t, { session: { revive: { stallWakeMin: 0 } } });
+  await tick(1800000);
+  assert.equal(worker.workerLiveness?.state, 'verified_running');
+  assert.equal(h.owner.queue.length, 0);
+  assert.equal(worker.awaitedBy, 'lead');
+  assert.equal(h.store.db.notifications.length, 0);
 });

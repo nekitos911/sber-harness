@@ -37,6 +37,22 @@ test('обычная лента скрывает только успешные �
   assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
 })
 
+test('повторный показ истории не разбирает тот же ответ опроса и сразу замечает ошибку', t => {
+  const output = JSON.stringify({ ok: true, value: 'x'.repeat(8192) })
+  const tool = { name: 'mcp__harness__inspect_context', status: 'ok' as const, id: 'check', output }
+  const step = { kind: 'tool', tool, sessionId: 'live', at: 1, turn: 1, id: 'check', text: '' } as Message
+  const parse = t.mock.method(JSON, 'parse')
+  const showsTool = () => buildItems([step], 1, null).some(row => row.kind === 'tools')
+  assert.equal(showsTool(), false)
+  assert.equal(showsTool(), false)
+  assert.equal(parse.mock.calls.filter(call => call.arguments[0] === output).length, 1)
+  tool.output = '{"warnings":["проверить"]}'
+  assert.equal(showsTool(), true)
+  tool.output = output
+  step.tool!.unconfirmed = true
+  assert.equal(showsTool(), true)
+})
+
 test('служебный вызов не мигает в ленте активного чата при уточнении имени и завершении', () => {
   const notice: Message = { id: 'notice', kind: 'system', systemInfo: 'auto-permission', autoPermissionToolId: 'call',
     sessionId: 'active', turn: 8, at: 1, text: 'Разрешено автоматически: mcp__harness__plan_status', tool: null }

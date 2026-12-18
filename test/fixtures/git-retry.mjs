@@ -13,10 +13,12 @@ function run() {
       code + '\nSignal: (none)\nProcess Group PGID: (none)';
     if (acp) {
       update({ sessionUpdate: 'tool_call', toolCallId: id, status: 'in_progress', rawInput: input, _meta: { toolName: name } });
+      if (code === null) continue; // Only the enclosing prompt returns a result.
       update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: code ? 'failed' : 'completed',
         rawOutput: receipt ?? { type: 'shell_result', version: 1, exitCode: code, output: 'fixture' } });
     } else {
       emit({ type: 'tool_use', tool_id: id, tool_name: name, parameters: input });
+      if (code === null) continue;
       emit({ type: 'tool_result', tool_id: id, status: code ? 'error' : 'success', output: receipt ? JSON.stringify(receipt) : output });
     }
   }

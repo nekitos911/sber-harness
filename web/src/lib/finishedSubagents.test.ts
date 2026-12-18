@@ -1,9 +1,26 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Session } from '../types.ts'
-import { splitSubagents } from './finishedSubagents.ts'
+import { canKeepWorker, splitSubagents } from './finishedSubagents.ts'
 
 const child = (id: string, extra: Partial<Session> = {}) => ({ id, parentId: 'parent', kind: 'chat', status: 'done', ...extra } as Session)
+
+test('only assigned workers with server support can be kept, even without a task id', () => {
+  const worker = child('worker', { role: 'worker', workerKeepOpen: false, persistent: true })
+  assert.ok(canKeepWorker(worker))
+  assert.ok(canKeepWorker({ ...worker, role: 'reviewer', workerAutoClosed: true }))
+  for (const patch of [{ workerKeepOpen: undefined }, { parentId: null }, { role: 'subagent' }, { role: 'coordinator' },
+    { virtual: true }, { archived: true }, { system: true }, { origin: 'cli' }, { kind: 'terminal' },
+    { continuedTo: 'next' }, { continuityRootId: 'original' }] as Partial<Session>[]) {
+    assert.equal(canKeepWorker({ ...worker, ...patch }), false)
+  }
+})
+
+test('kept, counting down and locally protected workers stay in the visible group until hidden', () => {
+  const rows = [child('keep', { workerKeepOpen: true }), child('timer', { workerClosesAt: 123 }),
+    child('draft', { workerAutoClosed: true, sidebarHidden: true })]
+  assert.deepEqual(splitSubagents(rows, new Map(), false), { active: rows, finished: [] })
+})
 
 test('finished workers fold while failures, independent chats and persistent workers stay visible', () => {
   const done = child('done')

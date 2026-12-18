@@ -1,8 +1,8 @@
 import { memo, useMemo, useId, useLayoutEffect, useRef, useState } from 'react'
 import { approvalOption, questionModes, questionOptions } from '../AgentModes'
 import { ArrowUp, ShieldCheck, Square } from 'lucide-react'
-import { api, errorText, tryApi } from '../../api'
-import { getState, setDraft, setState, toast, useFeature, useStore, upsertSession } from '../../store'
+import { api, errorText } from '../../api'
+import { getState, setDraft, toast, updateExistingSession, useFeature, useStore } from '../../store'
 import { useComposerFiles, uploadDraftText } from './useComposerFiles'
 import { clearDraftPastes, draftPastes, draftPasteSpans, pasteTag, saveDraftPaste } from '../../lib/pastedText'
 import { ReplyPreview } from './MessageActions'
@@ -19,7 +19,7 @@ import { workerPlan } from '../../lib/workerName'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
-import { stopSession, stopTeam } from '../../lib/sessionActions'
+import { stopSession, stopTeam, tryPatchSession } from '../../lib/sessionActions'
 import { descendants } from '../../lib/overview'
 import { useActionJob } from '../../lib/jobs'
 import { QueueList } from './QueueList'
@@ -270,16 +270,14 @@ export const Composer = memo(function Composer({ session, active, force = false,
       if (pendingModel) return
       setPendingModel({ value: model })
       try {
-        const s = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { model }, { timeoutMs: 12000 })
-        if (s) setState((st) => ({ sessions: upsertSession(st.sessions, s) }))
+        await tryPatchSession(session.id, { model }, { timeoutMs: 12000 })
       } finally { setPendingModel(null) }
     }
     const setMode = async (approvalMode: string) => {
       setModePending(true)
       setModeError(null)
       try {
-        const saved = await api<Session>('PATCH', `/sessions/${session.id}`, { approvalMode })
-        setState((st) => ({ sessions: upsertSession(st.sessions, saved) }))
+        await updateExistingSession(session.id, () => api<Session>('PATCH', `/sessions/${session.id}`, { approvalMode }))
       } catch (error) { setModeError(errorText(error)) }
       finally { setModePending(false) }
     }
@@ -342,10 +340,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
             display={session.autonomyInherited ? 'Как у родителя · ' + autonomy : autonomy}
             value={session.autonomyInherited ? 'inherit' : session.autonomy!}
             options={session.parentId ? [{ value: 'inherit', label: 'Как у родителя', hint: 'Следовать выбору в родительском чате' }, ...questionOptions] : questionOptions}
-            onChange={async value => {
-              const saved = await tryApi<Session>('PATCH', `/sessions/${session.id}`, { autonomy: value })
-              if (saved) setState(st => ({ sessions: upsertSession(st.sessions, saved) }))
-            }} />)}
+            onChange={value => tryPatchSession(session.id, { autonomy: value })} />)}
       <span className="grow" />
       <ModelPicker
         agentId={session.agent}

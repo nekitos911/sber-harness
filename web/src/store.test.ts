@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import type { Session } from './types.ts'
+import type { Message, Session } from './types.ts'
+import type { Job } from './store.ts'
 
 const saved = new Map<string, string>()
 const perTab = new Map<string, string>()
@@ -24,6 +25,69 @@ async function boot() {
   url.search = String(++bootId)
   return import(url.href) as Promise<typeof import('./store.ts')>
 }
+
+test('a late queue response cannot erase newer mail, resurrect a session or change its next turn', async () => {
+  const store = await boot()
+  const message = { id: 'old', text: 'first', at: 1, from: 'user' }
+  const original = { ...chat, queue: [message], queued: 1, turnCount: 1, lastActivityAt: 1 }
+  const cancelled = { ...original, queue: [], queued: 0 }
+  const newer = { ...original, queue: [{ ...message, id: 'other' }] }
+  const laterTurn = { ...original, turnCount: 2 }
+  assert.deepEqual(store.upsertSession([original], cancelled, original), [cancelled])
+  assert.deepEqual(store.upsertSession([newer], cancelled, original), [newer])
+  assert.deepEqual(store.upsertSession([laterTurn], cancelled, original), [laterTurn])
+  assert.deepEqual(store.upsertSession([], cancelled, original), [])
+})
+
+test('a late PATCH cannot undo a hide or close a manually reopened worker a second time', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const store = await boot()
+  const worker = { ...chat, id: 'worker', kind: 'chat', parentId: chat.id, role: 'worker', status: 'done',
+    workerKeepOpen: false, workerClosesAt: 123, lastActivityAt: 10, queue: [] } as Session
+  const hidden = { ...worker, workerAutoClosed: true, sidebarHidden: true, workerClosesAt: undefined }
+  store.setState({ sessions: [chat, worker] })
+  store.openSession(chat.id)
+  store.openSession(worker.id)
+  const pending = store.updateExistingSession(worker.id, async () => ({ ...worker, dismissedAt: 120 }))
+  const closed = store.receiveSession(worker, hidden)
+  store.setState({ sessions: [chat, closed] })
+  store.openSession(worker.id)
+  await pending
+  const after = store.getState().sessions
+  store.receiveSession(after[1], { ...hidden })
+  assert.equal(store.activeTabOfView(store.getState()), 's:worker')
+  assert.equal(after[1], closed)
+})
+
+test('a delayed keep response respects cancellation, deletion and fresh requests on the same turn', async () => {
+  const store = await boot()
+  const before = { ...chat, turnCount: 1, lastActivityAt: 1, queue: [{ id: 'q', from: 'user', text: 'first', at: 1 }] }
+  const kept = { ...before, workerKeepOpen: true }
+  const cancelled = { ...kept, queue: [] }
+  store.setState({ sessions: [before] })
+  const pending = store.updateExistingSession(before.id, async () => kept)
+  store.setState({ sessions: [cancelled] })
+  await pending
+  assert.equal(store.getState().sessions[0], cancelled)
+  const other = { ...chat, id: 'other' }
+  const renamed = { ...cancelled, title: 'renamed' }
+  const fresh = store.updateExistingSession(before.id, async () => renamed)
+  store.setState({ sessions: [cancelled, other] })
+  await fresh
+  assert.equal(store.getState().sessions[0], renamed)
+  const deleted = store.updateExistingSession(before.id, async () => kept)
+  store.setState({ sessions: [] })
+  await deleted
+  assert.deepEqual(store.getState().sessions, [])
+  await store.updateExistingSession(before.id, async () => assert.fail('already deleted'))
+  assert.equal(store.upsertSession([], before)[0], before)
+  const archived = { ...cancelled, archived: true }
+  const restored = { ...archived, archived: false }
+  assert.equal(store.upsertSession([cancelled], archived, cancelled)[0], archived)
+  assert.equal(store.upsertSession([archived], restored, archived)[0], restored)
+})
 
 test('chats and terminals use the worktree root and keep their launch cwd', async () => {
   const store = await boot()
@@ -280,6 +344,65 @@ test('the common chat and project remember independent panel choices', async () 
   assert.equal(store.desktopPanel(store.getState()), true)
   store.openSession(common.id)
   assert.equal(store.desktopPanel(store.getState()), false)
+})
+
+test('a worker tab closes on the hide edge only, preserving the parent and manual reopen', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const worker = { ...chat, id: 'worker', parentId: chat.id, kind: 'chat', role: 'worker', status: 'done',
+    workerKeepOpen: false, workerClosesAt: 123, persistent: true } as Session
+  const hidden = { ...worker, workerClosesAt: undefined, workerAutoClosed: true, sidebarHidden: true }
+  store.setState({ sessions: [chat, worker] })
+  store.openSession(chat.id)
+  store.openSession(worker.id)
+  const tabs = () => store.getState().wt[store.wtKey(root)].tabs.map(store.tabKey)
+  store.setState({ sessions: [chat, store.receiveSession(worker, hidden)] })
+  assert.deepEqual(tabs(), ['s:chat'])
+  assert.equal(store.activeTabOfView(store.getState()), 's:chat')
+  store.openSession(worker.id)
+  store.receiveSession(hidden, { ...hidden })
+  store.receiveSession(undefined, hidden)
+  assert.deepEqual(tabs(), ['s:chat', 's:worker'])
+  store.receiveSession(worker, hidden)
+  assert.deepEqual(tabs(), ['s:chat'])
+})
+
+test('local drafts, unread answers, questions, pinned and active workers prevent automatic tab closure', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const worker = { ...chat, id: 'review', parentId: chat.id, kind: 'chat', role: 'reviewer', status: 'done',
+    workerKeepOpen: false } as Session
+  const hidden = { ...worker, workerAutoClosed: true, sidebarHidden: true }
+  store.setState({ sessions: [chat, worker] })
+  store.openSession(worker.id)
+  const stays = (patch: Partial<Session> = {}) => {
+    assert.equal(store.receiveSession(worker, { ...hidden, ...patch }).sidebarHidden, false)
+    assert.equal(store.activeTabOfView(store.getState()), 's:review')
+  }
+  for (const patch of [{ pinnedAt: 1 }, { openQuestionCount: 1 }, { deferredQuestionCount: 1 }, { workerKeepOpen: true },
+    { status: 'running' }, { pid: 123 }, { waitingFor: 'permission' }, { turnClosing: true }, { queued: 1 }, { bgShells: ['tool'] }] as Partial<Session>[]) stays(patch)
+  store.setState({ jobs: [{ actionKey: 'worker-keep:review' } as Job] })
+  stays()
+  store.setState({ jobs: [] })
+  store.setDraft('review', 'уточнение')
+  stays()
+  store.setDraft('review', '')
+  for (const key of ['chat-attachments', 'chat-queue-draft', 'reply']) {
+    const id = 'harness.draft.' + key + ':review'
+    saved.set(id, '[{}]')
+    stays()
+    saved.delete(id)
+  }
+  store.setState({ messages: { review: [{ kind: 'user', from: 'user', turn: 1, at: 100 },
+    { kind: 'assistant', turn: 1, at: 101 }] as Message[] } })
+  stays()
+  saved.set('harness.draft.seen:review', '100')
+  stays()
+  saved.set('harness.draft.seen:review', '101')
+  assert.equal(store.receiveSession(worker, hidden).sidebarHidden, true)
+  assert.notEqual(store.activeTabOfView(store.getState()), 's:review')
 })
 
 test('motion respects the system in Auto and persists an explicit override', async () => {

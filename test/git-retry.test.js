@@ -72,6 +72,67 @@ for (const transport of ['acp', 'headless']) test(transport + ': a rejected comm
   assert.deepEqual(messages.filter(m => m.tool).map(m => m.tool.status), ['error', 'ok', 'error']);
 });
 
+// A rejected status lookup followed by the corrected read and an empty CI list.
+const statuses = 'mcp__sourcecontrol__git_list_commit_statuses';
+const missingSha = readFileSync(new URL('./fixtures/gigacode.commit-status-arguments.txt', import.meta.url), 'utf8').trim();
+const projectRef = { project: 'PROJ', repository: 'sample' };
+const statusReads = [
+  [projectRef, 1, statuses, missingSha],
+  [{ ...projectRef, commitSha: 'a'.repeat(40) }, 0, statuses, { statuses: [], pagination: { total_items: 0 } }],
+];
+
+for (const transport of ['acp', 'headless']) test(transport + ': CI lookup refusal keeps the error but lets the next request run once', async t => {
+  const { session, receipt, messages, state, api } = await attempt(t, transport, statusReads);
+  const route = '/api/sessions/' + session.id;
+  const next = { text: 'Проверь следующие ветки', deliveryMode: 'queue', clientMessageId: 'after-status' };
+  const send = () => api('POST', route + '/messages', next);
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(messages.filter(m => m.tool).map(m => m.tool.status), ['error', 'ok']);
+  assert.equal(receipt.state, 'completed');
+  assert.equal(session.interrupted?.reason, undefined);
+  await waitFor(async () => (await api('GET', route + '/delivery/' + next.clientMessageId)).body.receipt?.state === 'completed');
+  assert.equal((await send()).body.receipt.state, 'completed');
+  const after = await state();
+  assert.equal(after.turnCount, 2);
+  assert.equal(after.queued, 0);
+  assert.ok(!after.interrupted && !after.startBlocked);
+  assert.equal((await api('GET', route + '/messages')).body.filter(m => m.clientMessageId === next.clientMessageId).length, 1);
+});
+
+for (const transport of ['acp', 'headless']) test(transport + ': a final answer cannot release the queue past a push without a result', async t => {
+  const { session, receipt, messages, state, api } = await attempt(t, transport, [...statusReads, [push[0], null]]);
+  assert.equal(receipt.state, 'completed');
+  assert.equal(session.interrupted?.reason, 'unknown_result');
+  assert.ok(session.interrupted.lastActivity.includes('git push'));
+  assert.equal(messages.filter(m => m.systemInfo === 'operation-review').length, 1);
+  const route = '/api/sessions/' + session.id;
+  const next = { text: 'Проверь следующую ветку', deliveryMode: 'queue', clientMessageId: 'after-incomplete-push' };
+  assert.equal((await api('POST', route + '/messages', next)).body.receipt.state, 'queued');
+  const waiting = await state();
+  assert.equal(waiting.turnCount, 1);
+  assert.equal(waiting.queue.length, 1);
+  assert.equal(waiting.interrupted?.reason, 'unknown_result');
+});
+
+test('a rejected CI lookup cannot settle a separate push or a conflicting observation', () => {
+  const cfg = { server: 'sourcecontrol' };
+  for (const [patch, observation, accepted] of [
+    [{}, undefined, true], [{ name: 'git_list_commit_statuses' }, { error: missingSha }, true],
+    [{ mcpCall: null }], [{ mcpIdentityConflict: true }], [{ mcpCall: 'mcp__other__git_list_commit_statuses' }],
+    [{ name: 'git_commit' }], [{ unconfirmed: true }], [{ input: { command: 'git push' } }],
+    [{}, { execution: 'unknown' }], [{}, { timedOut: true }], [{ output: 'timeout' }],
+  ]) {
+    const tool = { id: 'list', status: 'error', name: statuses, mcpCall: statuses, input: projectRef, output: missingSha, ...patch };
+    const message = { tool };
+    const turn = { tools: new Map([[tool.id, message]]) };
+    recordGitResult(turn, message, true, cfg, observation);
+    assert.equal(failedMutation(turn), accepted ? undefined : tool);
+    const write = { id: 'push', name: 'run_shell_command', status: 'error', input: { command: 'git push' } };
+    turn.tools.set(write.id, { tool: write });
+    assert.equal(failedMutation(turn), write);
+  }
+});
+
 test('a read-like name alone cannot conceal a write or an uncertain outcome', () => {
   for (const name of ['git_get_commit', 'getCommit', 'readCommit', 'api.show_commit', 'mcp__other__get_push',
     'git_commit', 'push', 'commitChanges', 'git_get_commit_and_push', 'commit_get_commit',
