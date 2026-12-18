@@ -106,6 +106,11 @@ test('unconfirmed plans retain their entries without claiming work in progress',
   const pending = { ...chat, planProgress: { ...published, needsReview: true } }
   assert.match(nativePlan(pending, true)!.notice, /после уточнения/)
   assert.equal(nativePlan(pending, true)!.count, 'Нужна сверка')
+  const latest = nativePlan({ ...pending, status: 'idle', incompleteTurn: 4, incompleteReason: 'plan_review' }, true)!
+  assert.equal(latest.count, '1 из 4')
+  assert.equal(latest.current, undefined)
+  assert.equal(latest.remaining, 2)
+  assert.match(latest.notice, /после уточнения/)
   assert.match(nativePlan(pending, true)!.progress, /^Было готово/)
   for (const view of [nativePlan(pending, true), nativePlan(chat, false), nativePlan({ ...chat, status: 'stopped' }, true),
     nativePlan({ ...chat, turnClosing: true }, true), nativePlan({ ...chat, waitingFor: 'answer' }, true)]) {

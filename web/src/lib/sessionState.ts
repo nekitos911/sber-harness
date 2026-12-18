@@ -21,6 +21,7 @@ export function answerWaitLabel(s: Pick<Session, 'waitingFor' | 'waitingForCoord
 type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait' | 'turnCount' | 'incompleteTurn' | 'incompleteReason'>>
 
 export function missingReply(s: StateInput) {
+  if (s.incompleteReason === 'plan_review') return
   return s.status === 'idle' && s.incompleteTurn != null && s.turnCount === s.incompleteTurn &&
     !s.waitingFor && !s.interrupted && !s.executionQueued && !s.startWait ? s.incompleteReason : undefined
 }
@@ -37,7 +38,7 @@ export function sessionVisualState(s: StateInput): VisualState {
   if (s.interrupted) return 'interrupted' // a restart cut its turn: resumable from the recovery dialog
   if (s.status === 'error' || s.status === 'failed') return 'error'
   if (s.status === 'stopped') return 'stopped'
-  if (s.status === 'idle' && s.incompleteTurn != null && s.incompleteTurn === s.turnCount) return 'error'
+  if (s.status === 'idle' && s.incompleteTurn != null && s.incompleteTurn === s.turnCount && s.incompleteReason !== 'plan_review') return 'error'
   if (s.deferredQuestionCount) return 'waiting_answer'
   if (s.status === 'done') return 'done'
   if (s.status === 'exited') return 'exited'

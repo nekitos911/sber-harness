@@ -29,10 +29,10 @@ export function planReviewHint(session) {
   const left = session.planOpen?.length;
   if (!left || session.orchestrationPlan || session.plan || session.parentId || session.investigationOnly ||
       session.workflowVerifier || session.blindReview || session.sddParticipant || session.acpRecovery) return '';
-  return 'Сверь исходное поручение и последние ответы через read_chat_history(scope="requirements"). ' +
-    'В прежнем плане осталось шагов — ' + left + '. Обнови его через todo_write со стабильными id до следующей серии действий. ' +
-    'Отмени устаревшие шаги, отметь проверенное, выдели текущий шаг. При смене подхода измени оставшиеся пункты. ' +
-    'Не возобновляй отменённое. Выполни доступные шаги вместо обещания следующего действия.';
+  return 'В прежнем плане осталось шагов — ' + left + '. После уточнения обнови весь список через todo_write со стабильными id до итогового ответа. ' +
+    'Если работа уже сделана, используй подтверждённые результаты, не повторяй команды. Отметь выполненные пункты completed, отменённые cancelled. ' +
+    'При нехватке контекста сверь поручение и ответы через read_chat_history(scope="requirements"). ' +
+    'Выдели текущий шаг и продолжи только оставшуюся разрешённую работу. Не возобновляй отменённое.';
 }
 
 function stepText(content) {

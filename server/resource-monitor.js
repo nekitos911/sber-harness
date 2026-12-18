@@ -219,7 +219,8 @@ export function createResourceMonitor(state, { table = processTable, now = () =>
       const group = groups.get(id);
       accumulate(group, usage);
       if (!p.sid) continue;
-      if (!group.sessions.has(p.sid)) group.sessions.set(p.sid, { id: p.sid, kind, ...zero() });
+      if (!group.sessions.has(p.sid)) group.sessions.set(p.sid, { id: p.sid, kind, ...zero(),
+        ...(kind === 'terminal' && p.stopToken && { stopToken: p.stopToken }) });
       accumulate(group.sessions.get(p.sid), usage);
     }
     previous = { at, wall: Date.now(), times: measured };

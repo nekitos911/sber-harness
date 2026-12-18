@@ -106,8 +106,13 @@ export default function TerminalView({ id, active }: { id: string; active: boole
   }, [scheme])
 
   useEffect(() => {
-    if (active && !document.activeElement?.closest('.tabbar')) term.current?.focus()
-  }, [active])
+    if (!active) return
+    if (!document.activeElement?.closest('.tabbar')) term.current?.focus()
+    // Reopening the current tab does not change active.
+    const focus = (event: Event) => { if ((event as CustomEvent<string>).detail === id) term.current?.focus() }
+    window.addEventListener('harness:focus-terminal', focus)
+    return () => window.removeEventListener('harness:focus-terminal', focus)
+  }, [active, id])
 
   const restartKey = `restart:${id}`
   const job = useActionJob(restartKey)

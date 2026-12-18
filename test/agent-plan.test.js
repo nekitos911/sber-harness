@@ -196,13 +196,14 @@ test('a shrinking checklist continues across verified steps without another user
   assert.equal(result.incompleteTurn, undefined);
 });
 
-for (const stale of [false, true]) test('ACP rechecks the goal once after a question, stale=' + stale, async t => {
+for (const mode of ['', 'yes', 'checked']) test('ACP rechecks the goal once after a question, mode=' + (mode || 'normal'), async t => {
+  const stale = mode === 'yes';
   const { startTestServer, tmpDir, rmrf, waitFor } = await import('./helpers.js');
   const cwd = tmpDir('plan-recheck-');
   const command = [process.execPath, fileURLToPath(new URL('./fixtures/agent-plan.mjs', import.meta.url))];
   const app = await startTestServer({
     agents: { fixture: { launcher: 'mock', transport: 'acp', approvalMode: 'default', command,
-      env: { MOCK_STALE_PLAN: stale ? 'yes' : '' } } },
+      env: { MOCK_STALE_PLAN: mode } } },
     orchestration: { planCheck: true },
   });
   t.after(async () => { await app.close(); rmrf(cwd); });
@@ -228,6 +229,12 @@ for (const stale of [false, true]) test('ACP rechecks the goal once after a ques
   assert.equal(!!final.planProgress.needsReview, stale);
   assert.equal(final.planOpen.length, stale ? 2 : 0);
   assert.equal(final.incompleteTurn, stale ? 3 : undefined);
+  assert.ok(!log.some(m => m.kind === 'system' && m.text.includes('Автопродолжение остановлено')));
+  if (stale) assert.equal(final.incompleteReason, 'plan_review');
+  if (mode === 'checked') {
+    assert.deepEqual(log.filter(m => m.tool).map(m => m.tool.name), ['run_shell_command', 'run_shell_command', 'todo_write']);
+    assert.deepEqual(final.planProgress.steps.map(step => step.status), ['completed', 'completed', 'cancelled']);
+  }
 });
 
 test('Runtime: ACP, уточнение с отказом todo_write, успешный поздний ввод и пустой план', async t => {

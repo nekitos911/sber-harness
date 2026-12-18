@@ -399,7 +399,10 @@ test('websocket: frames after a client vanished do not break the server', async 
   ws2.close();
 });
 
-test('settings: read, validate, save to the local config file', async () => {
+test('settings: read, validate, save to the local config file', async t => {
+  // The illustrative model ids trigger a fallback turn if they leak into later queue tests.
+  const h = await startTestServer();
+  t.after(() => h.close());
   const s = (await h.api('GET', '/api/settings')).body;
   const originalGrades = { ...s.agents.mock.modelGrades };
   assert.deepEqual(Object.keys(originalGrades).sort(), ['default', 'explore', 'fast', 'review', 'strong']);
@@ -522,10 +525,25 @@ test('the queue is visible and editable: a queued message can be taken back; the
   assert.equal((await h.api('POST', `/api/sessions/${s.id}/queue/send`)).status, 409, 'nothing to send');
 });
 
-test('«Сразу агенту» (cut): the message ends the running step and opens the next one; plain messages never cut', async () => {
+test('«Сразу агенту» (cut): the message ends the running step and opens the next one; plain messages never cut', async t => {
+  // #silent sleeps before init. The argv record proves the mock actually received this prompt.
+  const argvFile = path.join(h.dataDir, 'silent-start.jsonl');
+  const mock = h.srv.config.agents.mock;
+  const env = mock.env;
+  mock.env = { ...env, MOCK_AGENT_ARGV_FILE: argvFile };
+  t.after(() => { mock.env = env; });
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#silent 60000' })).body;
-  await waitFor(async () => (await state()).sessions.find((x) => x.id === s.id).status === 'running', { what: 'running' });
-  assert.equal((await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'в очередь, шаг идёт' })).body.cut, undefined);
+  const current = async () => (await state()).sessions.find(x => x.id === s.id);
+  const started = await waitFor(async () => {
+    const turn = await current();
+    if (turn.status !== 'running' || turn.phase !== 'starting' || turn.turnCount !== 1 || !turn.pid || !fs.existsSync(argvFile)) return;
+    const launches = fs.readFileSync(argvFile, 'utf8').split('\n').slice(0, -1).map(JSON.parse);
+    return launches.some(row => row.env.HARNESS_SESSION_ID === s.id && row.argv.some(arg => arg.includes('#silent 60000'))) && turn;
+  }, { what: 'silent mock received the first prompt' });
+  const plain = await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'в очередь, шаг идёт' });
+  assert.deepEqual([plain.status, plain.body.queued, plain.body.cut], [200, true, undefined]);
+  const pending = await current();
+  assert.deepEqual([pending.turnCount, pending.pid, pending.queue.map(q => q.text)], [1, started.pid, ['в очередь, шаг идёт']]);
   const r = await h.api('POST', `/api/sessions/${s.id}/messages`, { text: 'сразу агенту', cut: true });
   assert.deepEqual([r.body.queued, r.body.cut], [true, true], 'the step was cut by the request itself');
   await waitFor(async () => (await messages(s.id)).some((m) => m.kind === 'user' && m.text === 'сразу агенту'), { timeout: 20000, what: 'the cutting message delivered' });
@@ -534,6 +552,7 @@ test('«Сразу агенту» (cut): the message ends the running step and o
   const cut = msgs.findIndex((m) => m.kind === 'user' && m.text === 'сразу агенту');
   const queued = msgs.findIndex((m) => m.kind === 'user' && m.text === 'в очередь, шаг идёт');
   assert.ok(cut >= 0 && queued > cut, 'the cutting message opens its turn, the earlier queue follows in the next');
+  assert.deepEqual([msgs[cut].turn, msgs[queued].turn], [2, 3]);
   await waitFor(async () => (await state()).sessions.find((x) => x.id === s.id).status === 'idle', { timeout: 30000, what: 'idle' });
   const after = (await messages(s.id)).filter((m) => m.kind === 'user').map((m) => m.text);
   assert.deepEqual(after, ['#silent 60000', 'сразу агенту', 'в очередь, шаг идёт'], 'nothing was lost to the cut and nothing was doubled');
@@ -552,13 +571,16 @@ test('«Сразу агенту» while the agent writes: it finishes its words 
 });
 
 test('the CLI reports the harness MCP server failed: a plain warning in the chat, once', async () => {
+  const finished = id => waitFor(async () => (await state()).sessions.some(x =>
+    x.id === id && x.turnCount === 1 && x.finishedAt && x.status === 'idle' &&
+    !x.turnClosing && !x.pid && !x.executionQueued), { what: 'first mock turn finished' });
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: '#noharness привет' })).body;
-  await waitFor(async () => (await state()).sessions.find((x) => x.id === s.id).status === 'idle', { what: 'idle' });
+  await finished(s.id);
   const warn = (await messages(s.id)).filter((m) => m.kind === 'system' && m.text.startsWith('⚠ MCP-сервер harness'));
   assert.equal(warn.length, 1);
   assert.match(warn[0].text, /не подключился \(failed\)/);
   const ok = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo, prompt: 'привет' })).body;
-  await waitFor(async () => (await state()).sessions.find((x) => x.id === ok.id).status === 'idle', { what: 'idle' });
+  await finished(ok.id);
   assert.ok(!(await messages(ok.id)).some((m) => m.text.startsWith('⚠ MCP-сервер harness')), 'no warning when it is connected');
 });
 

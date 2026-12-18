@@ -428,7 +428,7 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tree-sess[aria-current="true"] { background: var(--selected-bg); color: var(--selected-text); }
 .tree-sess[aria-current="true"] .sess-title { font-weight: 600; }
 /* An unseen reply marks the message, independently of task states. */
-.tree-sess[data-unseen] .st { color: var(--signal); }
+.tree-sess[data-unseen] .st[data-s="done"] { color: var(--lamp-done); }
 .tree-sess[data-unseen] .label strong, .tree-sess[data-unseen] .sess-title { font-weight: 600; }
 .tree-sub { cursor: default; opacity: 0.72; }
 .tree-sub:hover { background: transparent; }

@@ -24,7 +24,7 @@ import { activeChat, byProject, containingKey, hidesSomething, compareChats, com
 import type { VisualState } from '../lib/sessionState'
 import { loadPr } from '../lib/pr'
 import { setProjectName, setSbPrefs, useSbPrefs, WorkspaceParams } from './WorkspaceParams'
-import { Skeleton, StatusIcon, SubStateIcon, statusText } from './bits'
+import { Skeleton, StateIcon, StatusIcon, SubStateIcon, statusText } from './bits'
 import { Button, isMenuKey, Menu, Popover } from './ui'
 import { ProjectIcon, ProjectNameDialog } from './ProjectIdentity'
 import { copy, ideEnabled, isUnread, projectMenu, worktreeMenu } from './WorktreeMenu'
@@ -1470,6 +1470,11 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
   const now = useNow()
   const tool = useCurrentTool(s)
   const v = sessionIndicatorState(s, kidsWorking > 0 || !!s.bgShells?.length)
+  const unseen = v === 'idle' && unseenReply(s)
+  const newAnswer = unseen && !teamIssue && !s.cliPending && !s.queued && !s.stopping && !s.startBlocked &&
+    !s.acpRecovery && !s.revive?.due && !s.startRetryAt && !s.planProgress?.needsReview &&
+    !(s.changeReview && s.changeReview.turn === s.turnCount && ['assessing', 'running', 'failed'].includes(s.changeReview.state)) &&
+    (!s.orchestrationPlan || s.orchestrationPlan.settledAt && s.orchestrationPlan.nodes.every(n => n.state === 'accepted'))
   const line = useStateLine(s)
   const open = () => openSession(s.id)
   const preview = s.preview.split('\n').map((l) => l.trim()).filter(Boolean).pop()
@@ -1492,7 +1497,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
   const autoReview = s.role === 'reviewer' && from?.plan && /^Ревью (?:T-\d+$|· )/.test(s.title)
   const title = roleTitle || (autoReview ? 'Ревью · план v' + from.plan!.revision : name.primary || s.id)
   const subtitle = generated ? planHeadline(name.primary.replace(/^T-\d+:\s*/, '')) : name.secondary
-  const details = [name.description, statusText(s, kidsWorking), teamSummary, cards.showModel && (model.id ? `${model.source}: ${model.id}` : model.source),
+  const details = [name.description, newAnswer ? 'Новый ответ' : statusText(s, kidsWorking), teamSummary, cards.showModel && (model.id ? `${model.source}: ${model.id}` : model.source),
     placeName, place, cards.showAction && doing].filter(Boolean).join(' · ')
   const when = cards.showTime ? relTime(s.lastActivityAt, now).replace('только что', 'сейчас') : '' // short: the title needs the room
   // worktrees its agent made elsewhere (a chat in the projects folder makes them in the projects): which, and one click there
@@ -1505,7 +1510,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
       className="tree-row tree-sess" data-session-id={s.id}
       role="group"
       data-s={v}
-      data-unseen={(v === 'idle' && unseenReply(s)) || undefined}
+      data-unseen={unseen || undefined}
       data-seen={(v === 'done' && !unseenDone(s)) || undefined}
       data-nested={nested || !!s.parentId || undefined}
       data-enter={s.createdAt > APP_START || undefined}
@@ -1530,6 +1535,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
         </button>
       ) : level > 0 && <span className="caret-space" aria-hidden />}
       {teamIssue && v === 'idle' ? <TriangleAlert className="st team-issue" role="img" aria-label={teamIssue} data-tip={teamIssue} />
+        : newAnswer ? <StateIcon state="done" label="Новый ответ" tip={details} />
         : <StatusIcon session={s} kidsWorking={kidsWorking} tip={details} />}
       {editing ? (
         <input className="input tree-rename" autoFocus defaultValue={s.title} aria-label="Название чата"

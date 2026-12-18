@@ -32,6 +32,15 @@ test('a missing report stays visible only on the failed turn, before the next se
   assert.equal(missingReply({ ...chat, incompleteReason: undefined }), undefined)
 })
 
+test('a stale personal checklist alone is neither a failed run nor a missing reply', () => {
+  const chat = { kind: 'chat', status: 'idle', turnCount: 3, incompleteTurn: 3, incompleteReason: 'plan_review' } as const
+  assert.equal(v(chat), 'idle')
+  assert.equal(missingReply(chat), undefined)
+  assert.equal(v({ ...chat, status: 'error' }), 'error')
+  assert.equal(v({ ...chat, incompleteReason: 'tool_error' }), 'error')
+  assert.equal(v({ ...chat, incompleteReason: undefined }), 'error')
+})
+
 test('priority: waiting answer beats stalled beats starting beats running', () => {
   assert.equal(v({ kind: 'chat', status: 'running', waitingFor: 'answer', stalled: true }), 'waiting_answer')
   assert.equal(v({ kind: 'chat', status: 'running', waitingFor: 'permission', stalled: true }), 'waiting_permission')

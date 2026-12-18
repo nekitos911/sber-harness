@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { launchers } from './launchers.js';
 import { mcpChildEnv } from './mcp-client.js';
 import { requireShellProfile } from './shell-profiles.js';
@@ -31,12 +32,46 @@ const utf8Locale = () => (process.platform !== 'win32' && !process.env.LANG && !
  * (it killed agents and git runs of other sessions). Closing the pseudoconsole ends the attached processes anyway.
  */
 const released = new WeakSet();
+const stopTokens = new WeakMap();
+
+// Neither the session id nor the OS pid identifies the same terminal across a restart.
+export function terminalStopToken(pty) {
+  if (!pty || released.has(pty)) return;
+  if (!stopTokens.has(pty)) stopTokens.set(pty, randomUUID());
+  return stopTokens.get(pty);
+}
+
+export function requestTerminalStops(body, runtimes, find) {
+  const { terminals, lost = false } = body ?? {};
+  if (typeof lost !== 'boolean' || !Array.isArray(terminals) || !terminals.length) fail(400, 'Выберите терминалы.');
+  const ids = new Set();
+  const handles = terminals.map(item => {
+    if (!item || typeof item.id !== 'string' || !item.id || ids.has(item.id) ||
+        typeof item.stopToken !== 'string' || !item.stopToken) fail(400, 'Проверьте список терминалов.');
+    ids.add(item.id);
+    const session = find(item.id);
+    const pty = runtimes.get(item.id)?.pty;
+    if (!pty || terminalStopToken(pty) !== item.stopToken ||
+        (lost ? !!session : session?.kind !== 'terminal' || session.archived || session.system ||
+          session.stopping || !['idle', 'running'].includes(session.status))) {
+      fail(409, 'Список терминалов изменился. Ничего не остановлено. Обновите список и проверьте выбор.');
+    }
+    return pty;
+  });
+  // Validate the entire snapshot before releasing any handle. onExit owns the log and final state.
+  let requested = 0;
+  for (const pty of handles) if (killPty(pty)) requested++;
+  if (requested !== handles.length) fail(503, `Команда завершения передана для ${requested} из ${handles.length}. Проверьте список терминалов.`);
+  return { requested };
+}
+
 export function killPty(p) {
   if (!p || released.has(p)) return;
   released.add(p);
   // shortcut: patches a private node-pty field (WindowsPtyAgent._getConsoleProcessList); re-check on a node-pty upgrade
   if (process.platform === 'win32' && p._agent) p._agent._getConsoleProcessList = () => Promise.resolve([]);
-  try { p.kill(); } catch {}
+  try { p.kill(); return true; }
+  catch { released.delete(p); return false; }
 }
 
 // ConPTY может зависнуть при завершении Node до закрытия псевдоконсоли.

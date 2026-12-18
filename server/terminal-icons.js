@@ -46,7 +46,7 @@ async function extract() {
   if (!items.length) return {};
   const host = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const { stdout } = await exec(host, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-    windowsHide: true, shell: false, timeout: 4000, maxBuffer: 256 * 1024,
+    windowsHide: true, shell: false, timeout: 10000, maxBuffer: 256 * 1024,
     env: { ...process.env, HARNESS_TERMINAL_ICONS: JSON.stringify(items) },
   });
   const result = JSON.parse(stdout);
@@ -55,7 +55,7 @@ async function extract() {
     const png = result[id];
     if (typeof png === 'string' && /^iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(png)) icons[id] = 'data:image/png;base64,' + png;
   }
-  return icons;
+  return { icons, complete: items.every(({ id }) => icons[id]) };
 }
 
 // Share the first request across windows, including while the batch is still running.
@@ -63,8 +63,8 @@ let cached, expires = 0;
 export function terminalIcons() {
   if (!cached || Date.now() >= expires) {
     expires = Infinity;
-    cached = extract().catch(() => ({})).then(icons => {
-      expires = Date.now() + (Object.keys(icons).length ? 300000 : 15000);
+    cached = extract().catch(() => ({})).then(({ icons = {}, complete }) => {
+      expires = Date.now() + (complete ? 300000 : 15000);
       return icons;
     });
   }

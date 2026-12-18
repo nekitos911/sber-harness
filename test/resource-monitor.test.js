@@ -145,9 +145,44 @@ test('monitor refuses remote or agent principals before collecting process data'
   createRuntimeControl({store:{db:{}},config:{},sessions:{resourceState(){throw Error('collected')}}})
     .register((method,path,fn)=>routes.set(method+' '+path,fn));
   const read=routes.get('GET /api/runtime/resources');
+  const stop=routes.get('POST /api/runtime/terminals/stop');
   for(const [remoteAddress,harnessActor] of [['192.0.2.1',null],['127.0.0.1','worker']]){
     assert.throws(()=>read({req:{socket:{remoteAddress},harnessActor}}),e=>e.status===403);
+    assert.throws(()=>stop({req:{socket:{remoteAddress},harnessActor},body:{terminals:[]}}),e=>e.status===403);
   }
+});
+
+test('resource actions are bound to the exact PTY and validate the whole selection before signalling', async () => {
+  const { terminalStopToken, requestTerminalStops } = await import('../server/session-terminals.js');
+  const calls = [];
+  const terminal = id => ({ pid: 123, kill() { calls.push(id); } });
+  const handles = new Map(['first', 'second', 'lost', 'chat'].map(id => [id, { pty: terminal(id) }]));
+  const sessions = new Map([['first', { kind: 'terminal', status: 'idle' }], ['second', { kind: 'terminal', status: 'idle' }], ['chat', { kind: 'chat' }]]);
+  const stop = (terminals, lost) => requestTerminalStops({ terminals, lost }, handles, id => sessions.get(id));
+  const item = id => ({ id, stopToken: terminalStopToken(handles.get(id).pty) });
+  const first = item('first'), old = item('second'), orphan = item('lost');
+  handles.set('second', { pty: terminal('replacement') });
+  for (const bad of [[], [first, first], [null], [{ id: 'first', pid: 123 }]]) {
+    assert.throws(() => stop(bad), { status: 400 });
+  }
+  for (const bad of [old, item('chat'), orphan, { ...first, id: 'missing' }]) {
+    assert.throws(() => stop([first, bad]), { status: 409 });
+  }
+  assert.throws(() => stop([item('second')], true), { status: 409 });
+  sessions.get('second').archived = true;
+  assert.throws(() => stop([first, item('second')]), { status: 409 });
+  assert.throws(() => stop([item('second')], true), { status: 409 });
+  sessions.get('second').archived = false;
+  assert.deepEqual(calls, []);
+  assert.deepEqual(stop([orphan], true), { requested: 1 });
+  assert.throws(() => stop([orphan], true), { status: 409 });
+  assert.deepEqual(stop([first, item('second')]), { requested: 2 });
+  assert.deepEqual(calls, ['lost', 'first', 'replacement']);
+  const stuck = { kill() { throw Error('unavailable'); } };
+  handles.set('first', { pty: stuck });
+  const selection = item('first');
+  assert.throws(() => stop([selection]), { status: 503 });
+  assert.equal(terminalStopToken(stuck), selection.stopToken);
 });
 
 
@@ -195,4 +230,15 @@ test('owner HTTP sample separates warm ACP, live headless and terminal in their 
   assert.equal(r.terminals.bytes,byId.get(term.id).bytes);
   assert.equal(group.bytes,r.agents.bytes+r.terminals.bytes);
   assert.deepEqual((await h.api('GET',route)).body,r);
+  assert.deepEqual(r.lostTerminals, []);
+  assert.equal(byId.get(head).stopToken, undefined);
+  const { id, stopToken } = byId.get(term.id);
+  assert.ok(stopToken);
+  const stop = terminals => h.api('POST','/api/runtime/terminals/stop',{ terminals });
+  assert.equal((await stop([{id, stopToken}, {id:head, stopToken}])).status, 409);
+  assert.equal((await session(term.id)).status, 'idle');
+  assert.deepEqual((await stop([{ id, stopToken }])).body, { requested: 1 });
+  await waitFor(async () => (await session(term.id)).status === 'exited');
+  assert.match((await h.api('GET','/api/sessions/'+term.id+'/log')).body.text,/resource-shell-/);
+  assert.equal((await stop([{id, stopToken}])).status, 409);
 });

@@ -1,4 +1,4 @@
-import { memo, useState, useEffect } from 'react'
+import { memo, useSyncExternalStore, useEffect } from 'react'
 import { Bot, SquareTerminal } from 'lucide-react'
 import { useStore } from '../store'
 import type { Session } from '../types'
@@ -7,25 +7,55 @@ import gigacode from '../icons/giga-desktop.svg'
 import { api } from '../api'
 import bash from '../icons/bash.svg'
 import zsh from '../icons/zsh.svg'
-import powershell from '../icons/powershell.svg'
+import pwsh from '../icons/powershell.svg'
+import powershell from '../icons/windows-powershell.svg'
+import cmd from '../icons/cmd.svg'
+import gitBash from '../icons/git-bash.svg'
+import { loadDraft, saveDraft } from '../lib/draft'
 
-const fallback: Record<string, string> = { bash, zsh, pwsh: powershell, powershell }
-let cache: Record<string, string> | undefined
+const windows = {
+  powershell,
+  pwsh,
+  cmd,
+  'git-bash': gitBash,
+}
+const key = 'terminal-icons'
+function nativeIcons(data: Record<string, string> | null) {
+  const icons: Record<string, string> = {}
+  for (const id of Object.keys(windows)) {
+    const png = data?.[id]
+    if (typeof png === 'string' && png.length < 256 * 1024 && png.startsWith('data:image/png;base64,iVBORw0KGgo')) icons[id] = png
+  }
+  return icons
+}
+const native = nativeIcons(loadDraft(key))
+let cache: Record<string, string> = { bash, zsh, sh: cmd, ...windows, ...native }
+const listeners = new Set<() => void>()
+const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
+let pending = false, nextCheck = 0
 
-let pending: Promise<Record<string, string>> | undefined
+async function loadIcons(ids: string[], retry = true) {
+  if (pending || Date.now() < nextCheck || !listeners.size) return
+  pending = true
+  const found = await api<Record<string, string>>('GET', '/terminal-icons').then(nativeIcons).catch(() => ({}))
+  pending = false
+  if (Object.keys(found).length) {
+    Object.assign(native, found)
+    cache = { ...cache, ...found }
+    saveDraft(key, native)
+    listeners.forEach(fn => fn())
+  }
+  const partial = ids.some(id => !Object.hasOwn(found, id))
+  nextCheck = Date.now() + (partial ? 15000 : 300000)
+  if (partial && retry) window.setTimeout(() => void loadIcons(ids, false), 15100)
+}
+
 export function useTerminalIcons() {
-  const shells = useStore(st => st.shellProfiles)
-  const [icons, setIcons] = useState(cache ?? fallback)
+  const profiles = useStore(st => st.conn === 'open' ? st.shellProfiles.filter(p => Object.hasOwn(windows, p.id)).map(p => p.id).join(',') : '')
+  const icons = useSyncExternalStore(subscribe, () => cache)
   useEffect(() => {
-    if (cache || !shells.length) return
-    let mounted = true
-    pending ??= api<Record<string, string>>('GET', '/terminal-icons').finally(() => { pending = undefined })
-    pending.then(found => {
-      cache = { ...fallback, ...found }
-      if (mounted) setIcons(cache)
-    }).catch(() => {})
-    return () => { mounted = false }
-  }, [shells])
+    if (profiles) void loadIcons(profiles.split(','))
+  }, [profiles])
   return icons
 }
 

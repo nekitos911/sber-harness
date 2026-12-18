@@ -38,7 +38,7 @@ import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endC
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
 import { mcpChildEnv, toolResultValue } from './mcp-client.js';
-import { createTerminals, loadPty, killPty, closeTerminal } from './session-terminals.js';
+import { createTerminals, loadPty, killPty, closeTerminal, terminalStopToken, requestTerminalStops } from './session-terminals.js';
 import { launchAccessError, settingsWriteBusy } from './access-errors.js';
 import { requireShellProfile } from './shell-profiles.js';
 import { mcpResultReceipt } from './required-mcp.js';
@@ -3697,6 +3697,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const advanced = !report && stepAdvanced || workerAdvanced || workflowStep && advancedToVerify;
     if (prior && !advanced || !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false) {
       if (prior && (review || open.length)) s.incompleteTurn = s.turnCount;
+      // The checklist can lag behind a completed reply. Keep the old snapshot, never infer a verdict from prose.
+      if (prior?.review && review && cleanWorkflowResult && !checks.length && !report && !workflowStep &&
+          !res.untrackedSideEffect && !r.cur?.refusal && !r.cur?.acpConflicts?.size &&
+          actions.every(t => t.status === 'ok' && !t.unconfirmed && !t.bgShell && !t.stillRunning &&
+            !t.mcpIdentityConflict && !t.exitCode) &&
+          store.messages(s.id).some(m => m.turn === s.turnCount && m.kind === 'assistant' && m.text?.trim())) {
+        s.incompleteReason = 'plan_review';
+        return false;
+      }
       if (checks.length || report || prior && (open.length || review)) addMessage(s, { kind: 'system', text: checks.length
         ? 'Успех проверки не подтверждён. Перед публикацией сверьте результат.'
         : review ? 'План остался без подтверждения после уточнения. Автопродолжение остановлено, чтобы не повторить прежние действия.'
@@ -6975,6 +6984,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         return sessionView(s, byAgent.get(s.agent));
       });
     },
+    stopTerminals: body => requestTerminalStops(body, rt, find),
     resourceState() {
       const loaded = acp.processes();
       const roots = [...loaded];
@@ -6991,10 +7001,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       const workspaces = new Map(db.workspaces.map(w => [w.id, w]));
       const sessions = new Map(db.sessions.map(s => [s.id, s]));
+      const lostTerminals = [];
       const processes = roots.map(({ sid, pid, handle, startedAt, kind = 'chat' }) => {
         const session = sessions.get(sid);
         const ws = workspaces.get(session?.workspaceId);
-        return { sid, kind, pid, handle, startedAt, project: ws?.name ?? null,
+        const stopToken = kind === 'terminal' && terminalStopToken(handle);
+        if (stopToken && !session) lostTerminals.push({ id: sid, stopToken });
+        return { sid: session ? sid : null, kind, pid, handle, startedAt, project: ws?.name ?? null,
+          ...(stopToken && session?.kind === 'terminal' && { stopToken }),
           worktree: session?.worktreePath ?? (ws && (!ws.isGit || session.worktreeKind === 'main' || samePath(ws.path, session.cwd)) ? ws.path : null) };
       });
       const budget = admission.stats();
@@ -7006,7 +7020,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const agent = sessions.get(sid)?.agent;
         if (agent) waiting.set(agent, (waiting.get(agent) ?? 0) + 1);
       }
-      return { processes, workers: { used: budget.activeWorkers, limit: limits.global },
+      return { processes, lostTerminals, workers: { used: budget.activeWorkers, limit: limits.global },
         acp: [...providers].map(provider => ({ provider, loaded: loaded.filter(c => c.provider === provider).length,
           limit: config.agents[provider]?.acpMaxLoaded ?? ACP_POOL_DEFAULTS.acpMaxLoaded, warm: loaded.filter(c => c.provider === provider && c.warm).length,
           ...(waiting.has(provider) && { waiting: waiting.get(provider), ...acp.waitInfo(provider) }) })),

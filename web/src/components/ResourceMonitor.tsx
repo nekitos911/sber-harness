@@ -1,14 +1,16 @@
 import { memorySignalMaxAge, readMemorySignal, resourceHealth, type MemorySignal } from '../lib/statusHealth'
 import { readResourceSample } from '../lib/resourceRequest'
-import { useEffect, useRef, useState } from 'react'
-import { Activity, ArrowDown, Bot, ChevronRight, RefreshCw, Settings2, SquareTerminal, TriangleAlert, X } from 'lucide-react'
+import { groupLocation, processGroups, terminalTargets } from '../lib/resourceProcesses'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, ArrowDown, ArrowUpRight, Bot, BrushCleaning, ChevronRight, FolderTree, RefreshCw, Settings2, Square, SquareTerminal, TriangleAlert, X } from 'lucide-react'
 import { api, errorText } from '../api'
-import { getState, openScreen, openSession, setState, useFeature, useStore } from '../store'
-import { basename } from '../lib/format'
+import { getState, openDialog, openScreen, openSession, openWorktreeOverview, setState, useFeature, useStore, wtKey } from '../store'
+import { basename, plural } from '../lib/format'
 import { acpWaitDetails } from '../lib/admission'
-import type { RuntimeResources as ResourceSnapshot, ResourceUsage } from '../types'
+import type { ResourceTerminal, RuntimeResources as ResourceSnapshot, ResourceUsage } from '../types'
 import './resource-monitor.css'
-import { Button, Popover } from './ui'
+import { SessionTabIcon, TerminalIcon } from './ToolIcons'
+import { Button, Dialog, Popover } from './ui'
 
 const fmt = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 })
 const ram = (n: number | null) => n == null ? '—' : n >= 1024 ** 3 ? fmt.format(n / 1024 ** 3) + ' ГиБ' : fmt.format(n / 1024 ** 2) + ' МиБ'
@@ -19,54 +21,110 @@ type RuntimeResources = ResourceSnapshot & { accessError?: { code: 'ACCESS_DENIE
 type Group = RuntimeResources['groups'][number]
 const retainedNotice = 'Нет подключений для безопасной выгрузки. Очередь сохранена.'
 
-function ProcessList({ groups, terminals, close }: { groups: Group[]; terminals: boolean; close: () => void }) {
+type StopRequest = { terminals: ResourceTerminal[]; location: string; lost?: true }
+type ConfirmStop = (request: StopRequest) => void
+
+function ProcessList({ groups, terminals, close, confirm }: {
+  groups: Group[]; terminals: boolean; close: () => void; confirm?: ConfirmStop
+}) {
   const sessions = useStore(st => st.sessions)
+  const trees = useStore(st => st.worktrees)
+  const projects = useStore(st => st.workspaces)
   const chats = new Map(sessions.map(s => [s.id, s]))
   const [sort, setSort] = useState<Metric>('bytes')
   const [query, setQuery] = useState('')
-  const search = query.trim().toLowerCase()
-  const compare = (a: ResourceUsage, b: ResourceUsage) => (b[sort] ?? -1) - (a[sort] ?? -1)
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const visible = processGroups(groups, chats, terminals, query, sort)
   const values = (row: ResourceUsage) => <><span>{cpu(row.cpu)}</span><span>{ram(row.bytes)}</span></>
-  const visible = groups.flatMap(group => {
-    const rows = (group.sessions ?? []).filter(row => !terminals || row.kind === 'terminal').sort(compare)
-    if (!terminals) return [{ ...group, sessions: rows }]
-    if (!rows.length) return []
-    const sum = (field: Metric) => rows.some(row => row[field] == null) ? null : rows.reduce((v, row) => v + row[field]!, 0)
-    return [{ ...group, sessions: rows, cpu: sum('cpu'), bytes: sum('bytes') }]
-  }).sort(compare)
-  const filtered = !search ? visible : visible.flatMap(group => {
-    if ([group.project, group.worktree].some(value => value?.toLowerCase().includes(search))) return [group]
-    const rows = group.sessions.filter(row => chats.get(row.id)?.title?.toLowerCase().includes(search))
-    return rows.length ? [{ ...group, sessions: rows }] : []
-  })
-  if (!visible.length) return <p className="process-empty">{terminals ? 'Нет открытых терминалов' : 'В проектах нет запущенных процессов'}</p>
-  return <section className="process-tree" aria-label="Процессы по проектам">
-    {(query || visible.length > 4 || visible.some(g => g.sessions.length > 5)) && <input className="input" type="search"
-      aria-label="Поиск по процессам" placeholder="Проект, папка или чат" value={query} onChange={e => setQuery(e.target.value)} />}
+  const copies = Object.values(trees).flat()
+  const roots = [...copies.map(w => w.path), ...projects.map(w => w.path)]
+  const unavailable = new Set(copies.filter(w => w.orphan || w.available === false).map(w => wtKey(w.path)))
+  const hasRows = groups.some(g => !terminals || g.sessions?.some(row => row.kind === 'terminal' && chats.get(row.id)?.status !== 'exited'))
+  if (!hasRows) return <p className="process-empty">{terminals ? 'Нет открытых терминалов' : 'В проектах нет запущенных процессов'}</p>
+  return <section className="process-tree" data-terminals={terminals || undefined} aria-label="Процессы по проектам">
+    <input className="input" type="search" aria-label="Поиск по процессам" placeholder={terminals ? 'Проект, папка или терминал' : 'Проект, папка или чат'}
+      value={query} onChange={e => { setQuery(e.target.value); setExpanded({}) }} />
     <div className="process-row process-head"><span>Проект и процесс</span>
       {(['cpu', 'bytes'] as const).map(field => <button key={field} type="button" aria-pressed={field === sort}
         onClick={() => setSort(field)}>{field === sort && <ArrowDown />}{field === 'cpu' ? 'ЦП' : 'Память'}</button>)}
     </div>
     <div className="process-list">
-      {!filtered.length && <p className="process-empty">Совпадений нет</p>}
-      {filtered.map(g => {
-        const name = g.worktree && basename(g.worktree)
+      {!visible.length && <p className="process-empty">Совпадений нет</p>}
+      {visible.map(g => {
+        const path = groupLocation(g, chats, roots)
+        const name = path && basename(path)
         const label = [g.project, name !== g.project && name].filter(Boolean).join(' / ') || 'Другая папка'
-        return <details key={JSON.stringify([g.project, g.worktree])} open={!!search || visible.length <= 4}>
-          <summary className="process-row" data-tip={g.worktree || label}>
-            <span><ChevronRight aria-hidden /><b className="ellipsis">{label}</b></span>{values(g)}
-          </summary>
-          {g.sessions.map(row => {
-            const chat = chats.get(row.id)
-            const Icon = row.kind === 'terminal' ? SquareTerminal : Bot
-            const title = chat?.title || (row.kind === 'terminal' ? 'Терминал' : 'Чат')
-            return <button key={row.id} type="button" className="process-row process-child" disabled={!chat}
-              data-tip={title} data-tip-trunc onClick={() => { close(); openSession(row.id) }}>
-              <span><Icon /><span className="ellipsis">{title}</span></span>{values(row)}
+        const key = JSON.stringify([g.project, g.worktree])
+        const open = expanded[key] ?? (!!query.trim() || visible.length <= 4)
+        const toggle = () => setExpanded(prev => ({ ...prev, [key]: !open }))
+        const location = path || label
+        const destination = path && !unavailable.has(wtKey(path)) ? path : null
+        const stop = (rows: Group['sessions'], title?: string) => {
+          if (!terminals) return null
+          const targets = terminalTargets(rows, chats)
+          const caption = title ? 'Завершить' : 'Завершить все'
+          return <button type="button" className="process-stop" aria-label={caption + ' · ' + (title || label)}
+            disabled={!confirm || !targets.length || (!title && !path)}
+            data-tip={!targets.length ? 'Нет подтверждения активного терминала' : !title && !path
+              ? 'У терминалов разные рабочие папки' : caption + ' · ' + (title || label)}
+            onClick={() => confirm?.({ terminals: targets, location })}><Square aria-hidden /><span>{caption}</span></button>
+        }
+        return <div key={key} className="process-group">
+          <div className="process-line">
+            <button type="button" className="process-toggle" aria-expanded={open} aria-label={(open ? 'Свернуть ' : 'Раскрыть ') + label}
+              onClick={toggle}><ChevronRight aria-hidden /></button>
+            <button type="button" className="process-row" data-tip={location} aria-label={destination ? 'Открыть рабочую копию ' + location : undefined}
+              onClick={() => { if (!destination) return toggle(); close(); openWorktreeOverview(destination) }}>
+              <span><b className="ellipsis">{label}</b>{destination && <ArrowUpRight className="process-go" aria-hidden />}</span>{values(g)}
             </button>
+            {stop(g.sessions)}
+          </div>
+          {open && g.sessions.map(row => {
+            const chat = chats.get(row.id)
+            const icon = chat?.kind === row.kind
+              ? chat.kind === 'terminal' ? <TerminalIcon session={chat} /> : <SessionTabIcon session={chat} />
+              : row.kind === 'terminal' ? <SquareTerminal aria-hidden /> : <Bot aria-hidden />
+            const title = chat?.title || (row.kind === 'terminal' ? 'Терминал' : 'Чат')
+            return <div key={row.id} className="process-line">
+              <button type="button" className="process-row process-child" disabled={!chat || chat.archived || chat.kind !== row.kind}
+                data-tip={title} data-tip-trunc onClick={() => {
+                  close()
+                  openSession(row.id)
+                  if (row.kind === 'terminal') requestAnimationFrame(() =>
+                    window.dispatchEvent(new CustomEvent('harness:focus-terminal', { detail: row.id })))
+                }}>
+                <span>{icon}<span className="ellipsis">{title}</span><ArrowUpRight className="process-go" aria-hidden /></span>{values(row)}
+              </button>
+              {stop([row], title)}
+            </div>
           })}
-        </details>
+        </div>
       })}
+    </div>
+  </section>
+}
+
+function Cleanup({ lost, close, confirm }: {
+  lost?: ResourceTerminal[]; close: () => void; confirm?: ConfirmStop
+}) {
+  return <section className="resource-cleanup" aria-label="Очистка">
+    <div>
+      <FolderTree aria-hidden />
+      <div>
+        <strong>Рабочие копии</strong>
+        <p>Проверьте изменения и выберите рабочие деревья для удаления.</p>
+        <Button size="sm" onClick={() => { close(); openDialog({ kind: 'wt-cleanup' }) }}>Просмотреть рабочие копии…</Button>
+      </div>
+    </div>
+    <div>
+      <SquareTerminal aria-hidden />
+      <div>
+        <strong>Потерянные терминалы{lost && <span className="num"> · {lost.length}</span>}</strong>
+        <p>{!lost ? 'Нет данных о потерянных терминалах.' : lost.length
+          ? 'У этих терминалов нет связанной сессии Harness.' : 'Терминалов без связанной сессии нет.'}</p>
+        {!!lost?.length && <Button size="sm" disabled={!confirm} onClick={() =>
+          confirm?.({ terminals: lost, location: 'Потерянные терминалы', lost: true })}>Завершить все…</Button>}
+      </div>
     </div>
   </section>
 }
@@ -118,8 +176,8 @@ function Memory({ r, desktop }: { r: RuntimeResources; desktop?: ResourceUsage |
   </section>
 }
 
-function Readings({ r, desktop, terminals, providerWait, close }: {
-  r: RuntimeResources; desktop?: ResourceUsage | null; terminals: boolean; providerWait: boolean; close: () => void
+function Readings({ r, desktop, terminals, providerWait, close, confirm }: {
+  r: RuntimeResources; desktop?: ResourceUsage | null; terminals: boolean; providerWait: boolean; close: () => void; confirm?: ConfirmStop
 }) {
   const budget = useStore(s => s.executionBudget)
   const settings = useStore(s => s.settings?.orchestration)
@@ -141,7 +199,7 @@ function Readings({ r, desktop, terminals, providerWait, close }: {
         <span>{info.action}</span>
       </div>
     })}
-    <ProcessList key={String(terminals)} groups={r.groups} terminals={terminals} close={close} />
+    <ProcessList key={String(terminals)} groups={r.groups} terminals={terminals} close={close} confirm={confirm} />
     {!terminals && <details className="process-limits">
       <summary><ChevronRight aria-hidden />Активные задачи {used ?? '—'}{limit != null && ' из ' + limit} · в очереди {queued ?? '—'}</summary>
       {!!r.memoryBudgetBytes && <p>Бюджет ограничивает новые запуски. Уже запущенные процессы могут превысить его.</p>}
@@ -157,11 +215,16 @@ function Readings({ r, desktop, terminals, providerWait, close }: {
 export function ResourceMonitor() {
   const anchor = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
-  const [terminals, setTerminals] = useState(false)
+  const [tab, setTab] = useState<'resources' | 'terminals' | 'cleanup'>('resources')
+  const [stop, setStop] = useState<(StopRequest & { titles: Map<string, string> }) | null>(null)
   const [refresh, setRefresh] = useState(0)
   const [sample, setSample] = useState<{ data: RuntimeResources; desktop?: ResourceUsage | null } | null>(null)
   const [memory, setMemory] = useState<MemorySignal | null>(null)
   const data = sample?.data
+  const terminalIds = useMemo(() => new Set(data?.groups.flatMap(g =>
+    (g.sessions ?? []).filter(row => row.kind === 'terminal').map(row => row.id))), [data])
+  const terminalCount = useStore(st => !terminalIds.size ? 0 : terminalIds.size -
+    st.sessions.filter(s => s.status === 'exited' && terminalIds.has(s.id)).length, open)
   const canReclaim = useFeature('memory-reclaim')
   const paused = useStore(s => Object.values(s.executionBudget?.waitReasons ?? {}).includes('paused'))
   const providerWait = useStore(s => !s.executionBudget?.waitReasons || Object.values(s.executionBudget.waitReasons).includes('provider'))
@@ -200,6 +263,27 @@ export function ResourceMonitor() {
   }
   const [measured, setMeasured] = useState('')
   const [failed, setFailed] = useState(false)
+  const confirm: ConfirmStop | undefined = connected && !failed && !busy ? request => {
+    const titles = new Map(getState().sessions.map(s => [s.id, s.title]))
+    setStop({ ...request, titles })
+  } : undefined
+  async function stopTerminals() {
+    if (!stop || !confirm) return
+    setBusy(true)
+    setNotice('')
+    setFailure('')
+    try {
+      const { requested } = await api<{ requested: number }>('POST', '/runtime/terminals/stop',
+        { terminals: stop.terminals, ...(stop.lost && { lost: true }) })
+      setNotice(`Завершение запрошено для ${requested} ${plural(requested, 'терминала', 'терминалов', 'терминалов')}.`)
+    } catch (e) {
+      setFailure(errorText(e))
+    } finally {
+      setStop(null)
+      setBusy(false)
+      setRefresh(n => n + 1)
+    }
+  }
   const measuringWindow = useRef(false)
   useEffect(() => {
     if (connected) return
@@ -246,7 +330,8 @@ export function ResourceMonitor() {
     void read()
     return () => { closed = true; request.abort(); clearTimeout(timer) }
   }, [open, connected, refresh])
-  const close = () => { setOpen(false); setSample(null); setMeasured(''); setFailed(false); setNotice(''); setFailure('') }
+  const close = () => { setOpen(false); setStop(null); setSample(null); setMeasured(''); setFailed(false); setNotice(''); setFailure('') }
+  const selectTab = (next: typeof tab) => { setTab(next); setNotice('') }
   const budget = useStore(s => s.executionBudget)
   const limits = useStore(s => s.settings?.orchestration)
   const now = Date.now()
@@ -258,24 +343,26 @@ export function ResourceMonitor() {
       aria-expanded={open} aria-haspopup="dialog" onClick={() => open ? close() : setOpen(true)}><Activity aria-hidden /><span>Ресурсы</span></button>
     <Popover anchor={anchor} open={open} onClose={close} placement="top-end" label="Ресурсы" className="sb-mcp-pop resource-pop">
       <div className="process-nav">
-        <button type="button" aria-pressed={!terminals} onClick={() => setTerminals(false)}><Activity />Ресурсы</button>
-        <button type="button" aria-pressed={terminals} onClick={() => setTerminals(true)}><SquareTerminal />Терминалы
-          {data && ' ' + data.groups.reduce((n, group) => n + (group.sessions ?? []).filter(s => s.kind === 'terminal').length, 0)}</button>
+        <button type="button" aria-pressed={tab === 'resources'} onClick={() => selectTab('resources')}><Activity aria-hidden />Ресурсы</button>
+        <button type="button" aria-pressed={tab === 'terminals'} onClick={() => selectTab('terminals')}><SquareTerminal aria-hidden />Терминалы
+          {data && <span className="num">{terminalCount}</span>}</button>
+        <button type="button" aria-pressed={tab === 'cleanup'} onClick={() => selectTab('cleanup')}><BrushCleaning aria-hidden />Очистка</button>
         <span className="grow" />
         <button type="button" className="icon-btn" aria-label="Обновить" data-tip={measured ? 'Обновлено в ' + measured : 'Обновить'} onClick={() => { setNotice(''); setRefresh(n => n + 1) }}><RefreshCw /></button>
         <button type="button" className="icon-btn" aria-label="Закрыть" onClick={() => { close(); anchor.current?.focus() }}><X /></button>
       </div>
       <div className="resource-body">
-        {!terminals && (panelHealth.tone === 'error' || panelHealth.tone === 'warning') &&
+        {tab === 'resources' && (panelHealth.tone === 'error' || panelHealth.tone === 'warning') &&
           <p className="resource-health-summary" data-tone={panelHealth.tone} role="status">{panelHealth.text}</p>}
-        {!terminals && paused && <div className="resource-pressure">
+        {tab === 'resources' && paused && <div className="resource-pressure">
           <span>Фоновые запуски на паузе</span>
           <Button size="sm" disabled={!connected || busy} onClick={() => void resumeQueues()}
             tip="Продолжить очереди сообщений и проверки во всех чатах">Возобновить все очереди</Button>
         </div>}
         {failed && <p className="resource-pressure" role="status">Данные не обновились. {data && measured && `Последний замер в ${measured}. `}Следующая попытка через 4 с.</p>}
-        {!data && !failed && <p className="process-empty" role="status">Получаем данные системы…</p>}
-        {open && data && <Readings r={data} desktop={sample.desktop} terminals={terminals} providerWait={providerWait} close={close} />}
+        {tab === 'cleanup' ? <Cleanup lost={failed ? undefined : data?.lostTerminals} close={close} confirm={confirm} />
+          : data ? <Readings r={data} desktop={sample.desktop} terminals={tab === 'terminals'} providerWait={providerWait} close={close} confirm={confirm} />
+            : !failed && <p className="process-empty" role="status">Получаем данные системы…</p>}
       </div>
       <footer className="resource-actions">
         {notice && (notice !== retainedNotice || providerWait) && <p role="status">{notice}</p>}
@@ -292,6 +379,18 @@ export function ResourceMonitor() {
           </Button>}
         </div>
       </footer>
+      {stop && <Dialog title={`Завершить ${stop.terminals.length} ${plural(stop.terminals.length, 'терминал', 'терминала', 'терминалов')}?`}
+        submitLabel="Завершить" danger busy={busy} lockWhileBusy disabled={!connected || failed || !data}
+        onSubmit={() => void stopTerminals()} onClose={() => setStop(null)}>
+        <p>{stop.location}</p>
+        <ul className="resource-stop-list">
+          {stop.terminals.map(({ id }) => <li key={id}>
+            {!stop.lost && <strong>{stop.titles.get(id) || 'Терминал'}</strong>}
+            <code>{id}</code>
+          </li>)}
+        </ul>
+        <p>Команды в этих терминалах прервутся. Несохранённые данные могут быть потеряны.{!stop.lost && ' История сохранится.'}</p>
+      </Dialog>}
     </Popover>
   </>
 }

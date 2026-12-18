@@ -385,7 +385,7 @@ export interface Session {
   tokensOut: number
   tokenTrackingSince?: number
   incompleteTurn?: number
-  incompleteReason?: 'file_arguments' | 'tool_error'
+  incompleteReason?: 'file_arguments' | 'tool_error' | 'plan_review'
   tokenUsagePartial?: boolean
   tokensCacheInput?: number // portion of the input with a provider cache measurement
   tokensCacheRead?: number
@@ -671,6 +671,7 @@ export interface Integrations {
 
 export interface ResourceUsage { cpu: number | null; bytes: number | null }
 export interface ResourceProcess { pid: number; startedAt: number }
+export interface ResourceTerminal { id: string; stopToken: string }
 export interface RuntimeResources {
   memoryBudgetBytes?: number
   memoryUsedBytes?: number | null
@@ -683,8 +684,9 @@ export interface RuntimeResources {
   groups: (ResourceUsage & {
     project: string | null
     worktree: string | null
-    sessions: (ResourceUsage & { id: string; kind: 'chat' | 'terminal' })[]
+    sessions: (ResourceUsage & { id: string; kind: 'chat' | 'terminal'; stopToken?: string })[]
   })[]
+  lostTerminals?: ResourceTerminal[]
   accounted: ResourceProcess[]
   workers: { used: number; limit: number }
   acp: { provider: string; loaded: number; limit: number; warm: number

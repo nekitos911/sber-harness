@@ -349,6 +349,17 @@ for (const loadSession of [true, false]) test('dynamic MCP preserves an active A
 
 test('shared contracts address admitted producers and consumers across Git worktrees and repositories via MCP stdio', async t => {
   const { h, state, root, alpha, beta, submit } = await setup(t);
+  // Keep the local worker's lease until the test submits its report, regardless of MCP startup time.
+  const release = path.join(h.dataDir, 'local-report-accepted');
+  h.srv.config.agents.mock.command = [process.execPath, '--input-type=module', '-e', `
+    import { existsSync } from 'node:fs';
+    import { setTimeout as wait } from 'node:timers/promises';
+    if (process.argv.some(arg => arg.includes('#await-local-report'))) {
+      console.log(JSON.stringify({ type: 'init', session_id: process.env.HARNESS_SESSION_ID }));
+      while (!existsSync(${JSON.stringify(release)})) await wait(25);
+      console.log(JSON.stringify({ type: 'result', status: 'success' }));
+    } else await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)});
+  `, '--', 'mock-agent'];
   const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
     prompt: 'Implement shared API contract across both services\n#hang 60000', workspaceIds: [alpha.id, beta.id] })).body;
   h.srv.config.mcpServers.catalogFixture = { agentEnabled: true, url:'http://127.0.0.1:1/discovery-only' };
@@ -367,13 +378,14 @@ test('shared contracts address admitted producers and consumers across Git workt
     id, workspaceId: ws.id, access, goal: 'Inspect the shared API fixture\n#hang 60000',
     acceptance: ['contract checked'], ...(access === 'write' && { writePaths: ['response.json'] }),
   }));
-  nodes[1].goal = 'Inspect the local API\n#hang 10000\n#done local API checked';
+  nodes[1].goal = 'Inspect the local API\n#await-local-report';
   nodes.push({ ...nodes[2], id: 'later', dependencies: ['local'] });
   const submitted = await submit(owner.id, nodes);
   assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
   const active = await waitFor(async () => {
     const all = (await state()).sessions.filter(s => s.pid && s.mcpLease);
-    return all.filter(s => s.parentId === owner.id && s.plan).length === 3 && all;
+    return all.some(s => s.id === owner.id) && all.filter(s => s.parentId === owner.id && s.plan).length === 3 &&
+      all.some(s => s.plan?.nodeId === 'local' && s.externalSessionId === s.id) && all;
   }, { timeout: 30000, what: 'three admitted workers on two Git repositories' });
   const [writer, local, client] = nodes.map(n => active.find(s => s.plan?.nodeId === n.id));
   const token = s => deriveMcpToken(h.srv.token, s.id, s.mcpLease.id);
@@ -427,6 +439,7 @@ test('shared contracts address admitted producers and consumers across Git workt
   assert.deepEqual(peer.git.changes.map(f => f.path), ['response.json']);
   assert.ok(peer.git.observedAt && peer.git.head);
   const adjacent = await http(local, 'worktree_peers', { scope: 'team', session_id: writer.id });
+  assert.equal(adjacent.status, 200, JSON.stringify(adjacent.body));
   assert.equal(adjacent.body.members[0].git.sameRepository, true);
   assert.equal(adjacent.body.members[0].git.sameWorktree, false);
   const request = { to: writer.id, subtype: 'read_request', body: 'Read the response shape and send the field name', plan_revision };
@@ -459,6 +472,10 @@ test('shared contracts address admitted producers and consumers across Git workt
   const settled = await http(local, 'worker_done', { status: 'done', summary: 'Inspected local API',
     attemptId: local.plan.attemptId, criteria: nodes[1].acceptance });
   assert.equal(settled.status, 200, JSON.stringify(settled.body));
+  fs.writeFileSync(release, '');
+  const finished = await waitFor(async () => (await state()).sessions.find(s => s.id === local.id &&
+    s.finishedAt && !s.pid && !s.turnClosing), { what: 'local participant exited after worker_done' });
+  assert.ok(['idle', 'done'].includes(finished.status), finished.status);
   const late = await waitFor(async () => (await state()).sessions.find(s => s.plan?.nodeId === 'later' && s.pid && s.mcpLease),
     { timeout: 25000, what: 'dependent receives the already confirmed contract' }).catch(async error => {
     const snapshot = (await http(coordinator, 'plan_status', {})).body;

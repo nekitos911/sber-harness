@@ -130,6 +130,7 @@ let bundle;
 try {
   bundle = await rolldown({
     cwd: root, input: entry,
+    moduleTypes: { '.svg': 'dataurl' },
     checks: { moduleLevelDirective: false },
     transform: { jsx: 'react-jsx', define: { 'process.env.NODE_ENV': JSON.stringify('production') } },
     plugins: [{

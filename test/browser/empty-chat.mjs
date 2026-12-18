@@ -303,7 +303,18 @@ try {
             (el.getAttribute('aria-label')?.startsWith('Начать чат · ') || ['Новый чат', 'Начать работу'].includes(el.textContent.trim())));
           return index >= 0 && { index };
         }, selector));
-        if (!bench && !useHomeButton && kind === 'root') await checkQuickPanel();
+        if (!bench && !useHomeButton && kind === 'root') {
+          await until('local icons for every installed terminal, including before native extraction', () => evaluate(async () => {
+            const profiles = (await import('/src/store.ts')).getState().shellProfiles;
+            const buttons = [...document.querySelectorAll('.quick-tab-tools button')];
+            if (!profiles.length) return buttons.some(b => b.getAttribute('aria-label') === 'Новый терминал');
+            return profiles.every(profile => {
+              const button = buttons.find(b => b.getAttribute('aria-label') === 'Терминал · ' + profile.label);
+              return button?.querySelector('img')?.naturalWidth > 0;
+            });
+          }));
+          await checkQuickPanel();
+        }
         const before = !bench && !useHomeButton ? (await app.api('GET', '/api/state')).body.sessions : null;
         const previousTrace = await read(trace);
         const mcpBefore = mcpCalls;
@@ -2912,7 +2923,9 @@ async function verifyResourceRefresh(_server, evaluate) {
         reload();
         if (mode === 'desktop') {
           const fresh = await until(() => current() && current() !== prior, 1700);
-          const resumed = await until(() => reads >= 3, 4750);
+          // A started request is not a rendered sample. Release the old IPC only after the new reading is visible.
+          const second = current();
+          const resumed = await until(() => reads >= 3 && current() && current() !== second && current() !== prior, 4750);
           const beforeLate = current();
           finish();
           await wait(100);

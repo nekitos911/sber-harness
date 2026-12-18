@@ -287,9 +287,15 @@ export function createRuntimeControl({ store, config, sessions, getUrl, shutdown
           // OS samples can be cached across a change in the queue. A scan
           // started for admission also wakes the queue when it completes.
           if (measurement) await awaitMeasurement();
-          const { workers, acp, checks, executionQueued } = sessions.resourceState();
-          return { ...sample, workers, acp, checks, executionQueued, waiting: pendingNodes(currentPlans()) };
+          const { workers, acp, checks, executionQueued, lostTerminals } = sessions.resourceState();
+          return { ...sample, workers, acp, checks, executionQueued, lostTerminals, waiting: pendingNodes(currentPlans()) };
         });
+      });
+      route('POST', '/api/runtime/terminals/stop', ({ req, body }) => {
+        if (!local(req) || req.headers?.['x-harness-session'] !== undefined) fail(403, 'Управление доступно только локальному владельцу');
+        if (closed || stopping || updating || mode === 'shutting_down') fail(409, 'Harness останавливается');
+        try { return sessions.stopTerminals(body); }
+        finally { resources.invalidate(); }
       });
       route('POST', '/api/runtime/reclaim-memory', ({ req }) => {
         if (!local(req)) fail(403, 'Управление доступно только локальному владельцу');
