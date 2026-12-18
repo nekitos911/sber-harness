@@ -31,6 +31,23 @@ export function rmrf(dir) {
   } catch {}
 }
 
+// The provider must stay alive until the test submits worker_done on its behalf.
+export function reportGate(t) {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const release = path.join(dir, 'report-accepted');
+  const command = [process.execPath, '--input-type=module', '-e', `
+    import { existsSync } from 'node:fs';
+    import { setTimeout as wait } from 'node:timers/promises';
+    if (process.argv.some(arg => arg.includes('#await-local-report')) && !existsSync(${JSON.stringify(release)})) {
+      console.log(JSON.stringify({ type: 'init', session_id: process.env.HARNESS_SESSION_ID }));
+      while (!existsSync(${JSON.stringify(release)})) await wait(25);
+      console.log(JSON.stringify({ type: 'result', status: 'success' }));
+    } else await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)});
+  `, '--', 'mock-agent'];
+  return { command, release: () => fs.writeFileSync(release, '') };
+}
+
 export const gitIn = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
 
 /** git repo on branch `develop` with one commit (README.md). */

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { gitIn, makeRepo, reportGate, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 async function setup(t, holdLead = true, approvalMode = 'auto', followThrough = false, command) {
   const temp = tmpDir();
@@ -419,11 +419,12 @@ test('a full-access step can save supplementary files and prove them with its re
 });
 
 test('a dependent reviewer reads accepted output versions, including supplementary files, without choosing a folder', async t => {
-  const x = await setup(t);
+  const gate = reportGate(t);
+  const x = await setup(t, true, 'auto', false, gate.command);
   const workspaceId = (await x.state()).workspaces.find(w => w.isGit).id;
   const report = 'reports/a/report.md', raw = 'reports/validation/data.json';
   const plan = await x.tool(x.owner, 'submit_plan', { scopeFromNodes: true, nodes: [
-    { id: 'writer', workspaceId, access: 'write', writePaths: [report], goal: 'Prepare result #hang 2100', acceptance: ['report'] },
+    { id: 'writer', workspaceId, access: 'write', writePaths: [report], goal: 'Prepare result #await-local-report', acceptance: ['report'] },
     { id: 'review', workspaceId, access: 'read', teamRole: 'reviewer', dependencies: ['writer'],
       goal: 'Verify the report #hang 30000', acceptance: ['checked'] },
   ] });
@@ -435,7 +436,10 @@ test('a dependent reviewer reads accepted output versions, including supplementa
   for (const [file, text] of [[report, 'checked'], [raw, '{"count":8}']]) {
     assert.equal((await x.op({ action: 'write', path: file, text }, author.id)).status, 200);
   }
-  assert.equal((await finish(author, 'report')).body.verifiedFiles, 2);
+  const done = await finish(author, 'report');
+  assert.equal(done.body.state, 'accepted', JSON.stringify(done.body));
+  assert.equal(done.body.verifiedFiles, 2);
+  gate.release();
   const reviewer = await member('review');
   const op = (action, file, args = {}) => x.op({ action, zone: 'output', path: file, ...args }, reviewer.id);
   fs.writeFileSync(path.join(x.reports, 'private.txt'), 'unrelated');
@@ -504,10 +508,11 @@ test('the next assignment can recover a declared report left in a failed worktre
 });
 
 test('a read-only contributor can share supplementary outputs with a dependent reviewer', async t => {
-  const x = await setup(t);
+  const gate = reportGate(t);
+  const x = await setup(t, true, 'auto', false, gate.command);
   const workspaceId = (await x.state()).workspaces.find(w => w.isGit).id;
   const created = await x.tool(x.owner, 'submit_plan', { scopeFromNodes: true, nodes: [
-    { id: 'inspect', workspaceId, access: 'read', goal: 'Read contract #hang 2300', acceptance: ['collected'] },
+    { id: 'inspect', workspaceId, access: 'read', goal: 'Read contract #await-local-report', acceptance: ['collected'] },
     { id: 'review', workspaceId, access: 'read', teamRole: 'reviewer', dependencies: ['inspect'],
       goal: 'Check the result #hang 30000', acceptance: ['reviewed'] },
   ] });
@@ -518,6 +523,7 @@ test('a read-only contributor can share supplementary outputs with a dependent r
   assert.equal((await x.op(input, reader.id)).status, 200);
   const done = await x.tool(reader.id, 'worker_done', { status: 'done', attemptId: reader.plan.attemptId, criteria: ['collected'], summary: 'collected' });
   assert.equal(done.body.state, 'accepted', JSON.stringify(done.body));
+  gate.release();
   const reviewer = await member('review');
   assert.equal((await x.op({ action: 'read', zone: 'output', path: input.path }, reviewer.id)).body.content, input.text);
   assert.equal((await x.op(input, reviewer.id)).status, 403);

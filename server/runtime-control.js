@@ -1,9 +1,11 @@
 import { createHmac, randomUUID } from 'node:crypto';
-import { writeSync } from 'node:fs';
+import { readFileSync, writeSync } from 'node:fs';
+import path from 'node:path';
 import { createResourceMonitor } from './resource-monitor.js';
 import { memoryBudgetBytes } from './execution-admission.js';
 import { accessError } from './access-errors.js';
 import { pendingMutations } from './integrations/mutations.js';
+import { isAlive } from './runner.js';
 
 // Attach only in the standalone server. Do not intercept errors, log
 // exception text, touch the database, or schedule work on the way out.
@@ -34,6 +36,31 @@ export function localOrigin(value) {
         url.port && url.origin === value) return url.origin;
   } catch {}
   return null;
+}
+
+export function readRuntimeRecord(dataDir) {
+  try { return JSON.parse(readFileSync(path.join(dataDir, 'server.json'), 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return null; throw error; }
+}
+
+export async function readRuntimeHealth(dataDir, record, { challenge, timeoutMs = 6000 } = {}) {
+  if (!localOrigin(record?.url) || !Number.isSafeInteger(record.pid) || record.pid <= 0) return null;
+  const signal = AbortSignal.timeout(timeoutMs);
+  let health;
+  try {
+    const url = record.url + '/api/health' + (challenge ? '?challenge=' + challenge : '');
+    const response = await fetch(url, { redirect: 'error', signal });
+    health = await response.json();
+  } catch { /* Recheck ownership even if the old listener disconnected. */ }
+  const current = readRuntimeRecord(dataDir);
+  if (!current) return null;
+  if (current.pid !== record.pid || current.url !== record.url) {
+    throw new Error('Сервер изменился во время проверки. Повторите проверку состояния.');
+  }
+  if (signal.aborted && isAlive(record.pid)) {
+    throw new DOMException('Фоновый процесс Harness не ответил вовремя. Повторите проверку состояния.', 'TimeoutError');
+  }
+  return health?.ok === true && health.pid === record.pid ? health : null;
 }
 
 export function runtimeProof(token, challenge, { pid, instanceId, dataDir, url }) {

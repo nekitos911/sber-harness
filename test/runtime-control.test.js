@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { ensureRuntime, inspectRuntime } from '../scripts/background.js';
 import { CODE_ROOT } from '../server/config.js';
 import { startServer } from '../server/index.js';
+import { runtimeProof } from '../server/runtime-control.js';
 import { createStore } from '../server/store.js';
 import { tmpDir, rmrf, waitFor, waitPidGone } from './helpers.js';
 
@@ -198,6 +199,64 @@ for (const agent of ['mock', 'acpfixture']) {
     if (agent === 'acpfixture') assert.equal(restarted.unknown, 1);
   });
 }
+
+async function delayedHealth(t, beforeReply, pid = process.pid) {
+  const dataDir = tmpDir();
+  const file = path.join(dataDir, 'server.json');
+  const token = 'slow-health-fixture';
+  const server = http.createServer(async (req, res) => {
+    const challenge = new URL(req.url, runtime.url).searchParams.get('challenge');
+    await beforeReply(file, res);
+    if (!res.destroyed) res.end(JSON.stringify({ ok: true, ...runtime, proof: runtimeProof(token, challenge, runtime) }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+    rmrf(dataDir);
+  });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const runtime = { url, dataDir, pid, instanceId: 'original', ready: true };
+  fs.writeFileSync(file, JSON.stringify({ url, pid: runtime.pid }));
+  fs.writeFileSync(path.join(dataDir, 'token'), token);
+  return runtime;
+}
+
+test('фоновая проверка узнаёт занятый Runtime при ответе дольше секунды', async t => {
+  const runtime = await delayedHealth(t, () => sleep(1300));
+  assert.deepEqual(await inspectRuntime(runtime.dataDir), runtime);
+});
+
+test('прямой запуск не занимает каталог другого процесса при медленном ответе', async t => {
+  const { dataDir } = await delayedHealth(t, () => sleep(1300), process.ppid);
+  const start = startServer({ dataDir, port: 0, configOverrides: { mcpServersFrom: null, history: { adopt: false } } });
+  await assert.rejects(start.then(server => server.close()), { code: 'ELOCKED' });
+});
+
+test('таймаут проверки живого Runtime не означает, что каталог свободен', async t => {
+  const runtime = await delayedHealth(t, () => sleep(300));
+  await assert.rejects(inspectRuntime(runtime.dataDir, { timeoutMs: 70 }), { name: 'TimeoutError' });
+});
+
+for (const outcome of ['ответ', 'обрыв', 'таймаут']) {
+  test('после смены Runtime результат проверки прежнего процесса устарел — ' + outcome, async t => {
+    const runtime = await delayedHealth(t, (file, res) => {
+      fs.writeFileSync(file, JSON.stringify({ url: 'http://127.0.0.1:1', pid: process.pid }));
+      if (outcome === 'обрыв') res.destroy();
+      if (outcome === 'таймаут') return sleep(800);
+    });
+    await assert.rejects(inspectRuntime(runtime.dataDir, { timeoutMs: 400 }), /изменился/);
+  });
+}
+
+test('прямой запуск не блокируется ответом процесса, уже освободившего каталог', async t => {
+  const { dataDir } = await delayedHealth(t, file => fs.unlinkSync(file), process.ppid);
+  const server = await startServer({ dataDir, port: 0, configOverrides: { mcpServersFrom: null, history: { adopt: false } } });
+  try {
+    assert.equal((await inspectRuntime(dataDir)).pid, process.pid);
+  } finally { await server.close(); }
+});
 
 test('a stale record naming a live unrelated listener never receives the owner token', async t => {
   const dir = tmpDir();

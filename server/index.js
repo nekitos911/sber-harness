@@ -17,7 +17,7 @@ import { WebSocketServer } from 'ws';
 import { observeLocalUi } from './ui-build.js';
 import { ACP_POOL_DEFAULTS, validAcpLimit, loadConfig, CODE_ROOT, deepMerge, readJsonFile, findLiteralSecrets, expandHome, normalizeModels, appVersion, effectiveTransport } from './config.js';
 import { createStore, writeAtomic } from './store.js';
-import { createRuntimeControl, localOrigin, monitorRuntimeExit, runtimeProof } from './runtime-control.js';
+import { createRuntimeControl, monitorRuntimeExit, readRuntimeHealth, readRuntimeRecord, runtimeProof } from './runtime-control.js';
 import { validMemoryBudget } from './execution-admission.js';
 import { createBus } from './bus.js';
 import { attachLiveStreams } from './live-streams.js';
@@ -166,7 +166,7 @@ export async function startServer(opts = {}) {
     console.warn(`\n!!! WARNING: config values look like literal credentials: ${literal.join(', ')}\n!!! Move them to the secrets file (${secretsFile(config)}) and reference them as $secret:<scope>/<name>.\n`);
   }
   const serverJson = path.join(config.dataDir, 'server.json');
-  await assertSingleInstance(serverJson, config.dataDir);
+  await assertSingleInstance(config.dataDir);
   const crashed = fs.existsSync(serverJson); // a clean shutdown removes it
   let store;
   try { store = createStore(config.dataDir); }
@@ -1788,23 +1788,12 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   return service;
 }
 
-/**
- * One harness per data dir. A live pid in <dataDir>/server.json is a conflict only if that harness answers
- * /api/health as that pid within 1 s; otherwise the lock is stale (crash, reused pid) and is taken over.
- */
-async function assertSingleInstance(serverJson, dataDir) {
-  let other;
-  try {
-    other = JSON.parse(fs.readFileSync(serverJson, 'utf8'));
-  } catch {
-    return;
-  }
-  if (!Number.isSafeInteger(other?.pid) || other.pid <= 0 || other.pid === process.pid || !isAlive(other.pid) || !localOrigin(other.url)) return;
-  let health = null;
-  try {
-    health = await (await fetch(`${other.url}/api/health`, { signal: AbortSignal.timeout(1000), redirect: 'error' })).json();
-  } catch {}
-  if (health?.ok !== true || health.pid !== other.pid) return;
+/** A reused PID alone cannot establish that the directory is still in use. */
+async function assertSingleInstance(dataDir) {
+  const other = readRuntimeRecord(dataDir);
+  if (!Number.isSafeInteger(other?.pid) || other.pid <= 0 || other.pid === process.pid || !isAlive(other.pid)) return;
+  const health = await readRuntimeHealth(dataDir, other);
+  if (!health) return;
   if (health.dataDir != null && (typeof health.dataDir !== 'string' || !samePath(health.dataDir, dataDir))) return;
   throw Object.assign(new Error(`Другой harness (pid ${other.pid}, ${other.url}) уже работает с ${dataDir}. Остановите его или используйте другой dataDir.`), { code: 'ELOCKED' });
 }

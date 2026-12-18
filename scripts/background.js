@@ -8,24 +8,15 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CODE_ROOT } from '../server/config.js';
 import { desktopConfig } from './desktop-config.js';
-import { localOrigin, runtimeProof } from '../server/runtime-control.js';
+import { readRuntimeHealth, readRuntimeRecord, runtimeProof } from '../server/runtime-control.js';
 import { samePath } from '../server/workspace-paths.js';
 
-function readRecord(dataDir) {
-  try { return JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return null; throw error; }
-}
-
-export async function inspectRuntime(dataDir, { timeoutMs = 1000 } = {}) {
-  const record = readRecord(dataDir);
-  if (!localOrigin(record?.url) || !Number.isSafeInteger(record.pid) || record.pid <= 0) return null;
+export async function inspectRuntime(dataDir, { timeoutMs } = {}) {
+  const record = readRuntimeRecord(dataDir);
+  if (!record) return null;
   const challenge = randomBytes(16).toString('hex');
-  let health;
-  try {
-    const response = await fetch(record.url + '/api/health?challenge=' + challenge, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
-    health = await response.json();
-  } catch { return null; }
-  if (health?.ok !== true || record.pid !== health.pid || typeof health.dataDir !== 'string') return null;
+  const health = await readRuntimeHealth(dataDir, record, { challenge, timeoutMs });
+  if (typeof health?.dataDir !== 'string') return null;
   const token = fs.readFileSync(path.join(dataDir, 'token'), 'utf8').trim();
   if (record.url !== health.url || typeof health.instanceId !== 'string' || health.proof !== runtimeProof(token, challenge, health)) {
     if (!samePath(health.dataDir, dataDir)) return null;
@@ -58,7 +49,10 @@ export async function ensureRuntime({ dataDir, root = CODE_ROOT, node = process.
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     if (spawnError) throw spawnError;
-    const runtime = await inspectRuntime(dataDir);
+    const runtime = await inspectRuntime(dataDir).catch(error => {
+      if (error.name !== 'TimeoutError' || Date.now() >= deadline) throw error;
+      return null;
+    });
     if (runtime?.ready) return runtime;
     if ((child?.exitCode != null || child?.signalCode) && !runtime && !fs.existsSync(path.join(dataDir, '.store-writer'))) break;
     await sleep(200);
@@ -89,7 +83,7 @@ async function main([command = 'status', ...argv]) {
   for (let i = 0; i < 80; i++) {
     await sleep(250);
     // The listener closes before the store. Wait for the owner's final cleanup, not a health timeout.
-    const current = readRecord(dataDir);
+    const current = readRuntimeRecord(dataDir);
     if (!current || current.pid !== runtime.pid || current.url !== runtime.url) { console.log('Остановлен.'); return; }
   }
   throw new Error('Остановка ещё не завершена.');

@@ -126,9 +126,7 @@ export async function serve({ root, argv = [], electron, env = process.env }) {
   if (icon && app.dock) app.dock.setIcon(icon);
   try {
     const { inspectRuntime } = await import('./background.js');
-    // The launcher already waited for readiness. Allow a busy Runtime time to
-    // answer the shell's independent identity check before showing an error.
-    const runtime = await inspectRuntime(dataDir, { timeoutMs: 6000 });
+    const runtime = await inspectRuntime(dataDir);
     if (!runtime?.ready) throw new Error('Сервер не подтвердил готовность.');
     lifecycle = desktopLifecycle({ api, runtime, icon, show: () => showWindow(BrowserWindow, shell, runtime.url, { preload: path.join(root, 'scripts', 'desktop-preload.js'), icon, dialog }) });
     lifecycle.open();

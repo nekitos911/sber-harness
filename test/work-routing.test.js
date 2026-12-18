@@ -6,7 +6,7 @@ import { addWorktree, worktrees } from '../server/git.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { createMcpManager, toolResultValue } from '../server/mcp-client.js';
 import { teamClaimEvidence, teamIntegrationEvidence } from '../server/orchestration.js';
-import { makeRepo, gitIn, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { makeRepo, gitIn, reportGate, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 async function setup(t) {
   const temp = tmpDir();
@@ -349,17 +349,8 @@ for (const loadSession of [true, false]) test('dynamic MCP preserves an active A
 
 test('shared contracts address admitted producers and consumers across Git worktrees and repositories via MCP stdio', async t => {
   const { h, state, root, alpha, beta, submit } = await setup(t);
-  // Keep the local worker's lease until the test submits its report, regardless of MCP startup time.
-  const release = path.join(h.dataDir, 'local-report-accepted');
-  h.srv.config.agents.mock.command = [process.execPath, '--input-type=module', '-e', `
-    import { existsSync } from 'node:fs';
-    import { setTimeout as wait } from 'node:timers/promises';
-    if (process.argv.some(arg => arg.includes('#await-local-report'))) {
-      console.log(JSON.stringify({ type: 'init', session_id: process.env.HARNESS_SESSION_ID }));
-      while (!existsSync(${JSON.stringify(release)})) await wait(25);
-      console.log(JSON.stringify({ type: 'result', status: 'success' }));
-    } else await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)});
-  `, '--', 'mock-agent'];
+  const localReport = reportGate(t);
+  h.srv.config.agents.mock.command = localReport.command;
   const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: root.path,
     prompt: 'Implement shared API contract across both services\n#hang 60000', workspaceIds: [alpha.id, beta.id] })).body;
   h.srv.config.mcpServers.catalogFixture = { agentEnabled: true, url:'http://127.0.0.1:1/discovery-only' };
@@ -472,7 +463,7 @@ test('shared contracts address admitted producers and consumers across Git workt
   const settled = await http(local, 'worker_done', { status: 'done', summary: 'Inspected local API',
     attemptId: local.plan.attemptId, criteria: nodes[1].acceptance });
   assert.equal(settled.status, 200, JSON.stringify(settled.body));
-  fs.writeFileSync(release, '');
+  localReport.release();
   const finished = await waitFor(async () => (await state()).sessions.find(s => s.id === local.id &&
     s.finishedAt && !s.pid && !s.turnClosing), { what: 'local participant exited after worker_done' });
   assert.ok(['idle', 'done'].includes(finished.status), finished.status);
