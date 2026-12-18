@@ -563,6 +563,20 @@ test('no_questions preserves one addressed decision, independent steps can proce
   assert.equal(agent.queue.filter(q => q.answerTo === entry.questionId).length, 1);
 });
 
+test('a direct worker can have a deferred user decision and a distinct question for the coordinator', async t => {
+  const h = fixture(t);
+  const worker = h.add('mixed', h.owner.id);
+  const choice = h.sessions.openQuestion(worker.id, 'Which quarter?', undefined, { deferredUser: true, authority: { kind: 'user' } });
+  const team = await h.call(worker.id, 'ask', { question: 'Which files?', answer_authority: 'coordination' });
+  assert.equal(worker.waitingForCoordinator, true);
+  assert.equal(worker.deferredQuestionCount, 1);
+  const refs = h.sessions.view(worker).openQuestionRefs;
+  assert.deepEqual(refs.filter(ref => !ref.coordinatorOnly).map(ref => ref.questionId), [choice.id]);
+  assert.deepEqual(refs.filter(ref => ref.coordinatorOnly).map(ref => ref.questionId), [team.questionId]);
+  await h.call('lead', 'answer_question', { question_id: team.questionId, answer: 'Only these files' });
+  assert.deepEqual(h.sessions.view(worker).openQuestionRefs.map(ref => ref.questionId), [choice.id]);
+});
+
 test('only the asking worker waits when a coordinator loses its connection', async t => {
   const h = fixture(t);
   const asker = h.member('waiting');

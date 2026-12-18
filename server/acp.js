@@ -3,6 +3,7 @@
 // (held until the user answers in the UI) and turns session/update notifications into the same events as headless.
 import fs from 'node:fs';
 import { ACP_POOL_DEFAULTS } from './config.js';
+import { commandName } from './command-tools.js';
 import { connectionKey } from './agent-connection.js';
 import { turnTokenUsage } from './token-usage.js';
 import path from 'node:path';
@@ -62,10 +63,11 @@ function connect(child, { onRequest, onNotify, log }) {
   });
   child.stdin.on('error', failAll);
   child.stdout.on('close', () => failAll(Object.assign(new Error('Процесс ACP-агента завершился: канал вывода закрыт'), { transportClosed: true })));
-  readRpcFrames(child.stdout, (line) => {
+  let discardedFrame = false;
+  const partialFrame = readRpcFrames(child.stdout, (line) => {
     let msg;
-    try { msg = JSON.parse(line); } catch { log('[acp] non-JSON stdout\n'); return; }
-    if (!validRpcMessage(msg)) { log('[acp] invalid JSON-RPC frame\n'); return; }
+    try { msg = JSON.parse(line); } catch { discardedFrame = true; log('[acp] non-JSON stdout\n'); return; }
+    if (!validRpcMessage(msg)) { discardedFrame = true; log('[acp] invalid JSON-RPC frame\n'); return; }
     if (msg.method && msg.id != null) {
       incoming++;
       const replied = () => { incoming--; };
@@ -73,7 +75,7 @@ function connect(child, { onRequest, onNotify, log }) {
         .then(() => onRequest(msg.method, msg.params || {}))
         .then((result) => write({ id: msg.id, result: result ?? null }, replied), (e) => write({ id: msg.id, error: { code: e.code || -32603, message: e.message } }, replied));
     } else if (msg.method) {
-      try { onNotify(msg.method, msg.params || {}, !Object.hasOwn(msg, 'id')); } catch { log('[acp] invalid notification\n'); }
+      try { onNotify(msg.method, msg.params || {}, !Object.hasOwn(msg, 'id')); } catch { discardedFrame = true; log('[acp] invalid notification\n'); }
     } else if (pending.has(msg.id)) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
@@ -100,9 +102,11 @@ function connect(child, { onRequest, onNotify, log }) {
   return {
     pending: () => incoming + pending.size,
     uncertain: () => uncertain,
+    incomplete: () => discardedFrame || partialFrame(),
     request(method, params, timeoutMs = ACP_RPC_TIMEOUT_MS, onResult, idle) {
       if (failure) return Promise.reject(failure);
       if (pending.size >= 64) return Promise.reject(new Error('ACP request queue is full'));
+      if (method === 'session/prompt') discardedFrame = false;
       const id = ++seq;
       return new Promise((resolve, reject) => {
         let timer, duration, deadline, remaining, pauses = 0, disabled = false;
@@ -451,7 +455,10 @@ export function acpEvents(update) {
       // a wrapper that has not named its tool yet: the card is «инструмент», not a call of ToolCall that hangs
       const known = name && name !== 'tool';
       const mcpCall = providerMcpName(update._meta?.toolName, update._meta);
+      const execution = known && update.kind === 'execute' && update._meta?.provenance === 'builtin' &&
+        update._meta.serverId === undefined && update._meta.toolName === name && /^(?!mcp__)[\w-]+$/i.test(name);
       return [{ ...(mcpCall && { mcpCall }), type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool',
+        ...(execution && { execution: true }),
         input: known ? input : isEmptyInput(update.rawInput) ? null : update.rawInput,
         ...(mcpCall && !isEmptyInput(update.rawInput) && { mcpRawInput: true }),
         ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }];
@@ -495,16 +502,36 @@ export function acpEvents(update) {
   }
 }
 
+export function questionTool(name, configured) {
+  const short = String(name ?? '').replace(/^.*[.:]/, '');
+  return configured?.includes(short) ?? /^(?:ask_user|ask[_-]?user[_-]?question)$/i.test(short);
+}
+
+// Loose matches only veto automatic submission. They cannot establish a native tool's identity.
+function asksQuestion(call, configured) {
+  return Array.isArray(call.input?.questions) || /ask[_-]?user[_-]?question/i.test(call.name ?? '') ||
+    questionTool(call.name?.split('__').at(-1)) || !!configured && questionTool(call.name, configured);
+}
+
+function workspaceQuestion(toolCall, call, configured) {
+  const meta = toolCall?._meta;
+  if (meta?.serverId !== undefined || meta?.provenance !== undefined && meta.provenance !== 'builtin' ||
+      toolCall?.kind && toolCall.kind !== 'other') return false;
+  const batch = Array.isArray(toolCall?.rawInput?.questions);
+  if (!meta?.toolName) return batch && !/^mcp__/i.test(call.name ?? '');
+  return meta.toolName === call.name && !/[.:]/.test(call.name) && questionTool(call.name) &&
+    (batch || questionTool(call.name, configured) && typeof toolCall.rawInput?.question === 'string' && !!toolCall.rawInput.question.trim());
+}
+
 /**
  * Whether a permission request is answered by the harness itself, and with which option: the harness's own MCP tools
  * (server `harness` in `_meta.serverId`) are pre-allowed in every mode, and in «Полный доступ» (`turn.fullAccess`)
  * everything is; a question is never — it waits for the person. null = the user answers the card.
  */
-export function autoApprove({ toolCall, options, recoveryOnly = false } = {}) {
+export function autoApprove({ toolCall, options, recoveryOnly = false, questionTools } = {}) {
   // a question waits for the person in every mode: pre-allowing «may I ask?» would answer the question itself
   const call = acpToolCall(toolCall);
-  const asks = Array.isArray(call.input?.questions) || /ask[_-]?user[_-]?question/i.test(call.name ?? '');
-  if (asks) return null;
+  if (asksQuestion(call, questionTools)) return null;
   const mine = toolCall?._meta?.serverId === 'harness' || /^mcp__harness__/.test(String(toolCall?._meta?.toolName ?? ''));
   if (recoveryOnly && (!mine || !ACP_RECOVERY_TOOLS.has(call.name?.replace(/^mcp__harness__/, '')))) return null;
   if (!mine && !toolCall?.fullAccess) return null;
@@ -520,19 +547,47 @@ function matchesBuiltinRead({ _meta: meta, kind }, name) {
     (meta?.toolName === undefined || meta.toolName === name) && (kind === undefined || kind === 'read' || kind === 'search');
 }
 
+function pinnedRead(update, name) {
+  return update?._meta?.provenance === 'builtin' && update._meta.toolName === name &&
+    BUILTIN_READ_TOOLS.has(name) && matchesBuiltinRead(update, name);
+}
+
 // A confirmed tool result closes just that call. Compression is a separate
 // control request and never clears the normal unknown-delivery evidence.
 function compressionTools() {
   const pending = new Map(), finished = new Set();
+  let reordered = false, replay, lastRead;
   let unmatched = false, failed = false, readsOnly = true;
   function observeUpdate(update) {
+    replay = null;
     const { sessionUpdate, toolCallId: id, status } = update;
     if (typeof id !== 'string' || !id ||
         (status !== undefined && !['pending', 'in_progress', 'completed', 'failed'].includes(status))) unmatched = true;
     if (sessionUpdate !== 'tool_call_update') return;
     const call = pending.get(id);
-    if (!call) unmatched = true;
-    else if (call.read && !matchesBuiltinRead(update, call.name)) call.read = false;
+    if (!call) {
+      // Retain at most one result. Never hash or copy a transcript of large reads.
+      if (status === 'completed' && lastRead?.toolCallId === id && isDeepStrictEqual(lastRead, update)) {
+        reordered = true;
+        replay = update;
+        return;
+      }
+      // Input can precede its announcement. Require both the announcement and a matching terminal frame.
+      const { toolName: name, startedAt } = update._meta ?? {};
+      if (!finished.has(id) && status === 'in_progress' && pinnedRead(update, name) &&
+          Number.isSafeInteger(startedAt) && startedAt > 0 && !isEmptyInput(update.rawInput)) {
+        reordered = true;
+        pending.set(id, { name, read: true, early: startedAt, input: update.rawInput });
+        return;
+      }
+      unmatched = true;
+    } else if (call.read) {
+      if (!matchesBuiltinRead(update, call.name)) call.read = false;
+      if (!isEmptyInput(update.rawInput)) {
+        if (call.input && !isDeepStrictEqual(call.input, update.rawInput)) call.read = false;
+        call.input = update.rawInput;
+      }
+    }
     if (call?.lookup && (update._meta?.serverId && update._meta.serverId !== 'harness' ||
         update._meta?.provenance && update._meta.provenance !== 'mcp' ||
         update._meta?.toolName && update._meta.toolName !== call.name)) call.lookup = false;
@@ -543,15 +598,24 @@ function compressionTools() {
     if (call) call.read = call.lookup = false;
   }
   function observe(ev, update) {
+    if (update && update === replay) return;
     if (ev.type === 'tool_call') {
+      const prior = pending.get(ev.id);
+      const read = pinnedRead(update, ev.name);
+      if (prior?.read && read && prior.name === ev.name && (update.status == null || update.status === 'pending') &&
+          (prior.announcement ? isDeepStrictEqual(prior.announcement, update) :
+            prior.early != null && (ev.input == null || isDeepStrictEqual(prior.input, ev.input)))) {
+        reordered = prior.repeated = true;
+        prior.announcement = update;
+        return;
+      }
       if (!ev.id || pending.has(ev.id) || finished.has(ev.id)) unmatched = true;
       else {
         const meta = update?._meta;
-        const read = meta?.provenance === 'builtin' && meta.toolName === ev.name &&
-          BUILTIN_READ_TOOLS.has(ev.name) && matchesBuiltinRead(update, ev.name);
         const lookup = meta?.provenance === 'mcp' && meta.serverId === 'harness' && meta.toolName === ev.name &&
           /^(?:mcp__harness__|harness\.)(?:inspect_context|workflow_skill|read_chat_history|whoami|question_list)$/.test(ev.name);
-        pending.set(ev.id, { name: ev.name, read, lookup });
+        pending.set(ev.id, { name: ev.name, read, lookup, ...(read && { announcement: update,
+          input: isEmptyInput(update.rawInput) ? null : update.rawInput }) });
       }
     } else if (ev.type === 'tool_input' || ev.type === 'tool_progress') {
       const call = pending.get(ev.id);
@@ -570,18 +634,24 @@ function compressionTools() {
         if ((ev.isError || ev.observation?.isError === true) && !closedRead) failed = true;
         if (!(call.read || call.lookup) || ev.unconfirmed || ev.observation?.isError === true && update?.status !== 'failed') readsOnly = false;
         pending.delete(ev.id);
+        const confirmed = call.read && call.announcement &&
+          update?.status === 'completed' && !ev.isError && !ev.unconfirmed && ev.observation?.isError !== true &&
+          (call.early == null || update._meta?.startedAt === call.early);
+        if ((call.early != null || call.repeated) && !confirmed) unmatched = true;
+        lastRead = confirmed ? update : null;
         finished.add(ev.id);
       }
     }
   }
   function blocker() {
-    if (unmatched) return 'unmatched_tool';
+    // Reordering can only affect the read-only continuation after inspection, never compression retries.
+    if (unmatched || reordered) return 'unmatched_tool';
     if (failed) return 'tool_failed';
     return pending.size ? 'pending_tool' : null;
   }
   return { observeUpdate, observePermission, observe, blocker,
     closedReadCount: () => readsOnly && !unmatched && pending.size === 0 ? finished.size : null,
-    settledFailure: () => failed && !unmatched && pending.size === 0 };
+    settledFailure: () => failed && !unmatched && !reordered && pending.size === 0 };
 }
 
 // A process option is not a request to change persistent machine policy.
@@ -915,7 +985,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         if (method === 'session/request_permission') {
           c.turn?.observeToolPermission?.(params.toolCall);
           const call = acpToolCall(params.toolCall);
-          const wantsQuestion = Array.isArray(call.input?.questions) || /ask[_-]?user[_-]?question/i.test(call.name ?? '');
+          const questionTools = o.ctx.agentCfg?.questionTools;
+          const wantsQuestion = asksQuestion(call, questionTools);
           if (wantsQuestion && o.ctx.autonomy?.() === 'no_questions') {
             c.turn?.emit({ type: 'note', text: 'Политика «Без вопросов»: техническое ожидание пользователя пропущено.' });
             return { outcome: { outcome: 'cancelled' } };
@@ -928,8 +999,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           const turn = c.turn;
           const id = params.toolCall?.toolCallId;
           const meta = params.toolCall?._meta;
-          const native = !wantsQuestion && !meta?.serverId && meta?.provenance !== 'mcp';
-          const shell = native && /^(?:run_shell_command|bash|shell|exec_command|exec)$/i.test(call.name);
+          const native = !meta?.serverId && meta?.provenance !== 'mcp';
+          const shell = native && (commandName(call.name) || params.toolCall?.kind === 'execute');
           if (shell || native && ROOT_EDITORS.includes(call.name)) {
             const check = turn ? turn.skipTestCommand : o.ctx.skipTestCommand;
             const command = call.input?.command ?? call.input?.cmd;
@@ -954,7 +1025,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             }
           }
           if (turn?.yielding) return { outcome: { outcome: 'cancelled' } };
-          if ((c.turn?.workspaceFence ?? o.ctx.session?.workspaceFence) && !c.readOnly && !wantsQuestion) {
+          if ((c.turn?.workspaceFence ?? o.ctx.session?.workspaceFence) && !c.readOnly &&
+              !(wantsQuestion && workspaceQuestion(params.toolCall, call, questionTools))) {
             const toolCall = params.toolCall;
             const turn = c.turn;
             const meta = toolCall?._meta;
@@ -966,6 +1038,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               }
               return { outcome: { outcome: 'cancelled' } };
             };
+            if (wantsQuestion) return deny();
             if (external || meta?.toolName === 'run_shell_command' || ROOT_EDITORS.includes(meta?.toolName)) {
               const options = Array.isArray(params.options) ? params.options.filter(o => typeof o?.optionId === 'string' && o.optionId) : [];
               const once = approvalOption(options);
@@ -1021,7 +1094,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (approved) return { outcome: { outcome: 'selected', optionId: approved.optionId } };
             const readPath = call.input?.path ?? call.input?.file_path;
             const extraReadRoot = turn?.extraReadRoot(readPath);
-            const safe = turn && toolCall?._meta?.toolName === call.name && toolCall.rawInput === call.input &&
+            const safe = turn && native && !shell && toolCall?._meta?.toolName === call.name && toolCall.rawInput === call.input &&
               (!o.ctx.assertPlainRead || await o.ctx.assertPlainRead(call.input?.path ?? call.input?.file_path)
                 .then(() => c.turn === turn && !turn.cancelling && !c.dead, () => false)) &&
               safeNativeRead(turn.scratchRoot(readPath) ?? o.ctx.sentReadRoot?.(readPath) ?? extraReadRoot ?? o.cwd, call);
@@ -1040,17 +1113,17 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           }
           if (c.readOnly || o.ctx.session?.investigationOnly || o.ctx.session?.sddParticipant || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
             (o.ctx.session?.workflow?.harness && (o.ctx.session.atRoot || o.ctx.session.role === 'coordinator'))) {
-            const read = c.turn && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly || o.ctx.session?.investigationOnly });
+            const read = c.turn && autoApprove({ ...params, questionTools, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly || o.ctx.session?.investigationOnly });
             return read ? { outcome: { outcome: 'selected', optionId: read.optionId } } : { outcome: { outcome: 'cancelled' } };
           }
           if (!c.turn) {
             // its own turn (woken by the CLI): «Полный доступ» answers as in any turn; otherwise nobody can answer it now
-            const yes = idleFullAccess(o.sid) && autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: true } });
+            const yes = idleFullAccess(o.sid) && autoApprove({ ...params, questionTools, toolCall: { ...params.toolCall, fullAccess: true } });
             return yes ? { outcome: { outcome: 'selected', optionId: yes.optionId } } : { outcome: { outcome: 'cancelled' } };
           }
           // the ToolCall wrapper announces {} and carries the real arguments only here: the card may still be pending
           if (params.toolCall?.toolCallId && call.input != null) c.turn.emit({ type: 'tool_input', id: params.toolCall.toolCallId, input: call.input, name: call.name });
-          const yes = autoApprove({ ...params, toolCall: { ...params.toolCall, fullAccess: !!c.turn.fullAccess && idleFullAccess(o.sid) } });
+          const yes = autoApprove({ ...params, questionTools, toolCall: { ...params.toolCall, fullAccess: !!c.turn.fullAccess && idleFullAccess(o.sid) } });
           if (yes) {
             c.turn.emit({ type: 'permission_auto', toolId: params.toolCall?.toolCallId, tool: call.name, input: call.input, why: yes.why });
             return { outcome: { outcome: 'selected', optionId: yes.optionId } };
@@ -1551,7 +1624,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         if (stop || e.stopped) res.stopped = true;
         else {
           res.promptFailed = prompting;
-          if (prompting && tools && !res.untrackedSideEffect) res.closedReadCount = tools.closedReadCount();
+          if (prompting && tools && !res.untrackedSideEffect && !c.rpc.incomplete()) res.closedReadCount = tools.closedReadCount();
           if (prompting && !e.rpcFailure && (e.transportClosed || /^(ECONNRESET|EPIPE)$/.test(e.code ?? ''))) {
             res.transportClosed = true;
           }

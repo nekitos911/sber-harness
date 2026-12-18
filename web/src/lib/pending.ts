@@ -1,4 +1,5 @@
 import type { Notification, Session, Task } from '../types'
+import { sessionVisualState } from './sessionState.ts'
 
 /** The agents the UI counts and lists: chats, not archived, not harness-internal, not a CLI's internal sub-agent. */
 export const listedChat = (s: Session) => s.kind === 'chat' && !s.archived && !s.system && !s.virtual
@@ -27,13 +28,26 @@ export const doneForReview = (t: Task) => t.agentState === 'done' && t.status !=
 /** An escalation the person has not handled yet (an agent stopped without a report or with an error). */
 export const missingReport = (n: Notification) => n.kind === 'escalation' && !!n.taskId && !!n.sessionId && /без отч[её]та/i.test(n.text)
 
+const currentFailure = (task: Task | undefined, id: string, notice: Notification) =>
+  notice.kind === 'failed' && task?.assigneeSessionId === id && (
+    task.checks?.workerSessionId === id && task.checks.state === 'failed' && (task.checks.startedAt ?? 0) <= notice.at ||
+    task.review?.workerSessionId === id && task.review.state === 'changes_requested' && (task.review.startedAt ?? 0) <= notice.at)
+
 export function openEscalations(notifications: Notification[], sessions: Session[], tasks: Task[], closed: Record<string, number> = {}) {
+  if (!notifications.some(n => n.kind === 'escalation')) return []
   const latest = new Map<string, Notification>()
+  const taskById = new Map(tasks.map(t => [t.id, t]))
+  const chatById = new Map(sessions.map(s => [s.id, s]))
   const open: Notification[] = []
   for (const n of notifications) {
     if (n.kind !== 'escalation') continue
+    const task = n.taskId ? taskById.get(n.taskId) : undefined
+    if (n.taskId && (!task || task.status === 'done' || task.pr ||
+        n.sessionId && task.assigneeSessionId && task.assigneeSessionId !== n.sessionId)) continue
     if (!missingReport(n)) {
-      if (!n.read) open.push(n)
+      const s = n.sessionId ? chatById.get(n.sessionId) : undefined
+      if (!n.read && closed[n.id] !== n.at && (!n.sessionId || s && !s.archived && !s.continuedTo &&
+          (s.finishedAt ?? 0) <= n.at)) open.push(n)
       continue
     }
     const previous = latest.get(n.sessionId!)
@@ -41,8 +55,8 @@ export function openEscalations(notifications: Notification[], sessions: Session
   }
   for (const [id, n] of latest) {
     if (closed[n.id] === n.at) continue
-    const t = tasks.find(t => t.id === n.taskId)
-    const s = sessions.find(s => s.id === id)
+    const t = taskById.get(n.taskId!)
+    const s = chatById.get(id)
     if (t?.assigneeSessionId !== id || t.status !== 'in_progress' || t.agentState !== 'waiting' ||
         !s || s.archived || s.continuedTo || s.status === 'running' || s.queued || (s.finishedAt ?? 0) > n.at) continue
     open.push(n)
@@ -85,16 +99,32 @@ export function inboxRequests(sessions: Session[]) {
   for (const session of sessions) {
     if (!waitsForMe(session) && !questionsForMe(session)) continue
     const row: InboxRequest = {
-      session, questionKeys: session.openQuestionRefs ? new Set() : null,
+      session, questionKeys: session.openQuestionRefs?.length ? new Set() : null,
       other: session.waitingFor === 'auth' || session.waitingFor === 'permission' && !session.delegatedPermissionId,
     }
     rows.set(session.id, row)
     for (const ref of session.openQuestionRefs ?? []) {
+      if (ref.coordinatorOnly) continue
       const key = questionIdentity(ref)
       if (!owners.has(key) || ref.sessionId === session.id) owners.set(key, row)
     }
   }
   for (const [key, owner] of owners) owner.questionKeys?.add(key)
+  // An undelivered mirror must not hide a decision just because the worker has continued other work.
+  for (const session of sessions) {
+    if (rows.has(session.id) || !session.parentId || !listedChat(session) ||
+        !(session.deferredQuestionCount || session.waitingFor === 'answer' && !session.waitingForCoordinator)) continue
+    const refs = session.openQuestionRefs
+    const row: InboxRequest = { session, questionKeys: refs?.length ? new Set() : null, other: false }
+    for (const ref of refs ?? []) {
+      if (ref.coordinatorOnly || session.waitingForCoordinator && session.pendingPlanQuestions?.includes(ref.questionId)) continue
+      const key = questionIdentity(ref)
+      if (owners.has(key)) continue
+      row.questionKeys?.add(key)
+      owners.set(key, row)
+    }
+    if (!row.questionKeys || row.questionKeys.size) rows.set(session.id, row)
+  }
   const waiting = [...rows.values()].filter(row => row.other || !row.questionKeys || row.questionKeys.size ||
     (row.session.waitingFor === 'answer' && !row.session.openQuestionCount))
   const count = waiting.reduce((sum, row) => {
@@ -107,3 +137,45 @@ export function inboxRequests(sessions: Session[]) {
 /** «Ждёт меня»: what needs the person now — for the inbox, the tab title and the sidebar count. */
 export const pendingCount = (sessions: Session[], tasks: Task[], notifications: Notification[] = [], closed?: Record<string, number>) =>
   inboxRequests(sessions).count + tasks.filter(doneForReview).length + openEscalations(notifications, sessions, tasks, closed).length
+
+const DAY = 24 * 3600_000
+
+/** One entry per actionable chat. The full notification history stays in the inbox. */
+export function sidebarAttention(sessions: Session[], tasks: Task[], notes: Notification[], closed: Record<string, number>, now: number) {
+  const live = sessions.filter(s => listedChat(s) && !s.continuityRootId)
+  const { waiting } = inboxRequests(live)
+  const requests = new Set(waiting.map(row => row.session.id))
+  const byId = new Map(live.map(s => [s.id, s]))
+  const byTask = new Map(tasks.map(t => [t.id, t]))
+  const escalations = new Set(openEscalations(notes, live, tasks, closed))
+  const review = new Set<string>()
+  for (const n of notes) {
+    if (!n.sessionId || !['done', 'failed', 'escalation'].includes(n.kind)) continue
+    const task = n.taskId ? byTask.get(n.taskId) : undefined
+    if (n.taskId && (!task || task.status === 'done' || task.pr)) continue
+    if (n.kind === 'done') {
+      if (!n.read && task && doneForReview(task)) review.add(task.assigneeSessionId || n.sessionId)
+      continue
+    }
+    if (task?.assigneeSessionId && task.assigneeSessionId !== n.sessionId) continue
+    if (n.kind === 'escalation' && !escalations.has(n)) continue
+    if (missingReport(n)) {
+      requests.add(n.sessionId)
+      continue
+    }
+    const s = byId.get(n.sessionId)
+    if (s && !n.read && (s.dismissedAt ?? 0) < n.at &&
+        (currentFailure(task, s.id, n) || now - n.at < DAY && (s.finishedAt ?? 0) <= n.at)) review.add(s.id)
+  }
+  return live.filter(s => {
+    if (requests.has(s.id) || s.phase === 'auth') return true
+    if ((s.startRetryAt ?? 0) > now || (s.revive?.due ?? 0) > now || s.acpRecovery?.state === 'running') return false
+    const unknown = s.startBlocked === 'reconciliation' || s.interrupted?.reason === 'unknown_result'
+    if (unknown && s.queued) return true
+    const state = sessionVisualState(s)
+    if (state === 'stalled') return true
+    if (state === 'running' || state === 'starting' || state === 'queued' || (s.dismissedAt ?? 0) >= s.lastActivityAt) return false
+    if (state === 'waiting_answer' || state === 'waiting_permission') return false
+    return review.has(s.id) || (unknown || state === 'error' || state === 'interrupted') && now - s.lastActivityAt < DAY
+  })
+}

@@ -320,10 +320,11 @@ test('ACP inherits automatic reads without approving compound commands or a junc
       if (method === 'session/new') return reply({ sessionId: 'fixture' });
       if (method === 'session/prompt') {
         const sessionId = params.sessionId;
-        const perm = (toolName, rawInput, meta) => request('session/request_permission', { sessionId,
-          toolCall: { toolCallId: 'p-' + serial, _meta: { toolName, ...meta }, rawInput },
+        const perm = (toolName, rawInput, meta, kind) => request('session/request_permission', { sessionId,
+          toolCall: { toolCallId: 'p-' + serial, _meta: { toolName, ...meta }, rawInput, kind },
           options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }] });
         const read = await perm('read_file', { path: 'README.md' });
+        const conflict = await perm('read_file', { path: 'README.md' }, { provenance: 'builtin' }, 'execute');
         const junction = await perm('read_file', { path: 'link/outside.txt' });
         const extraFile = process.env.TEST_READ_EXTRA;
         const extra = await perm('read_file', { path: extraFile });
@@ -331,7 +332,7 @@ test('ACP inherits automatic reads without approving compound commands or a junc
         const outsideWrite = await request('fs/write_text_file', { sessionId, path: extraFile, content: 'changed' });
         const compound = await perm('run_shell_command', { command: 'dir && echo skipped' }, { serverId: 'harness' });
         const write = await request('fs/write_text_file', { sessionId, path: 'README.md', content: 'changed' });
-        fs.writeFileSync(process.env.TEST_PERMISSION_RESULT, JSON.stringify({ cwd: process.cwd(), read, junction, compound, write, extra, content, outsideWrite, temp: process.env.TEMP, tmp: process.env.TMP }));
+        fs.writeFileSync(process.env.TEST_PERMISSION_RESULT, JSON.stringify({ cwd: process.cwd(), read, conflict, junction, compound, write, extra, content, outsideWrite, temp: process.env.TEMP, tmp: process.env.TMP }));
         return reply({ stopReason: 'end_turn' });
       }
       if (id !== undefined) reply({});
@@ -349,6 +350,7 @@ test('ACP inherits automatic reads without approving compound commands or a junc
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
   const observed = await waitFor(() => fs.existsSync(result) && JSON.parse(fs.readFileSync(result, 'utf8')));
   assert.equal(observed.read.outcome.optionId, 'once');
+  assert.equal(observed.conflict.outcome.outcome, 'cancelled');
   assert.equal(observed.junction.outcome.outcome, 'cancelled');
   assert.equal(observed.extra.outcome.outcome, 'cancelled');
   assert.ok(observed.content.code);

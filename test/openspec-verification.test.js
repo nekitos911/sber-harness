@@ -26,6 +26,17 @@ test('процедура чтения допускает отчёт без shell
   assert.equal(installedVerificationOutcome([], { ...attempt, procedure: { ...attempt.procedure, lease: 'old' } }, actor, resource, 'chosen').passed, false);
 });
 
+test('конфликт последнего вызова не позволяет принять прежнюю успешную проверку', () => {
+  const cli = { kind: 'cli', name: 'openspec', text: 'openspec validate chosen --strict' };
+  const run = (...rows) => installedVerificationOutcome(rows, attempt, actor, cli, 'chosen').passed;
+  const first = observation(cli.text);
+  const last = observation(cli.text, 120);
+  Object.assign(last.tool, { status: 'error', mcpIdentityConflict: true, input: { command: cli.text, description: 'again' } });
+  assert.equal(run(first, last), false);
+  assert.equal(run(last, observation(cli.text, 130)), true);
+  assert.equal(run({ ...first, tool: { ...first.tool, name: 'run_command', execution: true } }), false);
+});
+
 test('CLI Validate принимает только актуальный успешный strict для точного change и дерева', () => {
   const cli = { kind: 'cli', name: 'openspec', text: 'openspec validate chosen --strict' };
   const run = (message) => installedVerificationOutcome([message], attempt, actor, cli, 'chosen').passed;

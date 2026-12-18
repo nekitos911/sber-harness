@@ -110,7 +110,8 @@ export function createAgentMail({
     if (!canConverse(session, membership, manual)) fail(409, 'Для продолжения нужен завершённый план и действующий чат исполнителя');
     if (conversationOpen(session, membership)) return deliver();
     sessions.closePlanReplies(session);
-    if (session.queue.length || sessions.isRunning(session.id)) fail(409, 'Дождитесь завершения предыдущего хода');
+    // After the result, startTurn holds new mail until the previous process exits.
+    if (session.queue.length || sessions.isRunning(session.id) && !session.turnClosing) fail(409, 'Дождитесь завершения предыдущего хода');
     const previous = session.planConversation;
     try {
       session.planConversation = { revision: membership.plan.revision, attemptId: membership.node.attemptId,

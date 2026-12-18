@@ -4,18 +4,21 @@ import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { acpEvents, acpToolCall } from '../server/acp.js';
+import { installedVerificationOutcome, makeEvidenceProbe, outcomeOfProbes } from '../server/orchestration-evidence.js';
 
+const acpUrl = new URL('../server/acp.js', import.meta.url).href;
 const sessionsUrl = new URL('../server/sessions.js', import.meta.url).href;
 // Exercise the transcript reducer without starting a runtime or a CLI.
 const hook = registerHooks({
   load(url, context, next) {
     const result = next(url, context);
+    if (url === acpUrl) return { ...result, source: String(result.source) + '\nexport { compressionTools, workspaceQuestion };' };
     if (url !== sessionsUrl) return result;
     return { ...result, source: String(result.source).replace('  return api;',
-      '  return { ...api, applyEvent, runtime, finishTurn };') };
+      '  return { ...api, applyEvent, runtime, finishTurn, settledForContinuation };') };
   },
 });
+const { acpEvents, acpToolCall, autoApprove, compressionTools, workspaceQuestion } = await import(acpUrl);
 const { createSessions, UNFINISHED_TOOL } = await import(sessionsUrl);
 hook.deregister();
 
@@ -28,7 +31,7 @@ const call = (id, fields = {}) => ({ ...announcement, toolCallId: id, ...fields 
 const change = (id, fields) => ({ sessionUpdate: 'tool_call_update', toolCallId: id, ...fields });
 const result = (id, rawOutput = 'completed') => change(id, { status: 'completed', rawOutput });
 
-function transcript(t) {
+function transcript(t, agent = {}) {
   const rows = new Map();
   const s = { id: 'chat', kind: 'chat', agent: 'synthetic', launcherId: 'gigacode', transport: 'acp',
     externalSessionId: 'peer', turnCount: 0, phase: null, status: 'idle', queue: [] };
@@ -37,13 +40,17 @@ function transcript(t) {
   const store = { db, dataDir, save() {}, flush() {}, flushTurn() {}, messages: () => [...rows.values()],
     putMessage: (_, message) => rows.set(message.id, message),
     messageIndex: (_, id) => [...rows.keys()].indexOf(id) };
-  const api = createSessions({ config: { agents: { synthetic: {} } }, store, bus: { send() {} } });
+  const api = createSessions({ config: { agents: { synthetic: agent } }, store, bus: { send() {} } });
+  const observed = [];
+  api.hooks.observeTool = (_, tool) => observed.push(tool);
   t.after(async () => {
     await api.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
   const r = api.runtime(s.id);
+  let tracker;
   const begin = (provider = s.externalSessionId) => {
+    tracker = compressionTools();
     s.externalSessionId = provider;
     r.turn++;
     r.cur = { assistant: null, thought: null, raw: null, tools: new Map(), subTools: new Map(), gotText: false };
@@ -51,15 +58,214 @@ function transcript(t) {
   };
   begin();
   return {
-    begin,
-    push: update => acpEvents(update).forEach(event => api.applyEvent(s, event)),
+    begin, observed, session: s, messages: store.messages,
+    emit: event => api.applyEvent(s, event),
+    push(update) {
+      tracker.observeUpdate(update);
+      for (const event of acpEvents(update)) {
+        tracker.observe(event, update);
+        api.applyEvent(s, event);
+      }
+    },
+    permission(toolCall) {
+      tracker.observePermission(toolCall);
+      const { name, input } = acpToolCall(toolCall);
+      for (const event of [{ type: 'tool_input', id: toolCall.toolCallId, name, input },
+        { type: 'permission_auto', toolId: toolCall.toolCallId, tool: name, input }]) {
+        tracker.observe(event);
+        api.applyEvent(s, event);
+      }
+    },
+    safe: () => api.settledForContinuation(s, r, { closedReadCount: tracker.closedReadCount() }),
+    blocker: () => tracker.blocker(),
     tools: () => [...rows.values()].filter(row => row.kind === 'tool').map(row => row.tool),
-    finish: () => {
+    finish: (stopped = false) => {
       r.running = true;
-      api.finishTurn(s, { turn: r.turn, sawResult: true, eventCount: 1, stderrTail: '' });
+      if (stopped) r.userStop = { turn: r.turn };
+      api.finishTurn(s, { turn: r.turn, stopped, sawResult: true, eventCount: 1, stderrTail: '' });
     },
   };
 }
+
+const updatesFor = id => frames.map(p => p.update).filter(u => u?.toolCallId === id);
+const [shell, shellInput, shellResult] = updatesFor('call_shell4');
+const [glob, globInput, globResult] = updatesFor('call_glob1');
+
+test('a builtin ACP execute event supplies activity and exit code without granting a command by name', t => {
+  for (const name of ['run_shell_command', 'exec', 'execute', 'run_command', 'bash', 'exec_command', 'shell', 'custom_runner']) {
+    const tr = transcript(t);
+    const rename = update => ({ ...update, _meta: { ...update._meta, toolName: name, provenance: 'builtin' } });
+    tr.push(rename(shell));
+    tr.push(rename(shellInput));
+    tr.emit({ type: 'tool_progress', id: shell.toolCallId, output: 'partial' });
+    assert.equal(tr.tools()[0].liveOutput, 'partial', name);
+    assert.equal(tr.tools()[0].execution, true, name);
+    tr.push(rename(shellResult));
+    assert.equal(tr.tools()[0].exitCode, 0, name);
+    assert.equal(tr.tools()[0].liveOutput, undefined, name);
+    assert.equal(tr.safe(), false, name);
+  }
+  for (const meta of [{ toolName: 'custom_runner' }, { ...shell._meta, serverId: 'external' },
+    { ...shell._meta, provenance: 'mcp' }, { ...shell._meta, toolName: 'mcp__other__execute' }]) {
+    assert.equal(acpEvents({ ...shell, _meta: meta })[0].execution, undefined);
+  }
+});
+
+test('Stop does not settle a running execute event with a read-like name', t => {
+  for (const kind of ['read', 'execute']) {
+    const tr = transcript(t);
+    tr.push({ ...shell, kind, _meta: { ...shell._meta, toolName: 'read_file' },
+      rawInput: kind === 'read' ? { file_path: 'file.txt' } : { command: 'node build.js' } });
+    assert.equal(tr.tools()[0].name, 'read_file');
+    tr.finish(true);
+    assert.equal(tr.session.interrupted?.reason, kind === 'read' ? undefined : 'unknown_result', kind);
+  }
+});
+
+test('early ACP input fills only its matching card, never permission or completion', t => {
+  const tr = transcript(t);
+  tr.push(shellInput);
+  tr.push(shell);
+  assert.deepEqual(tr.tools()[0].displayInput, shellInput.rawInput);
+  assert.equal(tr.tools()[0].input, null);
+  assert.equal(tr.tools()[0].status, 'running');
+  assert.ok(!tr.tools()[0].autoApproved);
+  tr.push(shellResult);
+  assert.deepEqual(tr.tools()[0].displayInput, shellInput.rawInput);
+  assert.equal(tr.tools()[0].input, null);
+  assert.equal(tr.observed[0].input, null);
+  assert.equal(tr.safe(), false);
+  tr.permission(permission);
+  tr.push(announcement);
+  assert.deepEqual(tr.tools()[1].displayInput, permission.rawInput);
+  assert.equal(tr.tools()[1].input, null);
+  assert.equal(tr.tools()[1].autoApproved, true);
+  assert.equal(tr.tools()[1].status, 'running');
+});
+
+test('only post-announcement ACP input can prove a probe or installed procedure in stored history', t => {
+  const cwd = path.resolve(shellResult.rawOutput.directory);
+  const input = shellInput.rawInput;
+  const resource = { kind: 'skill', file: 'SKILL.md', name: 'verify', text: '~~~sh\n' + input.command + '\n~~~' };
+  for (const confirmed of [false, true]) {
+    const tr = transcript(t);
+    const actor = Object.assign(tr.session, { cwd, turnCount: 1, workflowVerifier: { id: 'v' }, mcpLease: { id: 'l' } });
+    const probe = makeEvidenceProbe({ requirementId: 'r', tool: shell._meta.toolName, input,
+      expect: { path: ['$text'], op: 'contains', value: shellResult.rawOutput.output } }, 'k', actor, [], cwd);
+    const verification = { id: 'v', verifier: actor.id, at: 0, candidate: { cwd }, probes: { p: probe }, resourceDigest: 'd',
+      procedure: { id: 'v', actor: actor.id, turn: 1, lease: 'l', file: resource.file, digest: 'd' } };
+    tr.push(shellInput);
+    tr.push(shell);
+    if (confirmed) tr.push(shellInput);
+    tr.push({ ...shellResult, rawOutput: { ...shellResult.rawOutput, directory: cwd } });
+    const messages = JSON.parse(JSON.stringify(tr.messages()));
+    const state = outcomeOfProbes(verification, actor, messages)[0].state;
+    const outcome = installedVerificationOutcome(messages, verification, actor, resource, 'demo');
+    assert.equal(outcome.loaded, true);
+    assert.deepEqual([state, outcome.passed], confirmed ? ['passed', true] : ['unknown', false]);
+    assert.deepEqual(messages[0].tool.input, confirmed ? input : null);
+    assert.deepEqual(messages[0].tool.displayInput, confirmed ? undefined : input);
+    assert.equal(messages[0].tool.evidenceLease, confirmed ? 'l' : undefined);
+    assert.equal(messages[0].tool.mcpReceipt, undefined);
+    assert.deepEqual(tr.observed[0].input, confirmed ? input : null);
+  }
+});
+
+test('a late protected MCP identity drops the preview and cannot bind its early arguments', t => {
+  const tr = transcript(t);
+  Object.assign(tr.session, { mcpLease: { id: 'l' }, mcpAttemptId: 'v',
+    requiredMcp: [{ server: 'fixture', tool: 'validate', artifactPath: 'result.json' }] });
+  tr.push(shellInput);
+  tr.push(shell);
+  tr.push(change(shell.toolCallId, { _meta: { toolName: 'validate', provenance: 'mcp', serverId: 'fixture' } }));
+  tr.push(result(shell.toolCallId, { valid: true }));
+  const [tool] = tr.tools();
+  assert.equal(tool.mcpReceipt.state, 'unknown');
+  assert.equal(tool.mcpReceipt.bound, undefined);
+  assert.equal(tool.displayInput, undefined);
+  assert.equal(tool.input, null);
+  assert.equal(tool.output, null);
+  assert.ok(!JSON.stringify(tr.messages()).includes(shellInput.rawInput.command));
+});
+
+test('single native questions wait for a person even in full access, including pending and configured names', t => {
+  const { options, toolCall } = frames.find(p => p.toolCall?.toolCallId === 'call_ask7');
+  const [start] = updatesFor('call_ask7');
+  for (const name of ['ask_user', 'AskUserQuestion', 'ask-user-question', 'ask_user_question', 'choose_branch']) {
+    const questionTools = name === 'choose_branch' ? [name] : undefined;
+    const tr = transcript(t, { questionTools });
+    const meta = { ...start._meta, toolName: name };
+    tr.push({ ...start, _meta: meta });
+    assert.equal(autoApprove({ toolCall: { ...toolCall, _meta: meta, fullAccess: true }, options, questionTools }), null, name);
+    tr.emit({ type: 'permission', id: 'perm', toolId: start.toolCallId, permissionName: name, input: toolCall.rawInput, options });
+    assert.deepEqual(tr.messages().map(m => [m.kind, m.question?.text]), [['question', toolCall.rawInput.question]], name);
+  }
+  // The harness MCP method delivers its own question. It is not the native submit action.
+  assert.equal(autoApprove({ toolCall, options })?.optionId, 'proceed_once');
+});
+
+test('a question-shaped request cannot authorize another tool through the workspace fence', () => {
+  const { options, toolCall } = frames.find(p => p.toolCall?.toolCallId === 'call_ask7');
+  const native = { ...toolCall, fullAccess: true, _meta: { toolName: 'ask_user', provenance: 'builtin' } };
+  assert.equal(workspaceQuestion(native, acpToolCall(native)), true);
+  for (const request of [
+    { ...native, _meta: { toolName: 'ask_user', provenance: 'mcp', serverId: 'external' } },
+    { ...native, _meta: { toolName: 'mcp__external__ask_user' } },
+    { ...native, _meta: { toolName: 'prefix_AskUserQuestion_extra' } },
+    { ...native, _meta: { toolName: 'external.ask_user' } },
+    { ...native, _meta: { toolName: 'choose_branch', provenance: 'builtin' } },
+    { ...native, _meta: { toolName: 'run_shell_command' }, rawInput: { questions: ['?'], command: 'demo' } },
+    { ...native, _meta: {}, title: 'ask_user' },
+  ]) {
+    assert.equal(autoApprove({ toolCall: request, options, questionTools: ['choose_branch'] }), null);
+    assert.equal(workspaceQuestion(request, acpToolCall(request)), false);
+  }
+});
+
+test('only a pinned read with a matching result survives reordered or repeated input', t => {
+  // Recorded ACP frames, reordered here. The read_file variant projects the stream fixture onto that envelope.
+  const stream = fs.readFileSync(new URL('./fixtures/gigacode.stream-tool.ndjson', import.meta.url), 'utf8')
+    .trim().split(/\r?\n/).flatMap(line => JSON.parse(line).message?.content ?? []);
+  const read = stream.find(item => item.name === 'read_file');
+  const answer = stream.find(item => item.tool_use_id === read.id);
+  const start = { ...glob, toolCallId: read.id, title: read.name, kind: 'read', rawInput: read.input,
+    _meta: { ...glob._meta, toolName: read.name } };
+  const end = result(read.id, answer.content);
+  for (const sequence of [[globInput, glob, globResult], [glob, globInput, globResult, structuredClone(globResult)],
+    [start, structuredClone(start), end], [start, end, structuredClone(end)]]) {
+    const tr = transcript(t);
+    sequence.forEach(tr.push);
+    assert.equal(tr.tools().length, 1);
+    assert.equal(tr.observed.length, 1);
+    assert.equal(tr.tools()[0].status, 'ok');
+    assert.equal(tr.safe(), true);
+    assert.equal(tr.blocker(), 'unmatched_tool');
+  }
+});
+
+test('ACP replay cannot cover a conflict, permission, missing announcement, lost result or another tool', t => {
+  for (const sequence of [
+    [globInput, globResult], [globResult, glob], [glob, glob], [glob, globResult, glob],
+    [globInput, glob, { ...globResult, _meta: { ...globResult._meta, startedAt: 1 } }],
+    [glob, glob, { ...globResult, toolCallId: 'other' }],
+    [glob, glob, { ...globResult, _meta: shell._meta }],
+    [glob, globResult, { ...globResult, rawOutput: 'different' }],
+    [glob, glob, { ...globResult, _meta: { ...globResult._meta, provenance: 'mcp', serverId: 'external' } }],
+    [glob, globInput, glob, { ...globInput, rawInput: { pattern: 'other' } }, globResult],
+    [shell, shell, shellResult], [shellInput, { ...shellInput, rawInput: { command: 'other' } }, shell],
+  ]) {
+    const tr = transcript(t);
+    sequence.forEach(tr.push);
+    assert.equal(tr.safe(), false);
+    if (sequence.at(-1) === shell) assert.equal(tr.tools()[0].input, null);
+  }
+  const tr = transcript(t);
+  tr.push(glob);
+  tr.push(glob);
+  tr.permission(globInput);
+  tr.push(globResult);
+  assert.equal(tr.safe(), false);
+});
 
 test('ACP keeps the displayed path through content-only input and requires the matching result', t => {
   const tr = transcript(t);

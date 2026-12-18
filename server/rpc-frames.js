@@ -28,6 +28,8 @@ export function readRpcFrames(stream, onLine, onOverflow) {
       offset = newline + 1;
     }
   });
+  // A truncated final line or an overflow can hide a later call from the transcript.
+  return () => closed || size !== 0;
 }
 
 export function rpcWrite(stream, message, done = () => {}) {

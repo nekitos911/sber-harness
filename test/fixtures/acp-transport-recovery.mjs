@@ -79,7 +79,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Работа завершена' } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
-  if (PROBE_MODE === 'settled' || PROBE_MODE === 'settled-queued' || PROBE_MODE === 'closed-write') {
+  if (PROBE_MODE === 'settled' || PROBE_MODE === 'settled-queued' || PROBE_MODE === 'closed-write' ||
+      PROBE_MODE.startsWith('lost-frame-')) {
     if (PROBE_MODE === 'closed-write') {
       update({ sessionUpdate: 'tool_call', title: 'write_file', toolCallId: 'bare-write',
         _meta: { toolName: 'write_file', provenance: 'builtin' }, rawInput: { file_path: PROBE_WRITE } });
@@ -91,6 +92,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     update({ sessionUpdate: 'tool_call', title: 'read_file', toolCallId: 'current-plan',
       _meta: { toolName: 'read_file', provenance: 'builtin' }, rawInput: { file_path: 'docs/plans/feature.md' } });
     update({ sessionUpdate: 'tool_call_update', toolCallId: 'current-plan', status: 'completed', rawOutput: 'SENSITIVE_FILE_CONTENT' });
+    if (PROBE_MODE.startsWith('lost-frame-')) {
+      const shell = fs.readFileSync(new URL('./gigacode.acp-toolcall.ndjson', import.meta.url), 'utf8')
+        .trim().split(/\r?\n/).map(JSON.parse).find(m => m.params?.update?.toolCallId === 'call_shell4');
+      shell.params.sessionId = sessionId;
+      const prefix = JSON.stringify(shell).slice(0, -4);
+      if (PROBE_MODE === 'lost-frame-limit') return process.stdout.write(prefix + 'x'.repeat(8 * 1024 * 1024));
+      if (PROBE_MODE === 'lost-frame-eof') return process.stdout.write(prefix, () => process.exit(1));
+      process.stdout.write(prefix + '\n');
+    }
     if (PROBE_MODE !== 'settled-queued') return send({ id, error: { code: -32603, message: 'Internal error: Connection error.' } });
   } else if (!['terminated-clean', 'death-clean'].includes(PROBE_MODE)) {
     update({ sessionUpdate: 'tool_call', toolCallId: 'uncertain', title: 'Synthetic Git operation' });

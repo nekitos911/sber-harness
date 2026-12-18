@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
-async function run(t, scenario, prompt) {
+async function run(t, scenario, prompt, acpMaxWarm) {
   const temp = tmpDir();
   const root = path.join(temp, 'projects');
   fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
@@ -20,14 +20,25 @@ async function run(t, scenario, prompt) {
     agents: { synthetic: { launcher: 'gigacode', command: shim, node: process.execPath, isolatedHome: true,
       cliEntry: fileURLToPath(new URL('./fixtures/acp-scratch-flow.mjs', import.meta.url)), modelsDiscovery: null,
       transport: 'acp', approvalMode: 'auto', approvalModes: ['auto', 'default', 'plan'], spawnGapMs: 0,
+      ...(acpMaxWarm != null && { acpMaxWarm }),
       userHooks: false, userSettingsPath: path.join(temp, 'fixture.json'),
       settings: { agents: { allowedGrades: ['default'], modelGrades: { default: 'Qwen-Demo-4' } } },
-      env: { MOCK_FLOW_LOG: log, MOCK_TEAM_CASE: scenario } } } });
+      env: { MOCK_FLOW_LOG: log, MOCK_TEAM_CASE: scenario,
+        ...(acpMaxWarm === 0 && { MOCK_CHECKPOINT_GATE: log + '.release' }) } } } });
   t.after(async () => { await h.close(); rmrf(temp); });
   const { status, body } = await h.api('POST', '/api/sessions', {
     kind: 'chat', agent: 'synthetic', cwd: root, approvalMode: 'auto', prompt,
   });
   assert.equal(status, 200, JSON.stringify(body.error));
+  if (acpMaxWarm === 0) {
+    const event = await waitFor(() => events().find(e => e.event === 'checkpoint'), { what: 'first checkpoint' });
+    const { instanceId } = (await h.api('GET', '/api/runtime/status')).body;
+    assert.equal((await h.api('POST', '/api/runtime/pause', { instanceId })).status, 200);
+    fs.writeFileSync(log + '.release', '');
+    await waitFor(async () => (await h.api('GET', '/api/state')).body.sessions.some(s =>
+      s.externalSessionId === event.sessionId && !s.warm && s.queued), { what: 'unloaded worker with queued progress' });
+    assert.equal((await h.api('POST', '/api/runtime/resume', { instanceId })).status, 200);
+  }
   const history = async id => (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
   let latest;
   try {
@@ -88,9 +99,10 @@ test('rereading an old checkpoint does not renew a worker indefinitely or discar
   for (const id of ['api', 'ui', 'data', 'assemble']) assert.equal(events.filter(e => e.event === 'saved' && e.key === id).length, 1);
 });
 
-test('one large request keeps a worker making measured progress across limits and joins its dependencies', async t => {
+for (const cold of [false, true]) test('one large request keeps a worker making measured progress across limits and joins its dependencies' +
+    (cold ? ' after unloading' : ' on a warm session'), async t => {
   const { lead, events, sessions } = await run(t, 'feature',
-    'Подготовь проект решения по импорту.\n1. Разработай API загрузки.\n2. Разработай интерфейс статусов.\n3. Проверь интеграцию.');
+    'Подготовь проект решения по импорту.\n1. Разработай API загрузки.\n2. Разработай интерфейс статусов.\n3. Проверь интеграцию.', cold ? 0 : 6);
   assert.equal(lead.orchestrationPlan.nodes.length, 5);
   assert.equal(lead.orchestrationPlan.revision, 1);
   const checkpoints = events.filter(e => e.event === 'checkpoint');
@@ -99,8 +111,14 @@ test('one large request keeps a worker making measured progress across limits an
   const prompts = events.filter(e => e.event === 'prompt' && e.sessionId === checkpoints[0].sessionId);
   assert.equal(prompts.length, 4);
   assert.ok(prompts[0].fullHelp && prompts[0].workspaceHelp);
-  assert.ok(prompts.slice(1).every(row => !row.fullHelp && !row.workspaceHelp && row.bytes < 1500),
-    JSON.stringify(prompts));
+  if (cold) {
+    assert.ok(new Set(prompts.map(p => p.pid)).size > 1, 'exercise session/load in a new process');
+    assert.ok(events.some(e => e.event === 'restored' && e.attempt === checkpoints[0].attempt));
+  } else {
+    assert.equal(new Set(prompts.map(p => p.pid)).size, 1);
+    assert.ok(prompts.slice(1).every(row => !row.fullHelp && !row.workspaceHelp && row.bytes < 1500),
+      JSON.stringify(prompts));
+  }
   assert.equal(sessions.filter(s => s.plan?.nodeId === 'api').length, 1);
   assert.deepEqual(events.filter(e => e.event === 'reviewed').map(e => e.sources), [['api', 'ui', 'data'], ['assemble']]);
 });

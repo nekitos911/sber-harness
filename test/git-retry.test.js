@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { failedMutation, recordGitResult } from '../server/turn-mutations.js';
+import { failedMutation, mutationTool, recordGitResult } from '../server/turn-mutations.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const provider = fileURLToPath(new URL('./fixtures/git-retry.mjs', import.meta.url));
@@ -11,6 +11,19 @@ const failedCommit = ['git add -A && git commit -F - <<"EOF"\nОписание\n
 const commit = ['git add -A && git commit -F .git\\HARNESS_COMMIT_MSG.txt', 0];
 const push = ['git push origin master', 0];
 const status = ['git status --short --branch', 0];
+test('command aliases flag a failed push but do not grant new ways to confirm its retry', () => {
+  for (const name of ['bash', 'exec_command', 'execute', 'run_command']) {
+    const failed = { tool: { name, status: 'error', input: { cmd: push[0] } } };
+    assert.equal(mutationTool(failed.tool), true, name);
+    assert.equal(mutationTool({ name, input: { command: status[0] } }), false, name);
+    const turn = { tools: new Map([['failed', failed]]) };
+    recordGitResult(turn, failed, true);
+    const success = { tool: { ...failed.tool, id: 'later', status: 'ok', exitCode: 0 } };
+    turn.tools.set('later', success);
+    recordGitResult(turn, success, true);
+    assert.equal(failedMutation(turn), failed.tool, name);
+  }
+});
 const prTool = 'mcp__sourcecontrol__git_create_pull_request';
 const opened = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_create_pull_request.json', import.meta.url), 'utf8'));
 const listed = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_list_pull_requests.json', import.meta.url), 'utf8'));

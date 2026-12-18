@@ -360,7 +360,7 @@ export interface Session {
   worktreeKind?: 'main' | 'linked' | null
   allowedTools?: string[] // tool patterns allowed for this chat (e.g. run_shell_command(git))
   openQuestionCount?: number
-  openQuestionRefs?: { sessionId: string; questionId: string; turn: number }[]
+  openQuestionRefs?: { sessionId: string; questionId: string; turn: number; coordinatorOnly?: boolean }[]
   waitingFor?: 'answer' | 'auth' | 'permission' | null // called `ask` and no reply yet, or needs a login (newer servers)
   stalled?: boolean // running, process alive, but silent for session.stallSec (newer servers)
   includeDirs?: string[] // extra directories the CLI may use (--include-directories), feature include-dirs
@@ -408,6 +408,10 @@ export interface ToolCall {
   id: string
   name: string
   input: unknown
+  displayInput?: unknown // early arguments for display only
+  execution?: boolean
+  mcpCall?: string
+  mcpIdentityConflict?: boolean
   output: string | null
   liveOutput?: string
   outputTruncated?: boolean

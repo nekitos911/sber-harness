@@ -1,6 +1,7 @@
 // What a tool call is, in people's words (pure: also run by node --test, so no runtime imports).
 import type { BackgroundShell, Message, ToolCall } from '../types'
 import { EDIT_TOOL, obj, pathOf, safeToolText } from '../../../server/chat-diff.js'
+import { commandName, commandTool } from '../../../server/command-tools.js'
 
 export { obj, pathOf, safeToolText }
 
@@ -11,14 +12,19 @@ export type ToolKind = 'edit' | 'shell' | 'agent' | 'mcp' | 'read' | 'search' | 
 
 const KIND: [ToolKind, RegExp][] = [
   ['edit', EDIT_TOOL],
-  ['shell', /^(run_shell_command|run_command|bash|shell|exec_command)$/i],
   ['read', /^(read_file|readfile|read|read_many_files|readmanyfiles|readfolder|view)$/i],
   ['web', /^(web_?search|web_search_preview|google_web_search|googlesearch|search_web|web\.search_query|mcp__web__search_query)$/i],
   ['search', /^(glob|grep_search|grep|search|searchtext|findfiles|search_file_content|list_directory|ls)$/i],
   ['agent', /^(mcp__harness__|harness\.)(agent|worker_run|worker_start)$/], // the harness's own helpers: sub-agents
   ['mcp', /^mcp__|^[\w-]+\.[\w-]+$/], // mcp__server__tool or server.tool (GigaCode / harness)
 ]
-export const toolKind = (name: string): ToolKind => KIND.find(([, re]) => re.test(name))?.[0] ?? 'other'
+export function toolKind(tool: string | ToolCall): ToolKind {
+  const name = typeof tool === 'string' ? tool : tool.name
+  if (typeof tool === 'string' ? commandName(name) : commandTool(tool)) return 'shell'
+  const kind = KIND.find(([, re]) => re.test(name))?.[0]
+  if (typeof tool !== 'string' && (tool.mcpCall || tool.mcpIdentityConflict) && kind !== 'web' && kind !== 'agent') return 'mcp'
+  return kind ?? 'other'
+}
 
 const WORDS: Record<ToolKind, { now: string; past: string; noun: [string, string, string] }> = {
   edit: { now: 'редактирует', past: 'отредактировал', noun: ['файл', 'файла', 'файлов'] },
@@ -32,7 +38,7 @@ const WORDS: Record<ToolKind, { now: string; past: string; noun: [string, string
 }
 
 
-export const shellOnly = (msgs: Message[]) => msgs.length > 0 && msgs.every((m) => m.tool && toolKind(m.tool.name) === 'shell')
+export const shellOnly = (msgs: Message[]) => msgs.length > 0 && msgs.every((m) => m.tool && commandTool(m.tool))
 
 const PRIVATE = /(?:password|passwd|passphrase|token|secret|credential|authorization|cookie|api[-_]?key|private[-_]?key|session[-_]?key)/i
 
@@ -214,7 +220,7 @@ export function missingEditTarget(tool: ToolCall, live: boolean) {
 }
 
 export function toolStatus(tool: ToolCall): ToolCall['status'] {
-  const kind = toolKind(tool.name)
+  const kind = toolKind(tool)
   if (kind === 'shell') return shellDetails(tool, 'summary').status
   if (kind === 'mcp' && /worktree_claim$/i.test(tool.name) && mcpFailure(tool)) return 'error'
   if (kind === 'edit' && tool.status === 'ok' && tool.exitCode != null && tool.exitCode !== 0) return 'error'
@@ -258,7 +264,7 @@ export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', coun
   const count = new Map<ToolKind, Set<string>>()
   for (const m of msgs) {
     if (!m.tool) continue
-    const k = toolKind(m.tool.name)
+    const k = toolKind(m.tool)
     const files = k === 'edit' || k === 'read' ? toolFiles(m.tool.input) : []
     const group = !files.length && (k === 'edit' || k === 'read') ? 'other' : k
     const bucket = count.get(group) ?? new Set<string>()
@@ -360,7 +366,7 @@ export function touchedRoots(msgs: Message[], roots: Root[], cwds?: Map<string, 
   for (const m of msgs) {
     const t = m.tool
     if (m.kind !== 'tool' || !t) continue
-    const kind = toolKind(t.name)
+    const kind = toolKind(t)
     const input = obj(t.input)
     const paths = kind === 'shell'
       ? [...String(input.command ?? '').matchAll(SHELL_PATHS)].map((x) => x[1])

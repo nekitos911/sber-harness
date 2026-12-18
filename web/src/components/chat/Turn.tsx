@@ -79,7 +79,8 @@ function ToolRunView({ msgs, cwd, live, fresh, reveal }: { msgs: Message[]; cwd:
   const unknown = uncertain + pendingShells.length - verified
   const commands = msgs.length > 1 && shellOnly(tools)
   const Icon = commands ? SquareTerminal : Wrench
-  const previewInput = commands ? (foregroundLive[0] ?? tools.at(-1))?.tool?.input : undefined
+  const previewTool = commands ? (foregroundLive[0] ?? tools.at(-1))?.tool : undefined
+  const previewInput = previewTool?.input ?? previewTool?.displayInput
   const preview = useMemo(() => previewInput == null ? '' : shellPreview(previewInput), [previewInput])
   const firstOpen = useRef(false)
   if (msgs.length === 1) firstOpen.current = open
@@ -408,7 +409,7 @@ export function activityOf(list: Message[], lastEventKind?: string | null, quiet
   for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
     const t = list[i].tool
     if (list[i].kind === 'tool' && t?.status === 'running') {
-      const kind = toolKind(t.name)
+      const kind = toolKind(t)
       const labels = { shell: 'Выполняет команду', mcp: 'Ожидает результат MCP', read: 'Читает', search: 'Ищет в проекте', web: 'Ищет в интернете', edit: 'Редактирует', agent: 'Ожидает исполнителя', other: 'Выполняет вызов' }
       return { text: labels[kind], tool: true }
     }

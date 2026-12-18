@@ -161,7 +161,7 @@ test('after acceptance a user can ask one worker to contact a second and receive
   const tmp = tmpDir();
   const repo = makeRepo(path.join(tmp, 'repo'));
   const calls = path.join(tmp, 'calls.jsonl');
-  const h = await startTestServer({ workspaces: { repos: [repo] }, agents: { mock: { env: { MOCK_AGENT_ARGV_FILE: calls } } } });
+  const h = await startTestServer({ workspaces: { repos: [repo] }, agents: { mock: { exitGraceMs: 2000, env: { MOCK_AGENT_ARGV_FILE: calls } } } });
   t.after(async () => { await h.close(); rmrf(tmp); });
   const state = async () => (await h.api('GET', '/api/state')).body;
   const call = async (id, name, args) => {
@@ -172,7 +172,7 @@ test('after acceptance a user can ask one worker to contact a second and receive
   const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
   const workspaceId = (await state()).workspaces.find(w => w.path === repo).id;
   await call(owner.id, 'submit_plan', { nodes: ['author', 'review'].map(id =>
-    ({ id, goal: '#hang 1800', access: 'read', workspaceId, acceptance: ['checked'] })) });
+    ({ id, goal: '#hang 1800' + (id === 'review' ? ' #linger' : ''), access: 'read', workspaceId, acceptance: ['checked'] })) });
   const child = async name => (await state()).sessions.find(s => s.parentId === owner.id && s.plan?.nodeId === name);
   for (const name of ['author', 'review']) {
     const s = await waitFor(async () => { const w = await child(name); return w?.pid && w; });
@@ -187,6 +187,7 @@ test('after acceptance a user can ask one worker to contact a second and receive
   await received(a.id, 'user', 'Спроси ревьюера');
   const { contacts } = await call(a.id, 'worker_list', { scope: 'contacts' });
   assert.equal(contacts.find(c => c.nodeId === 'review')?.sessionId, b.id);
+  assert.equal((await child('review')).turnClosing, true, 'the result is in while the provider still exits');
   await call(a.id, 'send_message', { to: b.id, body: 'Что проверено?' });
   await received(b.id, a.id, 'Что проверено?');
   await call(b.id, 'send_message', { to: a.id, body: 'Проверены оба файла' });

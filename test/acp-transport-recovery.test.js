@@ -318,6 +318,18 @@ test('a generic successful write response and a successful read do not prove the
   assert.equal(f.receipt(), 'unknown_delivery');
 });
 
+for (const mode of ['eof', 'limit', 'malformed']) {
+  test('a completed read cannot clear a lost shell frame at ' + mode, async t => {
+    const f = await fixture(t, 'lost-frame-' + mode);
+    f.sessions.deliver(f.chat.id, { text: input, clientMessageId: 'original-001' });
+    await until(() => f.chat.startBlocked || f.calls().length > 2, 'lost frame decision');
+    assert.equal(f.chat.startBlocked, 'reconciliation');
+    assert.equal(f.receipt(), 'unknown_delivery');
+    assert.equal(f.calls().length, 2);
+    assert.match(f.calls()[1].prompt, /Не меняй файлы/);
+  });
+}
+
 test('exceeding the ACP frame limit starts one read-only inspection without replaying the unknown call', async t => {
   const f = await fixture(t, 'frame-limit');
   await f.start();

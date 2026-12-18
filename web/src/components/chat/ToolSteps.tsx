@@ -60,7 +60,7 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
   if (/^(skill|activate_skill|use_skill)$/i.test(t.name)) return { icon: <Sparkles />, text: <>Навык {String(input.skill ?? input.name ?? '')}</> }
   const file = pathOf(t.input)
   const now = t.status === 'running' // «Читает» while it runs, «Прочитано» once done
-  switch (toolKind(t.name)) {
+  switch (toolKind(t)) {
     case 'web': {
       const query = webQuery(t.input)
       return { icon: <Globe />, text: <>{now ? 'Ищет в интернете' : 'Поиск в интернете'}{query && <span className="muted"> · {query}</span>}</> }
@@ -71,7 +71,7 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
       const path = e?.file ?? file
       return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'ok' && path ? 'Изменено' : 'Правка'} <span className="mono">{path ? safeToolText(basename(path)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
-    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input) || t.name}</span> }
+    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input ?? t.displayInput) || t.name}</span> }
     case 'search': {
       const query = safeToolText(String(input.pattern ?? input.query ?? input.path ?? ''))
       return { icon: <Search />, text: <>Поиск{query && <> <span className="mono">{query}</span></>}</> }
@@ -124,7 +124,7 @@ export function ToolOutput({ message, output, failed }: { message: Message; outp
   const pending = useRef(false)
   const tool = message.tool!
   const text = loaded ?? output
-  const excerpt = tool.status !== 'running' && toolKind(tool.name) === 'shell' ? commandPreview(text, failed) : null
+  const excerpt = tool.status !== 'running' && toolKind(tool) === 'shell' ? commandPreview(text, failed) : null
   const preview = excerpt ?? (tool.status === 'running' ? text.slice(-6000).split('\n').slice(-30).join('\n')
     : text.slice(0, 6000).split('\n', 30).join('\n'))
   const long = excerpt !== null || text.length > preview.length || !!tool.outputTruncated
@@ -138,7 +138,7 @@ export function ToolOutput({ message, output, failed }: { message: Message; outp
       const { output: raw } = await api<{ output: string | null }>('GET',
         `/sessions/${encodeURIComponent(message.sessionId)}/messages/${encodeURIComponent(message.id)}/output`)
       if (typeof raw !== 'string') throw new Error('Полный вывод недоступен')
-      setLoaded(toolKind(tool.name) === 'shell' ? shellDetails({ ...tool, output: raw }).output : safeToolText(raw))
+      setLoaded(toolKind(tool) === 'shell' ? shellDetails({ ...tool, output: raw }).output : safeToolText(raw))
       setExpanded(true)
     } catch (e) { setError(errorText(e)) }
     finally { pending.current = false; setLoading(false) }
@@ -202,12 +202,12 @@ function McpArguments({ message }: { message: Message }) {
 
 const StepDetails = memo(function StepDetails({ message, status }: { message: Message; status: ToolCall['status'] }) {
   const t = message.tool!
-  const streams = toolKind(t.name) === 'shell' ? shellDetails(t) : undefined
+  const streams = toolKind(t) === 'shell' ? shellDetails(t) : undefined
   const output = streams?.output ?? t.output ?? ''
   const diagnostic = useContext(ChatModeContext) === 'diagnostic'
   const e = chatDiff(t)
   const input = obj(t.input)
-  const command = streams ? shellCommand(t.input) : ''
+  const command = streams ? shellCommand(t.input ?? t.displayInput) : ''
   const directory = streams?.directory ?? input.cwd ?? input.directory ?? input.workdir ?? input.work_dir
   const args = command
     ? Object.fromEntries(Object.entries(input).filter(([key]) => !['command', 'cmd', 'cwd', 'directory', 'workdir', 'work_dir'].includes(key)))
@@ -244,13 +244,13 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const live = runLive ?? (activeTurn?.sessionId === m.sessionId && activeTurn.turn === m.turn)
   const [localOpen, setLocalOpen] = useState(!!defaultOpen)
   const expanded = open ?? localOpen
-  const shell = toolKind(t.name) === 'shell'
+  const shell = toolKind(t) === 'shell'
   const shellResult = shell ? shellDetails(t, 'summary') : undefined
   const detail = shellResult ?? { status: toolStatus(t), exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
   const { status, exitCode, durationMs } = detail
   const { icon, text } = useMemo(() => stepLine(t.status === status ? t : { ...t, status }), [t, status])
   const mode = useContext(ChatModeContext)
-  const mcp = toolKind(t.name) === 'mcp'
+  const mcp = toolKind(t) === 'mcp'
   const failure = mcp ? mcpFailure(t) : null
   const notice = mcp ? keepNotice(t) : null
   const question = mcp && /^mcp__harness__ask$|^harness\.ask$/i.test(t.name) && obj(t.input).question

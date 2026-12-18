@@ -5,6 +5,7 @@ import { git, isService } from './git.js';
 import { redactHistory } from './acp-recovery.js';
 import { resolveInside } from './fs.js';
 import { inspectToolResult } from './required-mcp.js';
+import { checkShellName, commandName } from './command-tools.js';
 
 export function reviewVerdict({ status, summary, verdict, findings }) {
   if (status !== 'done') return 'INCONCLUSIVE';
@@ -103,10 +104,19 @@ function observedData(tool) {
   try { return structuredObservation(JSON.parse(tool.output)); } catch { return undefined; }
 }
 
-export function observedShell(message) {
-  const data = observedData(message.tool);
+export function observedShell(message, data = observedData(message.tool)) {
   return data?.type === 'shell_result' && data.version === 1 && data.outcome === 'completed' && !data.signal &&
     !data.error && data.truncated === false && Number.isInteger(data.exitCode) && typeof data.directory === 'string' ? data : null;
+}
+
+function confirmedShell(message, cwd, data) {
+  const { tool } = message;
+  const shell = observedShell(message, data);
+  if (!shell || tool.mcpCall || tool.mcpIdentityConflict || tool.unconfirmed || tool.timedOut ||
+      tool.isError || tool.outputTruncated || !sameEvidenceTree(shell.directory, cwd) ||
+      (tool.exitCode != null && tool.exitCode !== shell.exitCode) ||
+      (tool.status !== 'ok' && !(tool.status === 'error' && shell.exitCode !== 0))) return null;
+  return shell;
 }
 
 export function sameEvidenceTree(a, b) {
@@ -169,10 +179,9 @@ const fileRead = (tool) => /(?:^|[_.])read_file$/i.test(tool.name);
 function evaluateProbe(probe, message, cwd, expectedRejection = false) {
   const { tool } = message;
   const raw = observedData(tool);
-  const shell = observedShell(message);
+  const shell = confirmedShell(message, cwd, raw);
   const { path: keys, op, value } = probe.expect;
-  if (((raw?.type === 'shell_result' || /^(?:run_shell_command|shell|exec)$/i.test(tool.name)) && !shell) ||
-      (shell && !sameEvidenceTree(shell.directory, cwd))) return { state: 'unknown' };
+  if (!shell && (tool.execution || commandName(tool.name) || raw?.type === 'shell_result')) return { state: 'unknown' };
   if (shell?.exitCode && keys[0] !== 'exitCode' && !expectedRejection) return { state: 'failed', actual: shell.exitCode };
   if (tool.status === 'running') return { state: 'unknown' };
   const actual = keys[0] === '$text' ? (shell?.output ?? tool.output) : keys.reduce((node, key) =>
@@ -220,7 +229,7 @@ export function outcomeOfProbes(verification, actor, messages) {
     }));
     const last = results.at(-1);
     // Loading a method or inspecting a change can support, but never prove, a behavior.
-    if (verification.resource && last?.state === 'passed' && procedureMetadata(probe)) last.state = 'supporting';
+    if (verification.resource && last?.state === 'passed' && procedureMetadata(probe, matches.at(-1))) last.state = 'supporting';
     const unresolved = last?.state === 'passed' ? null : results.findLast((candidate) => candidate.state === 'failed') ?? results.findLast((candidate) => candidate.state === 'unavailable');
     return { ...probe, ...(unresolved ?? last ?? { state: 'unknown' }) };
   });
@@ -285,11 +294,10 @@ export function isOpenSpecValidate(command) {
   return typeof command === 'string' && /(?:^|[\s"'\\/])openspec(?:\.(?:cmd|bat|exe|[cm]?js)|@[\w.-]+)?["']?\s+validate(?:\s|$)/i.test(command);
 }
 
-const shellTool = /^(?:run_shell_command|shell|exec|bash|exec_command)$/i;
 const specMetadata = /(?:^|[\s"'\\/])openspec(?:\.(?:cmd|bat|exe|[cm]?js)|@[\w.-]+)?["']?\s+(?:status|list|instructions)(?:\s|$)/i;
-function procedureMetadata({ tool, input, expect }) {
+function procedureMetadata({ tool, input, expect }, message) {
   if (/^skill$/i.test(tool)) return true;
-  if (!shellTool.test(tool)) return false;
+  if (!observedShell(message)) return false;
   const command = input?.command ?? input?.cmd;
   return isOpenSpecValidate(command) || specMetadata.test(command) ||
     expect.path.length === 1 && ['type', 'version', 'outcome', 'command', 'status', 'exitCode', 'directory', 'truncated'].includes(expect.path[0]);
@@ -353,17 +361,16 @@ export function installedVerificationOutcome(messages, verification, actor, reso
   const commands = cli ? new Set(['openspec validate ' + change + ' --strict']) : procedureCommands(resource, change);
   const calls = new Map();
   for (const message of attemptToolMessages(messages, verification, actor)) {
-    if (message.at < (delivery?.at ?? verification.at) || !shellTool.test(message.tool.name)) continue;
+    if (message.at < (delivery?.at ?? verification.at) ||
+        !(message.tool.execution || commandName(message.tool.name))) continue;
     const command = message.tool.input?.command ?? message.tool.input?.cmd;
     if (typeof command === 'string') calls.set(commandKey(continued(command), change), message);
   }
   const outcomes = [...commands].flatMap((command) => {
     const message = calls.get(command);
-    const shell = message && observedShell(message);
-    if (!shell || !message.id || !sameEvidenceTree(shell.directory, verification.candidate?.cwd) ||
-        message.tool.outputTruncated || message.tool.isError || message.tool.status === 'running' ||
-        (message.tool.exitCode != null && message.tool.exitCode !== shell.exitCode) ||
-        (shell.exitCode === 0 && message.tool.status !== 'ok')) return [];
+    // Validate the last invocation. A conflicting retry must not expose an earlier success.
+    const shell = message?.id && checkShellName(message.tool.name) && confirmedShell(message, verification.candidate?.cwd);
+    if (!shell) return [];
     const report = observedData({ output: shell.output });
     if ([...command.matchAll(/(?:^|\s)--change(?:=|\s+)(\S+)/g)].some(([, id]) => id !== change) ||
         (specMetadata.test(command) && report?.changeName != null && report.changeName !== change)) return [];

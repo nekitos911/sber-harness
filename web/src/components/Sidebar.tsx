@@ -30,13 +30,46 @@ import { ProjectIcon, ProjectNameDialog } from './ProjectIdentity'
 import { copy, ideEnabled, isUnread, projectMenu, worktreeMenu } from './WorktreeMenu'
 import { useNow } from '../lib/useNow'
 import { useRail } from '../lib/useMedia'
-import { doneForReview, listedChat, pendingCount, unreadCount } from '../lib/pending'
+import { listedChat, pendingCount, sidebarAttention, unreadCount } from '../lib/pending'
 import { loadPrsMine } from '../lib/prsMine'
 
 const depth = (d: number) => ({ '--depth': d }) as CSSProperties
 const APP_START = Date.now() // rows for sessions born after this animate in; the initial list does not
 const CHAT_PREVIEW = 4
 const CHAT_PAGE = 20
+const TimeLabelRef = createContext<React.RefCallback<HTMLSpanElement> | undefined>(undefined)
+
+// Measure only the text. Resizing the shared column must not trigger another measurement.
+function timeLabels(tree: React.RefObject<HTMLDivElement | null>) {
+  const widths = new Map<Element, number>()
+  let widest = 0
+  let scheduled = false
+  const update = () => {
+    scheduled = false
+    let max = 0
+    for (const width of widths.values()) max = Math.max(max, width)
+    if (max === widest) return
+    widest = max
+    tree.current?.style.setProperty('--session-time-width', max + 'px')
+  }
+  const observer = new ResizeObserver(entries => {
+    for (const entry of entries) widths.set(entry.target, entry.contentRect.width)
+    update()
+  })
+  return (label: HTMLSpanElement | null) => {
+    if (!label) return
+    observer.observe(label)
+    return () => {
+      observer.unobserve(label)
+      const recalculate = widths.get(label) === widest
+      widths.delete(label)
+      if (recalculate && widest && !scheduled) {
+        scheduled = true
+        queueMicrotask(update)
+      }
+    }
+  }
+}
 const isFolder = (ws: Workspace) => !ws.isGit || ws.kind === 'folder' || ws.kind === 'root'
 
 const activate = (fn: () => void) => (e: KeyboardEvent) => {
@@ -76,10 +109,12 @@ export function Sidebar() {
   const loadMine = prsMineOn && !!settings && settings.integrations?.pr?.active !== false
   useEffect(() => { if (loadMine) loadPrsMine('mine', true) }, [loadMine])
   const openPrs = (loadMine ? minePrs : null) ?? taskPrs
-  // the same chats as «Ждут вас» below (a question, a permission, a login; failed or cut in the last day)
-  const review = useReviewIds(sessions)
-  // …minus a plain answer not opened yet («ответил»): «Агенты» does not count it as waiting (128 here, 0 there)
-  const waiting = agents.filter((s) => { const v = sessionVisualState(s); return v !== 'stalled' && (!!WAITS[v] || review.has(s.id)) && needsYou(s, now, review) }).length
+  const notifications = useStore(s => s.notifications)
+  const tasks = useStore(s => s.tasks)
+  const closed = useStore(s => s.closedEscalations)
+  const attentionChats = useMemo(() => sidebarAttention(sessions, tasks, notifications, closed, now),
+    [sessions, tasks, notifications, closed, now])
+  const waiting = attentionChats.filter(s => sessionVisualState(s) !== 'stalled').length
   const allWorktrees = useStore((s) => s.worktrees)
   const leaving = useLeaving(sessions)
   const savedPrefs = useSbPrefs()
@@ -107,6 +142,7 @@ export function Sidebar() {
     return names
   }, [workspaces, allWorktrees, sbp.projectNames])
   const treeScroll = useRef<HTMLDivElement>(null)
+  const timeLabel = useMemo(() => timeLabels(treeScroll), [])
   useLayoutEffect(() => {
     if (!reveal) return
     let frame = 0
@@ -155,8 +191,7 @@ export function Sidebar() {
   }, [openTab, sessions])
   const historyNow = sbp.chatsMaxAgeDays ? now : 0
   const turns = useRef<TurnStarts>(new Map())
-  const attention = useMemo(() => sessions.filter(s => listedChat(s) && !s.continuityRootId && !s.pinnedAt &&
-    (s.openQuestionCount || s.waitingFor || needsYou(s, now, review))), [sessions, review, now])
+  const attention = attentionChats.filter(s => !s.pinnedAt)
   // The default day can hide an unread result without lighting up the filter button.
   const showAttention = filtering || hidesSomething(savedPrefs) || attention.some(s => staleChat(savedPrefs, s, now))
   const tree = useMemo(() => {
@@ -261,6 +296,7 @@ export function Sidebar() {
           : unread > 0 && <SidebarCount nav icon={<MessageCircle aria-hidden />} count={unread} label={`Непрочитанные уведомления: ${unread}`} />} />
       </nav>
 
+      <TimeLabelRef.Provider value={timeLabel}>
       <RevealChat.Provider value={reveal}><SidebarSearch.Provider value={search}><SidebarChats.Provider value={tree.linkable}>
       <HoldOrder.Provider value={hold}><MadeBy.Provider value={madeBy}><PlaceNames.Provider value={placeNames}><SelectedPlaces.Provider value={selectedPlaces}>
       <div className="tree" ref={treeScroll} aria-label="Проекты и сессии" data-chat-open={openTab?.startsWith('s:') || undefined} onPointerEnter={() => setHold(true)} onPointerLeave={() => setHold(false)}>
@@ -322,6 +358,7 @@ export function Sidebar() {
       </div>
       </SelectedPlaces.Provider></PlaceNames.Provider></MadeBy.Provider></HoldOrder.Provider>
       </SidebarChats.Provider></SidebarSearch.Provider></RevealChat.Provider>
+      </TimeLabelRef.Provider>
 
       <div className="sb-foot">
         <button type="button" className="icon-btn" data-tip="Настройки" aria-label="Настройки" onClick={() => openScreen('settings')}>
@@ -515,47 +552,6 @@ function buildTree(sessions: Session[], query: string, worktrees: Record<string,
     workers: new Set(sorted.filter(s => s.parentId).map(s => s.id)), hidden: hiddenChats }
 }
 
-const WAITS: Partial<Record<VisualState, string>> = {
-  waiting_permission: 'Решить запрос', waiting_answer: 'Ответить', auth: 'Войти',
-  stalled: 'Проверить вывод', error: 'Посмотреть ошибку', interrupted: 'Проверить сессию',
-}
-const DAY = 24 * 3600_000
-/** «Ждут вас»: waits for the person (or is silent), or failed / was cut in the last day. */
-const needsYou = (s: Session, now: number, review?: Map<string, 'result' | 'issue'>) => {
-  const v = sessionVisualState(s)
-  const seen = (s.dismissedAt ?? 0) >= s.lastActivityAt
-  // its work is over and waits for a look: an unread «готово» / «не выполнена» / «закончил ход без отчёта» in the Inbox
-  if (review?.has(s.id) && !s.archived && !seen && !['running', 'starting', 'stalled'].includes(v)) return true
-  const settled = v === 'error' || v === 'interrupted' // nothing to answer: seen («×») or older than a day, it goes
-  return !!WAITS[v] && (!settled || (!s.archived && now - s.lastActivityAt < DAY && !seen))
-}
-
-/** One actionable signal per session or task, derived from its current state. */
-function useReviewIds(sessions: Session[]): Map<string, 'result' | 'issue'> {
-  const notifications = useStore((s) => s.notifications)
-  const tasks = useStore((s) => s.tasks)
-  return useMemo(() => {
-    const bySession = new Map(sessions.map((s) => [s.id, s]))
-    const byTask = new Map(tasks.map((t) => [t.id, t]))
-    const signals = new Map<string, 'result' | 'issue'>()
-    const seenTasks = new Set<string>()
-    for (let i = notifications.length - 1; i >= 0; i--) {
-      const n = notifications[i]
-      if (n.read || !n.sessionId || !['done', 'failed', 'escalation'].includes(n.kind)) continue
-      const conversation = bySession.get(n.sessionId)
-      const task = n.taskId ? byTask.get(n.taskId) : undefined
-      const target = n.kind === 'done' && task?.assigneeSessionId ? bySession.get(task.assigneeSessionId) ?? conversation : conversation
-      if (!target || target.archived || signals.has(target.id)) continue
-      if (n.kind === 'done') {
-        if (task ? !doneForReview(task) : target.report?.status !== 'done') continue
-        if (n.taskId && seenTasks.has(n.taskId)) continue
-        if (n.taskId) seenTasks.add(n.taskId)
-      }
-      signals.set(target.id, n.kind === 'done' ? 'result' : 'issue')
-    }
-    return signals
-  }, [notifications, sessions, tasks])
-}
 
 /** «Закреплённые»: the chats the person pinned (chat menu → «Закрепить вверху»), in the order they were pinned. */
 function SectionToggle({ label, icon, count, open, controls, toggle, disabled, anchor, current, tip, onKeyDown }: {
@@ -1435,6 +1431,7 @@ const SessionRow = memo(SessionRowView, (p, n) => p.s === n.s && p.teamIssue ===
 function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }: {
   s: Session; nested: boolean; teamSummary?: string; teamIssue?: string; level?: number; caret?: { open: boolean; count: number; activeCount: number; toggle: () => void }
 }) {
+  const timeLabel = useContext(TimeLabelRef)
   const place = s.worktreePath || s.cwd
   const placeName = useContext(PlaceNames).get(wtKey(place)) || basename(place) || place
   const from = useStore((st) => s.parentId ? st.sessions.find((p) => p.id === s.parentId) : undefined)
@@ -1558,11 +1555,13 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
         </button>
       )}
       {!!caret?.activeCount && <SidebarCount icon={<Play aria-hidden />} tone="run" count={caret.activeCount} label={`Активные исполнители: ${caret.activeCount}`} />}
-      {when && <span className="sess-time">{when}</span>}
-      <span className="actions">
-        {from && <button className="icon-btn icon-btn-sm sess-link sess-parent" type="button" aria-label={`К чату «${from.title}»`} data-tip={`К чату «${from.title}»`}
-          onClick={e => { e.stopPropagation(); openSession(from.id) }}><ArrowUp aria-hidden /></button>}
-        <RowAction label="Действия с чатом" icon={<Ellipsis />} expanded={menu} onClick={openMenu} />
+      <span className="sess-tail">
+        {when && <span className="sess-time"><span ref={timeLabel}>{when}</span></span>}
+        <span className="actions">
+          {from && <button className="icon-btn icon-btn-sm sess-link sess-parent" type="button" aria-label={`К чату «${from.title}»`} data-tip={`К чату «${from.title}»`}
+            onClick={e => { e.stopPropagation(); openSession(from.id) }}><ArrowUp aria-hidden /></button>}
+          <RowAction label="Действия с чатом" icon={<Ellipsis />} expanded={menu} onClick={openMenu} />
+        </span>
       </span>
     </div>
     <Menu anchor={menuAnchor} open={menu} onClose={() => setMenu(false)} items={items} label={`Чат ${s.title}`} placement="bottom-end" />

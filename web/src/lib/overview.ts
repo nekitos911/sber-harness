@@ -2,7 +2,7 @@
 // (node --test runs it as is).
 import type { Message, Session, Task } from '../types'
 import { answerWaitLabel, sessionVisualState, STATE_LABEL, teamProgress, type VisualState } from './sessionState.ts'
-import { toolRunSummary } from './toolRun.ts'
+import { safeToolText, shellCommand, toolKind, toolRunSummary } from './toolRun.ts'
 import { wtKey } from './workContext.ts'
 
 // the harness's own paragraphs in a message (adopt.js cliTitle drops the same ones)
@@ -155,7 +155,7 @@ export function timeline(list: Message[], kids: Session[]): ChatEvent[] {
     else if (m.kind === 'tool' && m.tool && m.tool.status !== 'error') {
       const input = m.tool.input as { command?: unknown } | null
       const cmd = typeof input?.command === 'string' ? input.command : ''
-      if (GIT_CMD.test(cmd)) out.push({ ...at, kind: 'git', text: firstLine(cmd) })
+      if (GIT_CMD.test(cmd)) out.push({ ...at, kind: 'git', text: firstLine(safeToolText(cmd)) })
       else if (PR_TOOL.test(m.tool.name)) out.push({ ...at, kind: 'git', text: m.tool.name })
     }
   }
@@ -192,9 +192,6 @@ export function dockRows(sessions: Session[], id: string): { live: DockRow[]; do
   return { live, done: done.sort((a, b) => end(b) - end(a)) }
 }
 
-// the CLIs' shell tools (toolRun.ts KIND 'shell', plus «execute»); toolRun is not imported so this file stays pure
-const SHELL = /^(run_shell_command|bash|shell|exec_command|execute)$/i
-
 export interface ShellRun { id: string; command: string; at: number; background: boolean; last?: string }
 
 /**
@@ -207,15 +204,15 @@ export function runningShells(list: Message[]): ShellRun[] {
   const turn = list[list.length - 1]?.turn
   for (let i = Math.max(0, list.length - 80); i < list.length; i++) {
     const t = list[i].tool
-    if (list[i].kind !== 'tool' || !t || !SHELL.test(t.name)) continue
+    if (list[i].kind !== 'tool' || !t || toolKind(t) !== 'shell') continue
     if (t.bgShell) {
       if (t.bgShell.state === 'running') out.push(watchedRun(list[i]))
       continue
     }
-    const input = (t.input ?? {}) as { command?: unknown; is_background?: unknown; run_in_background?: unknown }
+    const input = (t.input ?? {}) as { is_background?: unknown; run_in_background?: unknown }
     const background = input.is_background === true || input.run_in_background === true
     if (t.status !== 'running' && !(background && t.status === 'ok' && list[i].turn === turn)) continue
-    out.push({ id: list[i].id, command: typeof input.command === 'string' ? firstLine(input.command) : t.name, at: list[i].at, background })
+    out.push({ id: list[i].id, command: firstLine(shellCommand(t.input ?? t.displayInput)) || t.name, at: list[i].at, background })
   }
   return out
 }
@@ -226,9 +223,8 @@ export function watchedShells(list: Message[], ids: string[]): ShellRun[] {
 }
 function watchedRun(m: Message): ShellRun {
   const sh = m.tool!.bgShell!
-  const input = (m.tool!.input ?? {}) as { command?: unknown }
-  const command = sh.command ?? (typeof input.command === 'string' ? input.command : m.tool!.name)
-  return { id: m.id, command: firstLine(command), at: sh.startedAt, background: true, last: sh.tail ? firstLine(sh.tail.split('\n').filter((l) => l.trim()).pop() ?? '') : undefined }
+  const command = shellCommand(sh.command ?? m.tool!.input) || m.tool!.name
+  return { id: m.id, command: firstLine(command), at: sh.startedAt, background: true, last: sh.tail ? firstLine(safeToolText(sh.tail).split('\n').filter((l) => l.trim()).pop() ?? '') : undefined }
 }
 
 export interface BackgroundActivity {
@@ -275,11 +271,11 @@ export function backgroundActivity(tail: Message[], refs: Message[], trackedIds:
 
 function shellInvocation(message: Message | undefined) {
   const tool = message?.tool
-  const input = (tool?.input ?? {}) as { argv?: unknown; command?: unknown; cmd?: unknown }
+  const input = (tool?.input ?? tool?.displayInput ?? {}) as { argv?: unknown; command?: unknown; cmd?: unknown }
   const command = tool?.bgShell?.command ?? input.command ?? input.cmd
   const args = input.argv ?? (Array.isArray(command) ? command : null)
   const argv = Array.isArray(args) && args.length > 0 && args.every((arg) => typeof arg === 'string') ? args : null
-  return { invocation: argv ? JSON.stringify(argv) : typeof command === 'string' ? command : '', kind: argv ? 'argv' : 'command' }
+  return { invocation: argv ? safeToolText(JSON.stringify(argv)) : shellCommand(command), kind: argv ? 'argv' : 'command' }
 }
 
 export function shellActivityDetail(message: Message | undefined) {

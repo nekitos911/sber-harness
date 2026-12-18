@@ -92,6 +92,46 @@ const probe = (condition) => makeEvidenceProbe({ requirementId: 'check', tool: c
 const message = (id, observation, args = input) => ({ id, kind: 'tool', at: 2, turn: 1, sessionId: 'w',
   tool: { name: call, status: 'ok', evidenceLease: 'l', input: args, observation } });
 
+test('a command probe requires a completed result in the candidate directory for every command name', () => {
+  const cwd = process.cwd();
+  for (const name of ['shell', 'exec', 'run_shell_command', 'Bash', 'exec_command', 'execute', 'run_command']) {
+    const args = { command: 'echo MATCH' };
+    const check = makeEvidenceProbe({ requirementId: 'check', tool: name, input: args,
+      expect: { path: ['$text'], op: 'contains', value: 'MATCH' } }, 'key', actor, [], cwd);
+    const row = message('run', undefined, args);
+    Object.assign(row.tool, { name, output: 'MATCH' });
+    const state = () => outcomeOfProbes({ at: 1, candidate: { cwd }, probes: [check] }, actor, [row])[0].state;
+    assert.equal(state(), 'unknown', name);
+    row.tool.observation = { type: 'shell_result', version: 1, outcome: 'completed', exitCode: 0,
+      truncated: false, output: 'MATCH', directory: cwd + '/other' };
+    assert.equal(state(), 'unknown', name);
+    row.tool.observation.directory = cwd;
+    assert.equal(state(), 'passed', name);
+    for (const mismatch of [{ unconfirmed: true }, { exitCode: 1 }, { status: 'error' }, { timedOut: true }]) {
+      const actual = row.tool;
+      row.tool = { ...actual, ...mismatch };
+      assert.equal(state(), 'unknown', JSON.stringify(mismatch));
+      row.tool = actual;
+    }
+    row.tool.mcpCall = 'mcp__other__' + name;
+    assert.equal(state(), 'unknown', name);
+  }
+});
+
+test('procedure metadata stays supporting across command aliases and provider execution events', () => {
+  const cwd = process.cwd();
+  for (const name of ['bash', 'execute', 'run_command', 'custom_runner']) {
+    const input = { command: 'openspec validate demo --strict' };
+    const check = makeEvidenceProbe({ requirementId: 'check', tool: name, input,
+      expect: { path: ['outcome'], op: 'equals', value: 'completed' } }, 'key', actor, [], cwd);
+    const row = message('run', { type: 'shell_result', version: 1, outcome: 'completed',
+      exitCode: 0, truncated: false, directory: cwd }, input);
+    Object.assign(row.tool, { name, execution: name === 'custom_runner' });
+    const verification = { at: 1, resource: {}, candidate: { cwd }, probes: [check] };
+    assert.equal(outcomeOfProbes(verification, actor, [row])[0].state, 'supporting', name);
+  }
+});
+
 test('workspace read can verify file contents, never its metadata, another zone or a stale result', () => {
   const tool = 'mcp__harness__workspace_ops';
   const input = { action: 'read', path: 'src/file.js' };

@@ -224,8 +224,12 @@ test('a cascaded dependency failure delivers one addressed technical wake across
   ], 0);
   const nodes = await x.begin();
   const q = await waitFor(async () => (await x.list()).find(entry => entry.authority?.kind === 'technical'));
-  const gate = await x.node('gate');
-  assert.equal((await x.tools(x.owner, 'worker_stop', { session_id: gate.sessionId })).body.stopped, true);
+  // The asker can start before its independent sibling is admitted.
+  const gate = await waitFor(async () => (await x.state()).find(s => s.parentId === x.owner &&
+    s.plan?.nodeId === 'gate' && s.status === 'running' && s.turnCount > 0),
+    { what: 'the gate worker to start before stopping its turn' });
+  const stop = await x.tools(x.owner, 'worker_stop', { session_id: gate.id });
+  assert.equal(stop.body.stopped, true, JSON.stringify(stop.body));
   await waitFor(async () => (await x.node('fact')).state === 'blocked');
   assert.equal((await x.node('fact')).sessionId, undefined);
   const addressed = async () => (await x.history(x.owner)).filter(m =>

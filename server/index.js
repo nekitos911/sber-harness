@@ -4,6 +4,7 @@
 import { diagnostics } from './diagnostics.js';
 import { workflowSkillActivity } from './transcript-view.js';
 import { samePath } from './workspace-paths.js';
+import { portableKey } from './write-scope.js';
 import { storeClipboard } from './clipboard-attachments.js';
 import { accessError, isSharingViolation } from './access-errors.js';
 import http from 'node:http';
@@ -121,6 +122,29 @@ function sendJson(res, status, data) {
   const body = JSON.stringify(data ?? { ok: true });
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
   res.end(body);
+}
+
+// Unscoped agent APIs have no project cwd. Check the shipped leaf as well as its directory.
+export function globalAgentPath(root, configured, entry = '') {
+  const dir = expandHome(configured);
+  if (!dir) return dir;
+  if (path.isAbsolute(dir)) return entry ? path.join(dir, entry) : dir;
+  if (typeof root !== 'string' || !path.isAbsolute(root)) fail(400, 'Нужен абсолютный корень Harness');
+  const parts = [dir, entry].flatMap(value => value.split(/[\\/]/)).filter(part => part && part !== '.');
+  if (parts.length) portableKey(parts.join('/'));
+  let current = fs.realpathSync.native(root);
+  if (!samePath(root, current) || !fs.statSync(current).isDirectory()) fail(400, 'Нужна обычная папка корня Harness без ссылок');
+  for (const [i, part] of parts.entries()) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) continue;
+    const file = entry && i === parts.length - 1;
+    if (stat.isSymbolicLink() || !samePath(fs.realpathSync.native(current), current) ||
+        (file ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory())) {
+      fail(409, 'Относительный путь агента должен вести к обычному файлу или папке без ссылок');
+    }
+  }
+  return current;
 }
 
 export async function startServer(opts = {}) {
@@ -1059,7 +1083,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   };
   function shippedTarget(agentCfg, kind, name) {
     const item = SHIPPED[kind][name] || fail(404, `неизвестный элемент «${name}»`);
-    return { item, target: path.join(expandHome(agentCfg[item.dirKey] || item.dir), item.to(name)) };
+    return { item, target: globalAgentPath(config.root, agentCfg[item.dirKey] || item.dir, item.to(name)) };
   }
   function shippedStatus(agentCfg, kind) {
     const textOf = file => {
@@ -1075,10 +1099,18 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   }
   /** Names of the person's own slash commands (<commandsDir>/<name>.md|.toml) and skills (<skillsDir>/<name>/SKILL.md); harness's own left out. */
   function userCommands(agentCfg) {
-    const list = (dir) => { try { return fs.readdirSync(expandHome(dir), { withFileTypes: true }); } catch { return []; } };
-    const cmds = list(agentCfg.commandsDir || SHIPPED.commands['full-task-harness'].dir).filter((d) => d.isFile() && /\.(md|toml)$/.test(d.name)).map((d) => d.name.replace(/\.(md|toml)$/, ''));
-    const skillsDir = agentCfg.skillsDir || SHIPPED.skills['harness-orchestration'].dir;
-    const skills = list(skillsDir).filter((d) => d.isDirectory() && fs.existsSync(path.join(expandHome(skillsDir), d.name, 'SKILL.md'))).map((d) => d.name);
+    const list = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
+    const commandsDir = globalAgentPath(config.root, agentCfg.commandsDir || SHIPPED.commands['full-task-harness'].dir);
+    const cmds = list(commandsDir).filter((d) => d.isFile() && /\.(md|toml)$/.test(d.name)).map((d) => d.name.replace(/\.(md|toml)$/, ''));
+    const configured = expandHome(agentCfg.skillsDir || SHIPPED.skills['harness-orchestration'].dir);
+    const skillsDir = globalAgentPath(config.root, configured);
+    const skills = list(skillsDir).filter((d) => {
+      if (!d.isDirectory()) return false;
+      const file = path.join(skillsDir, d.name, 'SKILL.md');
+      if (path.isAbsolute(configured)) return fs.existsSync(file);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      return stat?.isFile() && stat.nlink === 1;
+    }).map((d) => d.name);
     return [...new Set([...cmds, ...skills])].filter((n) => !SHIPPED.commands[n] && !SHIPPED.skills[n]).sort();
   }
   function installShipped(id, kind, name, force) {
@@ -1096,12 +1128,14 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       if (!fs.readFileSync(backupPath).equals(previous) || !fs.readFileSync(target).equals(previous)) {
         fail(409, 'Исходный файл изменился или не удалось проверить резерв. Обновите список навыков.');
       }
+      shippedTarget(agentCfg, kind, name); // Recheck relative parents after creating the backup.
       writeAtomic(target, next, false, true);
       if (!fs.readFileSync(target).equals(next)) fail(409, 'Не удалось сверить файл навыка. Резерв сохранён в ' + backupPath);
       return { name, path: target, status: 'installed', backupPath };
     }
     if (status !== 'installed') {
       fs.mkdirSync(path.dirname(target), { recursive: true });
+      shippedTarget(agentCfg, kind, name);
       try {
         fs.copyFileSync(item.from, target, force && kind !== 'skills' ? 0 : fs.constants.COPYFILE_EXCL);
       } catch (error) {
@@ -1247,7 +1281,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   });
   route('POST', '/api/agents/:id/connection', ({ params, body }) => checkAgentConnection(params.id, body));
   route('GET', '/api/agents/:id/workflow-tools', ({ params, query }) => {
-    const agentCfg = Object.hasOwn(config.agents, params.id) && config.agents[params.id];
+    let agentCfg = Object.hasOwn(config.agents, params.id) && config.agents[params.id];
     if (!agentCfg) fail(404, 'Агент не найден');
     let cwd;
     let projectDirs;
@@ -1301,6 +1335,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
       projectDirs = [cwd];
       scopeLabel = query.treePath ? path.basename(cwd) : workspace.name || path.basename(cwd) || cwd;
     }
+    if (!cwd) agentCfg = { ...agentCfg, skillsDir: globalAgentPath(config.root, agentCfg.skillsDir),
+      commandsDir: globalAgentPath(config.root, agentCfg.commandsDir) };
     if (composer) return composerCatalog({ agentCfg, session: activeSession, cwd, projectDirs,
       skillContext: activeSession && (() => {
         const current = sessions.find(activeSession.id);

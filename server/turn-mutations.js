@@ -1,4 +1,5 @@
 import { pullRequestKeys } from './integrations/pr.js';
+import { commandName, gitShellName } from './command-tools.js';
 
 // Errors stay in the transcript. Only a later confirmation of the same
 // operation can settle a failed attempt for this turn.
@@ -6,14 +7,14 @@ export function mutationTool(tool) {
   if (!tool || tool.status === 'skipped') return false;
   const name = String(tool.name ?? '').split(/__|[.:]/u).at(-1).replace(/([a-z])([A-Z])/g, '$1_$2');
   if (/(?:^|_)(?:commit|push|(?:create|merge|close|decline|update)_pull_request|transition|set_status|change_status)(?:_|$)/i.test(name)) return true;
-  return /^(?:run_shell_command|shell|exec)$/i.test(name) &&
+  return (tool.execution || commandName(name)) &&
     /\bgit\s+(?:[^\n;&|]*?\s)?(?:commit|push)\b/i.test(tool.input?.command ?? tool.input?.cmd ?? '');
 }
 
 // Only simple invocations. Do not infer success from a pipeline, a dry run,
 // another working directory or a command merely echoed by the shell.
 function gitAttempt(tool) {
-  if (!/^(?:run_shell_command|shell|exec)$/i.test(tool.name)) return null;
+  if (!gitShellName(tool.name) || tool.mcpCall || tool.mcpIdentityConflict) return null;
   const input = tool.input ?? {};
   const command = input.command ?? input.cmd;
   if (typeof command !== 'string' || input.is_background || input.background || input.run_in_background) return null;

@@ -4,6 +4,7 @@ import { candidateEvidence } from './orchestration-evidence.js';
 import { samePath } from './workspace-paths.js';
 import { localWorktree } from './git.js';
 import { testCommand } from './check-policy.js';
+import { checkShellName } from './command-tools.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const transient = /timed?\s*out|timeout|retry.after|temporar|rate.limit|\b429\b|ECONN|unknown.delivery|unknown.result|ожида|таймаут/i;
@@ -11,7 +12,6 @@ const permanent = /invalid (?:argument|param|input)|validation error|required (?
 // Queries for stable data only. Repeated polls, shell commands and writes can be useful even with identical output.
 const query = /^(?:read_file|readfile|glob|grep|search_file_content|list_directory|(?:mcp__harness__|harness\.)(?:mcp_search|mcp_describe|workspace_list|read_chat_history|workflow_read_source|mcp_call))$/i;
 export const successfulQuery = tool => tool.status === 'ok' && query.test(tool.name) && !tool.outputTruncated;
-const shell = /^(?:run_shell_command|bash|shell|exec_command|exec)$/i;
 const build = /^(?:(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?(?:build|test|typecheck)|(?:(?:\.[/\\])?(?:mvnw?|gradlew?)(?:\.bat|\.cmd)?|cargo|dotnet|go|cmake|make)\s+(?:test|build|check|compile|--build))\b/i;
 let sampling = false;
 
@@ -45,7 +45,7 @@ export function unfinishedChecks(tools, cwd, planned, previous = [], skipTests =
     for (const command of planned || []) if (testCommand(command, cwd)) pending.delete(digest(command.trim()));
   }
   for (const t of tools) {
-    if (!t || !shell.test(t.name) || !localBuild(t, cwd, t.observation?.directory, planned)) continue;
+    if (!t || !checkShellName(t.name) || !localBuild(t, cwd, t.observation?.directory, planned)) continue;
     const cmd = digest((t.input.command ?? t.input.cmd).trim());
     if (t.status === 'skipped' || skipTests && testCommand(t.input.command ?? t.input.cmd, cwd)) {
       pending.delete(cmd);
@@ -110,7 +110,7 @@ export async function observeBehavior(state, tool, revision, { cwd, observation,
     const { readAt, ...observed } = result;
     diagnostic = JSON.stringify(observed);
   }
-  const isShell = shell.test(tool.name);
+  const isShell = checkShellName(tool.name);
   if (isShell) {
     if (!failedExit || !localBuild(tool, cwd, observation?.directory, planned) || sampling ||
         (snapshot === candidateEvidence && !localWorktree(cwd)) ||

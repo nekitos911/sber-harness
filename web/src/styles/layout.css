@@ -245,7 +245,6 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
   gap: 4px; margin-block: 0 2px; font-size: var(--fs-md); font-weight: 600; color: var(--ink-2);
 }
 .sb-head > :is(.sb-project-tools, .actions) { min-width: var(--section-tools); justify-content: flex-end; }
-.sb-head > .sb-section-toggle:only-child { padding-inline-end: calc(var(--section-tools) + 4px); }
 .sb-head:has(> .sidebar-count):not(:has(> .sidebar-count ~ .sidebar-count ~ .sidebar-count)) > .actions {
   margin-inline-start: 4ch;
 }
@@ -284,8 +283,8 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tree-row:hover .actions, .tree-row:focus-within .actions { opacity: 1; pointer-events: auto; }
 .tree-row.tree-project > .actions,
 .tree-row[data-actions-visible] > .actions,
-.tree-sess[aria-current="true"] > .actions,
-.tree-sess > .actions:has(> [aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+.tree-sess[aria-current="true"] .actions:only-child,
+.tree-sess .actions:has(> [aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
 @media (hover: none) {
   .tree-row .actions { opacity: 1; pointer-events: auto; }
 }
@@ -622,7 +621,9 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .sess-mainline { display: flex; min-width: 0; gap: 7px; align-items: baseline; }
 .sess-mainline > .sess-l1 { flex: 1 1 auto; min-width: 0; }
 .sess-child-count { flex: none; font-size: var(--fs-xs); color: var(--ink-3); }
-.sess-time { flex: none; min-width: 3.4em; text-align: right; font-size: var(--fs-xs); color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sess-tail { display: flex; flex-direction: row-reverse; flex: none; align-items: center; gap: 4px; }
+.sess-time { justify-self: end; min-width: var(--session-time-width, 0px); text-align: right; font-size: var(--fs-xs); color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sess-time > span { display: inline-block; }
 
 /* nav counters: a dot and the number — grey a plain count, amber running, violet waiting for you */
 .nav-dots { display: inline-flex; gap: 8px; }
@@ -654,19 +655,20 @@ button.wt-maker:hover { background: var(--deck-3); color: var(--ink); }
 .sidebar { container: sidebar / inline-size; }
 @container sidebar (max-width: 340px) {
   .sess-time { display: none; }
+  .tree-sess[aria-current="true"] .actions { opacity: 1; pointer-events: auto; }
 }
 .tree-sess .sess-link { width: 18px; height: 22px; min-width: 0; flex: none; }
-/* Keep the time column fixed at every depth, including rows with no parent. */
-.tree-sess > .actions { gap: var(--tree-action-gap); justify-content: flex-end; }
-@container sidebar (width > 340px) {
-  .tree-sess > .sess-time + .actions { min-width: calc(22px + var(--h-ctl-sm) + var(--tree-action-gap)); }
+.sess-tail .actions { justify-content: flex-end; }
+@media (hover: hover) {
+  .sess-tail { display: grid; }
+  .sess-tail > * { grid-area: 1 / 1; }
+  .tree-sess:is(:hover, :focus-within, :has(.actions > [aria-expanded="true"])) .sess-time { visibility: hidden; }
+  .tree-sess:not(:hover):not(:focus-within) .sess-parent { opacity: 0; pointer-events: none; }
 }
 .tree-sess .sess-parent { width: 22px; height: 22px; display: inline-grid; place-items: center; padding: 0; }
 .tree-sess .sess-parent svg { width: 15px; height: 15px; }
 .tree-wt .wt-attempt { flex: none; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 400; color: var(--ink-2); }
 .tree-wt .wt-attempt[data-previous] { color: var(--ink-3); }
-.tree-sess:not(:hover):not(:focus-within) .sess-parent { opacity: 0; pointer-events: none; }
-.tree-sess:focus-within .sess-parent, .tree-sess:hover .sess-parent { opacity: 1; }
 @container sidebar (max-width: 320px) {
   .tree-sess .sess-doing, .tree-wt-target .tree-path { display: none; }
   .tree { --tree-indent: 10px; --tree-inset: 4px; }

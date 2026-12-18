@@ -51,7 +51,7 @@ const fixture = `
         worktreePath: '/synthetic/checkouts/detached', worktreeKind: 'linked',
         createdAt: now, lastActivityAt: now, updatedAt: now }] })
   setSbPrefs({ showCli: false })
-  window.fixture = { getState, activeTabOfView, setSbPrefs }
+  window.fixture = { getState, setState, activeTabOfView, setSbPrefs }
   createRoot(document.querySelector('#root')).render(React.createElement(Sidebar))
 `
 
@@ -259,6 +259,44 @@ try {
   await waitFor(() => evaluate('[...document.querySelectorAll(".sb-project-list .tree-children")].every(node => node.hidden)'), 'collapse all projects')
   assert.equal(await evaluate('fixture.activeTabOfView(fixture.getState())'), 's:existing')
   assert.equal(await evaluate('document.getElementById("sidebar-projects").hidden'), false)
+  await evaluate(`(() => {
+    document.querySelector('.sidebar').style.width = '414px'
+    fixture.setSbPrefs({ showTime: true })
+    const base = fixture.getState().sessions[0]
+    const sessions = [0, 35, 180].map((minutes, i) => ({...base, id: 'pin' + i, pinnedAt: Date.now() - i,
+      title: 'Проверка длинного имени проекта '.repeat(3), lastActivityAt: Date.now() - minutes * 60000,
+      createdAt: Date.now() - 86400000, parentId: i === 2 ? 'pin0' : null }))
+    fixture.setState({ sessions })
+  })()`)
+  const times = '[...document.querySelectorAll("#sidebar-pins .sess-time")]'
+  await waitFor(() => evaluate(`${times}.length === 3 && ${times}.every((t, _, all) => t.offsetWidth && t.offsetWidth === all[0].offsetWidth)`),
+    'the three different time labels to align')
+  const geometry = `(() => ${times}.map(el => {
+    const row = el.closest('.tree-sess'), box = el.getBoundingClientRect()
+    const text = document.createRange()
+    text.selectNodeContents(el)
+    return { gap: row.getBoundingClientRect().right - box.right, width: box.width, text: text.getBoundingClientRect().width,
+      titleEnd: row.querySelector('.label').getBoundingClientRect().right - row.getBoundingClientRect().left }
+  }))()`
+  const before = await evaluate(geometry)
+  assert.ok(before.every(t => t.gap <= 8 && t.gap >= 0), JSON.stringify(before))
+  const widest = Math.max(...before.map(t => t.text))
+  assert.ok(before.every(t => Math.abs(t.width - widest) < 1), JSON.stringify(before))
+  assert.equal(await evaluate('document.querySelectorAll("#sidebar-pins .sess-parent").length'), 1)
+  const probe = 'document.querySelector("#sidebar-pins .tree-sess")'
+  assert.deepEqual(await evaluate(`(() => {
+    const row = ${probe}, action = row.querySelector('.actions button')
+    action.focus()
+    return [getComputedStyle(row.querySelector('.sess-time')).visibility,
+      getComputedStyle(row.querySelector('.actions')).opacity,
+      row.querySelector('.label').getBoundingClientRect().right <= action.getBoundingClientRect().left]
+  })()`), ['hidden', '1', true])
+  assert.deepEqual((await evaluate(geometry)).map(t => t.titleEnd), before.map(t => t.titleEnd))
+  await evaluate('fixture.setState({ sessions: fixture.getState().sessions.map(s => ({ ...s, lastActivityAt: Date.now() - 7200000 })) })')
+  await waitFor(async () => (await evaluate(geometry)).every(t => t.width < widest && Math.abs(t.width - t.text) < 1), 'the time column to shrink with the labels')
+  await evaluate('fixture.setSbPrefs({ showTime: false })')
+  await waitFor(() => evaluate(`${times}.length === 0`), 'hide time without hiding the menu')
+  assert.ok(await evaluate(`!!${probe}.querySelector('.actions button')`))
   console.log('Sidebar cold start, independent enrichment and retry passed')
 } finally {
   releaseFast()

@@ -37,6 +37,13 @@ test('kinds cover GigaCode and Claude names', () => {
   assert.equal(toolKind('MultiEdit'), 'edit')
   assert.equal(toolKind('Bash'), 'shell')
   assert.equal(toolKind('run_command'), 'shell')
+  assert.equal(toolKind('exec'), 'shell')
+  assert.equal(toolKind('execute'), 'shell')
+  assert.equal(toolKind('mcp__external__exec'), 'mcp')
+  const command = { id: 'tool', name: 'custom_runner', execution: true, input: null, status: 'running' as const, output: null }
+  assert.equal(toolKind(command), 'shell')
+  assert.equal(toolKind({ ...command, name: 'exec', mcpCall: 'mcp__external__exec' }), 'mcp')
+  assert.equal(toolKind({ ...command, mcpIdentityConflict: true }), 'mcp')
   assert.equal(toolKind('read_many_files'), 'read')
   assert.equal(toolKind('grep_search'), 'search')
   assert.equal(toolKind('mcp__playwright__browser_click'), 'mcp')

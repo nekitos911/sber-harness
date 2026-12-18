@@ -1,4 +1,5 @@
 import { createPlanInbox, planDeliveryFields } from './plan-chat.js';
+import { checkShellName, commandTool, gitShellName } from './command-tools.js';
 import { retainedWorkSessions, settledWorkSession, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
@@ -43,7 +44,7 @@ import { mcpResultReceipt } from './required-mcp.js';
 import { makeMcpLease, validMcpLease } from './mcp-lease.js';
 import { readRegistry } from './registry.js';
 import { delegatedSessionId, delegationSource } from './delegation.js';
-import { acpProviderId, createAcp } from './acp.js';
+import { acpProviderId, createAcp, questionTool } from './acp.js';
 import { pendingMutations } from './integrations/mutations.js';
 import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
 import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, freshUserInput, holdsAcpReceipt } from './delivery.js';
@@ -124,7 +125,6 @@ function launchDirectories(s) {
 const tail = (text) => (text ? `\n\nstderr:\n${text.slice(-2000).trim()}` : '');
 const fence = (lines) => `\`\`\`text\n${lines.join('\n')}\n\`\`\``;
 const REGISTRY_POLL_MS = 2000;
-const QUESTION_TOOLS = ['ask_user_question', 'ask_user', 'AskUserQuestion']; // VERIFY the real GigaCode name
 export { FULL_ACCESS_MODES }; // upstream's place; the list itself stays in launchers.js (one source for both modules)
 // confirmed: `GigaCode requires permission to use "run_shell_command", but that permission was declined (...)`
 // What a CLI writes when it refused a call for lack of permission (GigaCode: «requires permission to use "X", but that
@@ -556,6 +556,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       sessionId: m.question.originSessionId ?? m.sessionId,
       questionId: m.question.originQuestionId ?? m.id,
       turn: m.question.originTurn ?? m.turn,
+      ...(m.question.authority?.kind === 'coordination' && { coordinatorOnly: true }),
     }));
   }
 
@@ -573,7 +574,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const previous = s.openQuestionRefs ?? [];
     if (!!s.waitingForCoordinator === waitingForCoordinator && (s.deferredQuestionCount || 0) === deferred && s.waitingFor === waiting && (s.openQuestionCount || 0) === refs.length &&
         previous.length === refs.length && previous.every((ref, i) => ref.sessionId === refs[i].sessionId &&
-          ref.questionId === refs[i].questionId && ref.turn === refs[i].turn)) return;
+          ref.questionId === refs[i].questionId && ref.turn === refs[i].turn &&
+          ref.coordinatorOnly === refs[i].coordinatorOnly)) return;
     s.waitingFor = waiting;
     s.waitingForCoordinator = waitingForCoordinator;
     s.openQuestionCount = open.length;
@@ -1764,7 +1766,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function sandboxToolFailure(s, ev, name, input) {
-    if (ev.type !== 'tool_result' || !/^(?:run_shell_command|shell|exec)$/i.test(name ?? '')) return;
+    if (ev.type !== 'tool_result' || !gitShellName(name)) return;
     const r = runtime(s.id);
     const output = String(ev.output ?? '');
     const command = typeof input === 'string' ? input : input?.command ?? input?.cmd;
@@ -2095,7 +2097,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       case 'permission': { // ACP session/request_permission: the agent waits for this answer
         const asked = c.questions?.get(ev.toolId);
-        if (asked || Array.isArray(ev.input?.questions)) {
+        if (asked || Array.isArray(ev.input?.questions) ||
+            ev.input?.question && questionTool(ev.permissionName, config.agents[s.agent]?.questionTools)) {
           // the CLI's own question waits on this request: ONE card (the question). The request stays held — the agent
           // really waits — and the answer pauses the turn and goes as the next message (deliver).
           if (!asked) (c.questions ||= new Map()).set(ev.toolId ?? ev.id, addMessage(s, { kind: 'question', text: '', question: { id: ev.toolId ?? ev.id, ...parseQuestion(ev.input) } }));
@@ -2198,6 +2201,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       case 'tool_call': {
         const acpCall = sessionTransport(s) === 'acp';
         const previous = c.tools.get(ev.id);
+        let earlyInput = null;
         if (acpCall) {
           const announcements = c.acpAnnouncements ??= new Map();
           const seen = announcements.get(ev.id) ?? [];
@@ -2208,7 +2212,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             enrichOrphanTool(s, orphan, ev);
             break;
           }
-          if (!orphan?.message) c.acpOrphans?.delete(ev.id);
+          if (orphan && !orphan.message) {
+            if (!orphan.ambiguous && !orphan.protectedCall && !ev.mcpCall && orphan.name !== 'tool' &&
+                orphan.name === ev.name) earlyInput = orphan.input;
+            c.acpOrphans.delete(ev.id);
+          }
         }
         c.answeredSinceCall = false;
         c.refusal = null;
@@ -2216,8 +2224,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         c.assistant = c.thought = null;
         const creation = pendingWorktreeCreation(s, ev, db.workspaces);
         if (creation) (c.worktreeCreations ??= new Map()).set(ev.id, creation);
-        const qTools = config.agents[s.agent]?.questionTools ?? QUESTION_TOOLS;
-        if (qTools.includes(String(ev.name).replace(/^.*[.:]/, ''))) {
+        if (!ev.mcpCall && questionTool(ev.name, config.agents[s.agent]?.questionTools)) {
           // the CLI's own question: a card the user answers; whatever headless returns for the call stays hidden
           const pendingAcp = sessionTransport(s) === 'acp' && !ev.input?.question && !ev.input?.questions?.length;
           const question = pendingAcp ? null : addMessage(s, { kind: 'question', text: '', question: { id: ev.id, ...parseQuestion(ev.input) } });
@@ -2250,7 +2257,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           bindings: hooks.nativeMcpBindings?.(s, ev.mcpCall, input, c.nativeMcpRoutes) ?? [],
           empty: Object.keys(input).length === 0,
         });
+        // An early input fills the card only. It is not a permission, binding or result.
         c.tools.set(ev.id, addMessage(s, { kind: 'tool', text: ev.name, tool: { id: ev.id, name: ev.name, input: protectedCall ? null : ev.input, output: null, status: 'running',
+          ...(!conflict && !protectedCall && ev.input == null && earlyInput != null && { displayInput: earlyInput }),
+          ...(!conflict && !ev.mcpCall && ev.execution && { execution: true }),
           ...(planMcp && { mcpAttempt: s.plan?.attemptId ?? s.mcpAttemptId }),
           ...(ev.mcpCall && { mcpCall: ev.mcpCall }),
           ...(conflict && { mcpIdentityConflict: true }),
@@ -2280,6 +2290,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (r.acpUnfinished?.provider === s.externalSessionId && r.acpUnfinished?.ids.has(ev.id)) break;
           const orphans = c.acpOrphans ??= new Map();
           const orphan = orphans.get(ev.id) ?? { name: 'tool', input: null };
+          if (ev.mcpCall || orphan.name !== 'tool' && ev.name && orphan.name !== ev.name ||
+              orphan.input != null && ev.input != null && !isDeepStrictEqual(orphan.input, ev.input)) orphan.ambiguous = true;
           orphans.set(ev.id, orphan);
           enrichOrphanTool(s, orphan, ev);
         }
@@ -2293,6 +2305,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         }
         const protectedCall = artifactMcpCall(s, m.tool.mcpCall) || artifactMcpCall(s, ev.mcpCall);
         if (protectedCall) m.tool.mcpArtifact = true;
+        if (m.tool.displayInput != null) {
+          if (!protectedCall && !ev.mcpCall && name === m.tool.name && ev.input == null) break;
+          delete m.tool.displayInput;
+        }
         if (acpCall && !protectedCall && m.tool.status !== 'running' && conflictingEditorTarget(name, m.tool.input, ev.input)) break;
         if (protectedCall && runningCall && ev.input != null && !m.tool.mcpIdentityConflict &&
             (sessionTransport(s) !== 'acp' || ev.mcpRawInput)) {
@@ -2334,7 +2350,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         break;
       case 'tool_progress': {
         const m = c.tools.get(ev.id);
-        if (!m || m.tool.status !== 'running' || m.tool.mcpCall || !/^(?:run_shell_command|bash|shell|exec_command)$/i.test(m.tool.name)) break;
+        if (!m || m.tool.status !== 'running' || !commandTool(m.tool)) break;
         // A live snapshot is neither the tool result nor proof of a completed check.
         const liveOutput = redactHistory(ev.output).slice(-16384);
         if (liveOutput !== m.tool.liveOutput) {
@@ -2364,6 +2380,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (m?.tool.status === 'skipped') break;
         if (m) c.lastCompletedTool = m;
         const rawInput = c.rawEditorInputs?.has(m) ? c.rawEditorInputs.get(m) : m?.tool.input;
+        // A missing input would otherwise match a probe registered with {}.
+        if (m?.tool.displayInput != null) delete m.tool.evidenceLease;
         const wasRunning = m?.tool.status === 'running';
         const nativeDenial = wasRunning && ev.isError && !ev.unconfirmed && s.launcherId === 'gigacode' && gigaNativeRefusal(m.tool, ev.output);
         const deniedByHarness = c.deniedTools?.get(m);
@@ -2416,7 +2434,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         }
         // a tool of an MCP server answered: that server works (ACP lists them without a status, acpMcpList)
         if (status === 'ok' && !denied) mcpUsed(s, m?.tool?.name);
-        const sh = !ev.isError && /^(run_shell_command|bash|shell|exec_command|exec)$/i.test(m?.tool?.name ?? '') && backgroundShell(ev.output);
+        const sh = !ev.isError && checkShellName(m?.tool?.name) && !m.tool.mcpCall && !m.tool.mcpIdentityConflict && backgroundShell(ev.output);
         if (m) {
           const bindings = c.mcpBindings?.get(ev.id)?.bindings;
           c.mcpBindings?.delete(ev.id);
@@ -3636,8 +3654,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       progress.completed > prior.progress.completed && progress.remaining < prior.progress.remaining;
     // A worker can span several provider turns. Count only new destinations
     // observed in this assignment, never extra calls, prose or elapsed time.
+    // Admission holds the next turn during a pause. Keep the progress already made by this one.
     const checkpoint = report && s.plan && fullTeamAccess(s) && !s.report && !s.stopping &&
-      !r.stopRequested && !db.runtimePaused && !r.cur?.unsettledStep && !s.shellWakes?.length &&
+      !r.stopRequested && !r.cur?.unsettledStep && !s.shellWakes?.length &&
       !checks.length && !review && actions.every(t => !t.bgShell && t.status !== 'running' && !t.stillRunning)
       ? { attempt: s.plan.attemptId, revision: s.plan.revision, rounds: (prior?.checkpoint?.rounds ?? 0) + 1,
           files: s.observedOutputs?.attempt === s.plan.attemptId ? Object.keys(s.observedOutputs.files).length : 0,
@@ -6164,7 +6183,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function unfinishedEffect(tool) {
     return tool && (tool.status === 'running' || tool.unconfirmed || tool.stillRunning ||
       ['running', 'lost'].includes(tool.bgShell?.state)) &&
-      !/^(?:read_file|read_text_file|list_directory|glob|grep_search|tool_search)$/i.test(tool.name);
+      (tool.execution || tool.mcpCall || tool.mcpIdentityConflict ||
+        !/^(?:read_file|read_text_file|list_directory|glob|grep_search|tool_search)$/i.test(tool.name));
   }
 
   function finishTurn(s, res) {
@@ -6668,7 +6688,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   function shellResultMetrics(message, event) {
     const tool = message.tool;
-    if (!/^(run_shell_command|bash|shell|exec_command|exec)$/i.test(tool.name) || tool.status !== 'running') return {};
+    if (!commandTool(tool) || tool.status !== 'running') return {};
     const result = event.observation?.type === 'shell_result' && event.observation.version === 1 ? event.observation : null;
     const code = result?.exitCode ?? gigaShellExitCode(String(event.output ?? ''), tool.input?.command ?? tool.input?.cmd);
     const elapsed = Number.isFinite(result?.durationMs) && result.durationMs >= 0 ? result.durationMs : Date.now() - message.at;

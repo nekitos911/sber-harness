@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 // A scripted provider for an end-to-end single-request team run. All files and
 // projects are ephemeral fixtures. Interactions go through the normal MCP bridge.
 const active = new Map();
@@ -43,6 +45,17 @@ export async function teamRun({ text, sessionId, call, update, log }) {
   const id = /Задание ([a-z0-9]+): Подготовь результат/.exec(text)?.[1];
   const attempt = /В worker_done передай attemptId: "([^"]+)"/.exec(text)?.[1];
   if (id && attempt && !active.has(sessionId)) active.set(sessionId, { id, attempt, part: 0 });
+  // This fixture advertises session/load. Its checkpoint must outlive the provider process.
+  const savedProgress = process.env.MOCK_FLOW_LOG + '.' + encodeURIComponent(sessionId) + '.json';
+  if (!active.has(sessionId) && fs.existsSync(savedProgress)) {
+    const saved = JSON.parse(fs.readFileSync(savedProgress, 'utf8'));
+    const { assignment } = await call('plan_status');
+    if (assignment?.state !== 'running' || assignment.nodeId !== saved.id || assignment.attemptId !== saved.attempt) {
+      throw Error('stale checkpoint');
+    }
+    active.set(sessionId, saved);
+    log({ event: 'restored', key: saved.id, attempt: saved.attempt, part: saved.part });
+  }
   const member = active.get(sessionId);
   if (!member) throw Error('incomplete assignment');
   const key = member.id;
@@ -85,7 +98,11 @@ export async function teamRun({ text, sessionId, call, update, log }) {
     if (part > 1 && !text.includes('worker_done')) throw Error('wrong continuation');
     const saved = await ops('write', resultPath(key, 'part-' + part), { text: 'completed part ' + part });
     if (!saved?.version) throw Error('partial result was not saved');
+    fs.writeFileSync(savedProgress, JSON.stringify(member));
     log({ event: 'checkpoint', key, part, attempt: member.attempt });
+    if (part === 1 && process.env.MOCK_CHECKPOINT_GATE) {
+      for (let i = 0; i < 400 && !fs.existsSync(process.env.MOCK_CHECKPOINT_GATE); i++) await delay(50);
+    }
     say('Подготовлен этап ' + part);
     return 'max_turn_requests';
   }

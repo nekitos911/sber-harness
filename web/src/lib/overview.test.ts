@@ -68,6 +68,22 @@ test('dock: live descendants indented under a live parent, finished ones newest 
   assert.deepEqual(d.done.map((x) => x.id), ['w3', 'w2'])
 })
 
+test('command cards and overview agree on aliases, early input and MCP boundaries', () => {
+  const names = ['exec', 'execute', 'run_command', 'exec_command', 'bash', 'shell', 'run_shell_command']
+  const list = names.map(name => m(name, 'tool', '', { turn: 1, tool: { id: name, name, input: null,
+    displayInput: { cmd: 'echo token=private-value', is_background: true }, output: null, status: 'running' } }))
+  const commands = runningShells([...list, m('external', 'tool', '', { tool: { ...list[0].tool!, mcpCall: 'mcp__other__exec' } })])
+  assert.deepEqual(commands.map(r => r.id), names)
+  for (const command of commands) {
+    assert.match(command.command, /^echo token=/)
+    assert.ok(!command.command.includes('private-value'))
+    assert.equal(command.background, false)
+  }
+  assert.equal(shellActivityDetail(list[0])?.invocation, commands[0].command)
+  list[0].tool!.input = { command: 'npm test' }
+  assert.equal(runningShells(list)[0].command, 'npm test')
+})
+
 test('running shells: running calls and this turn\'s background ones, not other tools', () => {
   const t = (id: string, name: string, input: object, status: 'running' | 'ok', turn = 2) =>
     m(id, 'tool', '', { turn, tool: { id, name, input, output: null, status } })

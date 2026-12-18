@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { localBuild } from './behavior-guard.js';
+import { checkShellName } from './command-tools.js';
 import { sameEvidenceTree } from './orchestration-evidence.js';
 
 // A CLI observation is local evidence for the reviewer. It never grants
@@ -7,7 +8,7 @@ import { sameEvidenceTree } from './orchestration-evidence.js';
 export function planCommandEvidence(snapshot) {
   const calls = new WeakMap();
   function identify(worker, tool) {
-    if (!worker.plan?.attemptId || !tool?.id || !/^(?:run_shell_command|bash|shell|exec_command|exec)$/i.test(tool.name) ||
+    if (!worker.plan?.attemptId || !tool?.id || !checkShellName(tool.name) ||
         tool.mcpCall || tool.mcpIdentityConflict || tool.input?.remote || tool.input?.run_in_background ||
         tool.input?.background || tool.bgShell?.id || !localBuild(tool, worker.cwd, tool.observation?.directory)) return;
     const cmd = tool.input.command ?? tool.input.cmd;
