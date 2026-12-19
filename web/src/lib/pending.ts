@@ -176,6 +176,7 @@ export function sidebarAttention(sessions: Session[], tasks: Task[], notes: Noti
     if (state === 'stalled') return true
     if (state === 'running' || state === 'starting' || state === 'queued' || (s.dismissedAt ?? 0) >= s.lastActivityAt) return false
     if (state === 'waiting_answer' || state === 'waiting_permission') return false
+    if (s.interrupted?.noticeOnly && !s.startBlocked) return review.has(s.id)
     return review.has(s.id) || (unknown || state === 'error' || state === 'interrupted' || incompleteState(state)) && now - s.lastActivityAt < DAY
   })
 }

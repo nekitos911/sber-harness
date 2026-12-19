@@ -133,6 +133,19 @@ test('old acknowledged interruptions do not reappear unless actual queued work n
   assert.equal(sidebarAttention([failed], [], [], {}, 100).length, 1)
 })
 
+test('a chat warning alone needs no user action, but real requests, holds and queues do', () => {
+  const notice = chat('notice', [], { status: 'error', lastActivityAt: 50, finishedAt: 50,
+    interrupted: { at: 50, reason: 'unknown_result', lastActivity: 'run_shell_command', noticeOnly: true } })
+  const pr = { ...notice, id: 'pr', interrupted: { ...notice.interrupted!, lastActivity: 'git_create_pull_request' } }
+  const rows = [notice, pr, { ...notice, id: 'queued', queued: 1 },
+    { ...notice, id: 'blocked', startBlocked: 'reconciliation' as const },
+    { ...notice, id: 'permission', waitingFor: 'permission' as const },
+    { ...notice, id: 'legacy', interrupted: { ...notice.interrupted!, noticeOnly: undefined } }]
+  assert.deepEqual(sidebarAttention(rows, [], [], {}, 80).map(s => s.id), ['queued', 'blocked', 'permission', 'legacy'])
+  const note = { id: 'decision', sessionId: 'notice', kind: 'escalation', at: 60, text: 'Нужно решение', read: false } as Notification
+  assert.deepEqual(sidebarAttention([notice], [], [note], {}, 80), [notice])
+})
+
 test('old reports, accepted tasks and closed escalations leave the sidebar while real reviews remain', () => {
   const sessions = ['child', 'review', 'done', 'closed', 'stale', 'new', 'pr'].map(id =>
     chat(id, [], { parentId: 'owner', status: 'done', lastActivityAt: 50, finishedAt: 50, report: { status: 'done', summary: 'ok', at: 50 } }))

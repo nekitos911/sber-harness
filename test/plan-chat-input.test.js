@@ -72,6 +72,9 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.equal((await post({ ...note, intent: 'clarification' })).status, 409);
   assert.equal((await call(owner.id, 'plan_status', {})).body.revision, plan.body.revision);
   await waitFor(async () => (await chat(worker.id)).finishedAt >= pendingAt, { timeout: 15000 });
+  const settled = await chat(worker.id);
+  assert.equal(settled.workerKeepOpen, false);
+  assert.ok(settled.workerClosesAt > settled.finishedAt);
   const follow = { text: 'Explain the evidence again', clientMessageId: 'follow-after-acceptance', intent: 'conversation' };
   const next = await post(follow);
   assert.equal(next.status, 200, JSON.stringify(next.body));

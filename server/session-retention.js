@@ -1,3 +1,5 @@
+import { samePath } from './workspace-paths.js';
+
 export const settledWorkSession = (s) => ['done', 'failed', 'stopped'].includes(s.status) || (s.status === 'idle' && !!s.report);
 
 const WORKER_GRACE_MS = 2 * 60_000;
@@ -7,9 +9,15 @@ export function managedWorkerChat(s) {
     !s.virtual && !s.system && !s.archived && s.origin !== 'cli' && !s.continuedTo && !s.continuityRootId;
 }
 
-// A dedicated workspace has its own ongoing conversation. An explicit
-// preference changes visibility without changing the worker's assignment.
-export const keepsWorkerOpen = s => s.workerKeepOpen ?? !!s.persistent;
+// Taskless workers are also marked persistent when a plan only needs a reader in the owner's checkout.
+export function keepsWorkerOpen(s, find) {
+  if (s.workerKeepOpen != null) return s.workerKeepOpen;
+  if (!s.persistent) return false;
+  if (s.taskId || s.placement !== 'current' || s.plan?.access !== 'read') return true;
+  const owner = find(s.parentId);
+  return !owner?.cwd || !s.cwd || owner.workspaceId !== s.workspaceId ||
+    !samePath(owner.worktreePath || owner.cwd, s.worktreePath || s.cwd);
+}
 
 // Hiding a worker is purely visual. Keep ownership, reports, mail, tabs in other
 // projects and the working tree independent of the archive/purge lifecycle.
@@ -17,7 +25,7 @@ export function workerVisibility({ db, config, find, busy, changed }) {
   const timers = new Map();
   const keepFinished = () => config.orchestration?.showFinishedSubagents ?? config.orchestration?.subagentRetention === 'keep';
   function settled(s) {
-    if (!managedWorkerChat(s) || keepFinished() || keepsWorkerOpen(s) || s.pinnedAt ||
+    if (!managedWorkerChat(s) || keepFinished() || keepsWorkerOpen(s, find) || s.pinnedAt ||
         !['done', 'idle'].includes(s.status) || s.report?.status !== 'done' ||
         s.report.turn != null && s.report.turn !== s.turnCount ||
         s.report.verdict && s.report.verdict !== 'APPROVED' || s.askedParent || s.awaitedBy ||
@@ -74,7 +82,11 @@ export function workerVisibility({ db, config, find, busy, changed }) {
   }
   return {
     sync,
-    restore() { for (const s of db.sessions) if (s.workerClosesAt || s.workerAutoClosed) sync(s); },
+    restore() {
+      for (const s of db.sessions) {
+        if (s.workerClosesAt || s.workerAutoClosed || (s.plan?.access === 'read' && s.report?.status === 'done')) sync(s);
+      }
+    },
     close() { for (const timer of timers.values()) clearTimeout(timer); timers.clear(); },
   };
 }

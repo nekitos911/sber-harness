@@ -99,6 +99,61 @@ test('worker visibility preserves the original deadline and a keep-open decision
   assert.ok(!sessions.get('child').sidebarHidden);
 });
 
+test('a taskless plan reader sharing its owner checkout closes after acceptance, including saved readers', async t => {
+  const dir = tmpDir();
+  const config = { agents: { fixture: {} }, git: {}, orchestration: { subagentRetention: 'archive' } };
+  let store = createStore(dir);
+  let sessions = createSessions({ store, config, bus: { send() {} } });
+  t.after(async () => { await sessions.close(); store.close(); rmrf(dir); });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const lead = { id: 'lead', kind: 'chat', agent: 'fixture', role: 'solo', cwd: dir, queue: [], status: 'idle' };
+  const nodes = [];
+  store.db.sessions.push(lead);
+  store.db.orchestrationPlans = { p: { owner: lead.id, nodes } };
+  const add = (id, patch = {}) => {
+    const node = { id, sessionId: id, attemptId: id, state: 'accepted', access: 'read' };
+    nodes.push(node);
+    const s = { ...lead, id, parentId: lead.id, role: 'worker', placement: 'current', persistent: true,
+      plan: { planId: 'p', nodeId: id, attemptId: id, access: 'read' }, status: 'done', turnCount: 1,
+      report: { status: 'done', at: Date.now() }, workerLiveness: { state: 'settled' }, ...patch };
+    store.db.sessions.push(s);
+    return s;
+  };
+  const reader = add('reader');
+  add('old');
+  add('keep', { workerKeepOpen: true });
+  add('separate', { worktreePath: path.join(dir, 'separate') });
+  add('service', { workspaceId: 'other' });
+  add('pinned', { pinnedAt: 123 });
+  add('standalone', { plan: null });
+  nodes[0].state = 'running';
+  sessions.update(reader.id, {});
+  assert.equal(sessions.view(reader).workerKeepOpen, false);
+  assert.ok(!reader.workerClosesAt);
+  nodes[0].state = 'accepted';
+  sessions.update(reader.id, {});
+  const due = Date.now() + 120000;
+  assert.equal(reader.workerClosesAt, due);
+  store.commitDb();
+  await sessions.close();
+  store.close();
+  t.mock.timers.tick(1000);
+  store = createStore(dir);
+  sessions = createSessions({ store, config, bus: { send() {} } });
+  assert.equal(sessions.get('reader').workerClosesAt, due);
+  assert.equal(sessions.get('old').workerClosesAt, due + 1000);
+  t.mock.timers.tick(120000);
+  for (const id of ['reader', 'old']) {
+    assert.equal(sessions.get(id).sidebarHidden, true);
+    assert.equal(sessions.get(id).report.status, 'done');
+    assert.ok(!sessions.get(id).archived);
+  }
+  for (const id of ['keep', 'separate', 'service', 'pinned', 'standalone']) {
+    const s = sessions.get(id);
+    assert.ok(!s.sidebarHidden && !s.workerClosesAt, id);
+  }
+});
+
 test('a dedicated service worker stays open by default while a helper can be kept for later', async t => {
   const { sessions, create } = fixture(t, 1);
   const lead = await create(undefined, { role: 'solo' });

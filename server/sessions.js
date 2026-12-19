@@ -921,7 +921,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ? preparing.items.filter(item => item.clientMessageId && !deliveryCancelled(s.id, item)).map(item => item.clientMessageId) : [];
     const assignment = s.taskId && (snapshot ? snapshot.assignments.get(s.taskId) : db.tasks.find(t => t.id === s.taskId && t.planAssignment));
     const round = assignment?.review;
-    return { ...s, ...(managedWorkerChat(s) && { workerKeepOpen: keepsWorkerOpen(s) }),
+    return { ...s, ...(managedWorkerChat(s) && { workerKeepOpen: keepsWorkerOpen(s, find) }),
       ...(assignment && { taskId: null, assignmentId: assignment.id,
       ...(round?.workerSessionId === s.id && { assignmentReview: { state: round.state, attempt: round.attempt, reviewerSessionId: round.reviewerSessionId } }) }),
       steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
