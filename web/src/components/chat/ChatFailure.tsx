@@ -283,7 +283,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
         <summary><ChevronRight aria-hidden />Диагностика</summary>
         <div className="confirm-result-log">
           {(technical?.summary || interrupted?.lastActivity) && <p>{technical?.summary ?? diagnosticText(interrupted?.lastActivity ?? '')}</p>}
-          <ErrorDetails text={technical?.details ?? null} metadata={technical?.metadata} />
+          <ErrorDetails text={technical?.details ?? null} metadata={technical?.metadata} source={technical?.source} />
           <Button size="sm" variant="ghost" busy={loadingLog} onClick={() => void loadLog()}>
             {log === null ? 'Загрузить лог агента' : 'Обновить лог агента'}
           </Button>
@@ -417,7 +417,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
     </div>
     {feedback && <p className="field-error" role="status">{feedback}</p>}
     {unknownPr && <TurnPulls session={session} active={active} />}
-    <ErrorDetails text={hook?.details ?? technical?.details ?? null} metadata={technical?.metadata} />
+    <ErrorDetails text={hook?.details ?? technical?.details ?? null} metadata={technical?.metadata} source={technical?.source} />
     <details className="chat-failure-details">
       <summary>{hideRawDiagnostics ? 'Действия' : 'Диагностика'}</summary>
       {interrupted?.lastActivity && <div className="recovery-last">{diagnosticText(interrupted.lastActivity)}</div>}

@@ -62,16 +62,18 @@ export function groupLauncherErrors(list: Message[], reviewSince: number | null 
   return grouped ?? list
 }
 
-export function errorDiagnostic(message: Pick<Message, 'text' | 'at'>, launcherId?: string | null) {
+export function errorDiagnostic(message: Pick<Message, 'text' | 'at'>, launcherId?: string | null, warning = false) {
   const [head, ...stderrParts] = plain(message.text).split(/\r?\n\r?\nstderr:\r?\n/u)
   const stderr = stderrParts.join('\n\nstderr:\n').trim()
   const parsed = jsonObject(head)
   const parsedStderr = jsonObject(stderr)
   const [first, ...rest] = head.trim().split(/\r?\n/u)
-  const firstFailure = startupNotice(first) ? [...rest, ...stderr.split(/\r?\n/u)].find(line => line.trim() && !startupNotice(line)) : first
+  const firstFailure = !warning && startupNotice(first) ? [...rest, ...stderr.split(/\r?\n/u)].find(line => line.trim() && !startupNotice(line)) : first
   const reported = obj(parsed?.error).message ?? parsed?.message
   const missing = missingLauncher.test(first)
-  const summary = missing ? 'GigaCode не найден' : diagnosticText(typeof reported === 'string' ? reported : parsed ? 'Агент сообщил об ошибке' : firstFailure || 'Причина сбоя не указана в логе')
+  const fallback = warning ? 'Предупреждение агента' : parsed ? 'Агент сообщил об ошибке' : 'Причина сбоя не указана в логе'
+  const reason = typeof reported === 'string' && reported.trim() ? reported : !parsed && firstFailure
+  const summary = missing ? 'GigaCode не найден' : diagnosticText(reason || fallback)
   const details = missing || parsed || stderr || startupNotice(first) || rest.some((line) => line.trim())
     ? bounded([
       parsed ? safeJson(parsed) : diagnosticText(head.trim()),
@@ -80,7 +82,6 @@ export function errorDiagnostic(message: Pick<Message, 'text' | 'at'>, launcherI
     : null
   const source = launcherId && Object.hasOwn(sources, launcherId) ? sources[launcherId] : null
   const at = Number.isFinite(message.at) && message.at > 0 ? new Date(message.at) : null
-  const metadata = [source && 'Источник: ' + source,
-    at && !Number.isNaN(at.valueOf()) && 'Время: ' + at.toLocaleString('ru-RU')].filter(Boolean).join(' · ')
-  return { summary, details, metadata }
+  const metadata = at && !Number.isNaN(at.valueOf()) ? at.toLocaleString('ru-RU') : undefined
+  return { summary, details, metadata, source }
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { CircleCheck, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api'
-import { useFeature, useStore } from '../store'
+import { toast, useFeature, useStore } from '../store'
 import { loadAgentMeta, useAgentMeta, useOrchestrationSkillAgent } from '../lib/agents'
 import { runAction, useActionJob } from '../lib/jobs'
 import { Button, IconButton } from './ui'
@@ -20,26 +20,33 @@ export function HarnessSkillInstall({ id, dismiss }: { id: string; dismiss?: () 
   const supported = useFeature('skills-install')
   const key = 'install:' + id + ':skills:harness-orchestration'
   const busy = !!useActionJob(key)
-  const [confirm, setConfirm] = useState(false)
   const [backup, setBackup] = useState('')
   const [error, setError] = useState('')
-  const install = (replace = false) => runAction(key, 'Устанавливаем навык Harness', async () => {
+  const install = (replace = false) => runAction(key, replace ? 'Обновляем навык Harness' : 'Устанавливаем навык Harness', async () => {
     setError('')
     const saved = await api<{ backupPath?: string }>('POST', '/agents/' + encodeURIComponent(id) + '/skills/install', {
       name: 'harness-orchestration', force: replace || undefined,
     })
     setBackup(saved.backupPath ?? '')
-    setConfirm(false)
+    if (dismiss && saved.backupPath) toast('Навык обновлён. Резервная копия сохранена рядом с исходным файлом.', 'ok')
     loadAgentMeta(id, true)
   }, { inline: true, onError: message => { setError(message); loadAgentMeta(id, true) } })
-  if (dismiss) return state === 'missing' ? <section className="missing-orchestration" aria-label="Навык оркестрации">
+  const action = supported && (state === 'missing'
+    ? <Button size="sm" busy={busy} onClick={() => void install()}>Установить навык</Button>
+    : state === 'different' && <SkillUpdate key={id} path={meta?.orchestrationSkillPath} busy={busy} update={() => void install(true)} />)
+  if (dismiss) return state === 'missing' || state === 'different' ? <section className="missing-orchestration" aria-label="Навык оркестрации">
     <TriangleAlert aria-hidden />
     <div role="status">
-      <strong>Не установлен навык оркестрации</strong>
-      <span>Он подсказывает агенту {id}, как назначать исполнителей и проверять их работу.</span>
+      {state === 'missing' ? <>
+        <strong>Не установлен навык оркестрации</strong>
+        <span>Он подсказывает агенту {id}, как назначать исполнителей и проверять их работу.</span>
+      </> : <>
+        <strong>Обновите навык оркестрации</strong>
+        <span>Файл в профиле {id} отличается от версии Harness. Перед заменой сохранится резервная копия.</span>
+      </>}
       {error && <span className="field-error" role="alert">{error}</span>}
     </div>
-    {supported && <Button size="sm" busy={busy} onClick={() => void install()}>Установить навык</Button>}
+    {action}
     <IconButton label="Скрыть до следующего запуска" icon={<X />} onClick={dismiss} />
   </section> : null
   return <section className="install-cmd" aria-label="Навык Harness">
@@ -57,15 +64,18 @@ export function HarnessSkillInstall({ id, dismiss }: { id: string; dismiss?: () 
         ? <p className="skill-explanation">Навык объясняет агенту, как распределять задачи между исполнителями и собирать результаты.</p>
         : meta !== undefined && <p className="skill-explanation">Не удалось проверить навык в профиле агента.</p>}
     {backup && state === 'installed' && <p className="skill-explanation">Резервная копия сохранена в <code>{backup}</code></p>}
-    {supported && state === 'missing' && <Button size="sm" busy={busy} onClick={() => void install()}>Установить навык</Button>}
-    {supported && state === 'different' && (!confirm
-      ? <Button size="sm" onClick={() => setConfirm(true)}>Обновить навык</Button>
-      : <div className="install-confirm" role="alertdialog" aria-label="Замена навыка Harness">
-        <span>Заменить файл версией Harness?{meta?.orchestrationSkillPath && <code>{meta.orchestrationSkillPath}</code>}</span>
-        <Button size="sm" busy={busy} onClick={() => void install(true)}>Обновить с резервной копией</Button>
-        <Button size="sm" disabled={busy} onClick={() => setConfirm(false)}>Отмена</Button>
-      </div>)}
+    {action}
     {!supported && state !== 'installed' && <small>Эта версия сервера не поддерживает установку из интерфейса.</small>}
     {error && <span className="field-error" role="alert">{error}</span>}
   </section>
+}
+
+function SkillUpdate({ path, busy, update }: { path?: string; busy: boolean; update: () => void }) {
+  const [confirm, setConfirm] = useState(false)
+  if (!confirm) return <Button size="sm" disabled={busy} onClick={() => setConfirm(true)}>Обновить навык</Button>
+  return <div className="install-confirm" role="alertdialog" aria-label="Замена навыка Harness">
+    <span>Заменить файл версией Harness?{path && <code>{path}</code>}</span>
+    <Button size="sm" busy={busy} onClick={() => { setConfirm(false); update() }}>Обновить с резервной копией</Button>
+    <Button size="sm" disabled={busy} onClick={() => setConfirm(false)}>Отмена</Button>
+  </div>
 }

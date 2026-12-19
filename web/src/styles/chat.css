@@ -177,17 +177,17 @@
 .chat-compacting svg { width: 13px; height: 13px; flex: none; animation: compress-icon 1.6s ease-in-out infinite; }
 @keyframes compress-icon { 50% { transform: scale(.7); opacity: .58; } }
 :root[data-motion="economy"] .chat-compacting svg { animation-timing-function: steps(5, end); }
-.msg-warn { display: flex; align-items: flex-start; gap: 8px; color: var(--lamp-run); font-size: 12.5px; line-height: 1.5; }
-.msg-warn svg { width: 14px; height: 14px; flex-shrink: 0; margin-top: 2px; }
-.msg-warn span { color: var(--ink-2); overflow-wrap: anywhere; }
+.notice-heading { display: flex; align-items: flex-start; gap: 8px; color: var(--feedback-color); }
+.notice-heading > svg { width: 15px; height: 15px; flex: none; margin-top: 2px; }
+.notice-heading > div { min-width: 0; white-space: pre-wrap; }
 .msg-mcp { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 12px; color: var(--ink-2); }
 .mcp-item { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 11.5px; }
 .mcp-item svg { width: 12px; height: 12px; color: var(--lamp-done); }
 .mcp-item[data-bad] { color: var(--lamp-fail); }
 .mcp-item[data-bad] svg { color: var(--lamp-fail); }
-.msg-error {
-  padding: 8px 12px; border-radius: var(--r-2); background: var(--fail-soft); color: var(--lamp-fail);
-  font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+.msg-error, .msg-warn {
+  padding: 11px 12px; border-radius: var(--r-2); background: var(--ground); color: var(--ink);
+  border: 1px solid var(--rule); font: var(--fs-md)/1.5 var(--font-ui); overflow-wrap: anywhere;
 }
 
 

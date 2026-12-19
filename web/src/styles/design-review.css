@@ -342,14 +342,6 @@
   font-weight: 600;
 }
 
-/* В истории сохраняем все попытки. Действия восстановления — в нижней панели. */
-.chat-col .msg-error {
-  background: var(--ground);
-  border: 1px solid color-mix(in srgb, var(--lamp-fail) 32%, var(--rule));
-  color: var(--ink);
-  font: var(--fs-md)/1.5 var(--font-ui);
-  overflow-wrap: anywhere;
-}
 .chat-failure .recovery-controls { justify-content: flex-end; margin-left: 0; }
 .chat-failure .chat-failure-actions { justify-content: flex-end; }
 .chat-failure .chat-failure-status > .lucide-circle-alert { color: var(--lamp-fail); }
@@ -388,7 +380,6 @@
   min-height: 30px;
 }
 .chat-failure-details[open] > summary { color: var(--ink); font-weight: 600; }
-.chat-failure .error-details > .btn { display: flex; margin-inline-start: auto; }
 .chat-failure :is(pre, summary, button):focus-visible { outline-offset: -2px; }
 .chat-failure pre { font-size: var(--fs-sm); tab-size: 4; }
 .chat-bottom:has(.chat-failure, .chat-confirm-result, .composer-queue) {

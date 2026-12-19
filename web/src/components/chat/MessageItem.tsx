@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type MouseEvent } from 'react'
-import { CornerUpLeft, Bot, Check, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, TriangleAlert, X } from 'lucide-react'
+import { CornerUpLeft, Bot, Check, CircleAlert, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { ChatAttachment } from './ChatAttachment'
@@ -42,7 +42,7 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
     receiptId={m.outgoingMessage.receiptId} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Исходящее сообщение'} />
     : hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
-      : m.kind === 'system' ? <><SystemNote text={m.text} count={count} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
+      : m.kind === 'system' ? <><SystemNote text={m.text} count={count} launcher={launcher} at={m.at} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
         : <MessageBody m={m} launcher={launcher} reply={reply} />
   // Messages that arrive while the chat is open fade in; the loaded history does not replay.
   return (
@@ -73,10 +73,10 @@ function MessageBody({ m, launcher, reply }: { reply?: (value: MessageReply) => 
     case 'tool': return m.tool ? <ToolCard tool={m.tool} sessionId={m.sessionId} m={m} /> : null
     case 'error': {
       if (m.action === 'pick-model') return <PickModelError m={m} />
-      const { summary, details, metadata } = errorDiagnostic(m, launcher)
+      const { summary, details, metadata, source } = errorDiagnostic(m, launcher)
       return <div className="msg msg-error">
-        <div role="alert">{summary}{m.link && <LinkButton href={m.link} />}</div>
-        <ErrorDetails text={details} metadata={metadata} />
+        <div className="notice-heading" role="alert"><CircleAlert aria-hidden /><div>{summary}{m.link && <LinkButton href={m.link} />}</div></div>
+        <ErrorDetails text={details} metadata={metadata} source={source} />
       </div>
     }
     case 'system': return <>{<SystemNote text={m.text} contextCompactions />}{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
@@ -263,16 +263,19 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
 }
 
 /** System lines: "⚠ …" is a warning (amber, not an error); "MCP: a ✓, b ✗" is a compact status line. */
-function SystemNote({ text, count, contextCompactions = false }: { text: string; count?: number; contextCompactions?: boolean }) {
+function SystemNote({ text, count, launcher, at = 0, contextCompactions = false }: {
+  text: string; count?: number; launcher?: string | null; at?: number; contextCompactions?: boolean
+}) {
   const t = text.trim()
   if (t.startsWith('Разрешено автоматически: ')) return <AutomaticPermission text={t} />
   if (t.startsWith('⚠')) {
     const warning = t.replace(/^⚠️?\s*/, '')
     const prefix = 'Недоступные назначения уровней: '
     const models = warning.startsWith(prefix) ? warning.slice(prefix.length).split(/,\s*(?=[\w-]+ → )/) : null
+    const info = errorDiagnostic({ text: warning, at }, launcher, true)
     return (
-      <div className="msg msg-warn" role="note">
-        <TriangleAlert aria-hidden />
+      <div className="msg msg-warn">
+        <div className="notice-heading" role="note"><TriangleAlert aria-hidden />
         <div>{models ? <>
           <strong>{models.length === 1 ? 'Модель недоступна' : 'Недоступные модели'}</strong>
           {models.map((entry, i) => {
@@ -280,7 +283,9 @@ function SystemNote({ text, count, contextCompactions = false }: { text: string;
             return <div key={i}>{Object.hasOwn(gradeLabel, grade) ? gradeLabel[grade as keyof typeof gradeLabel] : grade}
               {rest.length > 0 && <> · <code>{rest.join(' → ')}</code></>}</div>
           })}
-        </> : warning}{count && count > 1 && <span className="warn-count num"> ×{count}</span>}</div>
+        </> : info.summary}{count && count > 1 && <span className="warn-count num"> ×{count}</span>}</div>
+        </div>
+        {!models && <ErrorDetails text={info.details} metadata={info.metadata} source={info.source} warning />}
       </div>
     )
   }

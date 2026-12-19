@@ -2488,9 +2488,13 @@ async function verifySkillNotice(evaluate) {
     const id = 'notice-fixture';
     const tick = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const notice = () => document.querySelector('.missing-orchestration');
-    let installs = 0;
+    const click = async label => {
+      Array.from(notice()?.querySelectorAll('button') ?? []).find(b => b.textContent.trim() === label)?.click();
+      await tick();
+    };
+    const installs = [];
     let state = 'installed';
-    const meta = () => ({ skills: { 'harness-orchestration': state }, models: [] });
+    const meta = () => ({ skills: { 'harness-orchestration': state }, models: [], orchestrationSkillPath: '/profile/skills/harness-orchestration/SKILL.md' });
     const change = async value => {
       state = value;
       setState(s => ({ agentMeta: { ...s.agentMeta, [id]: meta() } }));
@@ -2499,7 +2503,11 @@ async function verifySkillNotice(evaluate) {
     window.fetch = (input, init) => {
       const url = String(input);
       if (url.includes('/agents/' + id + '/info')) return Promise.resolve(Response.json(meta()));
-      if (url.includes('/agents/' + id + '/skills/install')) { installs++; return Promise.resolve(Response.json({})); }
+      if (url.includes('/agents/' + id + '/skills/install')) {
+        installs.push(JSON.parse(init.body));
+        state = 'installed';
+        return Promise.resolve(Response.json({ backupPath: '/profile/skills/harness-orchestration/SKILL.md.bak' }));
+      }
       return original(input, init);
     };
     try {
@@ -2508,18 +2516,26 @@ async function verifySkillNotice(evaluate) {
       await tick();
       const hidden = !notice();
       await change('different');
-      const different = !notice();
+      const different = !!notice()?.innerText.includes('Обновить навык');
+      await click('Обновить навык');
+      const confirm = !!notice()?.querySelector('[role=alertdialog]')?.innerText.includes('SKILL.md');
+      await click('Отмена');
+      const cancelled = !notice()?.querySelector('[role=alertdialog]') && installs.length === 0;
+      await click('Обновить навык');
+      await click('Обновить с резервной копией');
+      const updated = !notice();
       await change('missing');
       const offered = !!notice()?.innerText.includes('Установить навык');
       notice()?.querySelector('button[aria-label="Скрыть до следующего запуска"]')?.click();
       await tick();
-      return { hidden, different, offered, dismissed: !notice(), installs };
+      return { hidden, different, confirm, cancelled, updated, offered, dismissed: !notice(), installs };
     } finally {
       window.fetch = original;
       setState({ agents: before.agents, settings: before.settings, agentMeta: before.agentMeta });
     }
   });
-  assert.deepEqual(result, { hidden: true, different: true, offered: true, dismissed: true, installs: 0 });
+  assert.deepEqual(result, { hidden: true, different: true, confirm: true, cancelled: true, updated: true, offered: true,
+    dismissed: true, installs: [{ name: 'harness-orchestration', force: true }] });
 }
 
 async function verifyMailNavigation(server, evaluate) {

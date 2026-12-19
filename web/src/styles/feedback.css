@@ -25,8 +25,8 @@
 /* Message panels. Leave the text at normal contrast, even on tinted surfaces. */
 :is([data-feedback], .scope-error, .gen-error, .handoff-error, .settings-save-error, .connection-error,
     .pr-load-error, .task-source-error, .agent-problem, .combo-notice, p.field-error, .banner[role="status"],
-    .history-banner, .resource-pressure, .msg-warn, .chat-stall, .integ-banner, .agent-git[data-error],
-    .chat-failure:has(.lucide-circle-alert), .chat-col .msg-error, .tracker-notice, .toast[data-tone="error"], .toast[data-tone="info"]) {
+    .history-banner, .resource-pressure, .chat-stall, .integ-banner, .agent-git[data-error],
+    .tracker-notice, .toast[data-tone="error"], .toast[data-tone="info"]) {
   background-color: color-mix(in srgb, var(--feedback-color) 8%, var(--deck));
   border-color: color-mix(in srgb, var(--feedback-color) 35%, var(--rule));
   color: var(--ink);
@@ -56,12 +56,7 @@
 .file-conflict strong, .toast[data-tone="info"] .toast-icon { color: color-mix(in srgb, var(--feedback-color) 78%, var(--ink)); }
 .file-conflict .file-conflict-versions { margin-inline-start: -24px; }
 .file-conflict .file-conflict-versions strong { color: var(--ink); }
-.chat-col .msg-warn {
-  align-self: flex-start; width: fit-content; max-width: 100%; gap: 8px;
-  padding: 8px 12px; border-radius: var(--r-2); font-size: var(--fs-md);
-}
-.msg-warn > div { min-width: 0; overflow-wrap: anywhere; }
-.msg-warn > svg, .msg-warn strong { color: color-mix(in srgb, var(--lamp-run) 78%, var(--ink)); }
+.chat-failure:has(.lucide-circle-alert) .chat-failure-status strong { color: var(--lamp-fail); }
 .msg-warn strong { display: block; margin-bottom: 2px; font-weight: 600; }
 .msg-warn code { color: var(--ink-2); white-space: normal; }
 .composer-queue .cq-feedback[data-feedback] {

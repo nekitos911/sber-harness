@@ -110,6 +110,7 @@ try {
     const node = 'document.querySelector(' + JSON.stringify(selector) + ')';
     await evaluate(node + '.scrollIntoView({block:"center", behavior:"instant"})');
     await until('visible screenshot target', () => evaluate('(() => { const el = ' + node + '; const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + 12, r.y + r.height / 2)); })()'));
+    await evaluate('Promise.all(' + node + '.getAnimations({subtree:true}).filter(a => a.effect.getTiming().iterations !== Infinity).map(a => a.finished.catch(() => {})))');
     const clip = await evaluate('(() => { const r = ' + node + '.getBoundingClientRect(); return { x: Math.max(0, Math.floor(r.x) - 5), y: Math.max(0, Math.floor(r.y) - 5), width: Math.min(innerWidth, Math.ceil(r.right) + 5) - Math.max(0, Math.floor(r.x) - 5), height: Math.ceil(r.height) + 10, scale: 1 } })()');
     const data = await call('Page.captureScreenshot', { format: 'png', clip });
     await fs.writeFile(path.join(dir, name + '.png'), Buffer.from(data.data, 'base64'));
@@ -139,17 +140,34 @@ try {
 
   const input = [
     { id: 'm_structured', kind: 'error', text: envelope },
+    { id: 'm_warning', kind: 'system', text: '⚠ ' + JSON.stringify({ message: 'Канал связи изменён. Работа продолжается.', token: 'private-test-token' }) },
+    { id: 'm_notice', kind: 'error', text: JSON.stringify({ error: { message: 'Недостаточно места в контексте модели.', code: 'contextWindowExceeded' } }) },
     { id: 'm_generic', kind: 'error', text: '{ invalid json' },
     { id: 'm_user', kind: 'user', from: 'user', text: envelope },
     { id: 'm_compress', kind: 'user', from: 'user', turn: 2, text: '/compress' },
     { id: 'm_compress_error', kind: 'error', turn: 2, text: 'Нет вывода за 5 с — ход остановлен.\n\nstderr:\n' +
       JSON.stringify({ code: 504, message: 'Upstream timeout', token: 'private-test-token' }) },
   ].map((m) => ({ at: Date.now() - 1000, sessionId: extra.id, from: null, tool: null, turn: 1, ...m }));
-  await evaluate('import("/src/store.ts").then((s) => s.setState((st) => ({ messages: {...st.messages, [' + JSON.stringify(extra.id) + ']: ' + JSON.stringify(input) + '} })))');
+  await evaluate('import("/src/store.ts").then((s) => s.setState((st) => ({ sessions: st.sessions.map(session => session.id === ' + JSON.stringify(extra.id) +
+    ' ? {...session, launcherId:"gigacode"} : session), messages: {...st.messages, [' + JSON.stringify(extra.id) + ']: ' + JSON.stringify(input) + '} })))');
   const card = '.tabpanel:not([hidden]) .hook-card[data-hook-kind=error]';
   await until('structured hook diagnostic', () => evaluate('document.querySelectorAll("' + card + '").length === 1'));
   assert.match(await evaluate('document.querySelector("[data-mid=m_generic]").textContent'), /invalid json/u);
   assert.equal(await evaluate('!!document.querySelector("[data-mid=m_generic] details")'), false);
+  for (const [mid, role] of [['m_warning', 'note'], ['m_notice', 'alert']]) {
+    const notice = '[data-mid=' + mid + ']';
+    const node = 'document.querySelector("' + notice + '")';
+    assert.ok(await evaluate(node + '.querySelector("[role=' + role + '] svg") !== null'));
+    assert.equal(await evaluate(node + '.querySelector("details")?.open'), false);
+    assert.match(await evaluate(node + '.querySelector("summary").textContent'), /GigaCode/);
+    await evaluate(node + '.querySelector("summary").focus()');
+    await enter();
+    assert.equal(await evaluate(node + '.querySelector("details").open'), true);
+    assert.doesNotMatch(await evaluate(node + '.textContent'), /private-test-token/);
+    assert.equal(await evaluate(node + '.scrollWidth <= ' + node + '.clientWidth + 1'), true);
+    await screenshot(notice, mid + '-light-330');
+    await enter();
+  }
   const compress = '[data-mid=m_compress_error]';
   assert.equal(await evaluate('document.querySelectorAll("' + compress + '").length'), 1);
   assert.equal(await evaluate('document.querySelector("' + compress + ' details").open'), false);
@@ -180,6 +198,12 @@ try {
     }
   }
   await screenshot(card, 'hook-structured-dark-wide');
+  for (const mid of ['m_notice', 'm_warning']) {
+    const notice = '[data-mid=' + mid + ']';
+    await screenshot(notice, mid + '-closed-dark');
+    await evaluate('document.querySelector("' + notice + ' summary").click()');
+    await screenshot(notice, mid + '-open-dark');
+  }
 
   const docked = { ...input[0], id: 'm_docked_generic', text: 'Ошибка выполнения\n\nstderr:\nExit Code: 23\nSet-Cookie: id=private-cookie; second=private-value' };
   const id = JSON.stringify(extra.id);

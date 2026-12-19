@@ -118,8 +118,8 @@
 .recovery-controls:empty { display: none; }
 .recovery-last { font-family: var(--font-mono); color: var(--ink-3); font-size: var(--fs-sm); overflow-wrap: anywhere; }
 .chat-failure .chat-failure-details { border-top: 1px solid var(--rule); padding-top: 6px; }
-:is(.chat-failure, .msg-error) .chat-failure-details { margin: 0; }
-:is(.chat-failure, .msg-error) .chat-failure-details summary {
+.chat-failure-details { margin: 0; }
+.chat-failure-details summary {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -130,8 +130,8 @@
   cursor: pointer;
   list-style: none;
 }
-:is(.chat-failure, .msg-error) .chat-failure-details summary::-webkit-details-marker { display: none; }
-:is(.chat-failure, .msg-error) .chat-failure-details summary::before {
+.chat-failure-details summary::-webkit-details-marker { display: none; }
+.chat-failure-details summary::after {
   content: '';
   width: 7px;
   height: 7px;
@@ -139,9 +139,9 @@
   border-bottom: 1.5px solid currentColor;
   transform: rotate(-45deg);
 }
-:is(.chat-failure, .msg-error) .chat-failure-details[open] summary::before { transform: rotate(45deg); }
-:is(.chat-failure, .msg-error) .chat-failure-details summary:is(:hover, :focus-visible) { background: var(--deck-2); color: var(--ink); }
-:is(.chat-failure, .msg-error) .chat-failure-details[open] { margin: 0; padding-top: 6px; border-top: 1px solid var(--failure-edge); }
+.chat-failure-details[open] summary::after { transform: rotate(45deg); }
+.chat-failure-details summary:is(:hover, :focus-visible) { background: var(--deck-2); color: var(--ink); }
+.error-details summary b { color: var(--ink); }
 .chat-failure .chat-failure-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; }
 :is(.chat-failure pre, .error-details pre) {
   max-height: 10rem;
@@ -174,6 +174,8 @@
 .hook-source, .hook-note { margin: 3px 0 0; color: var(--ink-2); line-height: 1.4; font-size: var(--fs-sm); }
 .hook-card .hook-note { margin-inline-start: 23px; }
 .error-details pre { max-height: min(12rem, 38vh); font-family: var(--font-mono); white-space: pre-wrap; }
-.error-details .btn { margin-top: 6px; }
-.msg-error .error-details { margin-top: 6px; font-family: var(--font-ui); }
-.error-details-meta { margin: 4px 8px; color: var(--ink-2); font-size: var(--fs-sm); }
+.error-details-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 6px; color: var(--ink-2); font-size: var(--fs-sm); }
+.error-details-footer .btn { margin-inline-start: auto; }
+.msg .error-details { margin-top: 5px; }
+.msg .error-details summary { font-size: var(--fs-sm); min-height: 24px; }
+.msg .error-details pre { margin-top: 4px; background: var(--deck-2); color: var(--ink); font-size: var(--fs-sm); }
