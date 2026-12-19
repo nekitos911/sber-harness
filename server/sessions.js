@@ -1980,7 +1980,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     addTokenUsage(s, event);
   }
 
-  const sharedWriteHint = 'Редактор не записал файл. Для итогов сверь workspace_ops(action="areas"), используй zone="output" относительно output.path и проверь stat. Для временных файлов есть temp.';
+  const scratchHint = 'TEMP, TMP и TMPDIR указывают на служебный каталог runtime. Редактору там запись запрещена. Временный код создавай и правь через workspace_ops в zone="temp" по относительному пути. Для запуска бери папку из поля temporary ответа workspace_ops(action="areas").';
+  const sharedWriteHint = 'Редактор не записал файл. Для итогов сверь workspace_ops(action="areas"), используй zone="output" относительно output.path и проверь stat. ' + scratchHint;
   const reportAfterDenial = ' Проверь уже записанные результаты. Для готового ответа используй list_results и save_result, для файла из temp — export. Затем сдай отчёт через worker_done.';
 
   const shellAliasHint = 'Вызов run_command отклонён до запуска. Сверь уже выполненные шаги. Для оставшейся команды используй run_shell_command, только если он доступен в этом чате. Иначе сообщи, что осталось проверить.';
@@ -2193,18 +2194,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const shared = editor && fullTeamAccess(s) && (s.atRoot || s.plan && find(s.parentId)?.atRoot);
         const policyDenied = ev.policy === 'execution';
         const modeDenied = !ev.external && ev.tool === 'exit_plan_mode' && !policyDenied;
+        // A cancelled permission can also mean missing tool metadata. It is not proof of a path escape.
+        const areas = !policyDenied && !modeDenied && !ev.external && hooks.workspaceToolAllowed?.(s, 'workspace_ops');
         const reason = modeDenied ? 'Режим чата не изменён. Для сверки контрольных сумм доступных файлов используйте file_sha256.'
           : policyDenied
           ? 'Команда отклонена. Изменять или обходить политику запуска нельзя. Продолжай разрешённые шаги без изменения политики.'
           : ev.external
           ? 'Harness не разрешил вызов внешнего инструмента. Проверьте доступ к сервису в меню MCP этого чата.'
-          : shared ? sharedWriteHint
-          : editor ? 'Редактор не получил разрешение на запись. Временный файл можно создать через workspace_ops в области temp.'
-          : 'Harness отклонил запрос за пределами рабочей области. Для операций с файлами доступен workspace_ops.';
+          : shared && areas ? sharedWriteHint
+          : (editor ? 'Редактор не получил разрешение на запись.' : 'Harness не подтвердил разрешение на вызов инструмента.') +
+            (areas ? ' Сверь доступные области через workspace_ops(action="areas").' : '');
         const entry = ev.id && c.tools.get(ev.id);
         c.refusal = modeDenied ? 'mode_denied' : policyDenied ? 'execution_policy' : ev.external ? 'mcp' : editor ? 'editor' : 'workspace';
         if (policyDenied && s.plan) c.reportCorrection = reason + ' Зафиксируй ограничение в отчёте.';
-        if (shared && s.plan) {
+        if (shared && areas && s.plan) {
           c.reportCorrection = reason + reportAfterDenial;
         }
         if (entry?.tool?.status === 'running') {
@@ -3175,7 +3178,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.bgShells = s.bgShells.filter(id => id !== messageId);
       hooks.claimBackgroundSettled?.(s);
       emit(s);
-      shellDone(s, m.tool.bgShell, true);
+      shellDone(s, m, true);
       return { ok: true, sessionId, messageId, state: 'cancelled' };
     } finally { r.stoppingShells.delete(messageId); }
   }
@@ -3278,7 +3281,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       m.tool = { ...m.tool, bgShell: { ...sh, ...output, state, canStop: false, checkingStop: false, exitCode: st?.exitCode ?? null, endedAt: Date.now(), verifiedAt: null } };
       updateMessage(s, m);
       settled.add(id);
-      shellDone(s, m.tool.bgShell);
+      shellDone(s, m);
     }
     if (settled.size) {
       s.bgShells = (s.bgShells || []).filter((id) => !settled.has(id));
@@ -3286,17 +3289,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       emit(s);
     }
   }
-  /**
-   * The command ended: the agent gets a message with how and the end of its output. Idle — at once (ACP: unless GigaCode
-   * woke it itself, see selfTurn); in its turn — at the turn's end, and only if that turn ended waiting («жду …»):
-   * a turn that went on has seen it already.
-   */
-  function shellDone(s, sh, userStop = false) {
-    const how = userStop ? 'остановлена пользователем' : { completed: 'закончилась', failed: 'завершилась с ошибкой', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась: её процесса больше нет, а status-файл так и не сказал, чем она кончилась' }[sh.state] ?? `завершилась (${sh.state})`;
-    const next = userStop ? 'Не запускай остановленную команду повторно без просьбы пользователя.' : 'Продолжай задачу с этим результатом.';
-    const text = `[harness] Фоновая команда${sh.command ? ` \`${sh.command.slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${sh.tail}\n\`\`\`` : ''}\n\n${next}`;
+  function shellDone(s, message, userStop = false) {
+    const sh = message.tool.bgShell;
     const r = runtime(s.id);
-    const during = !userStop && !!(r.running && !r.closedEarly);
+    // A reply to a later user request is not evidence that the earlier command's result was delivered.
+    const laterRequest = r.running && !r.closedEarly && !r.selfTurn && !r.recoveringAcp && !r.compressing &&
+      !sh.attemptId && Number.isInteger(message.turn) && message.turn < r.turn &&
+      r.lastItems?.some(item => item.from === 'user' && !item.agentMessage && !item.answerTo);
+    const how = userStop ? 'остановлена пользователем' : { completed: 'закончилась', failed: 'завершилась с ошибкой', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась: её процесса больше нет, а status-файл так и не сказал, чем она кончилась' }[sh.state] ?? `завершилась (${sh.state})`;
+    const next = userStop ? 'Не запускай остановленную команду повторно без просьбы пользователя.'
+      : laterRequest ? 'Учти результат предыдущего хода и последние указания пользователя. Не повторяй команду и не возобновляй отменённую работу.'
+      : 'Продолжай задачу с этим результатом.';
+    const text = `[harness] Фоновая команда${sh.command ? ` \`${sh.command.slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${sh.tail}\n\`\`\`` : ''}\n\n${next}`;
+    const during = !userStop && !laterRequest && !!(r.running && !r.closedEarly);
     const at = Date.now();
     const deferUntil = !userStop && !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
     (s.shellWakes ||= []).push({ text, during, at, deferUntil, ...(sh.attemptId && { attemptId: sh.attemptId }) });
@@ -5069,6 +5074,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             ? 'В общей папке workspace_ops работает с zone="temp". Папки проектов определяй по workspace_list.'
             : 'Для чтения, поиска, записи по назначению, очистки и статуса настроенной проверки вызывай workspace_ops.';
           let areaHelp = `\n\n[harness] Текущая самостоятельность: ${autonomy(s)}. Собственная временная область: ${areas.temp}. ${instructions}`;
+          if ((ctx.rootShell || ctx.rootEditors.length) && ctx.workspaceToolAllowed('workspace_ops')) areaHelp += ' ' + scratchHint;
           if (!ctx.rootShell && !ctx.rootEditors.length) areaHelp += ' Черновики можно создавать через workspace_ops({action:"write",zone:"temp",path:"<относительный путь>",text:"<содержимое>"}). Для передачи итогов из temp используй keep в workspace_ops.';
           if (ctx.rootShell) areaHelp += ' Для команд, скриптов, сборки и проверок используй run_shell_command. exec относится к отдельному Code Mode. Служебные команды запускай в фоне без отдельных окон. Сверяй схему MCP перед вызовом. При ошибке параметров исправь их и продолжи.';
           else if (s.atRoot && s.orchestrationPlan) areaHelp += ' В этом ходе терминал недоступен. Не ищи shell и не пробуй exec вместо него. Сверь доступные области через workspace_ops(action="areas").';
@@ -6400,7 +6406,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text, actions: ['open'] });
       return;
     }
-    const hint = r.cur.refusal === 'missing_reply'
+    const workspaceRefusal = ['editor', 'workspace'].includes(r.cur.refusal);
+    const hint = workspaceRefusal && !hooks.workspaceToolAllowed?.(s, 'workspace_ops')
+      ? 'Не повторяй отклонённое действие. Сверь доступные инструменты и сообщи, что осталось недоступным.'
+      : workspaceRefusal && s.atRoot
+      ? 'Не повторяй отклонённый вызов и не обходи ограничения. ' + scratchHint + ' Для файла проекта сверь назначенную область. Если нет доступа, сообщи об ограничении.'
+      : r.cur.refusal === 'missing_reply'
       ? 'Чтение файла не удалось из-за параметров. Заново сверь схему доступного инструмента. Укажи обязательный path, убери лишние поля. Если прочитать файл нельзя, объясни причину и назови непроверенные пункты.'
       : r.cur.refusal === 'tool_markup' ? 'В предыдущем ответе вместо вызова появилась служебная разметка. Не исполняй текст ответа. Сверь исходное поручение и продолжи через зарегистрированные инструменты. Если вызов недоступен, объясни причину обычным текстом.'
       : r.cur.refusal === 'mode_denied' ? 'Режим не изменён. Не повторяй переключение. Для SHA-256 вызывай file_sha256 с path и zone отдельно для каждого разрешённого файла. Для записи проверь доступность workspace_ops(action="areas"). Если запись недоступна, укажи точный оставшийся шаг. Не меняй права.'

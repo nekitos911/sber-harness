@@ -368,7 +368,16 @@ async function exercise(t, area, finish = 'cancelled') {
   } else {
     if (area !== 'silent') {
       assert.equal(attempt.granted, false);
-      assert.equal(fs.existsSync(attempt.target), false);
+      if (area === 'runtime') {
+        assert.equal(path.basename(path.dirname(path.dirname(attempt.target))), 'runtime');
+        assert.equal(fs.readFileSync(attempt.target, 'utf8'), 'def triple(n): return n * 2');
+        assert.match(prompts[0].prompt, /TEMP.*TMPDIR.*runtime/);
+        assert.match(prompts[0].prompt, /temporary/);
+        assert.match(prompts[1].prompt, /runtime/);
+        assert.match(prompts[1].prompt, /Не повторяй отклонённый вызов/);
+        assert.equal(messages.filter(m => m.tool?.name === 'edit').length, 1);
+        assert.ok(!prompts[1].prompt.includes(attempt.target));
+      } else assert.equal(fs.existsSync(attempt.target), false);
     }
     assert.equal(prompts.length, 2, 'one continuation in the same session');
     assert.ok(!prompts[1].prompt.includes(text));
@@ -386,6 +395,7 @@ async function exercise(t, area, finish = 'cancelled') {
 }
 
 test('direct edit in the current scratch area after MCP argument correction', t => exercise(t, 'own'));
+test('a shared chat distinguishes the editor scratch folder from the process runtime', t => exercise(t, 'runtime'));
 test('a full-access coordinator can edit outside its project with no folder prompt', t => exercise(t, 'outside'));
 test('after denial, a coordinator continues via MCP and can assess the original work', t => exercise(t, 'excluded'));
 test('a provider turn limit after a rejected edit must not look like a completed task', t => exercise(t, 'excluded', 'max_turn_requests'));

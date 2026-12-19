@@ -176,12 +176,21 @@ async function run(text) {
         log({ invalid: !invalid, pending: ctx?.workRun?.assessmentPending, advice: ctx?.next });
         return 'end_turn';
       }
-      const target = process.env.MOCK_FLOW_AREA === 'own' ? path.join(areas.temporary, 'helper.txt')
+      const runtime = process.env.MOCK_FLOW_AREA === 'runtime';
+      const target = runtime ? path.join(process.env.TEMP, 'example', 'calc.py')
+        : process.env.MOCK_FLOW_AREA === 'own' ? path.join(areas.temporary, 'helper.txt')
         : path.join(path.dirname(process.env.MOCK_FLOW_LOG), 'unassigned.txt');
+      if (runtime) {
+        fs.mkdirSync(path.dirname(target));
+        fs.writeFileSync(target, 'def triple(n): return n * 2');
+      }
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Подготовлю вспомогательный файл.' } });
-      update(edit);
-      const rawInput = { file_path: target, content: 'temporary result' };
-      const answer = await request('session/request_permission', { options: permission.options, toolCall: { ...permission.toolCall, rawInput } });
+      const tool = runtime ? { ...edit, _meta: { ...edit._meta, toolName: 'edit' } } : edit;
+      update(tool);
+      const rawInput = runtime ? { file_path: target, old_string: 'n * 2', new_string: 'n * 3' }
+        : { file_path: target, content: 'temporary result' };
+      const toolCall = { ...permission.toolCall, rawInput, _meta: { ...permission.toolCall._meta, toolName: tool._meta.toolName } };
+      const answer = await request('session/request_permission', { options: permission.options, toolCall });
       const granted = answer.result?.outcome?.optionId === 'proceed_once';
       const write = granted && await request('fs/write_text_file', { path: target, content: rawInput.content });
       const ok = granted && !write.error;

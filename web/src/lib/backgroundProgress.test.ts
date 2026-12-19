@@ -1,9 +1,25 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { BackgroundShell } from '../types'
-import { commandOutput } from './backgroundProgress.ts'
+import { commandOutput, shellNotices } from './backgroundProgress.ts'
 
 const now = 1000000
+
+test('joined shell notices keep quoted commands, individual outcomes and the final reply', () => {
+  const command = '"C:\\Program Files\\build.cmd" clean verify'
+  const first = 'Background shell "' + command + '" failed.Первая проверка завершилась ошибкой.'
+  const last = 'Background shell "check --all" completed.Тесты прошли.\n\n**Готово**'
+  assert.deepEqual(shellNotices(first + first + last), [
+    { command, failed: true, text: 'Первая проверка завершилась ошибкой.' },
+    { command, failed: true, text: 'Первая проверка завершилась ошибкой.' },
+    { command: 'check --all', failed: false, text: 'Тесты прошли.\n\n**Готово**' },
+  ])
+  assert.deepEqual(shellNotices('Background shell "test" failed.'), [{ command: 'test', failed: true, text: '' }])
+  for (const plain of ['Обсудим ' + last, '    ' + first, '~~~\n' + last + '\n~~~',
+    'Background shell started.', 'Background shell "a" cancell', 'Background shell "a" failed\nno dot']) {
+    assert.equal(shellNotices(plain), null)
+  }
+})
 const shell: BackgroundShell = {
   id: 'bg', command: 'build', outputFile: null, statusFile: 'test.status',
   state: 'running', tail: '', verifiedAt: now - 1000, startedAt: now - 180000,

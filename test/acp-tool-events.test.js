@@ -144,6 +144,23 @@ test('Stop does not settle a running execute event with a read-like name', t => 
   }
 });
 
+test('a permission refusal does not establish a path escape or grant access to workspace_ops', t => {
+  for (const [name, available] of [['tool', false], ['tool', true], ['edit', false], ['edit', true]]) {
+    const tr = transcript(t);
+    tr.hooks.workspaceToolAllowed = (_, name) => available && name === 'workspace_ops';
+    tr.push(call('edit-in-project', { status: 'in_progress', rawInput: { path: 'calc.py' },
+      _meta: { toolName: 'edit', provenance: 'builtin' } }));
+    tr.emit({ type: 'workspace_denied', id: 'edit-in-project', tool: name, external: false });
+    const [tool] = tr.tools();
+    assert.equal(tool.status, 'error');
+    assert.doesNotMatch(tool.output, /за пределами|вне проекта|пользователь отменил/);
+    assert.equal(tool.output.includes('workspace_ops'), available);
+    if (available) assert.match(tool.output, /action="areas"/);
+    tr.push(change('edit-in-project', { status: 'failed', rawOutput: 'User cancelled' }));
+    assert.equal(tr.tools()[0].output, tool.output);
+  }
+});
+
 test('early ACP input fills only its matching card, never permission or completion', t => {
   const tr = transcript(t);
   tr.push(shellInput);

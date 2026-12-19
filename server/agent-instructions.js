@@ -8,8 +8,9 @@ export const ASSESS = id => `[harness] Оценка поручения. source_m
 const GIT = 'Перед коммитом, push или PR проверь снимок, владельцев и правила через inspect_context(include_git:true). Используй обычный git push без --ff-only и без force. После сбоя сверь исход. Не публикуй без прав и проверок. Если тесты запрещены, пропусти их и сообщи об этом.';
 export const PROCEDURES = 'OpenSpec — inspect_context(include_procedures:true) → workflow_procedure. Реализация — apply, сверка кода — verify, формат спеки — validate. Создание SDD, sync и archive только по отдельной просьбе. При sync не архивируй.';
 const CHECKS = 'Учитывай указания пользователя. Сверь доступные проверки через inspect_context(include_checks:true,check_paths). Если обязательной команды нет, выбери проверку по проекту и запусти отдельно из своей рабочей копии. В отчёте отдели подтверждённые результаты от непроверенных.';
-export const SKILLS = 'До работы, включая аудит, учти выбор пользователя и вызови inspect_context(skill_query:"*"). Навыки загрузи через workflow_skill(name,phase,reason) с phase из skillPhase. Пропусти disabled и manualOnly. План навыка не дублирует назначения. ' +
-  'Для связей кода запроси граф целевой рабочей копии через навык. Не индексируй общую папку целиком. Только при разрешённой записи создай недостающий граф локально и после правок обнови. Проверь запросом, иначе читай код.';
+export const SKILLS = 'До работы, включая аудит, учти выбор пользователя и вызови inspect_context(skill_query:"*"). ' +
+  'Выбирай доступные навыки по задаче и инструкциям пользователя. Для продолжения каталога используй nextSkillOffset в skill_offset. Пропусти disabled и manualOnly. ' +
+  'Навыки загрузи через workflow_skill(name,phase,reason) с phase из skillPhase. Если skillPhase нет, выбери этап по задаче. План навыка не дублирует назначения.';
 
 export function capabilityHint(access) {
   const allowed = access.declaredNames.some(name => /^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(name)

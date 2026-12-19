@@ -197,6 +197,10 @@ test('development receives complete stage material without granting orchestratio
     }) + '\\n');
     console.log(JSON.stringify({type:'system',subtype:'init',session_id:process.env.HARNESS_SESSION_ID,model}));
     console.log(JSON.stringify({type:'assistant',message:{role:'assistant',content:[{type:'text',text:'Исходные требования получены.'}]}}));
+    // Keep the first prompt active while the test calls its tools. Ending it can schedule normal follow-through.
+    const deadline = Date.now() + 20000;
+    while (!fs.existsSync(process.env.METHOD_LOG + '.read') && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 25));
     if (process.argv.some((arg) => arg.includes('исследован'))) await new Promise((resolve) => setTimeout(resolve, 1500));
     console.log(JSON.stringify({type:'result',status:'success'}));
   `);
@@ -263,6 +267,7 @@ test('development receives complete stage material without granting orchestratio
   assert.match(extra.body.text, /subagent strategy.*Git worktree/);
   assert.match((await choose('wrong-role-map')).body.reason, /другой этап или роль/);
   assert.deepEqual(profileFiles.map((file) => fs.readFileSync(file, 'utf8')), initialProfile);
+  fs.writeFileSync(log + '.read', '');
 
   fs.renameSync(path.join(projectSkills, 'signal-map'), path.join(temp, 'removed-project-skill'));
   fs.renameSync(path.join(skillsDir, 'signal-map'), path.join(temp, 'removed-profile-skill'));

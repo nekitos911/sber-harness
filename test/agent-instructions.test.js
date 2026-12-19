@@ -13,15 +13,16 @@ test('assessment examples include real IDs and checking for relevant skills prec
   assert.doesNotMatch(SKILLS, /superpowers|ponytail|full-task|graphify/i);
 });
 
-test('a code graph belongs to the selected checkout, not its shared parent or another worktree', () => {
+test('project prompts leave external tools to user instructions and respect skill availability', () => {
   for (const actor of [{ role: 'solo' }, { role: 'coordinator', atRoot: true }, { role: 'worker', parentId: 'lead', plan: { access: 'read' } }]) {
     const text = buildAgentInstructions(actor, { skillSelection: true, managed: true });
-    assert.match(text, /граф.*рабочей копии/i);
-    assert.match(text, /общую папку целиком/i);
-    assert.match(text, /после правок обнови/i);
-    assert.match(text, /только при разрешённой записи/i);
+    assert.doesNotMatch(text, /graphify|query_graph|skill_query:"graph"|граф(?:а|у)? (?:целевой )?рабочей копии/i);
+    assert.match(text, /inspect_context\(skill_query:"\*"\)/);
+    assert.match(text, /disabled.*manualOnly/i);
+    assert.match(text, /если skillPhase нет/i);
     assert.match(text, /план навыка.*назначения/i);
     assert.equal(text.split(SKILLS).length, 2);
+    assert.ok(!buildAgentInstructions(actor, { skillSelection: false, managed: true }).includes(SKILLS));
   }
 });
 

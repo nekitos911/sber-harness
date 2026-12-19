@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type MouseEvent } from 'react'
+import { memo, useContext, useEffect, useRef, useState, type MouseEvent } from 'react'
 import { CornerUpLeft, Bot, Check, CircleAlert, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
@@ -16,7 +16,8 @@ import { ChatDiff } from './ChatDiff'
 import { Button, Disclosure, IconButton, PointMenu } from '../ui'
 import { fileMenuItems } from './Turn'
 import { isSubagentTool, SubagentCard } from './SubagentCard'
-import { AutoApproval, AutomaticPermission, BackgroundShellStep, ThoughtBlock, ToolOutput, ToolStep } from './ToolSteps'
+import { AutoApproval, AutomaticPermission, BackgroundShellStep, ChatModeContext, ThoughtBlock, ToolOutput, ToolStep } from './ToolSteps'
+import { shellNotices } from '../../lib/backgroundProgress'
 import { attachmentName, copyMessageBody, splitAttachments } from '../../lib/attachments'
 import { safeToolText } from '../../lib/toolRun'
 import { useActionJob } from '../../lib/jobs'
@@ -63,10 +64,35 @@ function ReplyButton({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     onClick={() => reply({ id: m.id, author, turn: m.turn, text: safeToolText(m.displayText || m.text).trim().replace(/\s+/gu, ' ').slice(0, 960) })} />
 }
 
+function AssistantText({ text }: { text: string }) {
+  const mode = useContext(ChatModeContext)
+  const notices = mode !== 'diagnostic' && shellNotices(text)
+  if (!notices) return <Markdown text={text} contextCompactions />
+  const failed = notices.filter(n => n.failed).length
+  const last = notices[notices.length - 1]
+  return <>
+    <Disclosure className="shell-notices" chevron="end" defaultOpen={mode === 'detailed'} summary={<>
+      <span className="shell-notices-title">Фоновые команды <span className="num">{notices.length}</span></span>
+      {failed < notices.length && <span className="shell-result"><Check aria-hidden /> Завершено {notices.length - failed}</span>}
+      {failed > 0 && <span className="shell-result failed"><CircleAlert aria-hidden /> С ошибкой {failed}</span>}
+    </>}>
+      {notices.map((row, i) => <div key={i} className="shell-notice-row">
+        <div className={row.failed ? 'shell-result failed' : 'shell-result'}>
+          {row.failed ? <CircleAlert aria-hidden /> : <Check aria-hidden />}
+          <span className="sr-only">{row.failed ? 'С ошибкой' : 'Завершено'}</span>
+          <code>{safeToolText(row.command)}</code>
+        </div>
+        {row !== last && row.text && <Markdown text={row.text} contextCompactions />}
+      </div>)}
+    </Disclosure>
+    {last.text && <Markdown text={last.text} contextCompactions />}
+  </>
+}
+
 function MessageBody({ m, launcher, reply }: { reply?: (value: MessageReply) => void; m: Message; launcher?: string | null }) {
   switch (m.kind) {
     case 'user': return <UserMessage m={m} reply={reply} />
-    case 'assistant': return <><div className="msg msg-assistant"><Markdown text={m.text} contextCompactions /></div>
+    case 'assistant': return <><div className="msg msg-assistant"><AssistantText text={m.text} /></div>
       {m.text.trim() && <MessageActions at={m.at}><CopyTextButton text={m.text} />
         <ReplyButton m={m} reply={reply} />
 </MessageActions>}</>

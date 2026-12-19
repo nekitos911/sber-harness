@@ -55,6 +55,35 @@ test('a background shell command: its card works on, its end wakes the agent wit
   rmrf(cwd);
 });
 
+test('a command finishing while the agent answers a newer user message retains its card and result', async t => {
+  const cwd = tmpDir();
+  t.after(() => rmrf(cwd));
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: '#bgshell' })).body;
+  const state = async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === id);
+  const idle = async () => (await state()).status === 'idle';
+  await waitFor(async () => (await shellCard(id))?.state === 'running' && await idle(), { timeout: 10000 });
+  const followup = { text: 'Уточни состав проверки\n#hang 4500', clientMessageId: 'during-background', manualSend: true };
+  assert.equal((await h.api('POST', '/api/sessions/' + id + '/messages', followup)).status, 200);
+  await waitFor(async () => (await state()).turnCount === 2 && (await state()).status === 'running');
+  fs.writeFileSync(path.join(cwd, 'shell-mock.status'), 'status: completed\nexit_code: 0\n');
+  await waitFor(async () => (await shellCard(id)).state === 'completed', { timeout: 8000 });
+  assert.equal((await state()).turnCount, 2);
+  assert.equal((await shellWakes(id)).length, 0);
+  assert.match((await shellCard(id)).tail, /Tests run: 42/);
+  await waitFor(async () => await idle() && (await state()).turnCount >= 2, { timeout: 10000 });
+  const rows = await messages(id);
+  assert.equal(rows.filter(m => m.clientMessageId === followup.clientMessageId).length, 1);
+  assert.equal(rows.filter(m => m.tool?.bgShell).length, 1);
+  assert.ok(rows.some(m => m.turn === 2 && m.kind === 'assistant'));
+  await waitFor(async () => (await shellWakes(id)).length === 1, { timeout: 4500, what: 'notification after unrelated answer' });
+  await waitFor(idle, { timeout: 8000 });
+  const notices = await shellWakes(id);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /Tests run: 42/);
+  assert.match(notices[0].text, /Не повторяй команду/);
+  assert.equal((await messages(id)).filter(m => m.tool?.bgShell).length, 1);
+});
+
 test('a background shell whose process is gone without a final status: «оборвалась», never a silent wait', async () => {
   const cwd = tmpDir();
   const s = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: 'запусти тесты #bgshell dead' })).body;

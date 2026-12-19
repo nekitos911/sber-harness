@@ -104,6 +104,7 @@ test('new and warm turns offer the same route to the catalogue without choosing 
     assert.equal(prompts.length, index + 1);
     assert.equal(actual.split(rule).length - 1, index ? 0 : 1);
     assert.equal(actual.split(SKILLS).length - 1, 1, actual);
+    assert.doesNotMatch(actual, /skill_query:"graph"|query_graph|graphify/i);
     assert.equal(actual.split('include_procedures:true').length - 1, 1);
     assert.equal(actual.split('check_in({})').length - 1, 1);
     assert.equal(actual.split('is_background:true').length - 1, 1);

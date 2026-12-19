@@ -3,6 +3,18 @@ import { plural } from './format.ts'
 import { backgroundActivityRunning, clock } from './overview.ts'
 import { projectLogName } from '../../../server/command-tools.js'
 
+// Display only. These provider notices are prose, not process receipts.
+export function shellNotices(text: string) {
+  if (!text.startsWith('Background shell "') || /(?:^|\n)\s*(?:```|~~~)/.test(text)) return null
+  const headers = [...text.matchAll(/(?:^|(?<=[.!?…\s]))Background shell "([^\r\n]{1,512}?)" (failed|completed)\./g)]
+  if (headers[0]?.index !== 0) return null
+  return headers.map((header, i) => ({
+    command: header[1],
+    failed: header[2] === 'failed',
+    text: text.slice(header.index + header[0].length, headers[i + 1]?.index).trim(),
+  }))
+}
+
 /** Process checks come from the watcher. Log activity alone cannot prove liveness or success. */
 export function commandOutput(shell: BackgroundShell, connected: boolean, now: number) {
   const active = shell.state === 'running'
