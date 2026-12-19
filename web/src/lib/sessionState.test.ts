@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { answerWaitLabel, changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary } from './sessionState.ts'
+import { answerWaitLabel, changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary, STATE_LABEL } from './sessionState.ts'
 
 test('only an active coordination question pauses the worker in chat', () => {
   const waiting = { waitingFor: 'answer', waitingForCoordinator: true } as const
@@ -30,6 +30,44 @@ test('a missing report stays visible only on the failed turn, before the next se
   assert.equal(missingReply({ ...chat, status: 'running' }), undefined)
   assert.equal(missingReply({ ...chat, executionQueued: true }), undefined)
   assert.equal(missingReply({ ...chat, incompleteReason: undefined }), undefined)
+})
+
+test('only an explicitly unfinished personal plan is a warning on the current idle turn', () => {
+  const chat = { kind: 'chat', status: 'idle', turnCount: 4, incompleteTurn: 4, incompleteReason: 'plan_incomplete' } as const
+  assert.equal(v(chat), 'plan_incomplete')
+  assert.equal(sessionIndicatorState(chat), 'plan_incomplete')
+  assert.equal(missingReply(chat), undefined)
+  assert.equal(v({ ...chat, incompleteReason: undefined }), 'error')
+  assert.equal(v({ ...chat, incompleteReason: 'tool_error' }), 'error')
+  assert.equal(v({ ...chat, status: 'failed' }), 'error')
+  assert.equal(v({ ...chat, interrupted: { reason: 'unknown_result' } as never }), 'interrupted')
+  assert.equal(v({ ...chat, waitingFor: 'permission' }), 'waiting_permission')
+  assert.equal(v({ ...chat, deferredQuestionCount: 1 }), 'waiting_answer')
+  assert.equal(sessionIndicatorState({ ...chat, openQuestionCount: 1 }), 'waiting_answer')
+  assert.equal(sessionIndicatorState({ ...chat, workerLiveness: { state: 'lost', reason: 'gone', attemptId: 'a' } }), 'interrupted')
+  assert.equal(v({ ...chat, turnCount: 5 }), 'idle')
+})
+
+test('a legacy end_turn with an accepted team and an older nudged plan can only show a neutral notice', () => {
+  const planOpen = ['Check', 'Compare', 'Publish']
+  const legacy = {
+    kind: 'chat' as const, status: 'idle' as const, transport: 'acp' as const, turnCount: 4, incompleteTurn: 4,
+    pid: null, errorKind: null, phase: null, lastAcpTurn: { turn: 4, stopReason: 'end_turn' as const, toolCalls: 6 },
+    planOpen, planNudged: planOpen.join('\n'),
+    planProgress: { turn: 1, revision: 1, updatedAt: 1, steps: planOpen.map(text => ({ text, status: 'pending' as const })) },
+    orchestrationPlan: { id: 'team', revision: 1, settledAt: 2, nodes: planOpen.map(id => ({ id, goal: id, state: 'accepted' as const })) },
+  }
+  assert.equal(STATE_LABEL[v(legacy)], 'Ход не завершён')
+  assert.equal(missingReply(legacy), undefined)
+  assert.equal(v({ ...legacy, interrupted: { at: 1, reason: 'unknown_result', lastActivity: null } }), 'interrupted')
+  assert.equal(v({ ...legacy, waitingFor: 'answer' }), 'waiting_answer')
+  for (const patch of [
+    { incompleteReason: 'plan_blocked' as const }, { errorKind: 'turn' }, { planNudged: 'other' },
+    { lastAcpTurn: { ...legacy.lastAcpTurn, stopReason: 'refusal' as const } },
+    { orchestrationPlan: { ...legacy.orchestrationPlan, settledAt: null } },
+    { orchestrationPlan: { ...legacy.orchestrationPlan, nodes: [{ id: 'a', goal: 'check', state: 'failed' as const }] } },
+    { planProgress: { ...legacy.planProgress, needsReview: true } }, { startBlocked: 'reconciliation' },
+  ]) assert.equal(v({ ...legacy, ...patch }), 'error')
 })
 
 test('a stale personal checklist alone is neither a failed run nor a missing reply', () => {

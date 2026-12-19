@@ -43,6 +43,7 @@ function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
 export const statusText = (s: StatusLike, kidsWorking = 0, hasMessages = false) => indicator(s, kidsWorking, hasMessages).label
 
 const ICONS: Record<IndicatorState, LucideIcon> = {
+  plan_incomplete: TriangleAlert, turn_incomplete: TriangleAlert,
   unknown: CircleHelp, verifying: SearchCheck, reported: ClipboardCheck, dependency: GitMerge, blocked: TriangleAlert,
   waiting_answer: CircleHelp,
   waiting_permission: ShieldAlert,

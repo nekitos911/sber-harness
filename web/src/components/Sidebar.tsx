@@ -1534,7 +1534,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
           <ChevronDown />
         </button>
       ) : level > 0 && <span className="caret-space" aria-hidden />}
-      {teamIssue && v === 'idle' ? <TriangleAlert className="st team-issue" role="img" aria-label={teamIssue} data-tip={teamIssue} />
+      {teamIssue && (v === 'idle' || v === 'plan_incomplete' || v === 'turn_incomplete') ? <TriangleAlert className="st team-issue" role="img" aria-label={teamIssue} data-tip={teamIssue} />
         : newAnswer ? <StateIcon state="done" label="Новый ответ" tip={details} />
         : <StatusIcon session={s} kidsWorking={kidsWorking} tip={details} />}
       {editing ? (

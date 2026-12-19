@@ -142,3 +142,98 @@ test('ACP: Enter during shell A changes B via one stdio reply, without cancellat
   assert.equal(messages.find(m => m.tool?.id === 'B').tool.input.command, correction);
   assert.equal((await call(current)).status, 401);
 });
+
+test('submit_plan: Enter during A changes B through check_in on the same ACP turn and lease', { timeout: 30000 }, async t => {
+  const root = tmpDir('steer-plan-');
+  const repo = makeRepo(path.join(root, 'repo'));
+  const provider = fileURLToPath(new URL('./fixtures/steer-check-in.mjs', import.meta.url));
+  const h = await startTestServer({ workspaces: { repos: [repo] }, recovery: { autoResume: false },
+    integrations: { pr: { enabled: false } },
+    agents: { fixture: { launcher: 'mock', transport: 'acp', command: [process.execPath, provider], modelsDiscovery: null,
+      env: { MOCK_CHECK_IN_DIR: root } } } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: repo });
+  const workspaceId = (await state()).workspaces.find(w => w.path === repo).id;
+  const plan = await h.api('POST', '/api/agent/submit_plan', { nodes: [
+    { id: 'read', goal: 'Run A, then original B', access: 'read', workspaceId, acceptance: ['Read evidence'] },
+  ] }, { 'x-harness-session': owner.id });
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const worker = async () => (await state()).sessions.find(s => s.parentId === owner.id && s.plan?.nodeId === 'read');
+  const { id } = await waitFor(worker);
+  const route = '/api/sessions/' + id;
+  const history = async () => (await h.api('GET', route + '/messages')).body;
+  const step = (key, status) => waitFor(async () => (await history()).find(m => m.tool?.id === key && m.tool.status === status),
+    { what: key + ' ' + status });
+  const gate = name => fs.writeFileSync(path.join(root, name), '');
+  const steps = () => fs.readFileSync(path.join(root, 'steps.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const a = await step('A', 'running');
+  const initial = await worker();
+  assert.ok(initial.plan.attemptId && initial.mcpLease?.id);
+  assert.equal(a.turn, 1);
+  const sameAttempt = async () => {
+    const current = await worker();
+    assert.equal(current.id, id);
+    assert.equal(current.turnCount, a.turn);
+    assert.equal(current.plan.attemptId, initial.plan.attemptId);
+    assert.equal(current.mcpLease?.id, initial.mcpLease.id);
+    return current;
+  };
+  const clientMessageId = 'plan-change-B';
+  const text = 'исправленный B';
+  const receipt = async () => (await h.api('GET', route + '/delivery/' + clientMessageId)).body.receipt;
+  const sent = await h.api('POST', route + '/messages', { text, clientMessageId, deliveryMode: 'steer', manualSend: true });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const input = sent.body.receipt;
+  assert.equal(input.state, 'queued');
+  assert.equal(input.coordinatorSessionId, owner.id);
+  assert.ok(a.at <= input.at);
+  assert.deepEqual(steps(), ['prompt']);
+  const queued = (await sameAttempt()).queue.find(item => item.id === input.id);
+  assert.ok(queued, 'the correction must remain queued while A is running');
+  assert.equal(queued.planUserInput, 'info');
+  assert.equal(queued.inBandTurn, a.turn);
+  gate('finish-A');
+  const first = await step('first', 'running');
+  assert.equal((await receipt()).state, 'queued');
+  gate('check-in');
+  await waitFor(async () => (await receipt()).state === 'dispatching', { what: 'MCP reservation' });
+  await sameAttempt();
+  assert.ok(!(await history()).some(m => m.tool?.id === 'B'));
+  const echoAt = Date.now();
+  gate('echo');
+  await step('repeat', 'ok');
+  assert.equal((await sameAttempt()).queued, 0);
+  const done = await receipt();
+  assert.equal(done.state, 'completed');
+  assert.equal(done.via, 'mcp');
+  assert.equal(done.id, input.id);
+  const messages = await history();
+  const delivered = messages.filter(m => m.clientMessageId === clientMessageId);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].turn, a.turn);
+  assert.equal(delivered[0].text, text);
+  assert.equal(delivered[0].at, input.at);
+  assert.equal(delivered[0].deliveryState, 'completed');
+  assert.equal(delivered[0].deliveryVia, 'mcp');
+  const calls = messages.filter(m => m.tool);
+  assert.deepEqual(calls.map(m => m.tool.id), ['A', 'first', 'B', 'repeat']);
+  assert.ok(calls.every(m => m.turn === a.turn && m.tool.status === 'ok'));
+  const [A, check, B] = calls;
+  assert.ok(input.at <= A.at + A.tool.durationMs && A.at + A.tool.durationMs <= first.at);
+  assert.ok(check.at <= echoAt && echoAt <= B.at);
+  assert.equal(JSON.parse(check.tool.output).ok, true);
+  assert.equal(B.tool.input.command, text);
+  const trace = steps();
+  assert.deepEqual(trace.filter(row => typeof row === 'string'), ['prompt', 'effect A', text]);
+  assert.deepEqual(trace.filter(row => row.id).map(row => [row.id, row.blocks, row.messages]), [['first', 2, 1], ['repeat', 1, 0]]);
+  const report = await h.api('POST', '/api/agent/worker_done', { status: 'done', summary: 'Read evidence',
+    attemptId: initial.plan.attemptId, criteria: ['Read evidence'] }, {
+    'x-harness-session': id, 'x-harness-token': deriveMcpToken(h.srv.token, id, initial.mcpLease.id),
+  });
+  assert.equal(report.body.state, 'accepted', JSON.stringify(report.body));
+  gate('finish-plan');
+  await waitFor(async () => !(await worker()).mcpLease, { what: 'plan turn closed' });
+  assert.equal((await worker()).turnCount, a.turn);
+  assert.deepEqual(await receipt(), done);
+});

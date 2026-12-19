@@ -4,6 +4,13 @@ export const gitShellName = name => /^(?:run_shell_command|shell|exec)$/i.test(n
 export const checkShellName = name => gitShellName(name) || /^(?:bash|exec_command)$/i.test(name);
 export const commandName = name => checkShellName(name) || /^(?:execute|run_command)$/i.test(name);
 
+// Server IDs are case sensitive. A display alias is never a grant or an execution receipt.
+export function harnessDisplayMethod(name) {
+  if (typeof name !== 'string') return '';
+  return name.startsWith('mcp__harness__') ? name.slice('mcp__harness__'.length)
+    : name.startsWith('harness.') ? name.slice('harness.'.length) : '';
+}
+
 export function commandTool(tool) {
   return !tool.mcpCall && !tool.mcpIdentityConflict && (tool.execution === true || commandName(tool.name));
 }

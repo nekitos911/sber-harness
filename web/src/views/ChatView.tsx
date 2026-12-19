@@ -41,7 +41,7 @@ import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { readTurnEditPages } from '../lib/turnEditPages'
-import { changeReviewLabel, missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
+import { changeReviewLabel, incompleteState, missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, tryPatchSession, unseenDone, unseenReply, WorkerCloseNotice } from '../lib/sessionActions'
 import { canKeepWorker } from '../lib/finishedSubagents'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
@@ -120,6 +120,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   }, [id])
   const hasTeam = useStore(s => s.sessions.some(child => child.parentId === id && !child.archived), active)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [slowHistory, setSlowHistory] = useState(false)
+  const [historyRetry, setHistoryRetry] = useState(0)
+  const lastHistoryRetry = useRef(0)
   const meta = useStore((s) => s.transcripts[id], listen)
   const [history, setHistory] = useState<MessagePage | null>(null)
   const [paging, setPaging] = useState(false)
@@ -276,11 +279,18 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   useEffect(() => {
     if (!active) return
     setLoadError(null)
-    if (messages) return
+    setSlowHistory(false)
+    if (messages || conn !== 'open') return
     let alive = true
-    loadMessages(id).catch((e) => { if (alive && !getState().messages[id]) setLoadError(errorText(e)) })
-    return () => { alive = false }
-  }, [id, messages, active, conn])
+    const restart = historyRetry !== lastHistoryRetry.current
+    lastHistoryRetry.current = historyRetry
+    // Keep the full cold-read deadline. A slow response is not a failed chat.
+    const timer = window.setTimeout(() => setSlowHistory(true), 5000)
+    loadMessages(id, { restart }).catch(e => {
+      if (alive && !getState().messages[id]) setLoadError(errorText(e))
+    }).finally(() => window.clearTimeout(timer))
+    return () => { alive = false; window.clearTimeout(timer) }
+  }, [id, messages, active, conn, historyRetry])
 
   const questions = useMemo(() => [...new Map([...(meta?.refs ?? []), ...tail]
     .map((m) => [m.id, m])).values()].filter((m) => m.question?.text && m.question.authority?.kind !== 'coordination' && !questionSettled(m.question)), [meta?.refs, tail])
@@ -890,13 +900,15 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           setMenuAt({ x: e.clientX, y: e.clientY, messageId: target.closest<HTMLElement>('.msg-wrap[data-mid]')?.dataset.mid })
         }}>
         <div className="chat-col" ref={transcript} role="log" aria-live="polite" aria-relevant="additions">
-          {!messages && !loadError && !fresh && <Skeleton key={id} rows={6} label="Загрузка истории…" />}
-          {loadError && (
-            <div className="empty">
-              <p>Не удалось загрузить историю: {loadError}</p>
-              <button type="button" className="btn" onClick={() => { setLoadError(null); loadMessages(id).catch((e) => setLoadError(errorText(e))) }}>Повторить</button>
-            </div>
-          )}
+          {!messages && !fresh && (conn !== 'open'
+            ? <p className="muted" role="status">Загрузим историю после восстановления связи.</p>
+            : loadError || slowHistory
+              ? <div className="empty chat-history-load">
+                <p role="status">{loadError ? 'Не удалось загрузить историю: ' + loadError
+                  : 'История загружается дольше обычного. Можно подождать или запросить её снова.'}</p>
+                <button type="button" className="btn" onClick={() => setHistoryRetry(n => n + 1)}>Повторить загрузку</button>
+              </div>
+              : <Skeleton key={id} rows={6} label="Загрузка истории…" />)}
 
           {messages && !list.length && hasTeam && !session.orchestrationPlan && <div className="chat-team-start">
             <Bot aria-hidden /><span>Исполнители запущены без сообщения в этом чате.</span>
@@ -1020,7 +1032,6 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               <span>История внешнего CLI. Состояние его процесса неизвестно. Сообщения сохраняются в очереди до передачи управления.</span>
               <button type="button" className="btn btn-sm" onClick={() => void branchCli()}>Ответвить чат</button>
             </div>}
-            {session.plan && <p className="field-hint">Рабочий чат исполнителя плана. Уточнения требований передаются координатору.</p>}
             {unfinished && !cliLive && !session.queued && !session.acpRecovery && !outgoing.length && <div className="chat-alert chat-stall" role="status">
               <TriangleAlert aria-hidden />
               <span className="chat-alert-text">{unfinished === 'file_arguments'
@@ -1219,7 +1230,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
   const displayTitle = plan ? name.primary : chatDisplayTitle(title, task)
   const recorded = useStore(st => !!st.messages[session.id]?.length)
   const turnStatus = statusText(session, activeKids, recorded)
-  const visibleState = missingReply(session) ? turnStatus : coordinatorPlanStatus(session) || (activeKids && !session.waitingFor && ['idle', 'done'].includes(session.status)
+  const visibleState = missingReply(session) || incompleteState(sessionVisualState(session)) ? turnStatus : coordinatorPlanStatus(session) || (activeKids && !session.waitingFor && ['idle', 'done'].includes(session.status)
     ? 'Ожидает исполнителей' : !session.waitingFor && session.nativeWorkflow ? workflowStage(session.nativeWorkflow) : turnStatus)
 
   const saveTitle = async () => {

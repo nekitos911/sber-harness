@@ -76,7 +76,7 @@ test('new and warm turns offer the same route to the catalogue without choosing 
     '});',
   ].join('\n'));
   suggestions.forEach(([name, description]) => install(skillsDir, name, description));
-  const h = await startTestServer({ agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
+  const h = await startTestServer({ workspaces: { repos: [cwd] }, agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
     cliEntry: entry, userSettingsPath: profile, modelsDiscovery: null, transport: 'acp', skillsDir, userHooks: false,
     isolatedHome: true, env: { CHAT_SKILL_LOG: log } } } });
   t.after(async () => { await h.close(); rmrf(cwd); });
@@ -86,11 +86,14 @@ test('new and warm turns offer the same route to the catalogue without choosing 
   assert.equal((await save(42)).status, 400);
   assert.equal((await save(rule)).status, 200);
   assert.equal((await h.api('GET', '/api/settings')).body.agents.fixture.startupInstructions, rule);
-  const opened = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd });
+  const workspaceId = (await h.api('GET', '/api/state')).body.workspaces.find(w => w.path === cwd)?.id;
+  assert.ok(workspaceId);
+  const opened = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd, workspaceId });
   assert.equal(opened.status, 200, opened.body.error);
   const id = opened.body.id;
   for (const [index, text] of [
     'Поправь код', 'А здесь оно кульбитом после третьего щелчка 🤷', 'Исправь падение обработчика', 'Реализуй обработчик Spring Boot',
+    'Выполни рповерку по спеке', 'Синхронизируй с основной спецификацией. Изменение оставь активным.',
   ].entries()) {
     const sent = await h.api('POST', '/api/sessions/' + id + '/messages', { text });
     assert.equal(sent.status, 200);
@@ -101,6 +104,12 @@ test('new and warm turns offer the same route to the catalogue without choosing 
     assert.equal(prompts.length, index + 1);
     assert.equal(actual.split(rule).length - 1, index ? 0 : 1);
     assert.equal(actual.split(SKILLS).length - 1, 1, actual);
+    assert.equal(actual.split('include_procedures:true').length - 1, 1);
+    assert.equal(actual.split('check_in({})').length - 1, 1);
+    assert.equal(actual.split('is_background:true').length - 1, 1);
+    assert.ok(actual.includes('код выхода') && actual.includes('не запускай повторно'));
+    assert.ok(actual.includes('workflow_procedure'));
+    for (const stage of ['apply', 'verify', 'validate', 'sync', 'archive']) assert.ok(actual.includes(stage), stage);
     assert.doesNotMatch(actual, /PRIVATE-METHOD-BODY|synthetic-suite|m-one|m-two/);
   }
   const history = await h.api('GET', '/api/sessions/' + id + '/skill-activity');

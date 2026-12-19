@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import type { Message, ToolCall } from '../types.ts'
 import { mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary, toolStatus, webQuery } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
@@ -169,6 +170,111 @@ test('mixed summaries count equivalent paths once and count individual MCP calls
     msg('mcp__fixture__lookup', {}), msg('mcp__fixture__lookup', {}),
   ]
   assert.equal(toolRunSummary(calls, false, 'D:/Repo'), 'Отредактировал 2 файла, сделал 2 вызова MCP и прочитал 1 файл')
+})
+
+test('служебное имя не подменяет понятное действие в чате и карточке исполнителя', async () => {
+  const { harnessActionLabel } = await import('./toolRun.ts')
+  assert.equal(harnessActionLabel('workspace_ops', { action: 'write' }), 'Запись файла')
+  assert.equal(harnessActionLabel('workspace_ops'), 'Работа с файлами')
+  assert.equal(harnessActionLabel('worker_inspect'), 'Проверка состояния исполнителя')
+  assert.equal(harnessActionLabel('worker_done'), 'Отчёт исполнителя')
+  assert.equal(harnessActionLabel('mcp_call'), 'Обращение к интеграции')
+})
+
+test('запись через рабочую область не считается сторонней интеграцией или успешной при отказе', async () => {
+  const { toolRunHeader } = await import('./toolRun.ts')
+  const save = msg('harness.workspace_ops', { action: 'write', path: 'report.md' }, 'error')
+  const replace = msg('mcp__harness__workspace_ops', { action: 'replace', path: './report.md' })
+  const foreign = msg('mcp__external__workspace_ops', { action: 'write', path: 'foreign.md' })
+  const header = toolRunHeader([save, replace, foreign], false, false)
+  assert.deepEqual(header.counts, [{ key: 'edit', count: 1 }, { key: 'mcp', count: 1 }])
+  assert.equal(header.failed, 1)
+  assert.doesNotMatch(header.summary, /Изменён|Изменено/)
+  assert.equal(toolKind(save.tool!), 'mcp')
+  assert.equal(toolRunHeader([replace], false, false).summary, 'Изменён 1 файл')
+})
+
+test('group headers use Russian forms and only preview the public integration name', async () => {
+  const { toolRunHeader } = await import('./toolRun.ts')
+  for (const [n, command, integration] of [
+    [1, 'Выполнена 1 команда', 'Использована 1 интеграция'],
+    [2, 'Выполнено 2 команды', 'Использовано 2 интеграции'],
+    [5, 'Выполнено 5 команд', 'Использовано 5 интеграций'],
+    [11, 'Выполнено 11 команд', 'Использовано 11 интеграций'],
+    [21, 'Выполнена 21 команда', 'Использована 21 интеграция'],
+  ] as const) {
+    const shells = Array.from({ length: n }, () => msg('shell', { cmd: 'git status' }))
+    const calls = Array.from({ length: n }, () => msg('mcp__fixture__lookup', { key: 'secret' }, 'ok', 'secret'))
+    assert.equal(toolRunHeader(shells, false, false).summary, command)
+    assert.equal(toolRunHeader(calls, false, false).summary, integration)
+    assert.equal(toolRunHeader(calls, true, true).preview, 'Fixture / lookup')
+    if (n === 2) assert.equal(toolRunHeader(calls, true, true).summary, 'Использует 2 интеграции')
+  }
+  assert.equal(toolRunHeader([msg('mcp__harness__plan_status', {})], true, true).preview, '')
+  assert.equal(toolRunHeader([msg('shell', {}, 'ok', 'private stdout')], true, true).preview, '')
+  assert.doesNotMatch(toolRunHeader([msg('shell', { command: 'node "D:\\Users\\someone\\private dir\\check.js"' })], true, true).preview, /Users|someone|private/)
+})
+
+test('mixed groups count unique files and keep failed, skipped and missing results distinct', async () => {
+  const { toolRunHeader } = await import('./toolRun.ts')
+  const edits = [msg('edit', { path: 'a.ts' }), msg('replace', { path: 'D:/Repo/A.ts' })]
+  const ok = msg('shell', { cmd: 'git status' })
+  const error = msg('shell', { cmd: 'node test.js' }, 'error')
+  const group = toolRunHeader([...edits, ok, error], false, false, 'D:/Repo')
+  assert.equal(group.summary, 'Изменён 1 файл и выполнено 2 команды')
+  assert.equal(group.failed, 1)
+  const unknown = msg('shell', {}, 'running')
+  const skipped = msg('shell', {}, 'skipped')
+  const uncertain = toolRunHeader([unknown, skipped, error], false, false)
+  assert.deepEqual([uncertain.uncertain, uncertain.skipped, uncertain.failed], [1, 1, 1])
+  assert.doesNotMatch(uncertain.summary, /Выполнено/)
+  assert.doesNotMatch(toolRunHeader([msg('edit', { path: 'a.ts' }, 'error')], false, false).summary, /Изменён/)
+})
+
+test('49 calls keep all three totals, current preview and one independent error', async () => {
+  const { toolRunHeader } = await import('./toolRun.ts')
+  const rows: Message[] = [
+    ...Array.from({ length: 10 }, () => msg('mcp__fixture__lookup', {})),
+    ...Array.from({ length: 10 }, (_, i) => msg('read_file', { path: 'file-' + i })),
+    ...Array.from({ length: 28 }, (_, i) => msg('shell', { cmd: 'node task-' + i }, i ? 'ok' : 'error')),
+    msg('shell', { cmd: 'node --test payments-48.test.js' }, 'running'),
+  ]
+  const header = toolRunHeader(rows, true, true)
+  assert.equal(header.summary, 'Использует 10 интеграций, читает 10 файлов и выполняет 29 команд')
+  assert.equal(header.compact, '10 интеграций · чтение 10 файлов · 29 команд')
+  assert.deepEqual(header.counts, [{ key: 'mcp', count: 10 }, { key: 'read', count: 10 }, { key: 'shell', count: 29 }])
+  assert.equal(header.preview, 'node --test payments-48.test.js')
+  assert.deepEqual([header.failed, header.liveCalls], [1, 1])
+})
+
+test('background and uncertain steps cannot be promoted to successful commands', async () => {
+  const { toolRunHeader } = await import('./toolRun.ts')
+  const bg = (state: string, exitCode?: number) => {
+    const row: Message = msg('shell', {}, 'ok')
+    row.tool!.bgShell = { state, exitCode, id: null, command: 'node task', startedAt: 1, statusFile: '' }
+    return row
+  }
+  const pending: Message = msg('shell', {}, 'running')
+  pending.tool!.unconfirmed = true
+  const result = toolRunHeader([bg('lost'), bg('running'), bg('killed', 1), bg('failed', 2), pending], true, true)
+  assert.deepEqual([result.pendingShells.length, result.cancelled, result.failed, result.uncertain, result.liveCalls], [1, 1, 1, 2, 0])
+  assert.equal(result.summary, '5 команд')
+  const conflicting: Message = msg('mcp__fixture__lookup', { key: 'secret' }, 'running')
+  conflicting.tool!.mcpIdentityConflict = true
+  assert.equal(toolRunHeader([conflicting], true, true).preview, '')
+})
+
+test('a growing group does not reparse a completed command receipt', async t => {
+  const { toolRunHeader } = await import('./toolRun.ts')
+  const output = JSON.stringify({ type: 'shell_result', version: 1, exitCode: 2, output: 'a'.repeat(50000) })
+  const row: Message = msg('shell', { cmd: 'node check' }, 'ok', output)
+  const parse = t.mock.method(JSON, 'parse')
+  assert.equal(toolRunHeader([row], true, true).failed, 1)
+  assert.equal(toolRunHeader([row, msg('shell', { cmd: 'git status' })], false, false).failed, 1)
+  assert.equal(parse.mock.callCount(), 1)
+  const tool: ToolCall = row.tool!
+  tool.exitCode = 0
+  assert.equal(toolRunHeader([row], false, false).failed, 0)
 })
 
 test('a folded shell preview stays on one redacted line', async () => {

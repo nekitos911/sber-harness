@@ -30,12 +30,12 @@ function setup(t, standalone = false) {
   const session = { kind: 'chat', atRoot: true, role: 'coordinator', routingId: 'r', readOnly: true, workspaceFence: true,
     approvalMode: 'default', delegatedApprovalMode: 'auto', workRoute: { state: 'ready', executionMode: 'solo' } };
   if (standalone) Object.assign(session, { readOnly: false, workspaceFence: false, approvalMode: 'auto' });
-  const run = (calls, externalMcpPermission, stopReason = 'end_turn', readOnly = false) => {
+  const run = (calls, externalMcpPermission, stopReason = 'end_turn', readOnly = false, archiveAllowed) => {
     const events = [];
     const turn = acp.turn({ sid: 'owner', agent: 'fixture', fullAccess: standalone, launcher: { id: 'mock', acpArgs: () => [] },
       command: { file: process.execPath, args: [peer] }, cwd, roots: [cwd],
       env: { ...process.env, MOCK_PERMISSION_FRAMES: '1' }, logFile: path.join(cwd, 'log'), prompt: JSON.stringify({ calls, stopReason }), readOnly,
-      ctx: { session, harnessMcp: { command: process.execPath }, externalMcpPermission, workspaceToolAllowed: tool => tool === 'whoami' },
+      ctx: { session, harnessMcp: { command: process.execPath }, externalMcpPermission, archiveAllowed, workspaceToolAllowed: tool => tool === 'whoami' },
       onEvent: e => events.push(e), idleMs: 0 });
     return { events, turn, async finish() {
       const result = await turn.done;
@@ -45,6 +45,39 @@ function setup(t, standalone = false) {
   };
   return { acp, run };
 }
+
+test('full access does not auto-approve OpenSpec archiving during sync', { timeout: 15000 }, async t => {
+  const { run } = setup(t, true);
+  const commands = [
+    'openspec archive ledger-net --skip-specs --no-validate --yes --json',
+    'openspec validate ledger-net --strict', 'openspec archive --help', 'echo "openspec archive ledger-net"',
+    'openspec status && openspec archive ledger-net', 'npx --no-install openspec archive ledger-net',
+    'pwsh -Command "openspec archive ledger-net"', 'openspec archive requested --yes',
+    'openspec archive requested && openspec archive other', 'openspec.cmd archive other', 'node --test',
+    'cmd /c "cd /d other && openspec archive requested --yes"', 'pwsh -Command "cd other; openspec archive requested"',
+    'openspec archive ledger-net --help', 'openspec archive ledger-net -h', 'pwsh -Command "openspec archive requested --yes"',
+  ];
+  const calls = commands.map((command, i) => ({ toolCall: { toolCallId: 'native-' + i, title: 'run_shell_command',
+    _meta: { toolName: 'run_shell_command', provenance: 'builtin' }, rawInput: { command } }, options }));
+  const { outcomes, events } = await run(calls, undefined, 'end_turn', false, change => change === 'requested').finish();
+  assert.deepEqual(outcomes, [reject, allow, allow, allow, reject, reject, reject, allow, reject, reject, allow,
+    reject, reject, allow, allow, allow].map(selected));
+  assert.equal(events.filter(e => e.type === 'tool_skipped' && e.policy === 'archive').length, 8);
+  assert.ok(!events.some(e => e.type === 'permission_auto' && e.toolId === 'native-0'));
+});
+
+test('a permission cannot substitute or omit a previously announced archive command', { timeout: 10000 }, async t => {
+  const { run } = setup(t, true);
+  const _meta = { toolName: 'run_shell_command', provenance: 'builtin' };
+  const command = 'openspec archive requested';
+  const calls = [{}, { command: 'node --test' }, { command: 'openspec archive other' }, { command }].map((rawInput, i) => {
+    const toolCallId = 'known-' + i;
+    return { updates: [{ sessionUpdate: 'tool_call', toolCallId, status: 'pending', _meta, rawInput: { command } }],
+      toolCall: { toolCallId, title: 'Shell', _meta, rawInput }, options };
+  });
+  const { outcomes } = await run(calls, undefined, 'end_turn', false, () => true).finish();
+  assert.deepEqual(outcomes, [reject, reject, reject, allow].map(selected));
+});
 
 test('full access distinguishes a process option from a policy change', { timeout: 10000 }, async t => {
   const { run } = setup(t, true);

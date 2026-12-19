@@ -153,8 +153,10 @@ test('a permission change during preparation parks the same unsent writer follow
 });
 
 test('a live reviewer retains only the verification shell while the owner is offline', async t => {
-  const { sessions, owner, worker, release } = await fixture(t, { review: true });
+  const { sessions, owner, worker, release, calls } = await fixture(t, { review: true });
   try {
+    assert.ok(calls()[0].text.includes('is_background:true'));
+    assert.equal(calls()[0].text.split('check_in({})').length, 2);
     assert.deepEqual(sessions.rootToolsFor(worker), ['run_shell_command']);
     sessions.deliver(owner.id, { text: 'Check progress' });
     await waitFor(() => owner.acpRecovery && !sessions.isRunning(owner.id), { what: 'owner offline' });

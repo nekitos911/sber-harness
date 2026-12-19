@@ -1,7 +1,7 @@
 // «Обзор» of a chat: its original task, the tree of its helpers, where they worked, its key events. Pure: types only
 // (node --test runs it as is).
 import type { Message, Session, Task } from '../types'
-import { answerWaitLabel, sessionVisualState, STATE_LABEL, teamProgress, type VisualState } from './sessionState.ts'
+import { answerWaitLabel, incompleteState, sessionVisualState, STATE_LABEL, teamProgress, type VisualState } from './sessionState.ts'
 import { safeToolText, shellCommand, toolKind, toolRunSummary } from './toolRun.ts'
 import { wtKey } from './workContext.ts'
 
@@ -50,7 +50,7 @@ export function workSnapshot(s: Session, messages: Message[], workers: Session[]
     : state === 'running' && tools.length ? toolRunSummary(tools, true, s.cwd)
     : state === 'idle' ? '' : STATE_LABEL[state]
   const answer = error ? current.findLast(m => m.kind === 'error')
-    : state === 'idle' || state === 'done' ? current.findLast(m => m.kind === 'assistant' && m.text.trim()) : undefined
+    : state === 'idle' || state === 'done' || incompleteState(state) ? current.findLast(m => m.kind === 'assistant' && m.text.trim()) : undefined
   const report = s.status !== 'running' && s.report?.summary?.trim() ? s.report : null
   const result = error ? answer?.text || report?.summary : report?.summary ?? answer?.text
   const label = error || report?.status === 'failed' || report?.status === 'timeout' ? 'Ошибка'
@@ -111,6 +111,7 @@ export function bucket(v: VisualState, report?: Session['report']): Bucket {
   if (v === 'running' || v === 'starting' || v === 'stalled') return 'run'
   if (v === 'error' || v === 'interrupted' || report?.status === 'failed' || report?.status === 'timeout') return 'fail'
   if (v === 'stopped' || report?.status === 'stopped') return 'stop'
+  if (incompleteState(v)) return 'wait'
   return 'done'
 }
 

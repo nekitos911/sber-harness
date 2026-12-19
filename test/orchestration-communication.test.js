@@ -6,7 +6,7 @@ import { createOrchestration } from '../server/orchestration.js';
 import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
-import { plainFolderEvidence } from '../server/plain-folder-evidence.js';
+import { plainFolderEvidence, plainFolderIdentity } from '../server/plain-folder-evidence.js';
 import { makeRepo, rmrf, tmpDir } from './helpers.js';
 
 // Real queue and durable receipts, with execution paused throughout. No provider process.
@@ -42,7 +42,7 @@ function fixture(t, { plain = false } = {}) {
       state: 'running', attemptId: id, attemptRevision: 1 });
     return add(id, owner.id, { plan: { planId: plan.id, nodeId: id, attemptId: id, revision: 1, access: 'read' }, ...fields });
   };
-  return { add, member, plan, owner, cwd, get: id => sessions.get(id),
+  return { add, member, plan, owner, cwd, config, get: id => sessions.get(id),
     get sessions() { return sessions; }, get store() { return store; },
     call: (id, tool, args = {}, authorized) => api.call(tool, args, id, true, authorized),
     tools: id => api.toolsFor(id, true).map(tool => tool.name),
@@ -175,6 +175,104 @@ async function reportFixture(t, access = 'read') {
   return { ...h, worker, node, report };
 }
 
+test('auto-resume never resubmits an assignment with a tracked background shell', async t => {
+  const h = await reportFixture(t);
+  const s = h.worker;
+  const identity = await plainFolderIdentity(h.store.db.workspaces.find(w => w.id === 'ws'));
+  h.plan.baselines = { ws: identity };
+  s.plainRootId = identity.rootId;
+  h.node.plainBaseline = s.plan.baseline;
+  h.config.recovery = { autoResume: true };
+  s.bgShells = ['command'];
+  h.store.putMessage(s.id, { id: 'command', sessionId: s.id, at: Date.now(), turn: s.turnCount, kind: 'tool', text: '',
+    tool: { id: 'shell', name: 'run_shell_command', status: 'ok', bgShell: { attemptId: s.plan.attemptId, state: 'running',
+      statusFile: path.join(h.cwd, 'not-created'), startedAt: Date.now() } } });
+  await h.sessions.resumeRuns();
+  assert.equal(s.queue.length, 0);
+  assert.equal(h.owner.queue.length, 0);
+  assert.ok(!h.node.unknown);
+  assert.equal(s.plan.attemptId, 'worker');
+});
+
+test('a completed shell reaches only its active plan attempt once, even without a wait phrase', async t => {
+  for (const mode of ['current', 'replaced', 'stopped']) {
+    const h = await reportFixture(t);
+    const s = h.worker;
+    const identity = await plainFolderIdentity(h.store.db.workspaces.find(w => w.id === 'ws'));
+    h.plan.baselines = { ws: identity };
+    s.plainRootId = identity.rootId;
+    h.node.plainBaseline = s.plan.baseline;
+    s.shellWakes = [{ text: 'recorded result', during: true, at: Date.now(),
+      attemptId: mode === 'replaced' ? 'old' : s.plan.attemptId }];
+    if (mode === 'stopped') s.status = 'stopped';
+    await h.sessions.resumeRuns();
+    await h.sessions.resumeRuns();
+    assert.deepEqual(s.queue.map(m => m.text), mode === 'current' ? ['recorded result'] : [], mode);
+    assert.equal(s.shellWakes.length, 0);
+    if (mode === 'stopped') assert.equal(h.node.state, 'cancelled');
+    else {
+      assert.equal(h.node.state, 'recovering', h.node.reason);
+      assert.equal(h.node.recovery.kind, mode === 'current' ? 'queued' : 'interrupted');
+      assert.equal(h.owner.queue.length, 0);
+    }
+  }
+});
+
+test('ending a worker turn while its shell runs does not block the step or ask the lead to repeat it', async t => {
+  for (const stage of ['running', 'wake', 'stop', 'no command']) {
+    const h = await reportFixture(t);
+    const s = h.worker;
+    s.autoReport = true;
+    if (stage === 'running' || stage === 'stop') s.bgShells = ['command'];
+    if (stage === 'wake') s.shellWakes = [{ text: 'result', at: Date.now(), during: true, attemptId: s.plan.attemptId }];
+    h.sessions.hooks.turnEnded(s, { turn: s.turnCount, queueEmpty: true, stopped: stage === 'stop' });
+    if (stage === 'stop' || stage === 'no command') {
+      assert.equal(h.node.state, stage === 'stop' ? 'cancelled' : 'blocked');
+      continue;
+    }
+    assert.equal(h.node.state, 'running', stage);
+    assert.equal(h.owner.queue.length, 0);
+    assert.equal(s.report, undefined);
+    s.bgShells = [];
+    s.shellWakes = [];
+    assert.equal((await h.report('result verified')).state, 'accepted');
+  }
+});
+
+test('a plan report waits for a running command or an in-turn message, without settling or starting another attempt', async t => {
+  for (const mode of ['shell', 'result', 'input', 'delivering', 'while reading']) {
+    const h = await reportFixture(t);
+    const note = { id: 'n', text: 'private correction', from: 'user', deliveryMode: 'steer', inBandTurn: h.worker.turnCount };
+    if (mode === 'shell') h.worker.bgShells = ['command'];
+    if (mode === 'result') h.worker.shellWakes = [{ text: 'result', at: Date.now(), during: true, attemptId: h.worker.plan.attemptId }];
+    if (mode === 'input') h.worker.queue.push(note);
+    if (mode === 'delivering') h.store.db.steerInFlight = { worker: { turn: h.worker.turnCount, items: [note] } };
+    if (mode === 'while reading') {
+      const read = fs.promises.readdir;
+      const gate = t.mock.method(fs.promises, 'readdir', async (file, ...args) => {
+        if (file === h.cwd) {
+          gate.mock.restore();
+          h.worker.queue.push(note);
+        }
+        return read(file, ...args);
+      });
+    }
+    const deferred = await h.report('premature');
+    assert.equal(deferred.state, ['shell', 'result'].includes(mode) ? 'waiting_command' : 'input_pending', mode);
+    assert.equal(deferred.ok, false);
+    assert.doesNotMatch(JSON.stringify(deferred), /private correction/);
+    assert.equal(h.node.state, 'running');
+    assert.equal(h.worker.report, undefined);
+    assert.equal(h.worker.plan.attemptId, 'worker');
+    h.worker.queue = [];
+    h.worker.bgShells = [];
+    h.worker.shellWakes = [];
+    delete h.store.db.steerInFlight;
+    assert.equal((await h.report('checked')).state, 'accepted', mode);
+    assert.equal(h.worker.report.summary, 'checked');
+  }
+});
+
 test('worker_done rechecks authority after a snapshot, including Stop and attempt replacement', async t => {
   for (const mode of ['stop', 'stopping', 'revoked', 'replacement', 'new turn', 'write review', 'write scope']) {
     const writer = mode.startsWith('write');
@@ -256,6 +354,29 @@ test('review access ends with the assigned checks for every read-only role, incl
     h.plan.nodes.find(n => n.id === w.id).state = 'accepted';
     assert.deepEqual(tools(), [], w.id);
   }
+});
+
+test('a lead can pass the exact inspection arguments from the plan or list without copying extra properties', async t => {
+  const h = fixture(t);
+  const worker = h.member('writer', { status: 'done', report: { status: 'done' } });
+  const node = h.plan.nodes[0];
+  node.state = 'accepted';
+  h.plan.settledAt = Date.now();
+  const row = (await h.call('lead', 'plan_status')).nodes[0];
+  const listed = (await h.call('lead', 'worker_list')).find(entry => entry.id === worker.id);
+  assert.deepEqual(row.inspect, { session_id: worker.id });
+  assert.deepEqual(listed.inspect, row.inspect);
+  const first = await h.call('lead', 'worker_inspect', row.inspect);
+  assert.equal(first.id, worker.id);
+  assert.equal(first.report.status, 'done');
+  assert.equal(first.queued, 0);
+  await h.call('lead', 'send_message', { to: worker.id, body: 'Which files did you check?' });
+  assert.equal((await h.call('lead', 'worker_inspect', listed.inspect)).queued, 1);
+  await assert.rejects(h.call('lead', 'worker_inspect', { ...row.inspect, node_id: node.id }), { status: 400 });
+  h.add('outside');
+  await assert.rejects(h.call('outside', 'worker_inspect', row.inspect), { status: 403 });
+  node.attemptId = 'superseded';
+  assert.equal((await h.call('lead', 'plan_status')).nodes[0].inspect, undefined);
 });
 
 test('accepted chats agree on delivery in plan_status, contacts and send_message', async t => {

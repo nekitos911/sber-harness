@@ -10,6 +10,7 @@ type State = NonNullable<Message['deliveryState']>
 interface Receipt extends PlanDelivery { id: string; clientMessageId: string; state: State; via?: 'mcp'; turnOutcome?: Message['turnOutcome'] }
 type RoutingStatus = 'pending' | 'interrupted' | 'selection_required' | 'routed' | 'unknown_delivery' | 'cancelled' | 'rejected'
 interface DeliveryResponse {
+  queued?: boolean
   resolvedIntakeId?: string
   jumped?: boolean
   receipt?: Receipt
@@ -617,6 +618,67 @@ export async function skipUnsent(id: string) {
 
 export async function readDelivery(sessionId: string, id: string) {
   return lookup({ sessionId, id })
+}
+
+export interface ReloadReceipts {
+  count: number
+  current: () => boolean
+  reason?: string
+  sessionId?: string
+}
+
+function unfinishedReceipt(state?: State) {
+  switch (state) {
+    case 'queued': return 'Сообщение ещё в очереди сервера.'
+    case 'dispatching': case 'cli_activity': return 'Обработка сообщения ещё не завершена.'
+    case 'unknown_delivery': return 'Исход передачи сообщения неизвестен.'
+    case 'not_received': return 'Получатель не принял сообщение.'
+    case 'cancelled': return 'Отправка отменена. Проверьте квитанцию в чате.'
+    default: return 'Нет подтверждения завершения отправки.'
+  }
+}
+
+// A routed message or a message outside the loaded history can retain its receipt.
+// Check it without touching the send queue, even when the response arrives late.
+export async function verifyReloadReceipts(): Promise<ReloadReceipts> {
+  const snapshot = list
+  const revision = connectionRevision
+  const version = getState().version
+  const current = () => connected && revision === connectionRevision && list === snapshot && getState().version === version
+  const proof = { count: snapshot.length, current }
+  for (const o of snapshot) {
+    if (!current()) break
+    const block = (reason: string) => ({ ...proof, reason, sessionId: outboxSessionId(o) })
+    if (o.localOnly) return block('Сообщение сохранено только в этом окне.')
+    if (o.cancelling || o.checking || active.has(o.id)) return block('Ещё идёт проверка отправки или отмены.')
+    if (o.routingStatus === 'unknown_delivery') return block(unfinishedReceipt('unknown_delivery'))
+    if (o.routingStatus != null && o.routingStatus !== 'routed') return block('Передача сообщения в чат назначения не завершена.')
+    if (o.receipt?.state !== 'completed') return block(unfinishedReceipt(o.receipt?.state))
+    if (o.error || o.legacyAccepted || typeof o.id !== 'string' || typeof o.sessionId !== 'string' ||
+        typeof o.receipt.id !== 'string' || !o.receipt.id || o.receipt.clientMessageId !== o.id ||
+        o.receipt.planDelivery === 'not_received' || o.routingStatus === 'routed' && !o.targetId) {
+      return block('Локальная квитанция не подтверждает доставку.')
+    }
+    let result: DeliveryResponse | null
+    try { result = await readDelivery(o.sessionId, o.id) }
+    catch (e) {
+      return block(e instanceof ReceiptMismatchError ? 'Квитанция относится к другому сообщению.' : 'Не удалось проверить квитанцию на сервере.')
+    }
+    if (!result?.receipt) return block('Сервер не подтвердил квитанцию сообщения.')
+    if (result.receipt.state !== 'completed') return block(unfinishedReceipt(result.receipt.state))
+    const sameTarget = o.targetId ? result.sessionId === o.targetId : result.sessionId == null || result.sessionId === o.sessionId
+    if (result.receipt.id !== o.receipt.id || result.queued || result.receipt.planDelivery === 'not_received' ||
+        (result.routingStatus ?? null) !== (o.routingStatus ?? null) || result.routing?.state === 'selection_required' || !sameTarget) {
+      return block('Квитанция или чат назначения не совпадают.')
+    }
+  }
+  return proof
+}
+
+// Opening the transcript may unblock a local follow-up. Do not offer that navigation in the update dialog.
+export function reloadReceiptChat(sessionId: string) {
+  if (list.some(o => waitingHere.has(o.id) && outboxSessionId(o) === sessionId)) return
+  return getState().sessions.find(s => s.id === sessionId && s.kind === 'chat')
 }
 
 export const deliveryCancelled = (r?: DeliveryResponse | null) => r?.routingStatus === 'cancelled' || r?.receipt?.state === 'cancelled'

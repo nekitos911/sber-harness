@@ -8,7 +8,7 @@ import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
-import { backgroundDifference, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, toolStatus, webQuery } from '../../lib/toolRun'
+import { backgroundStatus, harnessActionLabel, harnessMethod, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, toolStatus, webQuery } from '../../lib/toolRun'
 import { emptyInput, mailDestination, summarizeInput } from '../../lib/toolcall'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
@@ -50,7 +50,7 @@ export const ThoughtBlock = memo(function ThoughtBlock({ m, until, continuation,
   )
 })
 
-function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
+function stepLine(t: ToolCall, diagnostic: boolean): { icon: ReactNode; text: ReactNode } {
   const input = obj(t.input)
   if (isSubagentTool(t) || toolKind(t.name) === 'agent') {
     const type = [input.subagent_type, input.profile].find((x) => typeof x === 'string' && x) as string | undefined
@@ -71,20 +71,25 @@ function stepLine(t: ToolCall): { icon: ReactNode; text: ReactNode } {
       const path = e?.file ?? file
       return { icon: <Pencil />, text: <>{now ? 'Изменяет' : t.status === 'ok' && path ? 'Изменено' : 'Правка'} <span className="mono">{path ? safeToolText(basename(path)) : safeToolText(summarizeInput(t.input))}</span>{e && <span className="diff-stat num"> <span className="add">+{e.added}</span> <span className="del">−{e.removed}</span></span>}</> }
     }
-    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input ?? t.displayInput) || t.name}</span> }
+    case 'shell': return { icon: <SquareTerminal />, text: <span className="mono">{shellPreview(t.input ?? t.displayInput, true) || t.name}</span> }
     case 'search': {
       const query = safeToolText(String(input.pattern ?? input.query ?? input.path ?? ''))
       return { icon: <Search />, text: <>Поиск{query && <> <span className="mono">{query}</span></>}</> }
     }
     case 'mcp': {
       const [server, tool] = mcpParts(t.name)
-      if (server === 'Harness' && tool === 'ask') return { icon: <CircleHelp />, text: 'Вопрос пользователю' }
-      if (server === 'Harness' && tool === 'workflow_skill' && typeof input.name === 'string') {
+      const method = harnessMethod(t)
+      if (method === 'ask') return { icon: <CircleHelp />, text: 'Вопрос пользователю' }
+      if (method === 'workflow_skill' && typeof input.name === 'string') {
         const offset = input.offset ?? input.nextOffset
         return { icon: <Sparkles />, text: <>Навык · {safeToolText(input.name)}{typeof offset === 'number' && offset > 0 && ' · продолжение'}</> }
       }
       if (server === 'onework' && tool === 'sbertrack_getIssue') return { icon: <Plug />, text: 'OneWork · Получение задачи' }
       const target = [input.key, input.path, input.file_path].find((v) => typeof v === 'string') as string | undefined
+      if (!diagnostic && method) {
+        const label = harnessActionLabel(method, input)
+        return { icon: <Wrench />, text: <>{label}{target && <span className="muted"> · {safeToolText(target)}</span>}</> }
+      }
       return { icon: <Plug />, text: <>{server && `${server} / `}{tool}{target && <span className="muted"> · {safeToolText(target)}</span>}</> }
     }
     default: return { icon: <Wrench />, text: <><span className="mono">{t.name === 'tool' ? 'Вызов инструмента' : t.name}</span> <span className="muted">{emptyInput(t.input) ? '' : safeToolText(summarizeInput(t.input))}</span></> }
@@ -221,7 +226,7 @@ const StepDetails = memo(function StepDetails({ message, status }: { message: Me
       {e?.replacesOutput ? null : streams?.stderr && !t.outputTruncated && output.length <= 6000 && output.split('\n', 31).length <= 30
         ? <>
           {streams.stdout && <pre tabIndex={0} aria-label="Стандартный вывод">{streams.stdout}</pre>}
-          <pre tabIndex={0} aria-label="Поток ошибок">{streams.stderr}</pre>
+          <pre tabIndex={0} aria-label="Поток ошибок" data-error={status === 'error'}>{streams.stderr}</pre>
           <CopyTextButton text={output} what="вывод команды" label="Скопировать вывод" />
         </> : output.trim() || t.outputTruncated
         ? <ToolOutput message={message} output={streams ? output : safeToolText(output)} failed={status === 'error'} />
@@ -245,11 +250,11 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const [localOpen, setLocalOpen] = useState(!!defaultOpen)
   const expanded = open ?? localOpen
   const shell = toolKind(t) === 'shell'
-  const shellResult = shell ? shellDetails(t, 'summary') : undefined
+  const shellResult = useMemo(() => shell ? shellDetails(t, 'summary') : undefined, [shell, t])
   const detail = shellResult ?? { status: toolStatus(t), exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
   const { status, exitCode, durationMs } = detail
-  const { icon, text } = useMemo(() => stepLine(t.status === status ? t : { ...t, status }), [t, status])
   const mode = useContext(ChatModeContext)
+  const { icon, text } = useMemo(() => stepLine(t.status === status ? t : { ...t, status }, mode === 'diagnostic'), [t, status, mode])
   const mcp = toolKind(t) === 'mcp'
   const failure = mcp ? mcpFailure(t) : null
   const notice = mcp ? keepNotice(t) : null
@@ -257,6 +262,9 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const running = live && status === 'running'
   const unknown = missingToolResult(t, live)
   const pendingFile = unknown ? missingEditTarget(t, live) : null
+  const grouped = mode === 'normal' && !standalone
+  const editedFile = grouped && !unknown && status === 'ok' && toolKind(t) === 'edit'
+    ? chatEditSummary(t)?.file ?? pathOf(t.input) : null
   const elapsed = useElapsed(m.at, running)
   const sub = subChat(t)
   const input = obj(t.input)
@@ -277,12 +285,15 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
       data-current={running || undefined} data-error={(!unknown && status === 'error') || undefined}>
       <Disclosure
         chevron="end" open={expanded} onToggle={onToggle ?? setLocalOpen}
+        actions={editedFile && <CopyTextButton text={editedFile} label="Скопировать путь к файлу" what="путь к файлу" />}
         summary={<>
           <span className="step-icon" aria-hidden>{icon}</span>
-          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{pendingFile ? <>Правка <span className="mono">{basename(pendingFile)}</span></> : unknown && !shell ? safeToolText(t.name) : text}</span>
+          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{pendingFile ? <>Правка <span className="mono">{basename(pendingFile)}</span></> : unknown && !shell && (mode === 'diagnostic' || !harnessMethod(t)) ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <AutoApproval />}
-            {shellResult?.logPending ? <span className="muted">Итог в логе не найден</span> : notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
+            {grouped && shell && status === 'error' && !unknown && exitCode != null && exitCode !== 0
+              ? <span className="sr-only">Ошибка команды</span>
+              : shellResult?.logPending ? <span className="muted">Итог в логе не найден</span> : notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
               <OperationStatus state={unknown ? 'unknown' : status} label={unknown ? undefined : shellResult?.difference ? 'Есть различия' : failure?.status ? `Ошибка ${failure.status}` : undefined} />}
             {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
             {exitCode !== undefined && duration && <span aria-hidden>·</span>}
@@ -333,10 +344,10 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
   const elapsed = useElapsed(sh.startedAt, sh.state === 'running')
   const running = connected && sh.state === 'running' && !sh.goneAt && backgroundActivityRunning({ verifiedAt: sh.verifiedAt ?? null }, Date.now())
   const observedDuration = sh.endedAt != null && sh.endedAt >= sh.startedAt ? longDur(sh.endedAt - sh.startedAt) : null
-  const difference = backgroundDifference(sh)
-  const failed = !difference && (sh.state === 'failed' || (sh.exitCode != null && sh.exitCode !== 0))
-  const state = difference ? 'ok' : failed ? 'error' : running ? 'running' : ['cancelled', 'canceled', 'killed'].includes(sh.state) ? 'stopped'
-    : sh.state === 'completed' || sh.state === 'exited' && sh.exitCode === 0 ? 'ok' : 'unknown'
+  const result = backgroundStatus(sh)
+  const difference = result === 'difference'
+  const failed = result === 'error'
+  const state = result === 'difference' ? 'ok' : result === 'running' && !running ? 'unknown' : result
   const detail = shellActivityDetail(message)!
   const invocation = safeToolText(detail.invocation)
   const input = obj(message.tool!.input)
@@ -374,7 +385,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
 export function StepList({ msgs, live, firstOpen, reveal }: { msgs: Message[]; live: boolean; firstOpen?: boolean; reveal?: string }) {
   const normal = useContext(ChatModeContext) === 'normal'
   return (
-    <ol className="tool-steps" data-numbered={normal || undefined}>
+    <ol className="tool-steps" data-normal={normal || undefined}>
       {msgs.map((m, i) => <li key={m.id} data-note={!m.tool || undefined}>
         {!m.tool ? <div className="step" data-mid={m.id}><AutomaticPermission text={m.text} /></div>
           : m.tool.bgShell ? <div data-mid={m.id}><BackgroundShellStep message={m} reveal={m.id === reveal ? reveal : undefined} /></div>
@@ -387,7 +398,7 @@ export function StepList({ msgs, live, firstOpen, reveal }: { msgs: Message[]; l
 /** Thumbnails under a run's header; only when the server can serve files (fs-raw). */
 export function RunImages({ msgs, cwd }: { msgs: Message[]; cwd: string }) {
   const on = useFeature('fs-raw')
-  const paths = on ? runImages(msgs) : []
+  const paths = useMemo(() => on ? runImages(msgs) : [], [on, msgs])
   if (!paths.length) return null
   return <div className="run-images">{paths.map((p) => <ChatAttachment key={p} cwd={cwd} path={p} previewOnly />)}</div>
 }

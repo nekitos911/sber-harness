@@ -1,0 +1,2 @@
+error: unknown option `ff-only'
+usage: git push [<options>] [<repository> [<refspec>...]]

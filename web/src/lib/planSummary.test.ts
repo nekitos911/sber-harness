@@ -102,6 +102,18 @@ test('a status update at the same revision moves the current marker, and a close
   assert.equal(nativePlan({ ...chat, planProgress: { ...published, steps: [] } }, true), null)
 })
 
+test('completed team results and an unfinished personal checklist keep separate counts', () => {
+  const team: SessionPlan = { id: 'team', revision: 1, settledAt: 2, nodes: ['a', 'b', 'c'].map(id =>
+    ({ id, goal: id, state: 'accepted' })) }
+  const owner = { ...chat, status: 'idle', orchestrationPlan: team, incompleteReason: 'plan_incomplete', incompleteTurn: 4,
+    planProgress: { ...published, steps: team.nodes.map(n => ({ text: n.id, status: 'pending' })) } } as Session
+  const personal = nativePlan(owner, true)!
+  assert.equal(personal.alongsideTeam, true)
+  assert.equal(personal.progress, 'Осталось 3')
+  assert.equal(personal.items.length, 3)
+  assert.equal(planSummary(groupPlanNodes(team, [], undefined, true), personal.remaining, true, team.settledAt).progress, 'Принято 3 из 3')
+})
+
 test('unconfirmed plans retain their entries without claiming work in progress', () => {
   const pending = { ...chat, planProgress: { ...published, needsReview: true } }
   assert.match(nativePlan(pending, true)!.notice, /после уточнения/)

@@ -1,5 +1,5 @@
 import { createPlanInbox, planDeliveryFields } from './plan-chat.js';
-import { checkShellName, commandTool, gitShellName } from './command-tools.js';
+import { checkShellName, commandTool, gitShellName, harnessDisplayMethod } from './command-tools.js';
 import { keepsWorkerOpen, managedWorkerChat, retainedWorkSessions, settledWorkSession, workerVisibility, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
@@ -18,16 +18,16 @@ import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import path from 'node:path';
 import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
 import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat-inputs.js';
-import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedPushRetry } from './turn-mutations.js';
+import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry, recordedPushRetry } from './turn-mutations.js';
 import { contradictsReadRefusal, pullRequestKeys, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
-import { conflictingMcpIdentity, gigaBackgroundFlag, gigaShellReceipt, implementationWorkflow } from './launchers.js';
+import { conflictingMcpIdentity, GIGA_LONG_CHECK, gigaBackgroundFlag, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills, startupSkillPrompt } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
 import { briefMessages, turnWorkBrief } from './work-brief.js';
 import { asksForDecision, notePlan, markPlanForReview, planReviewHint } from './agent-plan.js';
-import { NO_TESTS, TESTS_SKIPPED, TEST_POLICY_HINT, directPolicyEvidence, testCommand } from './check-policy.js';
+import { NO_TESTS, TESTS_SKIPPED, TEST_POLICY_HINT, archiveTarget, directPolicyEvidence, testCommand } from './check-policy.js';
 import { batchAssignment, batchGuidance, projectBatchHint, recordProjectAction } from './project-batch.js';
 import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
@@ -52,7 +52,7 @@ import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, fres
 import { acpFailureDisposition, acpHookTimedOut, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
 import { addTokenUsage, turnTokenUsage } from './token-usage.js';
-import { ASSESS, capabilityHint, PLAN_DIALOGUE, SKILLS, teamPlanGuide } from './agent-instructions.js';
+import { ASSESS, capabilityHint, PLAN_DIALOGUE, PROCEDURES, SKILLS, teamPlanGuide } from './agent-instructions.js';
 import { isPeerQuestion } from './related-chats.js';
 import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
 import { assertPlainAccess, autonomyDirective, autonomyModes, autonomyProposal, nativeScratchRoot, workspaceAreas, workspaceAttempt, workspaceFenced } from './workspace-operations.js';
@@ -167,6 +167,22 @@ export const contextSize = (v) => {
 /** Exit codes as signed numbers: Windows reports a forced end as 4294967295 (= -1). */
 /** A tool call whose turn ended without its result (stopped, crashed, the harness restarted): never «running» again. */
 export const UNFINISHED_TOOL = 'Ход закончился без результата этого вызова.';
+
+export function pendingShell(s) {
+  return !!s.bgShells?.length || !!s.plan?.attemptId && !!s.shellWakes?.some(w => w.attemptId === s.plan.attemptId);
+}
+
+function conflictingHarnessLabel(name, event, turn) {
+  const method = harnessDisplayMethod(name);
+  return !!method && (turn.externalMcpIds?.has(event.id) || conflictingMcpIdentity('mcp__harness__' + method, event));
+}
+
+function archiveInProject(cwd, ...records) {
+  return !!cwd && records.every(record => ['cwd', 'directory', 'dir_path', 'working_directory'].every(key => {
+    const dir = record?.[key];
+    return dir == null || typeof dir === 'string' && samePath(cwd, path.resolve(cwd, dir));
+  }));
+}
 
 const editorPathKeys = ['path', 'file_path', 'absolute_path', 'filePath'];
 
@@ -785,14 +801,40 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       s.cwd, s.worktreePath, s.branch, s.plan?.attemptId, s.externalSessionId, s.queue.map(item => [item.id, item.text, item.cut, item.deliveryMode])])).digest('hex');
   }
 
-  function canReviewPublication(s) {
+  function canReviewPublication(s, allowQueued = false) {
     if (s.interrupted?.reason !== 'unknown_result' || s.status !== 'error' || s.kind !== 'chat' ||
         s.parentId || s.virtual || s.plan || s.orchestrationPlan || s.workflow || s.taskId || s.archived ||
         s.system || s.acpRecovery || s.startBlocked || s.stopping || s.continuedTo || s.continuityRootId ||
-        s.pendingQuestion || s.openQuestionCount || s.waitingFor || s.pid || s.turnClosing || s.queue?.length ||
+        s.pendingQuestion || s.openQuestionCount || s.waitingFor || s.pid || s.turnClosing || (!allowQueued && s.queue?.length) ||
         s.bgShells?.length || s.shellWakes?.length || db.acpInFlight?.[s.id] || db.headlessInFlight?.[s.id] ||
         db.steerInFlight?.[s.id] || rt.get(s.id)?.running || rt.get(s.id)?.retryItems) return false;
     return true;
+  }
+
+  function reconcileRejectedPush(s) {
+    if (s.interrupted?.reason !== 'unknown_result' || !s.interrupted.lastActivity?.includes('push') ||
+        !Number.isFinite(s.interrupted.at) || s.interrupted.at >= startupAt || s.interrupted.cancelled || s.interrupted.queued ||
+        s.incompleteTurn === s.turnCount || s.reconciliation || s.workerLiveness?.state === 'unverifiable' ||
+        s.errorKind !== 'turn' || s.lastAcpTurn?.turn !== s.turnCount || s.lastAcpTurn.stopReason !== 'end_turn' ||
+        s.lastAcpTurn.httpStatus || s.transport !== 'acp' || !canReviewPublication(s, true) ||
+        externalCli(s) || providerReserved(s) || recoveringPlanChats.has(s.id)) return;
+    const records = db.deliveryBySession?.[s.id];
+    if (!records || s.queue.some(item => !freshUserInput(item, records))) return;
+    const turn = store.messages(s.id).filter(m => m.turn === s.turnCount);
+    const sources = turn.filter(m => m.kind === 'user');
+    const [source] = sources;
+    if (sources.length !== 1 || source.from !== 'user' || source.imported || source.agentMessage || source.answerTo ||
+        source.deliveryState !== 'completed' || !source.queueId || !source.clientMessageId ||
+        turn.some(m => m.deliveryState === 'unknown_delivery' || m.turnOutcome === 'stopped_by_user' || m.tool?.output === UNFINISHED_TOOL)) return;
+    const receipt = records[deliveryKey(source.clientMessageId)];
+    if (receipt?.state !== 'completed' || receipt.turnOutcome === 'stopped_by_user' ||
+        receipt.id !== source.queueId || receipt.clientMessageId !== source.clientMessageId) return;
+    const failed = recordedOptionRetry(turn);
+    if (!failed || s.interrupted.lastActivity !== (failed.name + ' ' + brief(failed.input)).trim()) return;
+    const prior = { interrupted: s.interrupted, status: s.status, errorKind: s.errorKind };
+    Object.assign(s, { interrupted: null, status: 'idle', errorKind: null });
+    try { store.commitDb(); } catch { Object.assign(s, prior); return; }
+    emit(s);
   }
 
   function oldPushReceipt(s) {
@@ -1205,6 +1247,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return {
       prompt,
       externalMcpPermission,
+      archiveAllowed(change, command, input, id) {
+        return r.running && r.turn === turn && !r.stopRequested && !r.closedEarly && find(s.id) === s && s.cwd === cwd &&
+          archiveInProject(cwd, input, r.cur?.tools.get(id)?.tool?.input) &&
+          hooks.archiveAllowed?.(s, change, command, true);
+      },
       skipTestCommand(command, id) {
         if (!skipTests(find(s.id))) return false;
         const input = id && r.cur?.tools.get(id)?.tool?.input;
@@ -1930,6 +1977,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (ev.turn != null && ev.turn !== r.turn) return;
     if (r.closedEarly) return;
     const c = r.cur;
+    // A provider contradiction disqualifies a display label. It cannot certify a receipt.
+    if (!ev.parentToolId && ev.id && hasExternalMcpServer(ev)) {
+      (c.externalMcpIds ??= new Set()).add(ev.id);
+    }
+    if (!ev.parentToolId && (ev.type === 'tool_input' || ev.type === 'tool_result' || ev.type === 'tool_progress' || ev.type === 'tool_identity')) {
+      const m = c.tools.get(ev.id);
+      if (m && !m.tool.mcpIdentityConflict && (conflictingHarnessLabel(m.tool.name, ev, c) || conflictingHarnessLabel(ev.name, ev, c))) {
+        m.tool = { ...m.tool, mcpIdentityConflict: true };
+        updateMessage(s, m);
+      }
+    }
+    if (ev.type === 'tool_identity') return;
     // ACP observes its own prompt (excluding session/load replay). Headless
     // and autonomous turns only have the normalized events at this boundary.
     if (!c.acpUsage && (ev.type === 'usage' || ev.type === 'tool_result')) {
@@ -2079,7 +2138,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         break;
       case 'tool_skipped': {
         const entry = ev.id && c.tools.get(ev.id);
-        const reason = ev.tests ? TESTS_SKIPPED : 'Операция пропущена до передачи уточнения.';
+        const reason = ev.policy === 'archive' ? 'Архивирование пропущено. Для синхронизации оставьте изменение активным. Архив требует отдельного подтверждения.'
+          : ev.tests ? TESTS_SKIPPED : 'Операция пропущена до передачи уточнения.';
         if (ev.tests) c.refusal = 'tests';
         if (entry?.tool?.status === 'running') {
           if (entry.text === entry.tool.name) entry.text = ev.name;
@@ -2309,7 +2369,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ...(!conflict && !ev.mcpCall && ev.execution && { execution: true }),
           ...(planMcp && { mcpAttempt: s.plan?.attemptId ?? s.mcpAttemptId }),
           ...(ev.mcpCall && { mcpCall: ev.mcpCall }),
-          ...(conflict && { mcpIdentityConflict: true }),
+          ...((conflict || conflictingHarnessLabel(ev.name, ev, c)) && { mcpIdentityConflict: true }),
           ...(c.autoApproved?.delete(ev.id) ? { autoApproved: true } : {}),
           ...(evidenceLease ? { evidenceLease } : {}), ...(sub ? { subSessionId: sub } : {}) } }));
         if (veto && !conflict && !c.acpConflicts?.has(ev.id) && !protectedCall &&
@@ -2537,6 +2597,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             }
           }
           updateMessage(s, m);
+          if (wasRunning && !denied && !protectedCall && !r.recoveringAcp && status === 'ok' &&
+              !ev.unconfirmed && !m.tool.exitCode && commandTool(m.tool)) {
+            const command = m.tool.input?.command ?? m.tool.input?.cmd;
+            const change = archiveTarget(command);
+            if (change != null && (!archiveInProject(s.cwd, m.tool.input, ev.observation) || !hooks.archiveAllowed?.(s, change, command, false))) {
+              addMessage(s, { kind: 'system', text: '⚠ Агент запустил архивирование OpenSpec без отдельного подтверждения в Harness. Проверьте активные изменения и архив перед продолжением.' });
+            }
+          }
           if (wasRunning && !denied && !protectedCall && !ev.unconfirmed && !r.recoveringAcp) hooks.observeTool?.(s, m.tool);
           if (wasRunning && s.parentId && r.running && !r.stopRequested && !r.handle?.reattached && !r.compressing && !r.recoveringAcp) {
             hooks.workerProgress?.(s, 'step');
@@ -2832,6 +2900,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!s || !evs.length) return;
     const r = runtime(sid);
     if (r.running && !r.selfTurn) return; // a turn of ours is running: its own handler takes the output
+    if (evs.every(ev => ev.type === 'tool_identity')) {
+      if (r.selfTurn) for (const ev of evs) applyEvent(s, ev);
+      return;
+    }
     if (!r.selfTurn) {
       Object.assign(r, { selfTurn: true, running: true, closedEarly: false, lastSelfAt: Date.now() });
       beginMcpAttempt(s, 'acp');
@@ -2944,6 +3016,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const launch = nativeLaunch ? nativeShell.input : input;
     const cmd = launch && typeof launch === 'object' ? launch.command ?? launch.cmd : null;
     const shell = { ...sh, command: typeof cmd === 'string' ? cmd : null, state: 'running', startedAt: Date.now(), tail: '',
+      ...(s.plan?.attemptId && { attemptId: s.plan.attemptId }),
       canStop: false, checkingStop: true, stopReason: 'Проверяем принадлежность процесса чату.' };
     m.tool = { ...m.tool, bgShell: shell };
     updateMessage(s, m);
@@ -3190,7 +3263,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const during = !userStop && !!(r.running && !r.closedEarly);
     const at = Date.now();
     const deferUntil = !userStop && !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
-    (s.shellWakes ||= []).push({ text, during, at, deferUntil });
+    (s.shellWakes ||= []).push({ text, during, at, deferUntil, ...(sh.attemptId && { attemptId: sh.attemptId }) });
     store.save();
     flushShellWakes(s);
   }
@@ -3207,9 +3280,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const now = Date.now();
     const send = [];
     for (const w of pending) {
+      if (w.attemptId && (p.plan?.attemptId !== w.attemptId || p.report || p.stopping ||
+          !hooks.delegationOwner?.(p))) continue;
       if (w.deferUntil && r.lastSelfAt >= w.at) continue;
       if (w.deferUntil > now) p.shellWakes.push(w);
-      else if (!w.during || (last && waitsAtEnd(last.text))) send.push(w);
+      else if (w.attemptId || !w.during || (last && waitsAtEnd(last.text))) send.push(w);
     }
     if (p.shellWakes.length) {
       const due = Math.min(...p.shellWakes.map((w) => w.deferUntil));
@@ -3650,7 +3725,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (stopped || reviving || s.incompleteTurn === s.turnCount || status !== 'idle' || !res.sawResult || s.waitingFor || s.queue.length || r.flags.reported ||
         s.virtual || s.kind !== 'chat' || s.archived || s.continuedTo || s.startBlocked || s.interrupted || s.acpRecovery ||
         s.workflowVerifier || s.sddParticipant || s.targetRepair || s.role === 'reviewer' || s.investigationOnly ||
-        s.openQuestionCount || s.deferredQuestionCount || s.bgShells?.length ||
+        s.openQuestionCount || s.deferredQuestionCount || pendingShell(s) ||
         s.orchestrationPlan && !s.orchestrationPlan.settledAt || ['queued', 'running'].includes(s.workspaceCheck?.state)) return false;
     const actions = tools ?? [...(r.cur?.tools?.values() ?? [])].map(m => m.tool);
     if (s.ephemeral || s.parentId && !s.plan) {
@@ -3763,14 +3838,35 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (prior && !advanced || !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false) {
       if (prior && (review || open.length)) s.incompleteTurn = s.turnCount;
       // The checklist can lag behind a completed reply. Keep the old snapshot, never infer a verdict from prose.
-      if (prior?.review && review && cleanWorkflowResult && !checks.length && !report && !workflowStep &&
+      const personal = prior?.progress && progress && open.length && !s.parentId && !s.plan && sessionTransport(s) === 'acp';
+      if ((prior?.review && review || personal) && cleanWorkflowResult && !checks.length && !report && !workflowStep &&
           !res.untrackedSideEffect && !r.cur?.refusal && !r.cur?.acpConflicts?.size &&
-          actions.every(t => t.status === 'ok' && !t.unconfirmed && !t.bgShell && !t.stillRunning &&
-            !t.mcpIdentityConflict && !t.exitCode) &&
+          actions.every(t => !t.unconfirmed && !t.bgShell && !t.stillRunning && !t.mcpIdentityConflict && !t.exitCode) &&
           store.messages(s.id).some(m => m.turn === s.turnCount && m.kind === 'assistant' && m.text?.trim())) {
-        s.incompleteReason = 'plan_review';
-        return false;
+        const successful = actions.every(t => t.status === 'ok');
+        if (review && successful) {
+          s.incompleteReason = 'plan_review';
+          return false;
+        }
+        const team = s.orchestrationPlan;
+        const accepted = team?.settledAt && team.nodes.length && team.nodes.every(n => n.state === 'accepted' &&
+          !n.unknown && !n.waitReason && n.integrationOutcome?.kind !== 'unknown' && !n.mcpRequirements?.some(f => f.verdict === 'failed'));
+        // A failed inspection remains visible. Its name alone cannot certify a successful operation.
+        const inspection = accepted && s.planProgress.turn < s.turnCount && s.planNudged === sig && actions.every(t =>
+          t.status === 'ok' || t.status === 'error' && t.name === 'mcp__harness__worker_inspect' && !t.mcpCall && !t.execution);
+        if (personal && (!team || accepted) && (successful || inspection) &&
+            !r.cur?.turnLimit && !r.cur?.unsettledStep && !r.cur?.acpOrphans?.size &&
+            !r.stopRequested && !s.stopping && !s.pendingQuestion && !s.shellWakes?.length &&
+            !res.error && !res.permissionRejected && !res.workspaceDenied && !res.cancelUnsettled &&
+            !actions.some(t => t.timedOut) && !store.messages(s.id).some(m => m.turn === s.turnCount && m.kind === 'error')) {
+          s.incompleteReason = successful ? 'plan_incomplete' : 'turn_incomplete';
+          addMessage(s, { kind: 'system', text: (successful ? 'План не завершён.' : 'Не удалось уточнить состояние исполнителей. Подробности доступны в диагностике.') +
+            ' В плане остались открытые пункты. Автопродолжение остановлено.' });
+          return false;
+        }
       }
+      // Do not mistake an unresolved failure for an older record without a reason.
+      if (personal && s.orchestrationPlan?.settledAt && s.planNudged === sig) s.incompleteReason = 'plan_blocked';
       if (checks.length || report || prior && (open.length || review)) addMessage(s, { kind: 'system', text: checks.length
         ? 'Успех проверки не подтверждён. Перед публикацией сверьте результат.'
         : review ? 'План остался без подтверждения после уточнения. Автопродолжение остановлено, чтобы не повторить прежние действия.'
@@ -4783,7 +4879,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           !prompt.startsWith('/') && !documentation && !peerQuestion && !r.compressing && !r.recoveringAcp &&
           !s.blindReview && !s.workflowVerifier && smartEnabled(config, 'skills') &&
           hooks.workspaceToolAllowed?.(s, 'workflow_skill') && hooks.workspaceToolAllowed?.(s, 'inspect_context')) {
-        prompt += '\n\n[harness] ' + SKILLS;
+        const procedures = !s.parentId && s.workspaceId && hooks.workspaceToolAllowed(s, 'workflow_procedure');
+        prompt += '\n\n[harness] ' + SKILLS + (procedures ? '\n' + PROCEDURES : '');
       }
       const skillEvents = [];
       const manualSkills = !cmd && !documentation && !documentationOnly(s) && !s.sddParticipant && !s.workflowVerifier && !s.blindReview &&
@@ -4910,9 +5007,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       const checkInWorker = s.role === 'worker' && !s.workflowVerifier && !s.sddParticipant;
       if ((launcher.id === 'gigacode' && isAcp || checkInWorker) && !cmd && !prompt.startsWith('/') &&
-          (!s.externalSessionId || isAcp && !r.mcpRevision) && !r.recoveringAcp && !r.compressing && !s.virtual &&
+          (!s.externalSessionId || isAcp && (!r.mcpRevision || launcher.id === 'gigacode' && request)) &&
+          !r.recoveringAcp && !r.compressing && !s.virtual &&
           !peerQuestion && !s.workflowVerifier && !s.sddParticipant && ctx.workspaceToolAllowed('check_in')) {
-        prompt = '[harness] Перед следующей серией действий и перед итоговым отчётом вызови check_in({}), если с последнего действия не было ответа инструмента Harness. Учти уточнения в пределах допущенной работы. Если сообщений нет, продолжай без опроса в цикле.\n\n' + prompt;
+        const longCheck = launcher.id === 'gigacode' && isAcp && (ctx.rootShell || !s.readOnly && !workspaceFenced(s)) &&
+          !skipTests(s) && (turnSession.approvalMode || agentCfg.approvalMode) !== 'plan';
+        prompt = '[harness] После команды, перед следующей серией действий и перед итоговым отчётом вызови check_in({}), если с последнего действия не было ответа инструмента Harness. Учти уточнения в пределах поручения. Не опрашивай в цикле.' +
+          (longCheck ? ' ' + GIGA_LONG_CHECK : '') + '\n\n' + prompt;
         ctx.prompt = prompt;
       }
       if (ctx.rootShell) r.cur.rootShellAllowed = ctx.rootShellAllowed;
@@ -8696,6 +8797,10 @@ ${note.trim()}` : text });
       }
       const drains = runs.map((s, i) => (find(s.id) ? reattach(s, ours[i]) : null));
       await Promise.all(drains.filter((d, i) => d && !ours[i])); // not adopted: only the file is read, at once
+      // Check stored receipts only, never send a command or repair an unknown delivery.
+      for (const s of db.sessions) {
+        try { reconcileRejectedPush(s); } catch { /* incomplete history keeps the original hold */ }
+      }
       const cut = db.sessions.filter((s) => !recoveringPlanChats.has(s.id) && s.interrupted && s.interrupted.at >= startupAt && !s.interrupted.queued);
       const protectedLeads = new Set(db.sessions.filter((s) => !recoveringPlanChats.has(s.id) &&
         (s.interrupted?.reason === 'unknown_result' || s.acpRecovery?.reason === 'unknown_delivery'))

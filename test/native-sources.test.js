@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -6,12 +7,13 @@ import { createNativeWorkflow } from '../server/native-workflow.js';
 import { nativeWorkflowSessions } from './fixtures/native-workflow-sessions.js';
 import { gitIn, makeRepo, rmrf, tmpDir } from './helpers.js';
 
-function setup(t, { storage, includeDirs = [], authority = null } = {}) {
+function setup(t, { storage, includeDirs = [], authority = null, plain = false } = {}) {
   const temp = tmpDir();
   t.after(() => rmrf(temp));
-  const cwd = makeRepo(path.join(temp, 'implementation'));
-  const sa = makeRepo(path.join(temp, 'analysis'));
-  const workspaces = [cwd, sa].map((dir, index) => ({ id: 'ws' + index, path: dir, isGit: true }));
+  const project = plain ? dir => { fs.mkdirSync(dir); return dir; } : makeRepo;
+  const cwd = project(path.join(temp, 'implementation'));
+  const sa = project(path.join(temp, 'analysis'));
+  const workspaces = [cwd, sa].map((dir, index) => ({ id: 'ws' + index, path: dir, isGit: !plain }));
   const messages = [];
   const s = { id: 's1', cwd, workspaceId: 'ws0', includeDirs: includeDirs.map((dir) => path.join(temp, dir)),
     agent: 'mock', workflow: { harness: true, intent: 'implement-description' } };
@@ -381,6 +383,65 @@ test('штатный набор GigaCode с verify не требует отде�
   const verify = await h.flow.beginVerify(h.s);
   assert.equal(verify.resource.name, 'opsx-verify');
   assert.equal(verify.warning, undefined);
+});
+
+async function changeProcedures(t, files) {
+  const h = setup(t, { plain: true });
+  const source = 'openspec/changes/ledger-reconcile/spec.md';
+  h.put(h.cwd, source, spec);
+  for (const file of files) h.put(h.cwd, '.gigacode/' + file, 'Procedure {{args}}\n');
+  await h.begin('Реализуй по SDD ' + source);
+  const prepared = await h.prepare([{ kind: 'sdd', path: source }]);
+  return { ...h, prepared };
+}
+
+test('native apply binds the selected change to the command without rewriting the method', async t => {
+  const h = await changeProcedures(t, ['commands/opsx-apply.md']);
+  const method = h.flow.skill(h.s, { name: 'apply', phase: 'implementation' });
+  assert.deepEqual(h.prepared.apply, { kind: 'command', name: 'opsx-apply' });
+  assert.equal(method.text, 'Procedure {{args}}\n');
+  assert.equal(method.invocation.command, '/opsx-apply ledger-reconcile');
+});
+
+test('native completion commands bind the same change only for the assigned verifier', async t => {
+  const h = await changeProcedures(t, ['commands/opsx/verify.md', 'commands/opsx-validate.md']);
+  await h.flow.beginReview(h.s);
+  await h.flow.acceptReview(h.s, h.prepared.requirements.map(({ id }) => id), () => ({ id: 'fixture-reviewer' }));
+  const attempt = await h.flow.beginVerify(h.s);
+  const reader = { id: 'reader', cwd: h.cwd, turnCount: 1, mcpLease: { id: 'lease' } };
+  h.flow.bindVerifier(h.s, attempt.id, reader.id);
+  const commands = [];
+  for (const [stage, name] of [['validate', 'opsx-validate'], ['verify', 'opsx:verify']]) {
+    const args = { id: attempt.id, phase: 'completion', name };
+    assert.throws(() => h.flow.verifierMethod(h.s, args, { ...reader, id: 'other' }), { status: 409 });
+    assert.throws(() => h.flow.verifierMethod(h.s, { ...args, id: 'old' }, reader), { status: 409 });
+    const method = h.flow.verifierMethod(h.s, args, reader);
+    assert.equal(method.text, 'Procedure {{args}}\n');
+    assert.equal(method.kind, 'command');
+    assert.equal(method.name, name);
+    commands.push(method.invocation.command);
+    assert.deepEqual(h.flow.verifierMethod(h.s, args, reader).invocation, method.invocation);
+    assert.equal(h.flow.state(h.s).verification.deliveries[stage].digest, createHash('sha256').update(method.text).digest('hex'));
+  }
+  assert.deepEqual(commands, ['/opsx-validate ledger-reconcile', '/opsx:verify ledger-reconcile']);
+});
+
+test('native apply leaves skill arguments unchanged', async t => {
+  const h = await changeProcedures(t, ['skills/openspec-apply-change/SKILL.md']);
+  const method = h.flow.skill(h.s, { name: 'apply', phase: 'implementation' });
+  assert.deepEqual(method.invocation, { tool: 'skill', args: { skill: 'openspec-apply-change' } });
+});
+
+test('native apply keeps the CLI change argument exactly once', async t => {
+  const h = await changeProcedures(t, []);
+  const dir = path.join(h.temp, 'fake-cli');
+  h.put(dir, process.platform === 'win32' ? 'openspec.cmd' : 'openspec', '');
+  const old = process.env.PATH;
+  process.env.PATH = dir;
+  t.after(() => { process.env.PATH = old; });
+  const method = h.flow.skill(h.s, { name: 'apply', phase: 'implementation' });
+  assert.equal(method.kind, 'cli');
+  assert.equal(method.invocation.command, 'openspec instructions apply --change ledger-reconcile --json');
 });
 
 test('точный OpenSpec change допускает CLI validate без slash-команды', async (t) => {

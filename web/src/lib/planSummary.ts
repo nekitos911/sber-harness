@@ -1,5 +1,6 @@
 import type { Session, SessionPlan } from '../types'
 import { groupPlanNodes } from './planProgress.ts'
+import { incompleteState, isSettledTeamPlan, sessionVisualState } from './sessionState.ts'
 import { plural } from './format.ts'
 import { safeToolText } from './toolRun.ts'
 
@@ -30,12 +31,15 @@ export function nativePlan(owner: Session | undefined, connected: boolean) {
   const remaining = items.length - completed - items.filter(item => item.status === 'cancelled').length
   if (!remaining) return null
   const active = items.filter(item => item.status === 'in_progress')
-  const count = full ? `${completed} из ${items.length}` : `Осталось ${remaining}`
+  const team = owner?.orchestrationPlan
+  const alongsideTeam = !!team && isSettledTeamPlan(team) && team.nodes.every(n => n.state === 'accepted') &&
+    incompleteState(sessionVisualState(owner))
+  const count = full && !alongsideTeam ? `${completed} из ${items.length}` : `Осталось ${remaining}`
   const review = full && plan.needsReview
   const previous = review && owner?.incompleteReason === 'plan_review' && owner.incompleteTurn === owner.turnCount
   return {
-    items, remaining, count: previous ? count : review ? 'Нужна сверка' : count,
-    progress: review ? `Было готово ${count}` : full ? `Готово ${count}` : count,
+    items, remaining, alongsideTeam, count: previous ? count : review ? 'Нужна сверка' : count,
+    progress: review ? `Было готово ${count}` : full && !alongsideTeam ? `Готово ${count}` : count,
     current: active.length === 1 ? active[0].text : undefined,
     revision: full && plan.revision > 1 ? plan.revision : undefined,
     notice: plan?.needsReview ? 'План ещё не обновлён после уточнения' : !connected ? 'Нет связи' : '',

@@ -15,7 +15,7 @@ const hook = registerHooks({
     if (url === acpUrl) return { ...result, source: String(result.source) + '\nexport { compressionTools, workspaceQuestion, externalPermissionTool };' };
     if (url !== sessionsUrl) return result;
     return { ...result, source: String(result.source).replace('  return api;',
-      '  return { ...api, applyEvent, runtime, finishTurn, settledForContinuation };') };
+      '  return { ...api, applyEvent, runtime, finishTurn, selfTurn, planCheck, settledForContinuation };') };
   },
 });
 const { acpEvents, acpToolCall, autoApprove, compressionTools, workspaceQuestion, externalPermissionTool } = await import(acpUrl);
@@ -60,7 +60,8 @@ function transcript(t, agent = {}) {
   };
   begin();
   return {
-    begin, observed, session: s, messages: store.messages,
+    begin, observed, session: s, runtime: r, hooks: api.hooks, messages: store.messages,
+    idleUpdate: update => api.selfTurn(s.id, acpEvents(update)),
     emit: event => api.applyEvent(s, event),
     push(update) {
       tracker.observeUpdate(update);
@@ -266,6 +267,165 @@ test('only explicit provider contradictions invalidate an existing MCP identity 
   native.finish();
   assert.equal(native.tools()[0].mcpCall, undefined);
   assert.equal(native.session.interrupted?.reason, 'unknown_result');
+});
+
+test('a clean ACP answer can leave personal steps open without replaying the follow-up', t => {
+  for (const mode of ['answer', 'tool failure', 'limit', 'error', 'no answer', 'missing report']) {
+    const tr = transcript(t);
+    const { session: s, runtime: r } = tr;
+    s.turnCount = r.turn = 3;
+    tr.emit({ type: 'plan', entries: [{ content: 'Check the remaining files', status: 'pending' }] });
+    const progress = { revision: s.planProgress.revision, completed: 0, remaining: 1 };
+    s.turnCount = r.turn = 4;
+    r.running = true;
+    r.lastItems = [{ id: 'follow-up', from: 'harness', followThrough: { progress, checks: [] } }];
+    s.orchestrationPlan = { settledAt: 1, nodes: [1, 2, 3].map(id => ({ id: String(id), state: 'accepted' })) };
+    if (mode === 'missing report') {
+      s.plan = { attemptId: 'attempt' };
+      s.autoReport = true;
+    }
+    tr.push({ ...glob, toolCallId: 'read' });
+    tr.push(change('read', { status: mode === 'tool failure' ? 'failed' : 'completed', rawOutput: 'result' }));
+    if (mode === 'error') tr.emit({ type: 'error', text: 'error' });
+    if (mode !== 'no answer') tr.emit({ type: 'text', text: 'Report', delta: true });
+    tr.emit({ type: 'result', deliveryCompleted: true, turnLimit: mode === 'limit' });
+    assert.equal(s.incompleteTurn, 4, mode);
+    assert.equal(s.incompleteReason, mode === 'answer' ? 'plan_incomplete' : undefined, mode);
+    assert.deepEqual(s.planOpen, ['Check the remaining files']);
+    assert.equal(s.queue.length, 0);
+    assert.ok(s.orchestrationPlan.nodes.every(n => n.state === 'accepted'));
+  }
+});
+
+test('a provider can run archive without an ACP request, keep the receipt and warn without retry', t => {
+  for (const [command, warn] of [
+    ['openspec archive ledger-net --skip-specs --no-validate --yes --json', true],
+    ['openspec archive ledger-net -h', false], ['openspec archive ledger-net --help', false],
+    ['openspec validate ledger-net --strict', false], ['git log --grep="openspec archive ledger-net"', false],
+  ]) {
+    const tr = transcript(t);
+    tr.push({ ...shell, rawInput: { command } });
+    tr.push({ ...shellResult, rawInput: { command } });
+    assert.equal(tr.tools()[0].status, 'ok');
+    assert.equal(tr.messages().some(m => m.kind === 'system' && m.text.includes('архивирование')), warn, command);
+    assert.equal(tr.session.queue.length, 0);
+  }
+});
+
+test('an archive approval belongs to the project in both shell arguments and the returned receipt', t => {
+  const cwd = path.resolve('project');
+  for (const [input, directory, warn] of [
+    [{ directory: '.' }, cwd, false], [{ cwd }, '.', false], [{ directory: '../other' }, cwd, true],
+    [{ working_directory: '../other' }, cwd, true], [{ dir_path: '../other' }, cwd, true], [{}, '../other', true],
+  ]) {
+    const tr = transcript(t);
+    tr.session.cwd = cwd;
+    tr.hooks.archiveAllowed = () => true;
+    tr.push({ ...shell, rawInput: { command: 'openspec archive chosen --yes', ...input } });
+    tr.push({ ...shellResult, rawOutput: { ...shellResult.rawOutput, directory } });
+    assert.equal(tr.messages().some(m => m.kind === 'system' && m.text.includes('архивирование')), warn,
+      JSON.stringify({ input, directory }));
+  }
+});
+
+test('identity metadata alone cannot wake a chat or postpone the idle deadline', t => {
+  const tr = transcript(t);
+  const update = change('poll', { status: 'in_progress', _meta: { serverId: 'other' } });
+  tr.session.status = 'idle';
+  tr.idleUpdate(update);
+  assert.equal(tr.session.status, 'idle');
+  assert.equal(tr.messages().length, 0);
+  tr.idleUpdate(call('poll', { _meta: { toolName: 'mcp__harness__plan_status', serverId: 'harness', provenance: 'mcp' } }));
+  const timer = tr.runtime.selfTimer;
+  tr.idleUpdate(update);
+  assert.equal(tr.runtime.selfTimer, timer);
+  assert.equal(tr.tools()[0].mcpIdentityConflict, true);
+});
+
+test('a wrapper title cannot suppress a failed call or override an earlier foreign server', t => {
+  const [start, named] = updatesFor('call_wrapper6');
+  const id = start.toolCallId, toolName = 'mcp__harness__worker_inspect';
+  const title = 'worker_inspect (harness MCP Server): {}';
+  const typed = { ...named, title, rawInput: {}, _meta: { ...named._meta, toolName } };
+  for (const stage of ['title', 'other', 'normal', 'initial title']) {
+    const tr = transcript(t);
+    tr.push(stage === 'initial title' ? { ...start, title: toolName, _meta: undefined } : start);
+    if (stage === 'other') tr.push(change(id, { status: 'in_progress', _meta: { serverId: 'other' } }));
+    if (stage !== 'initial title') tr.push(stage === 'title' ? { ...typed, _meta: undefined } : typed);
+    tr.push(change(id, { status: 'failed', rawOutput: 'rejected' }));
+    const [tool] = tr.tools();
+    assert.equal(tool.status, 'error');
+    assert.equal(tool.mcpCall, undefined);
+    assert.equal(tool.name === toolName && !tool.mcpIdentityConflict, stage === 'normal', stage);
+  }
+});
+
+test('internal polls retain contrary provider metadata from every frame without certifying a call', t => {
+  const [, frame] = updatesFor('call_wrapper6');
+  const error = fs.readFileSync(new URL('./fixtures/gigacode.workspace-extra.txt', import.meta.url), 'utf8').trim();
+  const headless = fs.readFileSync(new URL('./fixtures/gigacode.stream-tool.ndjson', import.meta.url), 'utf8')
+    .trim().split(/\r?\n/).map(JSON.parse).find(row => row.message?.content?.some(block => block.type === 'tool_use'));
+  const block = headless.message.content.find(b => b.type === 'tool_use');
+  for (const method of ['worker_inspect', 'workspace_ops', 'plan_status']) {
+    const name = 'mcp__harness__' + method;
+    const good = { ...frame._meta, toolName: name };
+    const other = { ...good, serverId: 'other' };
+    for (const stage of ['matching', 'announcement', 'input', 'progress', 'metadata', 'result', 'builtin', 'headless', 'blocks']) {
+      const tr = transcript(t);
+      const id = 'poll';
+      if (stage === 'blocks' || stage === 'headless') {
+        tr.session.transport = 'headless';
+        normalize(stage === 'blocks'
+          ? { ...headless, message: { content: [{ ...block, id, name, input: {}, _meta: other }] } }
+          : { type: 'tool_use', tool_id: id, tool_name: name, parameters: {}, _meta: other }).forEach(tr.emit);
+        tr.emit({ type: 'tool_result', id, output: error, isError: true });
+      } else {
+        tr.push(call(id, { title: name, rawInput: {}, _meta: stage === 'announcement' ? other : good }));
+        if (stage === 'input') tr.push(change(id, { status: 'in_progress', rawInput: { session_id: 'child' }, _meta: { serverId: 'other' } }));
+        if (stage === 'progress' || stage === 'metadata') tr.push(change(id, { status: 'in_progress', _meta: { serverId: 'other' },
+          ...(stage === 'progress' && { rawOutput: 'waiting' }) }));
+        tr.push(change(id, { status: 'failed', rawOutput: error,
+          _meta: stage === 'result' ? other : stage === 'builtin' ? { provenance: 'builtin' } : undefined }));
+      }
+      const [tool] = tr.tools();
+      assert.equal(tool.status, 'error');
+      assert.equal(tool.mcpCall, undefined);
+      assert.equal(!!tool.mcpIdentityConflict, stage !== 'matching', method + ' ' + stage);
+    }
+  }
+});
+
+test('a completed team with failed inspection keeps the tool errors and distinguishes external calls', t => {
+  for (const mode of ['inspect', 'external', 'conflict', 'unknown', 'write', 'server', 'provenance']) {
+    const { session: s, runtime: r, emit, tools, push } = transcript(t);
+    s.turnCount = r.turn = 1;
+    emit({ type: 'plan', entries: [{ content: 'Review', status: 'pending' }] });
+    s.planNudged = s.planOpen.join('\n');
+    s.orchestrationPlan = { settledAt: 1, nodes: [{ id: 'task', state: 'accepted' }] };
+    s.turnCount = r.turn = 4;
+    r.running = true;
+    r.lastItems = [{ id: 'follow-up', from: 'harness', followThrough: { progress: { revision: 1, completed: 0, remaining: 1 } } }];
+    const name = mode === 'write' ? 'mcp__harness__workspace_ops' : 'mcp__harness__worker_inspect';
+    const calls = ['mcp__harness__plan_status', 'mcp__harness__workspace_ops', name, name, name, 'mcp__harness__workspace_ops'];
+    calls.forEach((tool, i) => {
+      const id = String(i);
+      const failed = i >= 2 && i <= 4;
+      emit({ type: 'tool_call', id, name: tool, input: null,
+        ...(failed && mode === 'external' && { mcpCall: 'mcp__external__worker_inspect' }) });
+      if (failed && (mode === 'server' || mode === 'provenance')) {
+        push(change(id, { status: 'failed', rawOutput: 'result', _meta: mode === 'server' ? { serverId: 'external' } : { provenance: 'builtin' } }));
+      } else emit({ type: 'tool_result', id, isError: failed, output: 'result', unconfirmed: failed && mode === 'unknown' });
+      if (failed && mode === 'conflict') tools().at(-1).mcpIdentityConflict = true;
+    });
+    emit({ type: 'text', text: 'Reply', delta: true });
+    emit({ type: 'result', deliveryCompleted: true });
+    assert.equal(s.incompleteReason, mode === 'inspect' ? 'turn_incomplete' : 'plan_blocked', mode);
+    assert.equal(tools().filter(tool => tool.status === 'error').length, 3);
+    if (mode === 'server' || mode === 'provenance') {
+      assert.equal(tools().filter(tool => tool.mcpIdentityConflict).length, 3, 'a conflicting call must not disappear as an internal poll');
+    }
+    assert.equal(s.queue.length, 0);
+  }
 });
 
 test('a provider-bound CI validator rejection can omit rawInput, a title or a timeout cannot certify it', t => {
@@ -675,6 +835,24 @@ function supervisedPlan(h, worker) {
   worker.plan = { planId: plan.id, nodeId: node.id, attemptId: node.attemptId, revision: 1 };
   return node;
 }
+
+test('a command finishing before end_turn delivers the pending result before any report reminder', async t => {
+  const { h, worker, r } = quietWorker(t, { command: true });
+  const node = supervisedPlan(h, worker);
+  node.state = 'running';
+  worker.autoReport = true;
+  worker.status = 'idle';
+  worker.pid = null;
+  r.running = false;
+  Object.assign(r.cur.tools.get('x').tool, { status: 'ok', bgShell: { state: 'completed', exitCode: 0 } });
+  const ask = () => h.sessions.planCheck(worker, { status: 'idle', res: { sawResult: true }, cleanWorkflowResult: true, r });
+  worker.shellWakes = [{ attemptId: worker.plan.attemptId, during: true, at: Date.now(), text: 'result' }];
+  ask();
+  assert.equal(worker.queue.length, 0, 'do not pre-empt the ready result');
+  worker.shellWakes[0].attemptId = 'retired';
+  ask();
+  assert.ok(worker.queue[0]?.followThrough, 'an unrelated old attempt cannot suppress an eligible reminder');
+});
 
 test('a report from the previous round does not hide a quiet plan rework turn', async t => {
   const { h, worker, r, tick } = quietWorker(t, { command: true });

@@ -1,6 +1,7 @@
 import { confirmedCommitLookup, pullRequestKeys } from './integrations/pr.js';
 import { commandName, gitShellName } from './command-tools.js';
 import { commandExecutable, commandInvocation, commandSegments } from './check-policy.js';
+import { gigaShellFrame } from './launchers.js';
 
 /*
  * Git subcommand parsing and effect-free refusal tracking adapted from stablyai/orca
@@ -119,14 +120,74 @@ function gitAttempt(tool) {
   const target = operation === 'commit'
     ? args.replace(/(?:^|\s)(?:(?:-m|-F|--message|--file)\s+|--(?:message|file)=)(?:"[^"]*"|'[^']*'|[^\s"']+)(?=\s|$)/g, '').trim()
     : args;
-  return { operation, key: JSON.stringify([input.cwd, input.directory, input.workdir, input.working_directory, input.env, directory, repo,
+  return { operation, args, key: JSON.stringify([input.cwd, input.directory, input.workdir, input.working_directory, input.dir_path, input.env, directory, repo,
     add === 'git ' + repo + 'add -A' ? '' : add, operation, target]) };
+}
+
+// A Git option-parser refusal is local to this process. It is not a successful push.
+function rejectedPushOption(tool, result) {
+  if (tool.status !== 'error' || tool.exitCode !== 129 || tool.unconfirmed || tool.bgShell || tool.stillRunning ||
+      tool.timedOut || tool.outputTruncated || tool.inputDeferred || tool.input?.argv != null) return false;
+  if (result == null) result = gigaShellFrame(tool.output ?? '', tool.input?.command ?? tool.input?.cmd);
+  else if (result.type !== 'shell_result' || result.version !== 1) return false;
+  if (result?.exitCode !== 129 || result.error || result.outcome != null && !['completed', 'failed'].includes(result.outcome) ||
+      result.signal || result.timedOut || result.timeout || result.truncated || result.execution === 'unknown' ||
+      result.code === 'UNKNOWN_OUTCOME' || typeof result.output !== 'string') return false;
+  const attempt = gitAttempt(tool);
+  if (attempt?.operation !== 'push') return false;
+  const option = attempt.args.split(' ', 1)[0];
+  if (!option.startsWith('--') || option.length <= 2 || option.includes('=')) return false;
+  const [error, usage] = result.output.trimStart().split(/\r?\n/, 2);
+  return error === "error: unknown option `" + option.slice(2) + "'" && usage?.startsWith('usage: git push [<options>]');
+}
+
+// Only this already-delivered, completed turn can explain a legacy interruption.
+// The later push must have used the same checkout and refspec, after the refusal.
+export function recordedOptionRetry(messages) {
+  const calls = messages.filter(m => m.kind === 'tool' && m.tool);
+  if (calls.some(({ tool: t }) => t.unconfirmed || t.timedOut || t.bgShell || t.stillRunning || t.mcpIdentityConflict ||
+      !['ok', 'error', 'skipped'].includes(t.status) ||
+      t.status === 'ok' && t.execution && mutationTool(t) && t.exitCode !== 0)) return;
+  const failures = calls.filter(m => mutationTool(m.tool) && m.tool.status === 'error');
+  if (failures.length !== 1) return;
+  const failed = failures[0], tool = failed.tool;
+  if (!tool.execution || !rejectedPushOption(tool) || !Number.isFinite(failed.at) ||
+      !Number.isFinite(tool.durationMs) || tool.durationMs < 0) return;
+  const raw = tool.input.command;
+  if (typeof raw !== 'string') return;
+  const args = gitAttempt(tool).args;
+  const target = args.slice(args.indexOf(' ') + 1);
+  const [remote, refspec, extra] = target.split(' ');
+  const [source, dest, rest] = refspec?.split(':') ?? [];
+  const ref = value => !!value && !value.startsWith('-') && !value.includes('..') && /^[\w./-]+$/.test(value);
+  const branch = value => ref(value) && value.startsWith('refs/heads/') && value.length > 'refs/heads/'.length;
+  if (!ref(remote) || !ref(source) || !branch(dest) || extra != null || rest != null) return;
+  const corrected = raw.replace(args, target);
+  const later = messages.slice(messages.indexOf(failed) + 1);
+  const retry = later.find(m => m.kind === 'tool' && m.tool?.status === 'ok' && mutationTool(m.tool));
+  const next = retry?.tool;
+  if (!next?.execution || next.exitCode !== 0 || !Number.isFinite(retry.at) || retry.at < failed.at + tool.durationMs ||
+      !Number.isFinite(next.durationMs) || next.durationMs < 0 || next.outputTruncated || next.inputDeferred ||
+      typeof next.input?.command !== 'string') return;
+  const [push, read, more] = next.input.command.split(' && ');
+  if (push !== corrected || more != null) return;
+  if (read != null) {
+    const [git, op, origin, ...refs] = read.split(' ');
+    if (git !== 'git' || op !== 'ls-remote' || origin !== remote || !refs.includes(dest) || !refs.every(branch)) return;
+  }
+  const key = (t, command) => gitAttempt({ ...t, input: { ...t.input, command } })?.key;
+  const frame = gigaShellFrame(next.output ?? '', next.input.command);
+  const expected = key(tool, corrected);
+  if (frame?.exitCode !== 0 || frame.signal || frame.error || frame.directory !== gigaShellFrame(tool.output, raw)?.directory ||
+      !expected || expected !== key(next, push)) return;
+  if (later.some(m => m.kind === 'error') || !later.some(m => m.kind === 'assistant' && m.at >= retry.at + next.durationMs && m.text?.trim())) return;
+  return tool;
 }
 
 export function recordGitResult(turn, message, confirmed, prConfig, observation) {
   const tool = message.tool;
   if (!confirmed || tool.unconfirmed || tool.bgShell || tool.stillRunning) return;
-  if (confirmedCommitLookup(tool, prConfig, observation)) {
+  if (confirmedCommitLookup(tool, prConfig, observation) || rejectedPushOption(tool, observation)) {
     // Keep the original error in history. Evidence belongs only to this turn and immutable call instance.
     (turn.effectFree ??= new WeakSet()).add(tool);
     return;

@@ -163,6 +163,8 @@ input, textarea { caret-color: var(--signal); }
 .st[data-s="auth"] { color: var(--lamp-run); }
 .st[data-s="waiting_answer"], .st[data-s="waiting_permission"] { color: var(--lamp-ask); }
 .st[data-s="stalled"] { color: var(--lamp-stall); }
+[data-s="plan_incomplete"], [data-s="turn_incomplete"] { --state-ink: var(--full-access); }
+.st[data-s="plan_incomplete"], .st[data-s="turn_incomplete"] { color: var(--state-ink); }
 .st[data-s="interrupted"] { color: var(--lamp-stall); }
 .st[data-s="error"] { color: var(--lamp-fail); }
 .st[data-s="done"], .st[data-s="terminal"] { color: var(--lamp-done); }

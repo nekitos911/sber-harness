@@ -1,19 +1,22 @@
 // A scripted ACP peer. Commands only record their effect; the Harness MCP server is real.
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 let sessionId, bridge;
 const emit = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const update = data => emit({ method: 'session/update', params: { sessionId, update: data } });
-const record = value => fs.appendFileSync('steps.jsonl', JSON.stringify(value) + '\n');
+// Keep test synchronization out of a read-only plan's project snapshot.
+const controls = process.env.MOCK_CHECK_IN_DIR || '.';
+const record = value => fs.appendFileSync(path.join(controls, 'steps.jsonl'), JSON.stringify(value) + '\n');
 
 function gate(file) {
   return new Promise((resolve, reject) => {
-    const watcher = fs.watch('.', check);
+    const watcher = fs.watch(controls, check);
     const timer = setTimeout(() => { watcher.close(); reject(new Error('Missing gate ' + file)); }, 15000);
     function check() {
-      if (!fs.existsSync(file)) return;
+      if (!fs.existsSync(path.join(controls, file))) return;
       clearTimeout(timer);
       watcher.close();
       resolve();
@@ -66,6 +69,8 @@ async function prompt() {
     await shell('B', change?.text ?? 'original B');
     // Simulate a second call after the correction was consumed. Never wait for new work.
     await checkIn('repeat');
+    // Let the plan test inspect the original lease before the prompt ends.
+    if (process.env.MOCK_CHECK_IN_DIR) await gate('finish-plan');
   } finally { child.stdin.end(); }
 }
 

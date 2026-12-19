@@ -308,10 +308,71 @@ const continued = text => text.replace(/[ \t][\\^\x60]\r?\n[ \t]*/g, ' ');
 const commandKey = (command, change) => command.trim().replace(/(^|[\s=])(["'])([\w.-]+)\2(?=\s|$)/g,
   (match, prefix, _quote, value) => value === change ? prefix + change : match);
 
+// Read only flat command metadata. The delivery digest always covers the original file.
+function tomlVerifyPrompt(text) {
+  const src = text.trimStart().replaceAll('\r\n', '\n') + '\n';
+  const fields = new Map();
+  let at = 0;
+  const spaces = () => { while (src[at] === ' ' || src[at] === '\t') at++; };
+  while (at < src.length) {
+    spaces();
+    if (src[at] !== '#' && src[at] !== '\n') {
+      const start = at;
+      while (src[at] >= 'a' && src[at] <= 'z') at++;
+      const key = src.slice(start, at);
+      if ((key !== 'prompt' && key !== 'description') || fields.has(key)) return null;
+      spaces();
+      if (src[at++] !== '=') return null;
+      spaces();
+      const quote = src[at];
+      if (quote !== '"' && quote !== "'") return null;
+      const delimiter = src.startsWith(quote.repeat(3), at) ? quote.repeat(3) : quote;
+      at += delimiter.length;
+      let value = '';
+      while (at < src.length && !src.startsWith(delimiter, at)) {
+        const c = src[at++];
+        if (c === '\x7f' || c < ' ' && c !== '\t' && !(c === '\n' && delimiter.length === 3)) return null;
+        if (c !== '\\' || quote === "'") { value += c; continue; }
+        if (delimiter.length === 3) {
+          spaces();
+          if (src[at] === '\n') {
+            do { at++; spaces(); } while (src[at] === '\n');
+            continue;
+          }
+        }
+        const escape = src[at++];
+        if (escape === 'U' || escape === 'u') {
+          const digits = escape === 'U' ? 8 : 4;
+          const hex = src.slice(at, at + digits);
+          if (hex.length !== digits || ![...hex].every(ch => '0123456789abcdefABCDEF'.includes(ch))) return null;
+          const point = parseInt(hex, 16);
+          if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return null;
+          value += String.fromCodePoint(point);
+          at += digits;
+        } else {
+          if (!'"\\btnfr'.includes(escape)) return null;
+          value += JSON.parse('"\\' + escape + '"');
+        }
+      }
+      if (at >= src.length) return null;
+      fields.set(key, value);
+      at += delimiter.length;
+      spaces();
+    }
+    if (src[at] === '#') at = src.indexOf('\n', at);
+    if (src[at++] !== '\n') return null;
+  }
+  const prompt = fields.get('prompt')?.trim();
+  return prompt && !prompt.includes('!{') && !prompt.includes('@{') ? prompt : null;
+}
+
 function procedureCommands(resource, change) {
+  const text = resource.stage !== 'validate' && resource.kind === 'command' && path.extname(resource.file).toLowerCase() === '.toml'
+    ? tomlVerifyPrompt(resource.text) : resource.text;
+  if (!text) return null;
   const commands = new Set();
   const slot = /\{\{args\}\}|\$ARGUMENTS\b|<(?:name|change(?:[-_]?(?:name|id))?)>/gi;
-  const lines = continued(resource.text).replace(slot, () => change).split(/\r?\n/);
+  const lines = continued(text).replace(slot, () => change).split(/\r?\n/);
   // shortcut: outside shell fences only recognize explicit runner syntax; extend with structured procedure declarations.
   const runner = /^(?:(?:node|npm|npx|pnpm|yarn|openspec)(?:\.(?:exe|cmd|bat))?\s|\.{1,2}[\\/])/i;
   const add = line => {
@@ -359,6 +420,7 @@ export function installedVerificationOutcome(messages, verification, actor, reso
   if (!loaded) return { passed: false, loaded: false, outcomes: [] };
   // Literal commands are matched against observations only. The method is never executed as a script.
   const commands = cli ? new Set(['openspec validate ' + change + ' --strict']) : procedureCommands(resource, change);
+  if (!commands) return { loaded: true, passed: false, outcomes: [] };
   const calls = new Map();
   for (const message of attemptToolMessages(messages, verification, actor)) {
     if (message.at < (delivery?.at ?? verification.at) ||

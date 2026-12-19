@@ -2756,15 +2756,24 @@ async function verifyCommandScroll(server, evaluate, call) {
       await frame(); await frame();
     };
     const active = { ...original, status: 'running', turnCount: 1, phase: 'streaming', turnStartedAt: at };
+    const polls = ['workspace_ops', 'workspace_ops', 'worker_inspect', 'worker_inspect', 'worker_inspect'].map((name, i) => ({
+      ...message('poll-' + i, ''), kind: 'tool', tool: { id: 'internal-' + i, name: 'mcp__harness__' + name,
+        input: null, status: i < 2 ? 'ok' : 'error', output: i < 2 ? '{}' : 'params must NOT have additional properties' },
+    }));
+    await show(original, polls);
+    const hiddenPolls = !find(group) && !find('.step');
     await show(active, [commands[0]]);
     const first = find(group);
     const height = first.getBoundingClientRect().height;
-    await show(active, [commands[0], { ...commands[1], tool: { ...commands[1].tool, status: 'running', output: null } }]);
-    const stable = first === find(group) && first.getBoundingClientRect().height === height && first.textContent.includes('Инструменты');
+    await show(active, [commands[0], ...polls, { ...commands[1], tool: { ...commands[1].tool, status: 'running', output: null } }]);
+    const stable = hiddenPolls && !first.textContent.includes('ошибками') && !first.textContent.includes('интеграци') &&
+      first === find(group) && first.getBoundingClientRect().height === height &&
+      first.textContent.includes('Выполняет 2 команды') && first.textContent.includes('node --test test-1');
     await show(active, commands);
-    const between = first === find(group) && !first.textContent.includes('Готово');
+    const between = first === find(group) && !first.textContent.includes('Готово') &&
+      first.textContent.includes('Выполняет 28 команд') && first.textContent.includes('node --test test-27');
     await show(original, rows);
-    const settled = first === find(group) && first.textContent.includes('28 команд');
+    const settled = first === find(group) && first.textContent.includes('Выполнено 28 команд');
     const sample = async sel => {
       const button = find(sel);
       const positions = new Set(), sizes = new Set();

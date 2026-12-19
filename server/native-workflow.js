@@ -398,10 +398,15 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     const file = locate('openspec');
     return file && { kind: 'cli', name: 'openspec', file, text: command, invocation: { command } };
   }
+  function readChangeProcedure(resource, change, options) {
+    const read = readSddWorkflow(resource, options);
+    if (read?.kind === 'command' && change) read.invocation.command += ' ' + change;
+    return read;
+  }
   function applyProcedure(s, record) {
     if (s.workflow.intent === 'draft-sdd' || record.externalSdd) return null;
     const { apply } = resourcesFor(s, record, s.cwd);
-    return apply ? readSddWorkflow(apply) : cliProcedure('openspec instructions apply --change ' + record.change + ' --json');
+    return apply ? readChangeProcedure(apply, record.change) : cliProcedure('openspec instructions apply --change ' + record.change + ' --json');
   }
   function completionProcedures(s, record, cwd) {
     if (!record.change || !cwd || s.workflow.intent === 'draft-sdd') return [];
@@ -409,7 +414,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     const procedures = [];
     for (const [stage, resource] of Object.entries({ validate: record.externalSdd ? null : validate, verify })) {
       if (!resource) continue;
-      const read = readSddWorkflow(resource, { strictUtf8: true });
+      const read = readChangeProcedure(resource, record.change, { strictUtf8: true });
       if (!read?.text.trim()) fail(409, 'Ресурс ' + stage + ' изменился или недоступен');
       procedures.push({ stage, ...read });
     }

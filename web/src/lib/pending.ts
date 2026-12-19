@@ -1,5 +1,5 @@
 import type { Notification, Session, Task } from '../types'
-import { sessionVisualState } from './sessionState.ts'
+import { incompleteState, sessionVisualState } from './sessionState.ts'
 
 /** The agents the UI counts and lists: chats, not archived, not harness-internal, not a CLI's internal sub-agent. */
 export const listedChat = (s: Session) => s.kind === 'chat' && !s.archived && !s.system && !s.virtual
@@ -176,6 +176,6 @@ export function sidebarAttention(sessions: Session[], tasks: Task[], notes: Noti
     if (state === 'stalled') return true
     if (state === 'running' || state === 'starting' || state === 'queued' || (s.dismissedAt ?? 0) >= s.lastActivityAt) return false
     if (state === 'waiting_answer' || state === 'waiting_permission') return false
-    return review.has(s.id) || (unknown || state === 'error' || state === 'interrupted') && now - s.lastActivityAt < DAY
+    return review.has(s.id) || (unknown || state === 'error' || state === 'interrupted' || incompleteState(state)) && now - s.lastActivityAt < DAY
   })
 }

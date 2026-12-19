@@ -207,6 +207,7 @@ export interface Session {
   }
   shellProfile?: string
   planOpen?: string[]
+  planNudged?: string
   planProgress?: {
     revision: number
     turn: number
@@ -388,7 +389,7 @@ export interface Session {
   tokensOut: number
   tokenTrackingSince?: number
   incompleteTurn?: number
-  incompleteReason?: 'file_arguments' | 'tool_error' | 'plan_review'
+  incompleteReason?: 'file_arguments' | 'tool_error' | 'plan_review' | 'plan_incomplete' | 'turn_incomplete' | 'plan_blocked'
   tokenUsagePartial?: boolean
   tokensCacheInput?: number // portion of the input with a provider cache measurement
   tokensCacheRead?: number

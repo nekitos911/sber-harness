@@ -120,8 +120,10 @@ export function connect() {
     flush()
     socket = null
     streamId = null
-    for (const id of loading.keys()) reloadAfterDisconnect.add(id)
-    loading.clear()
+    for (const id of loading.keys()) {
+      reloadAfterDisconnect.add(id)
+      cancelHistoryRead(id)
+    }
     messageCursors.clear()
     if (!opened) failed++
     setState({ conn: 'closed', connectionAttempt: retry + 1 })
@@ -207,7 +209,8 @@ type MessageFrame = { msg: Message; seq?: number; position?: number }
 type LegacyTranscript = Message[] | { items: Message[]; cursor: number }
 type PagedTranscript = MessagePage & TranscriptMeta & { cursor: number }
 type TranscriptReply = LegacyTranscript | PagedTranscript
-const loading = new Map<string, { updates: MessageFrame[]; promise?: Promise<void> }>()
+type HistoryRead = { updates: MessageFrame[]; controller: AbortController; promise?: Promise<void> }
+const loading = new Map<string, HistoryRead>()
 const messageCursors = new Map<string, number>()
 const recentTranscripts = new Set<string>()
 const TRANSCRIPT_LIMIT = 20
@@ -280,21 +283,30 @@ function acceptMessage(page: TranscriptMeta & { items: Message[] }, ev: MessageF
   if (trim) page.before = page.items[0].id
 }
 
-export function loadMessages(sessionId: string): Promise<void> {
-  const previous = loading.get(sessionId)?.promise
-  if (previous) {
+function cancelHistoryRead(id: string) {
+  const request = loading.get(id)
+  loading.delete(id)
+  request?.controller.abort()
+}
+
+export function loadMessages(sessionId: string, options?: { restart: boolean }): Promise<void> {
+  const previous = loading.get(sessionId)
+  if (previous?.promise && !options?.restart) {
     if (visibleSession() === sessionId) resumeVisibleHistory()
-    return previous
+    return previous.promise
   }
-  const request: { updates: MessageFrame[]; promise?: Promise<void> } = { updates: [] }
+  // Only an explicit retry on this socket inherits frames not yet covered by a snapshot.
+  if (previous) cancelHistoryRead(sessionId)
+  const request: HistoryRead = { updates: previous?.updates ?? [], controller: new AbortController() }
   loading.set(sessionId, request)
   request.promise = (async () => {
     try {
-      const query = qs({ stream: streamId, withCursor: 1, view: 'page', preview: 1, limit: PAGE_SIZE })
-      const readPage = () => api<TranscriptReply>('GET', endpoint(sessionId) + query, undefined,
-        { timeoutMs: PAGE_TIMEOUT_MS, visibleHistory: () => visibleSession() === sessionId && loading.get(sessionId) === request })
+      const readPage = () => api<TranscriptReply>('GET', endpoint(sessionId) +
+        qs({ stream: streamId, withCursor: 1, view: 'page', preview: 1, limit: PAGE_SIZE }), undefined,
+        { timeoutMs: PAGE_TIMEOUT_MS, signal: request.controller.signal,
+          visibleHistory: () => visibleSession() === sessionId && loading.get(sessionId) === request })
       const snapshot = await readPage().catch(async (err: unknown) => {
-        if (!(err instanceof ApiError && err.responseLost)) throw err
+        if (request.controller.signal.aborted || !(err instanceof ApiError && err.responseLost)) throw err
         // Keep the stream cursor and pending updates on the original request.
         // A missing history response must never replay a user's message.
         await new Promise(resolve => setTimeout(resolve, 300))
@@ -322,7 +334,7 @@ export function loadMessages(sessionId: string): Promise<void> {
           const oldest = [...recentTranscripts].find((id) => id !== visibleSession())
           if (!oldest) break
           recentTranscripts.delete(oldest)
-          loading.delete(oldest)
+          cancelHistoryRead(oldest)
           reloadAfterDisconnect.delete(oldest)
           if (streamId) send({ t: 'streams.unwatch', id: oldest })
           messageCursors.delete(oldest)
@@ -331,6 +343,8 @@ export function loadMessages(sessionId: string): Promise<void> {
         }
         return { messages, transcripts }
       })
+    } catch (error) {
+      if (loading.get(sessionId) === request) throw error
     } finally {
       if (loading.get(sessionId) === request) loading.delete(sessionId)
     }
@@ -426,7 +440,7 @@ function apply(ev: Frame | UiAvailable) {
       break
     }
     case 'session.del':
-      loading.delete(ev.id)
+      cancelHistoryRead(ev.id)
       reloadAfterDisconnect.delete(ev.id)
       messageCursors.delete(ev.id)
       recentTranscripts.delete(ev.id)

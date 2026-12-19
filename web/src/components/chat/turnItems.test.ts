@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { historyMessages, parseHistoryFile } from '../../../../server/history.js'
 import { buildItems, groupRecordedTurnFiles, indexTurnEdits, liveTurnEdits, pendingActivity, transcriptRunningTurn, turnFilesKey } from './turnItems.ts'
-import { mcpFailure, toolStatus } from '../../lib/toolRun.ts'
+import { mcpFailure, toolRunHeader, toolStatus } from '../../lib/toolRun.ts'
 import { mailDestination } from '../../lib/toolcall.ts'
 import { beforeTranscriptTail, type TranscriptMeta } from '../../lib/transcriptPages.ts'
 import type { Message } from '../../types'
@@ -23,7 +23,52 @@ test('only attach a delivery check to the recipient of an accepted direct messag
   assert.equal(mailDestination('s_reader', 'legacy response').receiptId, undefined)
 })
 
-test('обычная лента скрывает только успешные служебные опросы Harness', () => {
+test('два запроса рабочей области и три ошибки опроса исполнителей остаются только в диагностике', () => {
+  const call = (id: string, name: string, status: 'ok' | 'error' | 'running', input: unknown = null): Message => ({
+    id, sessionId: 'owner', turn: 4, at: 1, kind: 'tool', text: '',
+    tool: { id, name, input, status, output: status === 'error' ? 'params must NOT have additional properties' : null },
+  })
+  const batch = [call('1', 'mcp__harness__workspace_ops', 'ok'), call('2', 'harness.workspace_ops', 'ok', { action: 'read' }),
+    ...['3', '4', '5'].map(id => call(id, 'mcp__harness__worker_inspect', 'error'))]
+  const rows = (items: Message[], mode: 'normal' | 'detailed' | 'diagnostic', live = false) =>
+    buildItems(items, live ? 4 : null, null, 0, undefined, undefined, mode)
+  const pending = call('6', 'tool', 'running')
+  pending.tool!.mcpCall = 'mcp__harness__worker_inspect'
+  const approval: Message = { id: 'notice', sessionId: 'owner', turn: 4, at: 1, kind: 'system', tool: null,
+    systemInfo: 'auto-permission', autoPermissionToolId: '3', text: 'Разрешено автоматически: mcp__harness__worker_inspect' }
+  const other = call('7', 'mcp__other__worker_inspect', 'error')
+  const mismatch = call('8', 'harness.worker_inspect', 'error')
+  mismatch.tool!.mcpCall = 'mcp__other__worker_inspect'
+  const conflict = call('9', 'harness.worker_inspect', 'error')
+  conflict.tool!.mcpIdentityConflict = true
+  const externalCase = call('case', 'mcp__Harness__worker_inspect', 'error')
+  externalCase.tool!.mcpCall = externalCase.tool!.name
+  const unknown = call('unknown', 'harness.worker_inspect', 'error')
+  unknown.tool!.output = 'Ход закончился без результата этого вызова.'
+  const keep = [other, mismatch, conflict, call('10', 'harness.workspace_ops', 'error', { action: 'write' }),
+    call('11', 'mcp__harness_test__worker_inspect', 'ok'), call('12', 'mcp__harness__worker_inspect_more', 'error'),
+    call('13', 'run_shell_command', 'error'), call('14', 'mcp__harness__workflow_skill', 'ok'),
+    externalCase, unknown, call('case2', 'Harness.workspace_ops', 'ok'), call('case3', 'harness.WORKER_INSPECT', 'error')]
+  for (const mode of ['normal', 'detailed'] as const) {
+    assert.deepEqual(rows(batch, mode), [])
+    assert.deepEqual(rows([approval], mode), [])
+    assert.deepEqual(rows([approval, ...batch], mode), [])
+    assert.deepEqual(rows([...batch, pending], mode, true), [])
+    assert.ok(rows([call('wait', 'harness.workspace_ops', 'error', { action: 'check_wait' })], mode).length)
+    assert.ok(rows([call('late', 'harness.workspace_ops', 'running')], mode).length)
+    const [group] = rows([...batch, ...keep], mode)
+    assert.ok(group.kind === 'tools')
+    assert.deepEqual(group.msgs, keep)
+    assert.equal(group.anchor, '7')
+  }
+  const [all] = rows(batch, 'diagnostic')
+  assert.ok(all.kind === 'tools')
+  assert.deepEqual(all.msgs, batch)
+  assert.equal(all.msgs.filter(m => m.tool?.status === 'error').length, 3)
+  assert.ok(rows([approval], 'diagnostic').length)
+})
+
+test('служебные опросы видны в диагностике, внешние вызовы и навыки во всех режимах', () => {
   const entries = [
     ['mcp__harness__check_in', 'ok'], ['harness.plan_status', 'ok'], ['mcp__harness__inspect_context', 'ok'],
     ['mcp__harness__check_in', 'error'], ['harness.plan_status', 'running'], ['mcp__other__plan_status', 'ok'],
@@ -32,14 +77,14 @@ test('обычная лента скрывает только успешные �
     tool: { id: String(i), name, status } } as Message))
   const list = (mode: 'normal' | 'detailed' | 'diagnostic') => buildItems(entries, 1, null, 0, undefined, undefined, mode)
     .flatMap(row => row.kind === 'tools' ? row.msgs : []).map(m => m.id)
-  assert.deepEqual(list('normal'), entries.slice(3).map(m => m.id))
-  assert.deepEqual(list('detailed'), entries.map(m => m.id))
+  assert.deepEqual(list('normal'), ['5', '6'])
+  assert.deepEqual(list('detailed'), ['5', '6'])
   assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
 })
 
 test('повторный показ истории не разбирает тот же ответ опроса и сразу замечает ошибку', t => {
   const output = JSON.stringify({ ok: true, value: 'x'.repeat(8192) })
-  const tool = { name: 'mcp__harness__inspect_context', status: 'ok' as const, id: 'check', output }
+  const tool = { name: 'mcp__harness__assess_work', status: 'ok' as const, id: 'check', output }
   const step = { kind: 'tool', tool, sessionId: 'live', at: 1, turn: 1, id: 'check', text: '' } as Message
   const parse = t.mock.method(JSON, 'parse')
   const showsTool = () => buildItems([step], 1, null).some(row => row.kind === 'tools')
@@ -55,15 +100,14 @@ test('повторный показ истории не разбирает то�
 
 test('служебный вызов не мигает в ленте активного чата при уточнении имени и завершении', () => {
   const notice: Message = { id: 'notice', kind: 'system', systemInfo: 'auto-permission', autoPermissionToolId: 'call',
-    sessionId: 'active', turn: 8, at: 1, text: 'Разрешено автоматически: mcp__harness__plan_status', tool: null }
+    sessionId: 'active', turn: 8, at: 1, text: 'Разрешено автоматически: tool_search', tool: null }
   const poll: Message = { id: 'card', sessionId: 'active', turn: 8, at: 2, kind: 'tool', text: '',
-    tool: { id: 'call', name: 'mcp__harness__plan_status', input: {}, status: 'running', output: null } }
+    tool: { id: 'call', name: 'tool_search', input: {}, status: 'running', output: null } }
   const items = (rows: Message[], mode: 'normal' | 'detailed' | 'diagnostic' = 'normal', live = 'active', now = 5) =>
     buildItems(rows, 8, null, 0, undefined, undefined, mode, undefined, pendingActivity(rows, live, 8, now).held)
   const variant = (patch: Partial<NonNullable<Message['tool']>>) => ({ ...poll, tool: { ...poll.tool!, ...patch } })
   for (const step of [[], [variant({ name: 'tool', input: null })], [variant({ name: 'tool_search' })], [poll],
     [variant({ name: 'tool', input: null, status: 'ok', output: '{"nodes":[]}' })],
-    [variant({ name: 'harness.workspace_ops', input: null })],
     [variant({ name: 'harness.send_message', input: { to: 'user', body: 'Готово' } })],
     [variant({ status: 'ok', output: '{"nodes":[]}' })]]) {
     assert.deepEqual(items([notice, ...step]), [])
@@ -85,6 +129,19 @@ test('служебный вызов не мигает в ленте активн
   assert.ok(items([poll], 'normal', 'active', due).length)
   assert.ok(items([notice], 'normal', 'active', 300000).length)
   assert.equal(pendingActivity([poll], 'active', 8, due).releaseAt, undefined)
+  for (const name of ['harness.workspace_ops', 'mcp__harness__plan_status', 'harness.worker_inspect']) {
+    const internal = variant({ name, input: null })
+    for (const mode of ['normal', 'detailed'] as const) {
+      assert.deepEqual(items([notice, internal], mode, 'active', due), [])
+      assert.deepEqual(items([internal], mode, 'other'), [])
+      assert.ok(buildItems([internal], null, null, 0, undefined, undefined, mode).length)
+      for (const action of [{ ...internal, kind: 'permission' as const }, { ...internal, kind: 'question' as const },
+        { ...internal, deliveryState: 'unknown_delivery' as const }, variant({ name, unconfirmed: true })]) {
+        assert.ok(items([action], mode).length)
+      }
+    }
+    assert.ok(items([notice, internal], 'diagnostic').length)
+  }
   const toParent = variant({ name: 'harness.send_message', input: { to: 'parent', body: 'Сверено' } })
   assert.equal(pendingActivity([toParent], 'active', 8, 5, true).held.has(toParent), true)
   assert.equal(pendingActivity([toParent], 'active', 8, 5, false).held.size, 0)
@@ -117,6 +174,33 @@ test('a late poll and its permission do not own the following tool group or its 
     assert.equal(item.anchor, 'search')
     assert.equal(item.key, 'tools-search')
     assert.ok(item.msgs.some(m => m.id === search.id))
+  }
+})
+
+test('a growing group keeps its anchor, current command and all rows through the final summary', () => {
+  const shell = (id: string, command: string, status: 'running' | 'ok' = 'ok') => ({
+    id, sessionId: 'owner', turn: 1, at: 1, kind: 'tool', text: '',
+    tool: { id, name: 'shell', status, input: { command }, output: null },
+  } as Message)
+  const first = shell('1', 'git status')
+  const next = shell('2', 'node check.js --token private-value', 'running')
+  const last = shell('3', 'git diff')
+  const done = shell('2', 'node check.js')
+  for (const [messages, turn, label, command] of [
+    [[first], 1, 'Выполняет 1 команду', 'git status'],
+    [[first, next, last], 1, 'Выполняет 3 команды', 'node check.js --token [скрыто]'],
+    [[first, done, last], 1, 'Выполняет 3 команды', 'git diff'],
+    [[first, done, last], null, 'Выполнено 3 команды', 'git diff'],
+  ] as const) {
+    const [item] = buildItems([...messages], turn, null)
+    assert.ok(item.kind === 'tools')
+    assert.equal(item.anchor, '1')
+    assert.equal(item.key, 'tools-1')
+    const header = toolRunHeader(item.msgs, !!turn, item.growing)
+    assert.equal(header.summary, label)
+    assert.equal(header.preview, command)
+    assert.equal(header.kind, 'shell')
+    assert.deepEqual(item.msgs, messages)
   }
 })
 
@@ -344,7 +428,7 @@ test('protocol residue stays in diagnostics while ordinary examples remain visib
   assert.match(JSON.stringify(buildItems([{ ...fragment, toolSyntaxError: false }], null, null)), /DSML/)
 })
 
-test('служебная настройка и поиск скрыты только в обычной ленте, проблемы и действия остаются', () => {
+test('настройка и поиск остаются в подробной ленте, служебные опросы только в диагностике', () => {
   const tool = (id: string, name: string, output = '{"ok":true}', input = {}): Message => ({
     id, sessionId: 'owner', turn: 1, at: 1, kind: 'tool', text: '',
     tool: { id, name, status: 'ok', output, input },
@@ -369,7 +453,8 @@ test('служебная настройка и поиск скрыты толь�
   for (const mode of ['normal', 'detailed', 'diagnostic'] as const) {
     const ids = buildItems(rows, 1, null, 0, undefined, undefined, mode)
       .flatMap(row => row.kind === 'tools' ? row.msgs.map(m => m.id) : [row.key])
-    assert.deepEqual(ids, (mode === 'normal' ? visible : rows).map(m => m.id))
+    const expected = mode === 'normal' ? visible : mode === 'detailed' ? [...hidden.slice(0, 4), ...visible] : rows
+    assert.deepEqual(ids, expected.map(m => m.id))
   }
 })
 
@@ -429,7 +514,7 @@ test('only proven recovered protocol errors disappear outside diagnostics', () =
 })
 
 test('auto permissions do not split adjacent calls, hide errors or repeat their shields', () => {
-  const name = 'mcp__harness__inspect_context'
+  const name = 'mcp__external__inspect_context'
   const approval = { kind: 'system', id: 'notice', sessionId: history.at(-1)!.sessionId, systemInfo: 'auto-permission', turn: 1, at: 20,
     text: 'Разрешено автоматически: ' + name + ' {"include_git":true}' }
   const first = { ...history.at(-1), id: 'a', at: 10, turn: 1, tool: { id: 'one', name, autoApproved: true, status: 'error' } }

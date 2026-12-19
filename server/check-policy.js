@@ -124,6 +124,33 @@ function runsTests(argv, cwd, seen, depth) {
   return /^(?:go|cargo|dotnet|make|deno|playwright|tox|rake)$/.test(command) && args.some(arg => testTask.test(arg));
 }
 
+// Only literal CLI invocations are observable here. Never infer intent from a prompt or output.
+// null means no archive. An empty target cannot be attributed to one accepted change.
+export function archiveTarget(command) {
+  if (typeof command !== 'string' || !command.toLowerCase().includes('openspec')) return null;
+  const targets = [];
+  let compound = false;
+  function visit(words, depth) {
+    if (depth > 5) return;
+    const { command: bin, args, nested } = commandInvocation(words);
+    if (nested) {
+      if (nested.length !== 1) compound = true;
+      return nested.forEach(row => visit(row, depth + 1));
+    }
+    if (['npx', 'npm', 'pnpm', 'yarn', 'bunx'].includes(bin)) {
+      const start = args.findIndex(arg => !arg.startsWith('-') && arg !== 'exec' && arg !== 'dlx');
+      if (start >= 0) visit(args.slice(start), depth + 1);
+      return;
+    }
+    if (bin !== 'openspec' || args[0] !== 'archive' || args.includes('--help') || args.includes('-h')) return;
+    targets.push(args[1] && !args[1].startsWith('-') ? args[1] : '');
+  }
+  const commands = segments(command);
+  for (const words of commands) visit(words, 0);
+  if (!targets.length) return null;
+  return !compound && commands.length === 1 && targets.length === 1 ? targets[0] : '';
+}
+
 export function testCommand(command, cwd) {
   if (typeof command !== 'string' || !command.trim()) return false;
   const seen = new Set();

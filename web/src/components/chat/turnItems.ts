@@ -4,7 +4,7 @@ import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { chatEditSummary, confirmedEditor, pathOf } from '../../../../server/chat-diff.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { isChatTechnicalNote, isSubagentTool, mcpFailure, obj, reservationOutcome, safeToolText, toolFileKey, toolKind } from '../../lib/toolRun.ts'
+import { harnessMethod, isChatTechnicalNote, isSubagentTool, mcpFailure, missingToolResult, obj, reservationOutcome, safeToolText, toolFileKey, toolKind } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
@@ -31,13 +31,25 @@ const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagent
 const autoNote = (m: Message) => m.kind === 'system' && m.systemInfo === 'auto-permission' &&
   !m.permission && !m.question && !m.action && !m.link && !m.options?.length
 
-// Only a live chat can represent a pending poll on its activity line.
-// History, lost connections and stalled turns must retain unresolved calls.
+// The agent's own polling belongs to diagnostics, even when the poll failed.
 const routineTools = new Set([
   'check_in', 'plan_status', 'inspect_context', 'whoami', 'read_chat_history',
   'worker_list', 'worker_inspect', 'workspace_list', 'task_list', 'task_get',
-  'approval_list', 'question_list', 'assess_work', 'set_test_policy', 'mcp_search', 'mcp_describe',
+  'approval_list', 'question_list', 'mcp_search', 'mcp_describe',
 ])
+const workspaceReads = new Set(['areas', 'list', 'stat', 'read', 'search', 'git_status', 'artifact_read', 'artifact_list',
+  'list_results', 'zip_list', 'zip_read'])
+
+export function diagnosticPoll(m: Message, live: boolean) {
+  const t = m.tool
+  if (m.kind !== 'tool' || !t || m.permission || m.question || m.action || m.outgoingMessage || m.link || m.options?.length ||
+      m.deliveryState || missingToolResult(t, live) || t.bgShell || t.subSessionId || t.execution || t.exitCode != null && t.exitCode !== 0) return false
+  const name = harnessMethod(t)
+  if (name !== 'workspace_ops') return routineTools.has(name)
+  const action = obj(t.input ?? t.displayInput).action
+  // A missing action in older history cannot establish that a failed write was harmless.
+  return action == null ? t.status === 'ok' || live && t.status === 'running' : typeof action === 'string' && workspaceReads.has(action)
+}
 
 // Keep only the already verified output string, never its parsed payload.
 // The cache disappears with the tool, and all live flags are checked first.
@@ -52,16 +64,14 @@ export function routinePoll(m: Message, live = false, rootChat = false) {
       tool.exitCode != null && tool.exitCode !== 0) return false
   if (pending && (tool.output || tool.liveOutput || tool.progress?.length || tool.stillRunning)) return false
   const placeholder = live && tool.name === 'tool' && !tool.mcpCall && tool.input == null && tool.displayInput == null
-  const name = /^(?:mcp__harness__|harness\.)(\w+)$/i.exec(tool.name)?.[1].toLowerCase()
+  const name = harnessMethod(tool)
   if (pending && name === 'send_message') {
     const input = tool.input ?? tool.displayInput
     const to = obj(input).to
     return input == null || to === 'user' || (to === 'parent' && rootChat)
   }
-  if (pending && name === 'workspace_ops' && tool.input == null && tool.displayInput == null) return true
   if (name === 'worktree_claim' || name === 'worktree_peers') return pending || reservationOutcome(tool) === 'quiet'
-  if (!placeholder && !routineTools.has(name ?? '') && !['tool_search', 'list_agents'].includes(tool.name) &&
-      !(name === 'workspace_ops' && ['areas', 'list_results'].includes(String(obj(tool.input).action)))) return false
+  if (!placeholder && name !== 'assess_work' && name !== 'set_test_policy' && !['tool_search', 'list_agents'].includes(tool.name)) return false
   if (!tool.output?.trimStart().startsWith('{')) return true
   if (quietOutput.get(tool) === tool.output) return true
   try {
@@ -268,7 +278,7 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   const seenSkills = new Set<string>()
   for (const m of messages) {
     if (recovered?.has(m)) continue
-    if (mode !== 'diagnostic' && repeatedSkill(m, seenSkills)) continue
+    if (mode !== 'diagnostic' && (diagnosticPoll(m, runningTurn === m.turn) || repeatedSkill(m, seenSkills))) continue
     if (m.kind === 'assistant' && m.toolSyntaxError && mode !== 'diagnostic') {
       list.push({ ...m, kind: 'system', text: 'Агент вывел служебную разметку. Инструмент не запускался.' })
       continue
@@ -300,7 +310,9 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       continue
     }
     if (autoNote(m)) {
-      const key = m.autoPermissionToolId ? 'id:' + m.autoPermissionToolId : 'name:' + /^Разрешено автоматически: (\S+)/.exec(m.text)?.[1]
+      const name = /^Разрешено автоматически: (\S+)/.exec(m.text)?.[1]
+      if (mode !== 'diagnostic' && name && routineTools.has(harnessMethod({ name }))) continue
+      const key = m.autoPermissionToolId ? 'id:' + m.autoPermissionToolId : 'name:' + name
       if (approvals.has(scope(m) + ':' + key)) continue
     }
     if (noticesById.size && m.tool && !m.tool.autoApproved && isGroupable(m) && noticesById.has(scope(m) + ':id:' + m.tool.id)) {

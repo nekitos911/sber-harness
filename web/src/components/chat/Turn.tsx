@@ -3,7 +3,7 @@ import { api, qs } from '../../api'
 import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { memo, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ChevronRight, CircleHelp, ClipboardCopy, ExternalLink, FileCode, FileText, FolderOpen, GitCompare, LoaderCircle, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
+import { Bot, Check, ChevronRight, CircleHelp, ClipboardCopy, ExternalLink, Eye, FileCode, FileText, FolderOpen, GitCompare, Globe, LoaderCircle, Pencil, Plug, Search, ShieldAlert, SquareTerminal, TriangleAlert, Wrench } from 'lucide-react'
 import { StopSessionButton } from '../../lib/sessionActions'
 import { openChatFile, openChatFileDiff, openRecordedFileDiff } from '../../lib/git'
 import { hasFeature, toast, useFeature, useStore } from '../../store'
@@ -20,10 +20,10 @@ import type { Message, Session } from '../../types'
 import { ChatDiff } from './ChatDiff'
 import { Disclosure, isMenuKey, PointMenu, type MenuItem } from '../ui'
 import { CopyTextButton } from './MessageActions'
-import { groupRecordedTurnFiles, localEdit, routinePoll } from './turnItems'
+import { diagnosticPoll, groupRecordedTurnFiles, localEdit, routinePoll } from './turnItems'
 export { buildItems, type Item } from './turnItems'
 import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
-import { backgroundDifference, missingToolResult, safeToolText, shellOnly, shellPreview, toolFileKey, toolKind, toolRunSummary, toolStatus } from '../../lib/toolRun'
+import { safeToolText, toolFileKey, toolKind, toolRunHeader, toolRunSummary } from '../../lib/toolRun'
 import { compressionActivity, isContextCompacting } from './contextCompaction'
 
 export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[]; diagnostic: boolean; reveal?: string }) {
@@ -47,6 +47,8 @@ function TurnHeadView({ start, end }: { start: number; end: number | null }) {
 
 // ---------- tool runs ----------
 
+const runIcons = { agent: Bot, shell: SquareTerminal, mcp: Plug, edit: Pencil, read: Eye, search: Search, web: Globe, other: Wrench }
+
 /** A collapsed group keeps every consecutive tool call accessible in its original order. */
 function ToolRunView({ msgs, cwd, live, anchor, growing = false, fresh, reveal }: {
   msgs: Message[]; cwd: string; live: boolean; anchor?: string; growing?: boolean; fresh?: boolean; reveal?: { id: string } | null
@@ -56,34 +58,25 @@ function ToolRunView({ msgs, cwd, live, anchor, growing = false, fresh, reveal }
   const [previous, setPrevious] = useState(reveal)
   if (reveal !== previous) { setPrevious(reveal); if (reveal) setOpen(true) }
   const connected = useStore((s) => s.conn === 'open')
-  const { tools, pendingShells, foregroundLive, failed, skipped, uncertain, cancelled, summary } = useMemo(() => {
+  const { tools, pendingShells, liveCalls, failed, skipped, uncertain, cancelled, summary, compact, counts, preview, kind } = useMemo(() => {
     const tools = msgs.filter((m) => m.tool)
-    const shells = tools.flatMap((m) => m.tool?.bgShell ? [m.tool.bgShell] : [])
-    const foreground = tools.filter((m) => !m.tool!.bgShell)
-    return {
-      tools, pendingShells: shells.filter((s) => s.state === 'running'),
-      foregroundLive: live ? foreground.filter((m) => m.tool!.status === 'running') : [],
-      skipped: foreground.filter(m => m.tool!.status === 'skipped').length,
-      failed: foreground.filter((m) => !missingToolResult(m.tool!, live) && toolStatus(m.tool!) === 'error').length +
-        shells.filter((s) => !backgroundDifference(s) && (s.state === 'failed' || (s.exitCode != null && s.exitCode !== 0))).length,
-      uncertain: foreground.filter((m) => missingToolResult(m.tool!, live)).length + shells.filter((s) => s.state === 'lost').length,
-      cancelled: shells.some((s) => ['killed', 'cancelled', 'canceled'].includes(s.state)),
-      summary: growing ? '' : toolRunSummary(tools, live, cwd, true),
+    const header = toolRunHeader(tools, live, growing, cwd)
+    if (mode !== 'normal') {
+      const foreground = live ? tools.filter(m => !m.tool!.bgShell && m.tool!.status === 'running') : []
+      header.summary = toolRunSummary(tools, !!foreground.length, cwd, header.kind !== 'shell')
+      header.compact = ''
+      if (header.kind !== 'shell') header.preview = toolRunSummary(foreground, true, cwd)
     }
-  }, [msgs, live, cwd, growing])
+    return { tools, ...header }
+  }, [msgs, live, cwd, growing, mode])
   const now = Date.now()
   const verified = connected ? pendingShells.filter((s) => !s.goneAt && backgroundActivityRunning({ verifiedAt: s.verifiedAt ?? null }, now)).length : 0
   useElapsed(now, verified > 0)
-  const liveCalls = foregroundLive.length
-  const doing = growing ? '' : liveCalls ? toolRunSummary(foregroundLive, true, cwd) : verified ? 'Выполняется в фоне' : ''
-  const active = verified + liveCalls
-  const running = active > 0
+  const running = verified + liveCalls > 0
   const unknown = uncertain + pendingShells.length - verified
-  const commands = !growing && shellOnly(tools)
-  const Icon = commands ? SquareTerminal : Wrench
-  const previewTool = commands ? (foregroundLive[0] ?? tools.at(-1))?.tool : undefined
-  const previewInput = previewTool?.input ?? previewTool?.displayInput
-  const preview = useMemo(() => previewInput == null ? '' : shellPreview(previewInput), [previewInput])
+  const Icon = kind && (mode === 'normal' || kind === 'shell') ? runIcons[kind] : Wrench
+  const inlineError = mode === 'normal' && failed > 0 && !growing && !running && !unknown && !skipped && !cancelled
+  const errors = failed > 0 && <OperationStatus state="error" label={`С ошибками: ${failed}`} />
   const firstOpen = useRef(false)
   if (msgs.length === 1) firstOpen.current = open
   // Keep the same disclosure when a live run finishes with just one call.
@@ -97,22 +90,34 @@ function ToolRunView({ msgs, cwd, live, anchor, growing = false, fresh, reveal }
         onToggle={setOpen}
         chevron="end"
         summary={<>
-          <Icon className="tool-st" data-s={growing || running ? 'running' : undefined} aria-hidden />
-          <span className="tool-run-overview">
-            <span className="tool-run-text" data-live={growing || running || undefined} data-summary={mode === 'normal' && !growing && !commands || undefined} data-tip={summary || undefined} data-tip-trunc>
-              {growing ? <>Инструменты · <span className="num">{tools.length}</span></> : commands ? toolRunSummary(tools, running, cwd) : summary}
+          <Icon className="tool-st" data-s={running ? 'running' : undefined} aria-hidden />
+          <span className="tool-run-overview" data-mixed={compact ? (summary.length > 55 ? 'long' : 'short') : undefined}
+            data-inline-error={inlineError || undefined}>
+            <span className="tool-run-text" data-live={growing || running || undefined} data-tip={summary} data-tip-trunc>
+              {summary}
             </span>
-            {preview ? <span className="tool-run-preview step-command">{preview}</span>
-              : doing && <span className="tool-run-preview ellipsis">{doing}</span>}
+            {compact && <>
+              <span className="tool-run-compact ellipsis" data-tip={summary}>{compact}</span>
+              <span className="tool-run-totals num" role="img" aria-label={summary} data-tip={summary}>
+                {counts.map(({ key, count }) => {
+                  const Glyph = runIcons[key]
+                  return <span key={key}><Glyph aria-hidden />{count}</span>
+                })}
+              </span>
+            </>}
+            {inlineError && errors}
+            {preview && <span className="tool-run-sample"><span className="tool-run-preview step-command">{preview}</span></span>}
           </span>
           <span className="step-meta">
             {!open && tools.every(m => m.tool?.autoApproved) && <AutoApproval />}
             {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}
             {liveCalls > 0 && (!growing || liveCalls > 1) && <OperationStatus state="running" label={`В работе: ${liveCalls}`} />}
             {unknown > 0 && <OperationStatus state="unknown" label={`Итог неизвестен: ${unknown}`} />}
-            {failed > 0 && <OperationStatus state="error" label={`${failed} ${plural(failed, 'ошибка', 'ошибки', 'ошибок')}`} />}
+            {!inlineError && errors}
             {skipped > 0 && <OperationStatus state="skipped" label={`Пропущено: ${skipped}`} />}
-            {(!growing || cancelled) && !running && !failed && !unknown && !skipped && <OperationStatus state={cancelled ? 'stopped' : 'ok'} />}
+            {cancelled > 0 && <OperationStatus state="stopped" label={`Остановлено: ${cancelled}`} />}
+            {!growing && !running && !failed && !unknown && !skipped && !cancelled &&
+              <span className="step-status" data-status="ok"><Check aria-hidden /><span className="sr-only">Готово</span></span>}
           </span>
         </>}
       >
@@ -409,16 +414,16 @@ function TurnOperation({ path, sessionId, row, edit, number }: {
  * What the agent is doing right now, from the latest messages of the running turn and the last event: a running tool;
  * text that arrived in the last 3 s («Пишет ответ»); a finished answer while the CLI lingers («Завершает ход…»).
  */
-export function activityOf(list: Message[], lastEventKind?: string | null, quietMs = 0, normal = false): { text: string; closing?: boolean; tool?: boolean } {
+export function activityOf(list: Message[], lastEventKind?: string | null, quietMs = 0, normal = false): { text: string; closing?: boolean; tool?: boolean; shell?: boolean } {
   const turn = list.length ? list[list.length - 1].turn : -1
   let polling = false
   for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
     const t = list[i].tool
     if (list[i].kind === 'tool' && t?.status === 'running') {
-      if (normal && routinePoll(list[i], true)) { polling = true; continue }
+      if (diagnosticPoll(list[i], true) || normal && routinePoll(list[i], true)) { polling = true; continue }
       const kind = toolKind(t)
       const labels = { shell: 'Выполняет команду', mcp: 'Ожидает результат MCP', read: 'Читает', search: 'Ищет в проекте', web: 'Ищет в интернете', edit: 'Редактирует', agent: 'Ожидает исполнителя', other: 'Выполняет вызов' }
-      return { text: labels[kind], tool: true }
+      return { text: labels[kind], tool: true, shell: kind === 'shell' }
     }
   }
   if (polling) return { text: 'Работает…', tool: true }
@@ -471,14 +476,15 @@ export function ActivityLine({ session, list, runningTurn, waitingTeam }: { sess
             : unverified ? 'Состояние процесса не подтверждено'
               : starting ? turnStartLabel(session, list.some(m => m.turn === turn && m.from === 'user' && !!m.answerTo))
                 : session.turnClosing ? 'Завершает ход' : session.stalled && !activity.tool ? 'Нет нового вывода'
-                  : collectingResults && !activity.tool ? 'Координатор обрабатывает принятые результаты' : activity.text
+                  : collectingResults && !activity.tool ? 'Координатор обрабатывает принятые результаты'
+                    : activity.shell && session.queued ? `${activity.text} · В очереди ${session.queued}` : activity.text
   const Icon = waiting ? session.waitingFor === 'answer' ? CircleHelp : ShieldAlert : unverified ? TriangleAlert : passive ? SquareTerminal : LoaderCircle
   const showQuiet = running && !isContextCompacting(session) && !waiting && !session.waitingFor && !starting && quiet > 20
   return <div className="chat-working chat-current-activity">
     <Icon className={Icon === LoaderCircle && !queued ? 'spinner' : undefined} aria-hidden />
     <span className={unverified ? 'activity-unverified' : 'ellipsis'} role="status" data-tip={text}>{text}</span>
     {showQuiet && <span className="chat-quiet muted ellipsis">Последнее событие {dur(quiet * 1000)} назад</span>}
-    {running && started !== undefined && <span className="chat-turn-elapsed num" data-tip="Время текущего хода">{longDur(elapsed * 1000)}</span>}
+    {running && started !== undefined && <span className="chat-turn-elapsed num" data-tip="Время текущего хода">{activity.shell && 'Ход '}{longDur(elapsed * 1000)}</span>}
   </div>
 }
 

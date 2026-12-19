@@ -1,7 +1,7 @@
 // What a tool call is, in people's words (pure: also run by node --test, so no runtime imports).
 import type { BackgroundShell, Message, ToolCall } from '../types'
 import { EDIT_TOOL, obj, pathOf, safeToolText } from '../../../server/chat-diff.js'
-import { commandName, commandTool } from '../../../server/command-tools.js'
+import { commandName, commandTool, harnessDisplayMethod } from '../../../server/command-tools.js'
 
 export { obj, pathOf, safeToolText }
 
@@ -63,8 +63,11 @@ export function shellCommand(input: unknown): string {
   return typeof raw === 'string' ? safeToolText(raw) : ''
 }
 
-export function shellPreview(input: unknown): string {
-  const first = shellCommand(input).trim().split(/\r?\n/, 1)[0].replace(/\s+/g, ' ')
+export function shellPreview(input: unknown, compactPaths = false): string {
+  let first = shellCommand(input).trim().split(/\r?\n/, 1)[0].replace(/\s+/g, ' ')
+  // Mask before clipping. The preview needs the executable and filenames, not machine-specific directories.
+  if (compactPaths) first = first.replace(/(["'])(?:[a-z]:[\\/]|\/|\\\\).*?\1|(?:[a-z]:[\\/]|\\\\|(?<![\w:/])\/)[^\s"'|;&]+/gi,
+    path => path.replace(/["']/g, '').split(/[\\/]/).at(-1) || '…')
   return first.length > 100 ? first.slice(0, 99) + '…' : first
 }
 
@@ -99,6 +102,15 @@ function gitDifference(command: unknown, output: string, stderr?: unknown): bool
 export function backgroundDifference(shell: BackgroundShell) {
   return shell.exitCode === 1 && ['completed', 'exited', 'failed'].includes(shell.state) &&
     gitDifference(shell.command, shell.tail ?? '')
+}
+
+export function backgroundStatus(shell: BackgroundShell) {
+  if (['cancelled', 'canceled', 'killed'].includes(shell.state)) return 'stopped'
+  if (shell.state === 'lost') return 'unknown'
+  if (backgroundDifference(shell)) return 'difference'
+  if (shell.state === 'failed' || shell.exitCode != null && shell.exitCode !== 0) return 'error'
+  if (shell.state === 'running') return 'running'
+  return shell.state === 'completed' || shell.state === 'exited' && shell.exitCode === 0 ? 'ok' : 'unknown'
 }
 
 // A literal, read-only log probe. Its exit code describes findstr, not the command writing that log.
@@ -219,9 +231,22 @@ export function missingEditTarget(tool: ToolCall, live: boolean) {
   return safeToolText(first)
 }
 
+// A growing run revisits previous receipts. Cache only the resulting state, never parsed logs.
+const commandStatus = new WeakMap<ToolCall, Pick<ToolCall, 'name' | 'status' | 'input' | 'output' | 'exitCode' | 'outputTruncated'> & {
+  result: ToolCall['status']
+}>()
 export function toolStatus(tool: ToolCall): ToolCall['status'] {
   const kind = toolKind(tool)
-  if (kind === 'shell') return shellDetails(tool, 'summary').status
+  if (kind === 'shell') {
+    const { name, status, input, output, exitCode, outputTruncated } = tool
+    if (status === 'running' || status === 'skipped') return status
+    const hit = commandStatus.get(tool)
+    if (hit && hit.name === name && hit.status === status && hit.input === input && hit.output === output &&
+        hit.exitCode === exitCode && hit.outputTruncated === outputTruncated) return hit.result
+    const result = shellDetails(tool, 'summary').status
+    commandStatus.set(tool, { name, status, input, output, exitCode, outputTruncated, result })
+    return result
+  }
   if (kind === 'mcp' && /worktree_claim$/i.test(tool.name) && mcpFailure(tool)) return 'error'
   if (kind === 'edit' && tool.status === 'ok' && tool.exitCode != null && tool.exitCode !== 0) return 'error'
   return tool.status
@@ -259,12 +284,19 @@ function toolFiles(input: unknown) {
     .filter((file): file is string => !!file)
 }
 
-/** «Редактирует 1 файл, выполняет 11 команд, использует 3 интеграции и читает 2 файла» (past tense once nothing runs). */
-export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', countsOnly = false): string {
+// Group explicit workspace writes by file without qualifying them as native editor events.
+function summaryKind(t: ToolCall): ToolKind {
+  const kind = toolKind(t)
+  if (kind !== 'mcp' || harnessMethod(t) !== 'workspace_ops' || !pathOf(t.input)) return kind
+  const action = obj(t.input).action
+  return action === 'write' || action === 'replace' ? 'edit' : kind
+}
+
+function toolGroups(msgs: Message[], cwd: string) {
   const count = new Map<ToolKind, Set<string>>()
   for (const m of msgs) {
     if (!m.tool) continue
-    const k = toolKind(m.tool)
+    const k = summaryKind(m.tool)
     const files = k === 'edit' || k === 'read' ? toolFiles(m.tool.input) : []
     const group = !files.length && (k === 'edit' || k === 'read') ? 'other' : k
     const bucket = count.get(group) ?? new Set<string>()
@@ -272,28 +304,129 @@ export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', coun
     else bucket.add(m.id)
     count.set(group, bucket)
   }
-  const order: ToolKind[] = countsOnly ? ['web', 'shell', 'read', 'edit', 'mcp', 'search', 'agent', 'other'] : Object.keys(WORDS) as ToolKind[]
-  const parts = order.filter((k) => count.has(k)).map((k) => {
-    const n = count.get(k)!.size
-    if (countsOnly) {
-      if (k === 'read' || k === 'edit') return `${k === 'read' ? 'чтение' : 'правка'} ${n} ${plural(n, ['файла', 'файлов', 'файлов'])}`
-      if (k === 'shell') return `${n} ${plural(n, ['команда', 'команды', 'команд'])}`
-      if (k === 'agent') return `${n} ${plural(n, ['субагент', 'субагента', 'субагентов'])}`
-      return `${n} ${plural(n, WORDS[k].noun)}`
-    }
-    return `${running ? WORDS[k].now : WORDS[k].past} ${n} ${plural(n, WORDS[k].noun)}`
-  })
+  return count
+}
+
+function joinSummary(parts: string[], countsOnly = false) {
   const text = countsOnly ? parts.join(' · ') : parts.length > 1 ? `${parts.slice(0, -1).join(', ')} и ${parts[parts.length - 1]}` : parts[0] ?? ''
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
+export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', countsOnly = false): string {
+  const count = toolGroups(msgs, cwd)
+  const order: ToolKind[] = countsOnly ? ['web', 'shell', 'read', 'edit', 'mcp', 'search', 'agent', 'other'] : Object.keys(WORDS) as ToolKind[]
+  const parts = order.filter((k) => count.has(k)).map((k) => {
+    const n = count.get(k)!.size
+    if (countsOnly) return k === 'mcp' ? `${n} ${plural(n, WORDS[k].noun)}` : runPhrase(k, n, false, true)
+    return `${running ? WORDS[k].now : WORDS[k].past} ${n} ${plural(n, WORDS[k].noun)}`
+  })
+  return joinSummary(parts, countsOnly)
+}
+
 const SERVER_NAMES: Record<string, string> = { onework: 'onework', github: 'GitHub', gitlab: 'GitLab', context7: 'Context7' }
-const serverName = (s: string) => SERVER_NAMES[s.toLowerCase()] ?? s.charAt(0).toUpperCase() + s.slice(1)
+const serverName = (s: string) => Object.hasOwn(SERVER_NAMES, s.toLowerCase()) ? SERVER_NAMES[s.toLowerCase()] : s.charAt(0).toUpperCase() + s.slice(1)
 
 /** mcp__playwright__browser_click → Playwright / browser_click; harness.worker_start → Harness / worker_start */
 export function mcpParts(name: string): [string, string] {
   const m = /^mcp__(.+?)__(.+)$/.exec(name) ?? /^([\w-]+)\.([\w-]+)$/.exec(name)
   return m ? [serverName(m[1]), m[2]] : ['', name]
+}
+
+// Old transcripts carry only the name. Never hide a call on conflicting identities.
+export function harnessMethod(tool: Pick<ToolCall, 'name' | 'mcpCall' | 'mcpIdentityConflict'>): string {
+  if (tool.mcpIdentityConflict) return ''
+  const method = harnessDisplayMethod(tool.mcpCall || tool.name)
+  return tool.mcpCall && tool.name !== 'tool' && harnessDisplayMethod(tool.name) !== method ? '' : method
+}
+
+const workspaceActions = new Map([
+  ['write', 'Запись файла'], ['replace', 'Правка файла'], ['mkdir', 'Создание папки'], ['remove', 'Удаление файла'],
+  ['copy', 'Копирование файла'], ['artifact_copy', 'Копирование результата'], ['export', 'Экспорт файла'],
+  ['zip_extract', 'Распаковка архива'], ['keep', 'Сохранение файла'], ['save_result', 'Сохранение результата'],
+  ['check_start', 'Запуск проверки'], ['check_wait', 'Результат проверки'], ['check_status', 'Состояние проверки'],
+  ['verify_files', 'Проверка файлов'], ['request_output', 'Выбор папки результатов'],
+])
+const harnessActions = new Map([
+  ['worker_inspect', 'Проверка состояния исполнителя'], ['worker_done', 'Отчёт исполнителя'],
+  ['worker_retry', 'Повторный запуск исполнителя'], ['worker_stop', 'Остановка исполнителя'],
+  ['submit_plan', 'Передача плана'], ['revise_plan', 'Уточнение плана'], ['retry_plan_nodes', 'Повтор шагов плана'],
+  ['task_create', 'Создание задачи'], ['task_update', 'Обновление задачи'], ['set_test_policy', 'Настройка проверок'],
+  ['assess_work', 'Оценка задачи'], ['worktree_claim', 'Резервирование файлов'], ['worktree_peers', 'Проверка резервов'],
+  ['mcp_call', 'Обращение к интеграции'], ['mcp_enable', 'Подключение интеграции'], ['workflow_skill', 'Выбор навыка'],
+  ['workflow_procedure', 'Выбор процедуры'], ['workflow_read_source', 'Чтение источника'], ['workflow_prepare', 'Подготовка работы'],
+  ['workflow_begin_verify', 'Начало проверки'], ['workflow_verify', 'Проверка результата'], ['workflow_verify_report', 'Отчёт о проверке'],
+])
+
+export function harnessActionLabel(method: string, input?: unknown) {
+  if (method === 'workspace_ops') return workspaceActions.get(String(obj(input).action)) ?? 'Работа с файлами'
+  return harnessActions.get(method) ?? 'Действие агента'
+}
+
+const finished: Record<ToolKind, [string, string]> = {
+  edit: ['изменён', 'изменено'], read: ['прочитан', 'прочитано'],
+  shell: ['выполнена', 'выполнено'], mcp: ['использована', 'использовано'],
+  agent: ['запущен', 'запущено'], search: ['выполнен', 'выполнено'],
+  web: ['выполнен', 'выполнено'], other: ['использован', 'использовано'],
+}
+
+function runPhrase(kind: ToolKind, n: number, active: boolean, neutral: boolean) {
+  const [one, many] = finished[kind]
+  const verb = active ? kind === 'mcp' ? 'использует' : WORDS[kind].now : plural(n, [one, many, many])
+  const action = active && !neutral
+  const noun = kind === 'shell' ? plural(n, [action ? 'команду' : 'команда', 'команды', 'команд'])
+    : kind === 'mcp' ? plural(n, [action ? 'интеграцию' : 'интеграция', 'интеграции', 'интеграций'])
+      : kind === 'agent' && !action ? plural(n, ['субагент', 'субагента', 'субагентов'])
+        : plural(n, WORDS[kind].noun)
+  if (neutral && (kind === 'edit' || kind === 'read')) {
+    return `${kind === 'edit' ? 'правка' : 'чтение'} ${n} ${plural(n, ['файла', 'файлов', 'файлов'])}`
+  }
+  return (neutral ? '' : verb + ' ') + n + ' ' + noun
+}
+
+function runPreview(tool: ToolCall | undefined) {
+  if (!tool || tool.mcpIdentityConflict) return ''
+  const kind = toolKind(tool)
+  if (kind === 'shell') return shellPreview(tool.bgShell?.command ?? tool.input ?? tool.displayInput, true)
+  if (kind !== 'mcp') return ''
+  const [server, method] = mcpParts(tool.mcpCall || tool.name)
+  if (!server || server.toLowerCase() === 'harness' || ![server, method].every(part => /^[\w.-]+$/.test(part))) return ''
+  return safeToolText(server + ' / ' + method).slice(0, 100)
+}
+
+/** The last visible group stays in the present tense between calls. No output is used as a preview. */
+export function toolRunHeader(msgs: Message[], live: boolean, growing: boolean, cwd = '') {
+  const groups = toolGroups(msgs, cwd)
+  const neutral = new Set<ToolKind>()
+  const pendingShells: BackgroundShell[] = []
+  let liveCalls = 0, failed = 0, uncertain = 0, skipped = 0, cancelled = 0
+  let current: ToolCall | undefined, last: ToolCall | undefined
+  for (const { tool } of msgs) {
+    if (!tool) continue
+    last = tool
+    const bg = tool.bgShell
+    if (bg) {
+      const state = backgroundStatus(bg)
+      if (state === 'running') pendingShells.push(bg)
+      else if (state === 'stopped') cancelled++
+      else if (state === 'error') { failed++; continue }
+      else if (state === 'unknown') uncertain++
+      else continue
+    } else if (missingToolResult(tool, live)) uncertain++
+    else if (tool.status === 'skipped') skipped++
+    else if (tool.status === 'running') { liveCalls++; current = tool; continue }
+    else if (toolStatus(tool) === 'error') {
+      failed++
+      if (toolKind(tool) === 'shell') continue
+    } else continue
+    neutral.add(summaryKind(tool))
+  }
+  const kind = groups.size === 1 ? groups.keys().next().value : undefined
+  const active = growing || liveCalls > 0
+  const summary = joinSummary([...groups].map(([key, ids]) => runPhrase(key, ids.size, active, neutral.has(key))))
+  const counts = groups.size > 1 ? [...groups].map(([key, ids]) => ({ key, count: ids.size })) : []
+  const compact = counts.map(({ key, count }) => runPhrase(key, count, false, true)).join(' · ')
+  const preview = runPreview(current ?? (active || kind === 'shell' ? last : undefined))
+  return { kind, summary, compact, counts, preview, liveCalls, failed, uncertain, skipped, cancelled, pendingShells }
 }
 
 /** Icon and one human line for a step: «Прочитано routes.js», «Изменено x.ts +3 −1», the command, «Поиск *.ts», «Playwright / click». */

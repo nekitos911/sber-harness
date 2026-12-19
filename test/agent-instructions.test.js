@@ -38,12 +38,21 @@ test('the capability hint depends only on access and publishes no connection nam
   assert.equal(capabilityHint(access), '');
 });
 
+test('Git planning keeps fast-forward publication separate from merging', () => {
+  const preamble = buildAgentInstructions({ role: 'coordinator' }, { canPrepareGit: true });
+  assert.ok(preamble.includes('git push') && preamble.includes('без --ff-only'));
+});
+
 test('a direct question gets read-only instructions without scheduling a plan', () => {
   const prompt = buildAgentInstructions({ routingId: 'r', role: 'coordinator', readOnly: true },
     { hints: 'docs/format.md', route: { id: 'r', strategy: 'direct' } });
   assert.match(prompt, /чтение/);
   assert.match(prompt, /docs\/format\.md/);
   assert.doesNotMatch(prompt, /submit_plan|worker_start|workflow_prepare/);
+  const check = buildAgentInstructions({ routingId: 'r', role: 'coordinator', readOnly: true },
+    { procedures: true, route: { id: 'r', strategy: 'direct' } });
+  assert.match(check, /workflow_procedure.*verify/);
+  assert.doesNotMatch(check, /submit_plan|worker_start|workflow_prepare/);
 });
 
 test('a verifier receives the evidence protocol and a researcher gets no write instructions', () => {

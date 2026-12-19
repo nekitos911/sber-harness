@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
-import { authorizesInvestigationEdit, executionChoice, investigationRequest, sddAddresses, writeSddDocument } from '../server/workflow-intent.js';
+import { authorizesInvestigationEdit, executionChoice, investigationRequest, prepareTextWorkflow, sddAddresses, writeSddDocument } from '../server/workflow-intent.js';
 import { initializeOpenSpecFixtureProject, installOpenSpecFixture } from './fixtures/synthetic-openspec.js';
 
 const URL = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
@@ -216,6 +216,72 @@ test('same installed task template is used by Home, board and typed slash withou
     assert.equal(actual.includes('TEAM COMMAND'), res === slash);
     assert.doesNotMatch(actual, /INSTALLED APPLY|WRONG COPY/);
   }
+});
+
+test('ссылка на готовый SDD не разрешает создание документа или изменение его требований', () => {
+  const config = { defaultAgent: 'dev', agents: { dev: { launcher: 'gigacode' } } };
+  const prepare = text => prepareTextWorkflow({ config, opts: {}, text, cwd: process.cwd(), workspaces: [] })?.workflow;
+  assert.equal(prepare('Напиши SDD по существующему коду в docs/ledger.md')?.intent, 'draft-sdd');
+  assert.equal(prepare('Реализуй по SDD: docs/ledger.md')?.requiredSource, 'docs/ledger.md');
+  for (const text of ['Напиши код по SDD: docs/ledger.md', 'По SDD openspec/changes/ledger-net напиши код',
+    'Синхронизируй код и SDD', 'Сверь реализацию с SDD: docs/ledger.md, ничего не меняй']) {
+    assert.notEqual(prepare(text)?.intent, 'draft-sdd', text);
+  }
+  for (const text of ['Напиши код по SDD: docs/ledger.md?', 'Объясни, как написать код по SDD',
+    'По SDD проверь код, не меняй файлы', 'Не пиши код по SDD', 'Синхронизируй код и SDD',
+    'По SDD docs/ledger.md не пиши код', 'Напиши пример запроса «Напиши код по SDD»',
+    '> Напиши код по SDD: docs/ledger.md', 'Напиши код по описанию, без SDD']) {
+    assert.notEqual(prepare(text)?.intent, 'implement-sdd', text);
+  }
+});
+
+test('процедуры по готовому SDD доступны из обычного чата без выбора действия по глаголу', async t => {
+  const { h, alpha, root, open, prompt, state, tool } = await setup(t);
+  fs.writeFileSync(path.join(h.srv.config.agents.fixture.commandsDir, 'opsx-verify.md'), 'VERIFY LOCAL');
+  fs.writeFileSync(path.join(alpha.path, 'openspec', 'changes', 'chosen', 'proposal.md'), 'existing');
+  for (const [where, request] of [[alpha, 'Напиши код по SDD openspec/changes/chosen и проверь результат.'],
+      [alpha, 'Нужна реализация договора из openspec/changes/chosen с проверкой всех условий.'],
+      [root, 'Выполни требования для alpha из openspec/changes/chosen.']]) {
+    const result = await open({ cwd: where.path, workspaceId: where.id, prompt: request + ' #hang 30000' });
+    assert.equal(result.status, 200);
+    const id = result.body.id;
+    const actual = await prompt(id);
+    assert.ok(actual.includes(request));
+    assert.notEqual((await state()).sessions.find(s => s.id === id).workflow?.intent, 'draft-sdd');
+    assert.match(actual, /include_procedures:true/);
+    assert.match(actual, /workflow_procedure/);
+    assert.doesNotMatch(actual, /INSTALLED PROPOSE|INSTALLED UPDATE/);
+    const seen = await tool(id, 'inspect_context', { include_procedures: true });
+    assert.equal(seen.status, 200, JSON.stringify(seen.body));
+    const { catalog } = seen.body.procedures;
+    if (where === root) {
+      assert.ok(!catalog.some(item => item.stage === 'apply'));
+    } else {
+      for (const stage of ['apply', 'verify']) {
+        const choices = catalog.filter(item => item.stage === stage && item.preferred);
+        assert.equal(choices.length, 1, JSON.stringify(catalog));
+        const { kind, name } = choices[0];
+        const selected = await tool(id, 'workflow_procedure', { stage, kind, name, change: 'chosen', delivery: 'inline' });
+        assert.equal(selected.status, 200, JSON.stringify(selected.body));
+        assert.equal(selected.body.execution, 'unconfirmed');
+        assert.equal(selected.body.change, 'chosen');
+        assert.ok(selected.body.text.includes(stage === 'apply' ? 'INSTALLED APPLY' : 'VERIFY LOCAL'));
+      }
+    }
+    await h.api('POST', '/api/sessions/' + id + '/stop', {});
+  }
+  assert.equal(fs.readFileSync(path.join(alpha.path, 'openspec', 'changes', 'chosen', 'proposal.md'), 'utf8'), 'existing');
+});
+
+test('сверка и синхронизация готового SDD показывают процедуры без автоматического изменения требований', async t => {
+  const { alpha, open, prompt, state } = await setup(t);
+  const text = 'Синхронизируй код и SDD openspec/changes/chosen и проверь результат.';
+  const { body } = await open({ cwd: alpha.path, workspaceId: alpha.id, prompt: text });
+  const actual = await prompt(body.id);
+  assert.equal((await state()).sessions.find(s => s.id === body.id).workflow?.intent, undefined);
+  assert.match(actual, /include_procedures:true/);
+  assert.match(actual, /workflow_procedure/);
+  assert.doesNotMatch(actual, /INSTALLED PROPOSE|INSTALLED UPDATE/);
 });
 
 test('ordinary first description and SDD implementation share the installed full-task, with exact text and one receipt', async (t) => {

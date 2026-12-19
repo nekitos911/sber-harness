@@ -109,6 +109,8 @@ export function gigaShellInput(calls, update) {
   if (status === 'completed') row.settled = true;
 }
 
+export const GIGA_LONG_CHECK = 'Длительные сборки и тесты с разрешённым shell запускай один раз через run_shell_command с is_background:true. Если схема поддерживает только run_in_background, используй его. Сохрани ID и лог, не запускай повторно. Проверь уточнения сразу после запуска и до следующей команды. Если других дел нет, закончи ход и дождись уведомления. Сверь статус, код выхода и отчёт до объявления успеха. Без отдельного поручения не меняй глобальные настройки для сборки.';
+
 export function gigaBackgroundFlag(input) {
   return input?.is_background === true && (input.run_in_background === undefined || input.run_in_background === true) ||
     input?.run_in_background === true && input.is_background === undefined;
@@ -142,6 +144,11 @@ const updateIdentity = new WeakMap();
 export function withProviderIdentity(event, meta) {
   if (meta) updateIdentity.set(event, { toolName: meta.toolName, serverId: meta.serverId, provenance: meta.provenance });
   return event;
+}
+
+export function hasExternalMcpServer(event) {
+  const server = updateIdentity.get(event)?.serverId;
+  return server !== undefined && server !== 'harness';
 }
 
 export function conflictingMcpIdentity(bound, event) {
@@ -252,7 +259,8 @@ export function normalize(o, state = {}) {
         else if (b?.type === 'tool_use') {
           const call = unwrapToolCall(b.name, b.input);
           const mcpCall = providerMcpName(b.name, b._meta);
-          body.push({ ...(mcpCall && { mcpCall }), type: 'tool_call', id: String(b.id ?? ''), name: call.name, input: call.input ?? {}, ...(b._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
+          body.push(withProviderIdentity({ ...(mcpCall && { mcpCall }), type: 'tool_call', id: String(b.id ?? ''), name: call.name,
+            input: call.input ?? {}, ...(b._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) }, b._meta));
         }
       }
       // the main agent's context after this step (a built-in sub-agent's steps are its own context)
@@ -296,7 +304,8 @@ export function normalize(o, state = {}) {
     case 'tool_use': {
       const call = unwrapToolCall(o.tool_name ?? o.name, o.parameters ?? o.input);
       const mcpCall = providerMcpName(o.tool_name ?? o.name, o._meta);
-      body.push({ ...(mcpCall && { mcpCall }), type: 'tool_call', id: String(o.tool_id ?? o.id ?? ''), name: call.name, input: call.input ?? {}, ...(o._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) });
+      body.push(withProviderIdentity({ ...(mcpCall && { mcpCall }), type: 'tool_call', id: String(o.tool_id ?? o.id ?? ''), name: call.name,
+        input: call.input ?? {}, ...(o._meta?.provenance === 'builtin' ? { provenance: 'builtin' } : {}) }, o._meta));
       break;
     }
     case 'tool_result':
@@ -1479,9 +1488,16 @@ const gigaCompression = {
 
 /** Some GigaCode versions report a completed ACP call and put its process status in the text envelope. */
 export function gigaShellExitCode(output, command) {
-  if (typeof command !== 'string' || !output.startsWith('Command: ')) return null;
-  const frame = /^Command: ([^\r\n]+)\r?\nDirectory: [^\r\n]+\r?\nOutput: [\s\S]*?\r?\nError: [\s\S]*?\r?\nExit Code: (-?\d+)\r?\nSignal: [^\r\n]+\r?\nProcess Group PGID: [^\r\n]+\s*$/.exec(output);
-  return frame && frame[1].trim() === command.trim() ? Number(frame[2]) : null;
+  return gigaShellFrame(output, command)?.exitCode ?? null;
+}
+
+export function gigaShellFrame(output, command) {
+  if (typeof command !== 'string' || typeof output !== 'string' || !output.startsWith('Command: ')) return null;
+  const frame = /^Command: ([^\r\n]+)\r?\nDirectory: ([^\r\n]+)\r?\nOutput: ([\s\S]*?)\r?\nError: ([\s\S]*?)\r?\nExit Code: (-?\d+)\r?\nSignal: ([^\r\n]+)\r?\nProcess Group PGID: [^\r\n]+\s*$/.exec(output);
+  return frame && frame[1].trim() === command.trim()
+    ? { exitCode: Number(frame[5]), output: frame[3], directory: frame[2],
+      error: frame[4] === '(none)' ? null : frame[4], signal: frame[6] === '(none)' ? null : frame[6] }
+    : null;
 }
 
 export function routedApprovalMode(mode) {

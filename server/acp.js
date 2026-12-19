@@ -3,7 +3,8 @@
 // (held until the user answers in the UI) and turns session/update notifications into the same events as headless.
 import fs from 'node:fs';
 import { ACP_POOL_DEFAULTS } from './config.js';
-import { commandName } from './command-tools.js';
+import { commandName, harnessDisplayMethod } from './command-tools.js';
+import { archiveTarget } from './check-policy.js';
 import { connectionKey } from './agent-connection.js';
 import { turnTokenUsage } from './token-usage.js';
 import path from 'node:path';
@@ -451,17 +452,18 @@ export function acpEvents(update) {
       return update.content?.type === 'text' ? [{ type: 'thought', text: update.content.text, delta: true }] : [];
     case 'tool_call': {
       if (typeof update.toolCallId !== 'string' || !update.toolCallId) return [];
-      const { name, input } = acpToolCall(update);
+      const { name: displayed, input } = acpToolCall(update);
+      const name = !update._meta?.toolName && harnessDisplayMethod(displayed) ? 'tool' : displayed;
       // a wrapper that has not named its tool yet: the card is «инструмент», not a call of ToolCall that hangs
       const known = name && name !== 'tool';
       const mcpCall = providerMcpName(update._meta?.toolName, update._meta);
       const execution = known && update.kind === 'execute' && update._meta?.provenance === 'builtin' &&
         update._meta.serverId === undefined && update._meta.toolName === name && /^(?!mcp__)[\w-]+$/i.test(name);
-      return [{ ...(mcpCall && { mcpCall }), type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool',
+      return [withProviderIdentity({ ...(mcpCall && { mcpCall }), type: 'tool_call', id: update.toolCallId, name: name || update.kind || 'tool',
         ...(execution && { execution: true }),
         input: known ? input : isEmptyInput(update.rawInput) ? null : update.rawInput,
         ...(mcpCall && !isEmptyInput(update.rawInput) && { mcpRawInput: true }),
-        ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }];
+        ...(delegationSource(name, update._meta?.provenance) === 'native' ? { provenance: 'builtin' } : {}) }, update._meta)];
     }
     case 'tool_call_update': {
       if (typeof update.toolCallId !== 'string' || !update.toolCallId) return [];
@@ -474,7 +476,7 @@ export function acpEvents(update) {
       // the call came with rawInput {} (announced before the model finished it); the real input follows in an update
       const call = acpToolCall(update);
       const named = update._meta?.toolName ? call.name : wrapperName(String(update.title ?? ''), null);
-      const name = named && named !== 'tool' && (update._meta?.toolName || /^mcp__/i.test(named)) ? named : null;
+      const name = named && named !== 'tool' && (update._meta?.toolName || /^mcp__/i.test(named) && !harnessDisplayMethod(named)) ? named : null;
       const input = !isEmptyInput(update.rawInput) ? update.rawInput :
         name ? update._meta?.toolName ? call.input : titleObject(String(update.title ?? '')) : null;
       const native = delegationSource(name, update._meta?.provenance) === 'native';
@@ -491,6 +493,10 @@ export function acpEvents(update) {
         out.push({ type: 'tool_result', id: update.toolCallId, output, isError: update.status === 'failed',
           ...(Array.isArray(update.content) && update.content.length > 1 && { resultBlocks: update.content }),
           ...(update.rawOutput && typeof update.rawOutput === 'object' ? { observation: update.rawOutput } : {}) });
+      }
+      if (!out.length && update.status === 'in_progress' &&
+          (update._meta?.serverId !== undefined || update._meta?.provenance !== undefined)) {
+        out.push({ type: 'tool_identity', id: update.toolCallId });
       }
       for (const event of out) withProviderIdentity(event, update._meta);
       return out;
@@ -946,7 +952,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         }
         if (!c.sessionId || params.sessionId !== c.sessionId || c.turn?.cancelling) return;
         if (c.expiredPromptSession === params.sessionId) return;
-        if (c.turn?.permissionTools && params.update) observePermissionTool(c.turn.permissionTools, params.update);
+        if (c.turn?.permissionTools && params.update && (c.turn.workspaceFence ||
+            params.update._meta?.toolName === 'run_shell_command' || c.turn.permissionTools.has(params.update.toolCallId))) {
+          observePermissionTool(c.turn.permissionTools, params.update);
+        }
         if (c.turn?.editorWrites?.size && ['completed', 'failed'].includes(params.update?.status)) {
           for (const [file, grant] of c.turn.editorWrites) {
             if (grant.id === params.update.toolCallId) c.turn.editorWrites.delete(file);
@@ -1005,13 +1014,18 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             const check = turn ? turn.skipTestCommand : o.ctx.skipTestCommand;
             const command = call.input?.command ?? call.input?.cmd;
             const policyDenied = shell && changesExecutionPolicy(command);
+            const change = shell ? archiveTarget(command) : null;
+            const announced = shell && turn?.permissionTools?.get(id)?.command;
+            const inconsistent = announced && announced !== command && (change != null || archiveTarget(announced) != null);
+            const archiveDenied = inconsistent || change != null && (!change || !turn?.archiveAllowed?.(change, command, call.input, id));
             const tests = shell && !policyDenied && check?.(command, id) === true;
             const yielding = turn?.yielding || (id && turn?.beforeNativeCall(id));
-            if (policyDenied || tests || yielding) {
+            if (policyDenied || archiveDenied || tests || yielding) {
               // Refuse the entire invocation before either full-access path
               // can grant it. Never rewrite a command or approve a fragment.
               const event = policyDenied ? { type: 'workspace_denied', id, tool: call.name, policy: 'execution' }
-                : { type: 'tool_skipped', id, name: call.name, input: call.input, tests };
+                : { type: 'tool_skipped', id, name: call.name, input: call.input, tests,
+                  ...(archiveDenied && { policy: 'archive' }) };
               if (turn) {
                 if (id) turn.permissionTools?.set(id, null);
                 turn.emit(event);
@@ -1387,7 +1401,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         stderrStart = Math.max(0, sizeOf(c.errFile));
         c.turn = {
           workspaceFence: !!o.ctx.session?.workspaceFence,
-          permissionTools: o.ctx.session?.workspaceFence ? new Map() : null,
+          permissionTools: new Map(),
           extraReadAuto: o.ctx.session?.atRoot && ['auto', 'auto-full', 'auto-edit'].includes(o.ctx.session?.delegatedApprovalMode),
           extraReadRoot(input) {
             if (!prompting || stop || this.cancelling || o.readOnly || o.ctx.acpRecovery) return null;
@@ -1412,6 +1426,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             catch { return false; }
           },
           skipTestCommand: (command, id) => !stop && o.ctx.skipTestCommand?.(command, id) === true,
+          archiveAllowed: (change, command, input, id) => prompting && !stop && !o.readOnly && !o.ctx.acpRecovery &&
+            o.ctx.archiveAllowed?.(change, command, input, id) === true,
           beforeNativeCall: id => prompting && !stop && o.ctx.beforeNativeCall?.(id) === true,
           externalMcpPermission: (server, name) => prompting && !stop && !o.readOnly && !o.ctx.acpRecovery && o.ctx.externalMcpPermission?.(server, name),
           rejectPermission() { res.permissionRejected = true; },
@@ -1428,6 +1444,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (prompting) tools?.observePermission(toolCall);
           },
           emit(ev, update) {
+            if (ev.type === 'tool_identity') return o.onEvent(ev); // not progress or a new operation
             if (this.compressionOnly) {
               if (ev.type === 'text') {
                 this.compressionText = ((this.compressionText || '') + ev.text).slice(0, 2048);

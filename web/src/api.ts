@@ -82,6 +82,8 @@ export async function api<T>(method: Method, path: string, body?: unknown, opts?
     }
     const background = method === 'GET' && path !== '/state' && !/^\/sessions\/[^/]+\/delivery\//.test(path)
     const result = await (background ? limitedRead(request, signal, opts?.visibleHistory) : request())
+    // A retired transcript response must not invalidate the current socket's credentials.
+    if (opts?.visibleHistory) signal?.throwIfAborted()
     res = result.response
     text = result.text
   } catch {

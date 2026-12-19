@@ -8,7 +8,7 @@ export type Filter = 'all' | Cat | 'blocked' | 'archive'
 export type GroupBy = 'project' | 'status' | 'none'
 
 const CAT: Record<VisualState, Cat> = {
-  waiting_answer: 'you', waiting_permission: 'you', auth: 'you', interrupted: 'you',
+  waiting_answer: 'you', waiting_permission: 'you', auth: 'you', interrupted: 'you', plan_incomplete: 'you', turn_incomplete: 'you',
   error: 'fail', exited: 'fail',
   queued: 'run', running: 'run', starting: 'run', stalled: 'run',
   idle: 'done', done: 'done', stopped: 'done', terminal: 'done',

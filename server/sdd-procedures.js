@@ -143,8 +143,19 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
       }
       observations.push(fact);
     }
+    // Discovery already orders by project and profile. Pick only after access filtering.
+    const offered = new Set();
     return { change, sourceMessageId: userRequest(s)?.id ?? null, observations,
-      catalog: entries.map(({ stage, kind, name }) => ({ stage, kind, name, access: access(stage) })) };
+      instruction: 'По цели поручения выбери доступный этап. Для реализации нужен apply, для сверки кода — verify, validate проверяет только спецификацию. ' +
+        'Если процедура не назначена, выбери preferred и передай в workflow_procedure только stage, kind, name и точный change. ' +
+        'Для переноса принятых изменений в основные спецификации (sync) и архива нужен отдельный запрос и source_message_id. ' +
+        'После sync изменение остаётся активным. Не запускай archive для синхронизации, даже временно. ' +
+        'При неясности уточни цель и источник. Уважай needs_user и blocked. Выполни invocation или text и подтверди результат.',
+      catalog: entries.map(({ stage, kind, name }) => {
+        const preferred = !offered.has(stage);
+        offered.add(stage);
+        return { stage, kind, name, access: access(stage), preferred };
+      }) };
   }
 
   function select(s, args) {
@@ -179,16 +190,30 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
       m.command.name === name && m.command.text === text && m.runInfo);
     const same = prior && prior.base.digest === hash && prior.base.change === base.change &&
       prior.scope.rootIdentity === scope.rootIdentity && prior.scope.changeIdentity === scope.changeIdentity;
-    if (args.delivery !== 'inline' && (same || supplied)) return { ...base, state: 'already_delivered' };
+    if (args.delivery !== 'inline' && (same || supplied && mode !== 'lifecycle')) return { ...base, state: 'already_delivered' };
     const advertised = kind === 'skill' ? s.providerTools?.turn === s.turnCount && s.providerTools.skill
       : s.providerCommands?.turn === s.turnCount && s.providerCommands.names.some(n => n === name || n === '/' + name);
     const channel = !scope.workspaceId && allowed.native && advertised && args.delivery !== 'inline' ? 'invocation' : 'inline';
     const before = same ? prior.before : mode === 'lifecycle' && lifecycleSnapshot(scope, stage);
-    items.set(key, { base, scope, before, channel, offset: sessions.messages(s.id).length });
+    items.set(key, { base, scope, before, channel, offset: sessions.messages(s.id).length, source: args.source_message_id });
+    if (supplied && args.delivery !== 'inline') return { ...base, state: 'already_delivered' };
     if (channel === 'invocation') return { ...base, state: 'invocation',
       invocation: kind === 'skill' ? invocation : { command: [invocation.command, scope.changeId].filter(Boolean).join(' ') } };
     const expanded = kind === 'command' && documentProcedurePrompt(resource, scope.changeId ?? '', '', options.agentCfg.expandCommands !== false);
     return { ...base, state: 'inline', text: expanded?.method === 'expanded-command' ? expanded.prompt : text };
   }
-  return { inspect, select };
+  function archiveAllowed(s, change, command, beforeRun) {
+    if (!change || s.stopping || s.interrupted || s.startBlocked || !sessions.isRunning(s.id)) return false;
+    const source = userRequest(s);
+    if (!source || context(s).access('archive') !== 'lifecycle') return false;
+    if (source.turn === s.turnCount && source.requestText.trim() === command.trim()) return true;
+    for (const entry of currentTurn(s).values()) {
+      if (entry.source !== source.id || entry.base.stage !== 'archive' ||
+          entry.base.change !== change || entry.base.cwd !== s.cwd) continue;
+      // The exact directory must still exist before granting execution. It can move during a real archive.
+      if (!beforeRun || lifecycleSnapshot(entry.scope, 'archive').active) return true;
+    }
+    return false;
+  }
+  return { inspect, select, archiveAllowed };
 }

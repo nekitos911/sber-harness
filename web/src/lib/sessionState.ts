@@ -2,6 +2,7 @@ import type { Session, SessionPlan } from '../types'
 
 /** What a session is doing, as the UI shows it: every state has its own icon, colour and words. */
 export type VisualState =
+  | 'plan_incomplete' | 'turn_incomplete'
   | 'waiting_answer' | 'waiting_permission' | 'stalled' | 'auth' | 'queued' | 'starting' | 'running' | 'interrupted' | 'error' | 'stopped' | 'done' | 'exited' | 'terminal' | 'idle'
 
 export type IndicatorState = VisualState | 'kids' | 'unknown' | 'verifying' | 'reported' | 'dependency' | 'blocked'
@@ -18,10 +19,26 @@ export function answerWaitLabel(s: Pick<Session, 'waitingFor' | 'waitingForCoord
   return compact ? 'Ждёт координатора' : 'На паузе · ждёт ответа координатора'
 }
 
-type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait' | 'turnCount' | 'incompleteTurn' | 'incompleteReason'>>
+type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session,
+  'deferredQuestionCount' | 'phase' | 'waitingFor' | 'stalled' | 'interrupted' | 'executionQueued' | 'startWait' |
+  'turnCount' | 'incompleteTurn' | 'incompleteReason' | 'lastAcpTurn' | 'transport' | 'pid' | 'turnClosing' |
+  'planProgress' | 'planOpen' | 'planNudged' | 'orchestrationPlan' | 'errorKind' | 'acpRecovery' | 'startBlocked' |
+  'workerLiveness' | 'openQuestionCount' | 'report' | 'stopping' | 'parentId' | 'plan'>>
+
+export const incompleteState = (state: VisualState) => state === 'plan_incomplete' || state === 'turn_incomplete'
+
+// Old records do not distinguish a stale checklist from a failed operation. Name only the incomplete turn.
+function legacyOpenPlan(s: StateInput) {
+  const { lastAcpTurn: acp, planProgress: plan, orchestrationPlan: team } = s
+  return s.incompleteReason == null && !s.parentId && !s.plan && s.transport === 'acp' && !s.pid && !s.phase &&
+    !s.turnClosing && !s.stopping && acp?.turn === s.turnCount && acp?.stopReason === 'end_turn' && !acp.httpStatus &&
+    plan && !plan.legacy && !plan.needsReview && plan.turn < acp.turn && !!s.planOpen?.length &&
+    plan.steps.some(step => step.status === 'pending' || step.status === 'in_progress') && s.planNudged === s.planOpen.join('\n') &&
+    team && isSettledTeamPlan(team) && team.nodes.every(n => n.state === 'accepted' && !n.mcpRequirements?.some(f => f.verdict === 'failed'))
+}
 
 export function missingReply(s: StateInput) {
-  if (s.incompleteReason === 'plan_review') return
+  if (s.incompleteReason !== 'file_arguments' && s.incompleteReason !== 'tool_error') return
   return s.status === 'idle' && s.incompleteTurn != null && s.turnCount === s.incompleteTurn &&
     !s.waitingFor && !s.interrupted && !s.executionQueued && !s.startWait ? s.incompleteReason : undefined
 }
@@ -38,7 +55,16 @@ export function sessionVisualState(s: StateInput): VisualState {
   if (s.interrupted) return 'interrupted' // a restart cut its turn: resumable from the recovery dialog
   if (s.status === 'error' || s.status === 'failed') return 'error'
   if (s.status === 'stopped') return 'stopped'
-  if (s.status === 'idle' && s.incompleteTurn != null && s.incompleteTurn === s.turnCount && s.incompleteReason !== 'plan_review') return 'error'
+  if (s.status === 'idle' && s.incompleteTurn != null && s.incompleteTurn === s.turnCount && s.incompleteReason !== 'plan_review') {
+    if (s.workerLiveness?.state === 'lost') return 'interrupted'
+    if (s.workerLiveness?.state === 'unverifiable' || s.errorKind || s.acpRecovery || s.startBlocked ||
+      s.report && s.report.status !== 'done') return 'error'
+    if (s.incompleteReason === 'plan_incomplete' || s.incompleteReason === 'turn_incomplete' || legacyOpenPlan(s)) {
+      if (s.openQuestionCount || s.deferredQuestionCount) return 'waiting_answer'
+      return s.incompleteReason === 'plan_incomplete' ? 'plan_incomplete' : 'turn_incomplete'
+    }
+    return 'error'
+  }
   if (s.deferredQuestionCount) return 'waiting_answer'
   if (s.status === 'done') return 'done'
   if (s.status === 'exited') return 'exited'
@@ -58,6 +84,7 @@ export function sessionIndicatorState(s: StateInput & Pick<Partial<Session>, 'op
 }
 
 export const STATE_LABEL: Record<VisualState, string> = {
+  plan_incomplete: 'План не завершён', turn_incomplete: 'Ход не завершён',
   waiting_answer: 'ждёт ответа', waiting_permission: 'ждёт разрешения', stalled: 'нет вывода', auth: 'нужен вход', starting: 'запуск', running: 'работает',
   queued: 'в очереди', interrupted: 'ход прерван', error: 'ошибка', stopped: 'остановлен', done: 'агент завершил работу', exited: 'завершён', terminal: 'запущен', idle: 'ответил',
 }
@@ -181,6 +208,7 @@ const SUMMARY: [VisualState[], (n: number) => string][] = [
   [['waiting_permission'], (n) => (n === 1 ? 'ждёт разрешения' : 'ждут разрешения')],
   [['auth'], () => 'нужен вход'],
   [['stalled'], () => 'без вывода'],
+  [['plan_incomplete', 'turn_incomplete'], n => n === 1 ? 'требует внимания' : 'требуют внимания'],
   [['error'], (n) => (n % 10 === 1 && n % 100 !== 11 ? 'ошибка' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 'ошибки' : 'ошибок')],
   [['running', 'starting'], (n) => (n === 1 ? 'работает' : 'работают')],
   [['queued'], () => 'в очереди'],

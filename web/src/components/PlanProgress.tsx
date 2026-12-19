@@ -142,7 +142,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const native = useMemo(() => nativePlan(owner, connected), [owner, connected])
   const team = groups.length > 0
   const settled = !!plan && isSettledTeamPlan(plan)
-  const primaryTeam = team && (!settled || !native)
+  const primaryTeam = team && (!settled || !native || native.alongsideTeam)
   const original = useMemo(() => {
     if (team || !request) return ''
     const { text } = splitAttachments(request.displayText || request.text)
@@ -160,7 +160,8 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const Icon = alert === 'error' ? TriangleAlert : alert === 'ask' ? MessageCircle : alert === 'unknown' ? Clock : primaryTeam ? ListTree : ListChecks
   const teamLabel = settled ? 'Прошлый план команды' : 'План команды'
   const label = primaryTeam ? teamLabel : 'План GigaCode'
-  const pastCaption = groups.some(group => group.key === 'failed') || findings ? 'Прошлый план с ошибками' : 'Прошлый план'
+  const pastCaption = groups.some(group => group.key === 'failed') || findings ? 'Прошлый план с ошибками'
+    : native?.alongsideTeam ? 'Команда · ' + summary.progress : 'Прошлый план'
   const preview = [status, current].filter(Boolean).join(' · ')
   const goal = team && live && open ? safeToolText(task || (request && taskText(splitAttachments(request.displayText || request.text).text)) || owner?.title || '') : ''
   const goalHeadline = planHeadline(plainInline(goal))
@@ -199,10 +200,12 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   </>}>{open && content}</Disclosure>
   return <>
     <Button ref={anchor} size="sm" variant="ghost" className="chat-activity-toggle plan-trigger" data-alert={alert} data-native={!primaryTeam || undefined}
-      aria-label={[primaryTeam && settled ? pastCaption : label, progress, preview].filter(Boolean).join(' · ')}
+      aria-label={[primaryTeam && settled ? pastCaption : label, native?.alongsideTeam ? 'План ведущего · ' + native.progress : progress, preview].filter(Boolean).join(' · ')}
       aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}
       tip={open ? undefined : preview || undefined}>
-      <Icon aria-hidden /><span>{primaryTeam && settled ? pastCaption : 'План'}</span>
+      <Icon aria-hidden /><span>{native?.alongsideTeam && plan && !findings
+        ? `Команда ${accepted}/${plan.nodes.length} · У ведущего осталось ${native.remaining}`
+        : primaryTeam && settled ? pastCaption : 'План'}</span>
       {!(primaryTeam && settled) && <span className="plan-count num">{primaryTeam && plan ? `${accepted} из ${plan.nodes.length}` : native?.count}</span>}
       <ChevronUp aria-hidden className="chat-activity-chevron" />
     </Button>

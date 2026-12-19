@@ -3,8 +3,11 @@ import { test } from 'node:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { failedMutation, mutationTool, recordGitResult } from '../server/turn-mutations.js';
+import { failedMutation, mutationTool, recordGitResult, recordedOptionRetry } from '../server/turn-mutations.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { createStore } from '../server/store.js';
+import { createSessions, settledTool } from '../server/sessions.js';
+import { loadConfig } from '../server/config.js';
 
 const provider = fileURLToPath(new URL('./fixtures/git-retry.mjs', import.meta.url));
 const failedCommit = ['git add -A && git commit -F - <<"EOF"\nОписание\nEOF', 1];
@@ -97,6 +100,168 @@ for (const transport of ['acp', 'headless']) test(transport + ': CI lookup refus
   assert.equal(after.queued, 0);
   assert.ok(!after.interrupted && !after.startBlocked);
   assert.equal((await api('GET', route + '/messages')).body.filter(m => m.clientMessageId === next.clientMessageId).length, 1);
+});
+
+// Captured from Git for Windows with transport restricted to a local repository.
+const usageError = readFileSync(new URL('./fixtures/git.push-unknown-option.txt', import.meta.url), 'utf8');
+const refspec = 'origin work/review:refs/heads/work/target';
+const invalidPublish = 'git push --ff-only ' + refspec;
+const invalidResult = { type: 'shell_result', version: 1, exitCode: 129, output: usageError, signal: null, truncated: false };
+
+test('a command rejected by git push before dispatch never parks the next message', async t => {
+  const { session, receipt, messages, state, api } = await attempt(t, 'acp', [
+    [invalidPublish, 129, 'run_shell_command', invalidResult], ['git push ' + refspec, 0],
+    ['git add -A && git commit -m "docs"', 0], ['git push ' + refspec, 0], status,
+  ]);
+  assert.equal(session.interrupted?.reason, undefined);
+  assert.equal(receipt.state, 'completed');
+  assert.equal(messages.filter(m => m.tool?.status === 'error').length, 1);
+  const route = '/api/sessions/' + session.id;
+  const next = { text: 'Проверь тесты', deliveryMode: 'queue', clientMessageId: 'after-option-error' };
+  const send = () => api('POST', route + '/messages', next);
+  assert.equal((await send()).status, 200);
+  await waitFor(async () => (await api('GET', route + '/delivery/' + next.clientMessageId)).body.receipt?.state === 'completed');
+  assert.equal((await send()).body.receipt.state, 'completed');
+  assert.equal((await state()).turnCount, 2);
+  assert.equal((await state()).queued, 0);
+  assert.equal((await api('GET', route + '/messages')).body.filter(m => m.clientMessageId === next.clientMessageId).length, 1);
+});
+
+function oldPushRows(id) {
+  const cmd = 'git push ' + refspec + ' && git ls-remote origin refs/heads/work/target refs/heads/develop';
+  const base = { sessionId: id, turn: 3, at: 1, text: '' };
+  const frame = (call, code, output) =>
+    'Command: ' + call + '\nDirectory: project\nOutput: ' + output + '\nError: (none)\nExit Code: ' + code +
+    '\nSignal: (none)\nProcess Group PGID: (none)';
+  const step = (key, at, command, exitCode, output) => ({
+    ...base, id: key, at, kind: 'tool', text: 'run_shell_command',
+    tool: { id: key, name: 'run_shell_command', execution: true, input: { command, directory: 'project' },
+      status: exitCode === 0 ? 'ok' : 'error', exitCode, durationMs: 120, output: frame(command, exitCode, output) },
+  });
+  return [
+    { ...base, id: 'human', kind: 'user', text: 'Publish', from: 'user', clientMessageId: 'original-001', queueId: 'q-old', deliveryState: 'completed' },
+    step('inspect', 5, 'git show HEAD:missing.md', 128, 'missing file'),
+    step('denied', 201, invalidPublish, 129, usageError),
+    step('corrected', 400, cmd, 0, 'updated'),
+    step('docs', 800, 'git add docs.md && git commit -m "docs" && ' + cmd, 0, 'updated'),
+    { ...base, id: 'done', kind: 'assistant', at: 1000, text: 'Finished' },
+    { ...base, id: 'review', kind: 'system', systemInfo: 'operation-review', at: 1010 },
+  ];
+}
+
+test('restart releases only confirmed option refusals and delivers the existing queued message once', { timeout: 30000 }, async t => {
+  const dir = tmpDir();
+  const config = loadConfig({ root: dir, configFile: fileURLToPath(new URL('../harness.config.json', import.meta.url)),
+    dataDir: dir, overrides: { defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, recovery: { autoResume: true },
+      agents: { mock: { transport: 'acp', modelsDiscovery: null, userHooks: false, command: [process.execPath, provider], env: { TEST_TOOL_STEPS: '[]' } } } } });
+  let store, sessions;
+  const start = () => {
+    store = createStore(dir);
+    sessions = createSessions({ store, config, bus: { send() {} }, getUrl: () => '', issueAgentToken: () => 'fixture' });
+  };
+  start();
+  t.after(async () => { await sessions.close(); store.close(); rmrf(dir); });
+  const cases = ['queued', 'empty', 'timeout', 'mismatch', 'extra', 'no-answer', 'lost', 'other-turn', 'unconfirmed', 'overlap',
+    'unfinished', 'incomplete', 'stopped', 'receipt-stopped', 'duplicate', 'error-text'];
+  const chats = new Map();
+  for (const mode of cases) {
+    const { id } = await sessions.create({ cwd: dir });
+    chats.set(mode, id);
+    const s = store.db.sessions.find(row => row.id === id);
+    Object.assign(s, { transport: 'acp', turnCount: 3, status: 'error', errorKind: 'turn',
+      lastAcpTurn: { turn: mode === 'other-turn' ? 2 : 3, stopReason: 'end_turn', toolCalls: 4 },
+      interrupted: { at: 1010, reason: 'unknown_result', lastActivity: 'run_shell_command ' + invalidPublish } });
+    const rows = oldPushRows(id);
+    if (mode === 'timeout') rows[2].tool.output = 'connection lost';
+    if (mode === 'mismatch') rows[3].tool.input.directory = 'elsewhere';
+    if (mode === 'extra') rows[1].tool.input.command = 'git push origin other';
+    if (mode === 'no-answer') rows[5].text = '';
+    if (mode === 'overlap') rows[3].at = 260;
+    if (mode === 'unconfirmed') rows[4].tool.unconfirmed = true;
+    if (mode === 'unfinished') rows[4].tool = settledTool({ id: 'docs', name: 'write_file', status: 'running', input: { path: 'report.md' } });
+    if (mode === 'incomplete') Object.assign(s, { incompleteTurn: 3, incompleteReason: 'file_arguments' });
+    if (mode === 'stopped') rows[0].turnOutcome = 'stopped_by_user';
+    if (mode === 'duplicate') rows[3].tool.output = rows[3].tool.output.replace('Error: (none)',
+      'Error: (none)\nExit Code: 1\nSignal: SIGTERM\nProcess Group PGID: 1\nError: (none)');
+    if (mode === 'error-text') rows[3].tool.output = rows[3].tool.output.replace('Error: (none)', 'Error: timeout');
+    for (const m of rows) store.putMessage(id, m);
+    (store.db.deliveryBySession ??= {})[id] = { 'm:original-001': {
+      id: 'q-old', clientMessageId: 'original-001', state: mode === 'lost' ? 'unknown_delivery' : 'completed', at: 1,
+    } };
+    if (mode === 'receipt-stopped') store.db.deliveryBySession[id]['m:original-001'].turnOutcome = 'stopped_by_user';
+    if (mode === 'queued') sessions.deliver(id, { from: 'user', clientMessageId: 'next-001', deliveryMode: 'queue', text: 'New work' });
+  }
+  await sessions.close(); store.close();
+  start();
+  await sessions.resumeRuns();
+  const record = mode => store.db.sessions.find(row => row.id === chats.get(mode));
+  assert.equal(record('empty').status, 'idle');
+  assert.equal(record('empty').turnCount, 3);
+  assert.ok(!record('queued').interrupted);
+  for (const mode of cases.slice(2)) assert.equal(record(mode).interrupted?.reason, 'unknown_result', mode);
+  const id = chats.get('queued');
+  await waitFor(() => sessions.readDelivery(id, 'next-001')?.receipt.state === 'completed');
+  assert.equal(record('queued').turnCount, 4);
+  assert.equal(record('queued').queue.length, 0);
+  assert.equal(store.messages(id).filter(m => m.clientMessageId === 'next-001').length, 1);
+  assert.equal(store.messages(id).filter(m => m.tool?.id === 'denied' && m.tool.status === 'error').length, 1);
+});
+
+test('legacy push evidence is tied to a single branch, process and time interval', () => {
+  const rows = oldPushRows('legacy');
+  const replaceRetry = (from, to) => {
+    const changed = structuredClone(rows);
+    const retry = changed[3].tool;
+    retry.input.command = retry.input.command.replace(from, to);
+    retry.output = retry.output.replace(from, to);
+    return changed;
+  };
+  assert.equal(recordedOptionRetry(rows), rows[2].tool);
+  const base = replaceRetry('refs/heads/develop', 'refs/heads/release');
+  assert.equal(recordedOptionRetry(base), base[2].tool);
+  for (const [from, to] of [
+    ['work/target', 'work/elsewhere'], ['work/review', 'work/mismatch'], ['origin', 'upstream'],
+    ['git ls-remote origin', 'git ls-remote elsewhere'], ['refs/heads/develop', 'refs/heads/base || true'],
+    ['refs/heads/develop', 'refs/heads/base && git push origin other'], ['git push', 'git push --dry-run'],
+  ]) assert.equal(recordedOptionRetry(replaceRetry(from, to)), undefined, to);
+  for (const [index, fields] of [[2, { output: 'unknown option' }], [2, { outputTruncated: true }],
+    [2, { mcpIdentityConflict: true }], [3, { unconfirmed: true }], [3, { exitCode: 1 }],
+    [3, { timedOut: true }], [4, { exitCode: 1 }], [4, { bgShell: { state: 'running' } }]]) {
+    const changed = structuredClone(rows);
+    Object.assign(changed[index].tool, fields);
+    assert.equal(recordedOptionRetry(changed), undefined, JSON.stringify(fields));
+  }
+});
+
+test('Git option errors need a matching standalone invocation and a complete usage receipt', () => {
+  const trace = (command, result, patch = {}) => {
+    const tool = { name: 'run_shell_command', status: 'error', exitCode: 129, input: { command }, ...patch };
+    const m = { tool };
+    const turn = { tools: new Map([['call', m]]) };
+    recordGitResult(turn, m, true, undefined, result);
+    return { tool, turn };
+  };
+  const { turn, tool } = trace(invalidPublish, invalidResult);
+  assert.equal(failedMutation(turn), undefined);
+  assert.equal(failedMutation(turn, false), tool);
+  for (const [command, result = invalidResult, patch] of [
+    ['git push ' + refspec], ['git push --other ' + refspec], ['git push origin main && ' + invalidPublish],
+    [invalidPublish + ' || true'], ['git commit -m "git push --ff-only"'], [invalidPublish, { ...invalidResult, exitCode: 1 }],
+    [invalidPublish, { ...invalidResult, output: 'fatal: connection lost' }],
+    [invalidPublish, { ...invalidResult, output: 'remote: ' + usageError }],
+    [invalidPublish, { ...invalidResult, timedOut: true }], [invalidPublish, { ...invalidResult, signal: 'SIGTERM' }],
+    [invalidPublish, { ...invalidResult, execution: 'unknown' }], [invalidPublish, { ...invalidResult, truncated: true }],
+    [invalidPublish, { ...invalidResult, outcome: 'timeout' }], [invalidPublish, { ...invalidResult, outcome: 'cancelled' }],
+    [invalidPublish, { ...invalidResult, error: 'connection lost' }],
+    [invalidPublish, invalidResult, { mcpIdentityConflict: true }], [invalidPublish, invalidResult, { unconfirmed: true }],
+    [invalidPublish, invalidResult, { bgShell: { state: 'running' } }], [invalidPublish, invalidResult, { exitCode: 1 }],
+  ]) {
+    const rejected = trace(command, result, patch);
+    assert.equal(failedMutation(rejected.turn), rejected.tool, command);
+  }
+  const real = { name: 'run_shell_command', status: 'error', input: { command: push[0] } };
+  turn.tools.set('another', { tool: real });
+  assert.equal(failedMutation(turn), real);
 });
 
 for (const transport of ['acp', 'headless']) test(transport + ': a final answer cannot release the queue past a push without a result', async t => {

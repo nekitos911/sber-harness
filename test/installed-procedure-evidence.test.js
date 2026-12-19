@@ -120,13 +120,13 @@ test('a different change cannot be certified by a matching command string or a f
 });
 
 // Exercise the native report gate with a fixed, already accepted tree. No Git writes or external CLI.
-async function workflow(t, text, validation) {
+async function workflow(t, text, validation, extension = 'md') {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'verify-evidence-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, 'openspec', 'changes', 'chosen'), { recursive: true });
   const commands = path.join(dir, '.gigacode', 'commands');
   fs.mkdirSync(commands, { recursive: true });
-  fs.writeFileSync(path.join(commands, 'openspec-verify.md'), text);
+  fs.writeFileSync(path.join(commands, 'openspec-verify.' + extension), text);
   if (validation) fs.writeFileSync(path.join(commands, 'opsx-validate.md'), validation);
   fs.writeFileSync(path.join(dir, 'source.txt'), 'TTL=30');
   const owner = { id: 'owner', atRoot: true, cwd: dir, agent: 'mock', workflow: { harness: true, intent: 'implement-description' } };
@@ -179,6 +179,56 @@ test('native report admits the method and matching behavioral observation in the
   const { witness, report } = await workflow(t, 'npm run verify -- {{args}}');
   const proof = witness('run_shell_command', { command: 'npm run verify -- chosen' }, 'TTL=30');
   assert.equal((await report([proof])).outcome, 'passed');
+});
+
+test('a TOML verify prompt cannot be replaced by a different successful check', async t => {
+  const { witness, report } = await workflow(t, 'prompt = "node verify.mjs {{args}}"', null, 'toml');
+  const other = witness('run_shell_command', { command: 'node check.mjs chosen' }, 'TTL=30');
+  assert.equal((await report([other])).outcome, 'unknown');
+});
+
+test('TOML verify observes only the decoded prompt in the assigned attempt and worktree', () => {
+  const filename = path.join(cwd, 'opsx-verify.toml');
+  const scope = { ...attempt, procedure: { ...attempt.procedure, file: filename } };
+  const verify = (text, events, bound = scope) => installedVerificationOutcome(events, bound, actor,
+    { name: 'opsx-verify', kind: 'command', stage: 'verify', file: filename, text }, 'chosen').passed;
+  const good = observed('node verify.mjs chosen');
+  for (const text of [
+    'prompt = "node verify.mjs \\u007B\\u007Bargs}}"',
+    "prompt = '''node verify.mjs {{args}}''' # description = 'another command'",
+    'description = "node other.mjs chosen"\nprompt = "node verify.mjs \\"{{args}}\\"" # verify',
+    "prompt = 'node verify.mjs $ARGUMENTS'",
+    'prompt = """\r\nCheck the change.\r\nnode verify.mjs {{args}}\r\n"""',
+    "prompt = '''node verify.mjs <change-id>'''",
+  ]) {
+    assert.equal(verify(text, []), false, text);
+    assert.equal(verify(text, [observed('node verify.mjs other')]), false);
+    assert.equal(verify(text, [observed('node verify.mjs chosen', { directory: path.join(cwd, 'other') })]), false);
+    assert.equal(verify(text, [good], { ...scope, id: 'later' }), false);
+    assert.equal(verify(text, [{ ...good, tool: { ...good.tool, unconfirmed: true } }]), false);
+    assert.equal(verify(text, [good]), true, text);
+  }
+  for (const invalid of ['description = "Read only"', 'prompt = ""', 'prompt = """unterminated', 'prompt = "!{node verify.mjs chosen}"',
+    'prompt = "node verify.mjs \\/chosen"', 'prompt = "Read only\\uD800"', 'prompt = "Read only\u0000"',
+    'prompt = "Read only"\n[extra]\nprompt = "node verify.mjs chosen"',
+    'prompt = "Read only"\nprompt = "node verify.mjs chosen"']) assert.equal(verify(invalid, [good]), false);
+});
+
+test('all commands in a multiline TOML verify prompt require matching evidence', async t => {
+  const method = 'prompt = """\nnode first.mjs {{args}}\nnode second.mjs {{args}}\n"""';
+  for (const complete of [false, true]) {
+    const { witness, report } = await workflow(t, method, null, 'toml');
+    if (complete) witness('run_shell_command', { command: 'node first.mjs chosen' }, 'first passed', false);
+    const last = witness('run_shell_command', { command: 'node second.mjs chosen' }, 'TTL=30');
+    assert.equal((await report([last])).outcome, complete ? 'passed' : 'unknown');
+  }
+});
+
+test('a read-only TOML method still needs a separate implementation observation', async t => {
+  const { witness, report } = await workflow(t, 'prompt = "Compare the implementation with the criteria."', null, 'toml');
+  await assert.rejects(report([]), { status: 409 });
+  const read = witness('read_file', { path: 'source.txt' }, 'TTL=30');
+  assert.equal((await report([read])).outcome, 'passed');
 });
 
 test('a change status is not a substitute for strict validation even with fresh code evidence', async t => {

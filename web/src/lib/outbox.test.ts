@@ -38,7 +38,7 @@ function browser() {
       sessions: [{ id: 'chat', kind: 'chat', status: 'idle', turnCount: 1, steerAdmissionVersion: version }] }
     const listeners = new Set<() => void>()
     const mod = {}
-    runInNewContext(source + '\nObject.assign(exports, { useOutbox, deliver, dismissOutgoing, reconcileOutbox, cancelOutgoing, wakeReceiptChecks })', {
+    runInNewContext(source + '\nObject.assign(exports, { useOutbox, deliver, dismissOutgoing, reconcileOutbox, cancelOutgoing, wakeReceiptChecks, syncOutbox, verifyReloadReceipts, reloadReceiptChat })', {
       exports: mod, window, localStorage, crypto, CustomEvent, performance, queueMicrotask,
       setTimeout: (callback: () => void, delay: number) => {
         if (delay >= 2000) lateTimers.push(callback)
@@ -53,6 +53,7 @@ function browser() {
     })
     const outbox = mod as typeof import('./outbox.ts')
     return { ...outbox, read: () => Array.from(outbox.useOutbox('chat')), online: () => window.dispatchEvent(new Event('online')),
+      replaceServer: () => Object.assign(state, { version: { version: '0.1.80' } }),
       stop: () => { state.sessions[0].status = 'done' }, connect: (conn: string) => {
       state.conn = conn
       listeners.forEach(listener => listener())
@@ -95,6 +96,118 @@ test('an old question bubble settles on its exact resolved intake without POST o
 const deniedPost = async () => { throw new ApiError('Rejected', 403) }
 const noRequests = async () => { assert.fail('Unexpected request') }
 const tick = () => new Promise(resolve => setImmediate(resolve))
+
+const completed = (id: string) => ({ id: 'q-' + id, clientMessageId: id, state: 'completed' })
+function savedMessage(id: string, extra = {}) {
+  return JSON.stringify({ id, sessionId: 'chat', text: 'private draft', receipt: completed(id), ...extra })
+}
+
+test('reload verifies routed and older completed messages by source, without retiring or resending them', async () => {
+  const group = browser()
+  const route = { targetId: 'other', routingStatus: 'routed' }
+  for (let i = 0; i < 8; i++) group.values.set('harness.outbox.entry.' + i, savedMessage(String(i), i % 2 ? route : {}))
+  const before = [...group.values]
+  const calls: string[] = []
+  const tab = group.tab(async (method, url) => {
+    calls.push(method + ' ' + url)
+    const id = url.split('/').at(-1)!
+    return { receipt: completed(id), ...(Number(id) % 2 ? { sessionId: 'other', routingStatus: 'routed' } : {}) }
+  })
+  tab.syncOutbox([], { id: 'chat', queue: [] } as never)
+  tab.syncOutbox([{ clientMessageId: '1' } as never], { id: 'other', queue: [] } as never)
+  assert.equal(tab.read().length, 8)
+  const proof = await tab.verifyReloadReceipts()
+  assert.equal(proof.reason, undefined)
+  assert.equal(proof.current(), true)
+  assert.equal(proof.count, 8)
+  assert.deepEqual(calls.sort(), Array.from({ length: 8 }, (_, i) => 'GET /sessions/chat/delivery/' + i))
+  assert.deepEqual([...group.values], before)
+  assert.equal(tab.read().length, 8)
+  tab.connect('closed')
+  tab.connect('open')
+  assert.equal(proof.current(), false)
+})
+
+test('reload never trusts a restored completion alone, a different receipt, or a changed route', async () => {
+  const ok = { receipt: completed('one'), routingStatus: 'routed', sessionId: 'target' }
+  for (const response of [null, {}, { ...ok, receipt: completed('wrong') },
+    { ...ok, receipt: { ...ok.receipt, id: 'different' } }, { ...ok, sessionId: 'wrong' },
+    { ...ok, sessionId: undefined }, { ...ok, routingStatus: undefined }, { ...ok, routingStatus: 'unknown_delivery' },
+    { ...ok, queued: true }, { ...ok, receipt: { ...ok.receipt, planDelivery: 'not_received' } },
+    ...['queued', 'dispatching', 'cli_activity', 'unknown_delivery', 'cancelled', 'not_received'].map(state =>
+      ({ ...ok, receipt: { ...ok.receipt, state } }))]) {
+    const group = browser()
+    group.values.set('harness.outbox.entry.one', savedMessage('one', { targetId: 'target', routingStatus: 'routed' }))
+    const tab = group.tab(async () => response)
+    const proof = await tab.verifyReloadReceipts()
+    assert.ok(proof.reason, JSON.stringify(response))
+    assert.doesNotMatch(proof.reason, /private draft/)
+    assert.equal(proof.sessionId, 'chat')
+    assert.equal(tab.read().length, 1)
+  }
+})
+
+test('checking for reload keeps unconfirmed records and detects a replacement while waiting', async () => {
+  for (const fields of [{ localOnly: true }, { receipt: null }, { receipt: { ...completed('one'), state: 'unknown_delivery' } },
+    { routingStatus: 'pending' }, { receipt: completed('wrong') }]) {
+    const group = browser()
+    group.values.set('harness.outbox.entry.one', savedMessage('one', fields))
+    const calls: string[] = []
+    const tab = group.tab(async method => { calls.push(method); return { receipt: completed('one') } })
+    assert.ok((await tab.verifyReloadReceipts()).reason)
+    assert.deepEqual(calls, [])
+    assert.equal(tab.read().length, 1)
+  }
+  const group = browser()
+  group.values.set('harness.outbox.entry.one', savedMessage('one'))
+  const tab = group.tab(async () => ({ receipt: completed('one') }))
+  const pending = tab.verifyReloadReceipts()
+  tab.connect('closed')
+  tab.connect('open')
+  assert.equal((await pending).current(), false)
+  const next = tab.verifyReloadReceipts()
+  tab.replaceServer()
+  assert.equal((await next).current(), false)
+  const removed = tab.verifyReloadReceipts()
+  group.tab(noRequests).dismissOutgoing('one')
+  await tick()
+  assert.equal((await removed).current(), false)
+})
+
+test('a failed GET leaves the record intact and offers the source only while no follow-up can start', async () => {
+  const group = browser()
+  group.values.set('harness.outbox.entry.one', savedMessage('one'))
+  const before = [...group.values]
+  const calls: string[] = []
+  const tab = group.tab(async method => { calls.push(method); throw new ApiError('offline', 503) })
+  const proof = await tab.verifyReloadReceipts()
+  assert.ok(proof.reason)
+  assert.equal(tab.reloadReceiptChat(proof.sessionId!)?.id, 'chat')
+  assert.deepEqual(calls, ['GET'])
+  assert.deepEqual([...group.values], before)
+  const pending = browser()
+  pending.values.set('harness.outbox.entry.unknown', savedMessage('unknown', { receipt: { ...completed('unknown'), state: 'unknown_delivery' } }))
+  const waiting = pending.tab(noRequests)
+  await waiting.deliver('chat', 'wait for previous', 'queue')
+  const blocked = await waiting.verifyReloadReceipts()
+  assert.ok(blocked.reason)
+  assert.equal(waiting.reloadReceiptChat(blocked.sessionId!), undefined)
+})
+
+test('a new send invalidates the update check, which never sends or retries a message itself', async () => {
+  const group = browser()
+  group.values.set('harness.outbox.entry.one', savedMessage('one'))
+  const calls: string[] = []
+  const tab = group.tab(async (method, _, body) => {
+    calls.push(method)
+    return method === 'POST' ? receipt(body.clientMessageId) : { receipt: completed('one') }
+  })
+  const proof = tab.verifyReloadReceipts()
+  await tab.deliver('chat', 'new user message', 'queue')
+  assert.equal((await proof).current(), false)
+  assert.deepEqual(calls, ['GET', 'POST'])
+  assert.equal(tab.read().length, 2)
+})
 
 for (const scenario of ['missing', 'second-ack-lost', 'uncertain', 'malformed', 'reconnected', 'old-runtime', 'admitted-while-waiting']) {
   test(`fresh steer admission recovery: ${scenario}`, async () => {

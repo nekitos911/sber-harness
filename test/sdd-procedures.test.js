@@ -34,6 +34,11 @@ async function setup(t, enabled = true) {
     'const flag = require("node:path").join(__dirname, id);',
     'console.log(JSON.stringify({ type:"system", subtype:"init", session_id:id, tools:["skill"], slash_commands:["opsx:sync"] }));',
     'const timer=setInterval(()=>{',
+    '  if (fs.existsSync(flag+".observe")) {',
+    '    const target=fs.readFileSync(flag+".observe", "utf8");fs.unlinkSync(flag+".observe");',
+    '    console.log(JSON.stringify({type:"tool_use",tool_name:"run_shell_command",tool_id:"archive",parameters:{command:"openspec archive "+target+" --yes"}}));',
+    '    console.log(JSON.stringify({type:"tool_result",tool_id:"archive",status:"success",output:"done"}));',
+    '  }',
     '  if (fs.existsSync(flag+".skill")) {',
     '    fs.unlinkSync(flag+".skill");',
     '    console.log(JSON.stringify({type:"tool_use",tool_name:"skill",tool_id:"method",parameters:{skill:"openspec-verify-change"}}));',
@@ -74,6 +79,31 @@ async function setup(t, enabled = true) {
   };
   return { h, open, put, cwd, session };
 }
+
+test('the caller chooses the stage from the permitted catalog without a command name in the message', async t => {
+  const { open, put, cwd } = await setup(t);
+  put('.gigacode/commands/opsx-verify.md', 'SECOND VERIFY');
+  const doc = path.join(cwd, 'openspec', 'changes', 'chosen', 'proposal.md');
+  for (const [text, readOnly] of [['Выполни рповерку по спеке', false], ['Сравни сделанное с требованиями', true]]) {
+    const { inspect, select } = await open(text);
+    const { catalog, observations } = (await inspect()).body.procedures;
+    assert.deepEqual(observations, []);
+    assert.deepEqual(catalog.filter(x => x.stage === 'apply' && x.preferred).map(x => x.name), readOnly ? [] : ['opsx-apply']);
+    if (readOnly) assert.ok(catalog.every(x => x.access === 'read'));
+    const checks = catalog.filter(x => x.stage === 'verify' && x.preferred);
+    assert.equal(checks.length, 1);
+    const { stage, kind, name } = checks[0];
+    assert.deepEqual({ stage, kind, name }, { stage: 'verify', kind: 'skill', name: 'openspec-verify-change' });
+    const found = await select({ stage, kind, name, change: 'chosen' });
+    assert.equal(found.status, 200);
+    assert.equal(found.body.execution, 'unconfirmed');
+    assert.deepEqual(found.body.invocation, { tool: 'skill', args: { skill: name } });
+    assert.equal(fs.readFileSync(doc, 'utf8'), 'original');
+  }
+  const context = await open('Вот спецификация');
+  assert.deepEqual((await context.inspect()).body.procedures.observations, []);
+  assert.equal(fs.readFileSync(doc, 'utf8'), 'original');
+});
 
 test('OpenSpec discovery exposes only available entries, selecting one returns an invocation or its body', async t => {
   const { open, cwd, h } = await setup(t);
@@ -204,6 +234,20 @@ test('a document turn never repeats its delivered skill or reroutes the change',
   assert.equal((await select(args)).body.state, 'already_delivered');
   assert.equal((await select({ ...args, change: 'other' })).status, 409);
   assert.equal((await select({ ...args, delivery: 'inline' })).body.text, 'PROPOSE_LOCAL');
+});
+
+test('only the authorized archive stage covers a matching shell observation, never sync', async t => {
+  const { h, open, cwd } = await setup(t);
+  for (const [procedure, target, warn] of [[sync, 'chosen', true], [archive, 'chosen', false], [archive, 'other', true]]) {
+    const { id, inspect, select } = await open('/' + procedure.name + ' chosen');
+    const source_message_id = (await inspect()).body.procedures.sourceMessageId;
+    const selected = await select({ ...procedure, source_message_id });
+    assert.equal(selected.status, 200);
+    fs.writeFileSync(path.join(cwd, '..', id + '.observe'), target);
+    const transcript = async () => (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+    await waitFor(async () => (await transcript()).some(m => m.tool?.id === 'archive' && m.tool.status === 'ok'));
+    assert.equal((await transcript()).some(m => m.kind === 'system' && m.text.includes('архивирование')), warn);
+  }
 });
 
 test('archive selection observes only the chosen directory and never archives anything itself', async t => {

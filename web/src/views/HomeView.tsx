@@ -339,7 +339,7 @@ function Handoff() {
   )
 }
 
-const WAIT = new Set<VisualState>(['waiting_answer', 'waiting_permission', 'auth', 'interrupted', 'stalled', 'error'])
+const WAIT = new Set<VisualState>(['waiting_answer', 'waiting_permission', 'auth', 'interrupted', 'stalled', 'error', 'plan_incomplete', 'turn_incomplete'])
 const RUN = new Set<VisualState>(['running', 'starting', 'queued'])
 
 // A release clarification can arrive before turn 1, while the chat is still idle.

@@ -2,14 +2,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ConnectionState } from './ConnectionState'
 import { ArrowUpCircle, Coffee, ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api'
-import { getState, openScreen, setState, useFeature, useStore, type AppVersion, type KeepAwakeState } from '../store'
+import { getState, openScreen, openSession, setState, useFeature, useStore, type AppVersion, type KeepAwakeState } from '../store'
 import { runAction } from '../lib/jobs'
 import { Button, Popover } from './ui'
 import { WorkflowTools } from './WorkflowTools'
 import { ResourceMonitor } from './ResourceMonitor'
 import { TokenUsage } from './TokenUsage'
 import { healthMaxAge, integrationHealth, overallHealth, type Health } from '../lib/statusHealth'
-import { getOutbox } from '../lib/outbox'
+import { getOutbox, reloadReceiptChat, verifyReloadReceipts, type ReloadReceipts } from '../lib/outbox'
 import { useSettingsEdits } from '../lib/settingsAutosave'
 import { availableUiVersion, hasUiInput, loadedUiVersion, nextUiVersion, reloadBlock, subscribeUiVersion } from '../lib/uiVersion'
 
@@ -79,6 +79,9 @@ function KeepAwake() {
 function VersionNotice({ loaded, offered, server }: { loaded: string | null; offered: string | null; server?: string }) {
   const [dialogVersion, setDialogVersion] = useState<string | null>(null)
   const [reason, setReason] = useState<string | null>(null)
+  const [receipts, setReceipts] = useState<ReloadReceipts>()
+  const [checking, setChecking] = useState(false)
+  const request = useRef(0)
   const anchor = useRef<HTMLButtonElement>(null)
   const cancel = useRef<HTMLButtonElement>(null)
   const composing = useRef(false)
@@ -89,15 +92,32 @@ function VersionNotice({ loaded, offered, server }: { loaded: string | null; off
     document.addEventListener('compositionstart', start)
     document.addEventListener('compositionend', end)
     return () => {
+      request.current++
       document.removeEventListener('compositionstart', start)
       document.removeEventListener('compositionend', end)
     }
   }, [])
-  const check = () => {
+  const check = (proof?: ReloadReceipts) => {
     const count = getOutbox().length
-    const pending = count ? 'Отправка сообщений ещё не подтверждена (' + count + ').'
+    const pending = proof && !proof.current() ? 'Соединение или список сообщений изменились. Проверьте снова.'
+      : proof?.reason ? proof.reason
+      : count && !proof ? 'Нужно проверить квитанции сообщений (' + count + ').'
       : settings.saving ? 'Сохраняются настройки.' : settings.edits.length ? 'Сохраните изменения в настройках.' : false
     return reloadBlock(getState(), navigator.onLine, pending, composing.current || hasUiInput(document))
+  }
+  const recheck = async () => {
+    if (!getOutbox().length || !navigator.onLine || getState().conn !== 'open') {
+      setReceipts(undefined)
+      setReason(check())
+      return
+    }
+    const id = ++request.current
+    setChecking(true)
+    const proof = await verifyReloadReceipts()
+    if (id !== request.current) return
+    setChecking(false)
+    setReceipts(proof)
+    setReason(check(proof))
   }
   const openNew = async () => {
     if (nextUiVersion(loaded, availableUiVersion()) !== offered) { close(); return }
@@ -106,9 +126,15 @@ function VersionNotice({ loaded, offered, server }: { loaded: string | null; off
     try { if (await create()) { close(); return } } catch { /* keep this window */ }
     setReason('Не удалось открыть второе окно. Повторите попытку.')
   }
-  const close = () => setDialogVersion(null)
+  const close = () => {
+    request.current++
+    setChecking(false)
+    setReceipts(undefined)
+    setDialogVersion(null)
+  }
   const open = !!offered && offered === dialogVersion
   const mismatch = loaded && server && loaded !== server
+  const chat = !checking && receipts?.sessionId && receipts.current() && reloadReceiptChat(receipts.sessionId)
 
   const detail = mismatch ? 'Интерфейс ' + loaded + ' · Сервер ' + server + '. Активные задачи продолжаются.' : ''
   return <div className="sb-ui-versions">
@@ -124,16 +150,24 @@ function VersionNotice({ loaded, offered, server }: { loaded: string | null; off
       placement="top-end" label="Обновление окна" className="sb-ui-update">
       <strong>Доступна версия {offered}</strong>
       {mismatch && <small className="muted">{detail}</small>}
-      {reason ? <><p role="status">{reason} Можно открыть новое окно и продолжить работу в текущем.</p>
+      {reason ? <><p role="status">{checking ? 'Проверяем квитанции без повторной отправки…' : reason}</p>
+        {chat && <Button size="sm" variant="ghost" onClick={() => {
+          if (!receipts.current() || !reloadReceiptChat(chat.id)) { setReason(check()); return }
+          close()
+          openSession(chat.id)
+        }}><span className="ellipsis">Открыть чат «{chat.title || chat.id}»</span></Button>}
+        <Button size="sm" disabled={checking} onClick={() => void recheck()}>
+          {getOutbox().length ? 'Проверить квитанции' : 'Проверить снова'}
+        </Button>
+        <small className="muted">Можно открыть новое окно и продолжить работу в текущем.</small>
         <Button size="sm" onClick={() => void openNew()}>Открыть обновлённое окно</Button>
-        <Button size="sm" variant="ghost" onClick={() => setReason(check())}>Проверить снова</Button>
       </>
-        : <p>Окно загрузит интерфейс {offered}. {server && server !== offered
+        : <p role="status">{receipts?.count ? `Сервер подтвердил завершение отправки (${receipts.count}). ` : ''}Окно загрузит интерфейс {offered}. {server && server !== offered
           ? 'Сервер переключится после завершения активных задач.'
           : 'Активные задачи продолжаются.'}</p>}
       {!reason && <Button size="sm" onClick={() => {
         if (nextUiVersion(loaded, availableUiVersion()) !== offered) { close(); return }
-        const blocked = check()
+        const blocked = check(receipts)
         if (blocked) setReason(blocked)
         else window.location.reload()
       }}>Обновить это окно</Button>}

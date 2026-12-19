@@ -11,7 +11,7 @@ import { basename, fullTime, ROLE } from '../../lib/format'
 import { useCurrentTool, useElapsed } from '../../lib/live'
 import { answerWaitLabel, changeReviewLabel, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
 import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, gotoMessage, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
-import { mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
+import { harnessActionLabel, harnessMethod, mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
 import type { Session, SubAgent } from '../../types'
 import { copy } from '../WorktreeMenu'
@@ -193,7 +193,11 @@ function useCommandClock(commands: Owner[]) {
   return now
 }
 
-const toolLabel = (name: string) => toolKind(name) === 'mcp' ? mcpParts(name).filter(Boolean).join(' / ') : name
+function toolLabel(name: string) {
+  if (toolKind(name) !== 'mcp') return name
+  const method = harnessMethod({ name })
+  return method ? harnessActionLabel(method) : mcpParts(name).filter(Boolean).join(' / ')
+}
 
 function workerState(s: Session, tool: string, connected: boolean): string {
   const state = sessionVisualState(s)
