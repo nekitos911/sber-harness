@@ -25,6 +25,8 @@ test('only the current request for reconciliation remains in the normal transcri
   const original = [notice, warning, active]
   assert.deepEqual(groupLauncherErrors(original, 20), [warning, active])
   assert.deepEqual(groupLauncherErrors(original, null), [warning])
+  const history = { ...notice, text: '⚠ Результат действия не подтверждён.' }
+  assert.deepEqual(groupLauncherErrors([history], null), [history])
   assert.equal(original.length, 3)
 })
 

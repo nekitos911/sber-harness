@@ -213,12 +213,16 @@ export function recordGitResult(turn, message, confirmed, prConfig, observation)
   }
 }
 
+function confirmedNoEffect(turn, tool) {
+  return !tool.unconfirmed && !tool.mcpIdentityConflict && !turn.unsettledStep &&
+    !turn.acpConflicts?.size && turn.effectFree?.has(tool);
+}
+
 export function failedMutation(turn, completed = true) {
   let failure;
   for (const { tool } of turn?.tools?.values() ?? []) {
     if ((!tool?.unconfirmed && tool?.status !== 'error') || !mutationTool(tool)) continue;
-    if (completed && !tool.unconfirmed && !tool.mcpIdentityConflict && !turn.unsettledStep &&
-        !turn.acpConflicts?.size && turn.effectFree?.has(tool)) continue;
+    if (completed && confirmedNoEffect(turn, tool)) continue;
     const retry = completed && turn.recoveredGit?.get(tool);
     if (!retry || retry.message.tool !== retry.proof || turn.tools.get(retry.proof.id) !== retry.message) failure = tool;
   }
@@ -231,8 +235,8 @@ export function pendingPullKeys(turn, cfg) {
   if (!turn?.gitFailures?.size || turn.unsettledStep) return [];
   const keys = new Set();
   for (const { tool } of turn.tools.values()) {
-    if (!tool || tool.stillRunning || tool.bgShell || tool.mcpIdentityConflict) return [];
-    if (tool.status === 'ok' || tool.status === 'skipped') continue;
+    if (!tool || tool.stillRunning || tool.bgShell || tool.unconfirmed || tool.timedOut || tool.mcpIdentityConflict) return [];
+    if (tool.status === 'ok' || tool.status === 'skipped' || confirmedNoEffect(turn, tool)) continue;
     const [key] = pullRequestKeys(tool, cfg);
     if (!key || turn.gitFailures.get(tool)?.key !== key) return [];
     keys.add(key);

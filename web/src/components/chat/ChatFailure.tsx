@@ -3,7 +3,7 @@ import { Check, ChevronRight, CircleAlert, CirclePause, GitCompareArrows, GitPul
 import { api, ApiError, errorText } from '../../api'
 import { openScreen, openSession, setState, showPanel, toast, upsertSession, useStore } from '../../store'
 import { useCountdown } from '../../lib/live'
-import { reconnectLabel } from '../../lib/sessionState'
+import { needsPullReview, reconnectLabel } from '../../lib/sessionState'
 import { continueInNewChat, NEW_CLI_SESSION_TIP } from '../../lib/sessionActions'
 import type { Message, Session } from '../../types'
 import { Button } from '../ui'
@@ -12,7 +12,7 @@ import { diagnosticText, errorDiagnostic } from '../../lib/errorDiagnostic'
 import { HookFailureHeading } from './HookFailure'
 import { ErrorDetails } from './ErrorDetails'
 import { compressionDetail } from './contextCompaction'
-import { needsPullReview, TurnPulls } from './TurnPulls'
+import { TurnPulls } from './TurnPulls'
 
 interface Props {
   session: Session
@@ -235,7 +235,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
             : 'GigaCode не подтвердил завершение хода. Агент сверит рабочую папку в новой сессии, не повторяя исходное задание.'}</p>
           {session.openQuestionCount ? <p>Ответить на вопрос можно после сверки.</p> : null}
           {queued > 0 && <p>Сохранено сообщений в очереди: {queued}.</p>}
-        </> : <p>PR мог открыться. Проверьте репозиторий и обе ветки, прежде чем отправлять запрос ещё раз.</p>}
+        </> : <p>PR мог открыться. Обновите список открытых PR и сверьте обе ветки. Повторять запрос на создание не нужно.</p>}
         {interrupted?.lastActivity && <div className="recovery-last">{diagnosticText(interrupted.lastActivity)}</div>}
         {detail && <div className="recovery-last">{diagnosticText(detail)}</div>}
         <div className="row">

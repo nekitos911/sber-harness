@@ -19,7 +19,7 @@ import path from 'node:path';
 import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
 import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat-inputs.js';
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry, recordedPushRetry } from './turn-mutations.js';
-import { contradictsReadRefusal, pullRequestKeys, sourceReadKind } from './integrations/pr.js';
+import { contradictsReadRefusal, pullRequestKeys, pullReviewScope, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
 import { conflictingMcpIdentity, GIGA_LONG_CHECK, gigaBackgroundFlag, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
@@ -796,9 +796,38 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return { scope: 'session', requested, mode: requested, options: supported };
   }
 
-  function reconciliationRevision(s) {
+  function reconciliationRevision(s, queue = s.queue) {
     return createHash('sha256').update(JSON.stringify([s.id, s.reconciliation?.id, s.turnCount, s.interrupted?.at,
-      s.cwd, s.worktreePath, s.branch, s.plan?.attemptId, s.externalSessionId, s.queue.map(item => [item.id, item.text, item.cut, item.deliveryMode])])).digest('hex');
+      s.cwd, s.worktreePath, s.branch, s.plan?.attemptId, s.externalSessionId, queue.map(item => [item.id, item.text, item.cut, item.deliveryMode])])).digest('hex');
+  }
+
+  const pullKeyHash = key => createHash('sha256').update(key).digest('hex');
+
+  // Only live manual submissions may follow a check. A restart loses this permission.
+  const manualFollowups = new WeakSet();
+  function canStartAfterWarning(s) {
+    if (!canReviewPublication(s, true)) return false;
+    // Older chats only recorded the provider's end of turn.
+    if (!s.interrupted.noticeOnly && !(s.transport === 'acp' && s.lastAcpTurn?.turn === s.turnCount &&
+        s.lastAcpTurn.stopReason === 'end_turn' && !s.lastAcpTurn.httpStatus)) return false;
+    const records = db.deliveryBySession?.[s.id];
+    return !Object.values(records ?? {}).some(r => r.state === 'unknown_delivery') && chatAccess(s).trusted &&
+      !s.interrupted.cancelled && !s.interrupted.queued && !s.reconciliation && !s.modelBlocked && !s.sandboxBlocked &&
+      !s.workerLiveness?.state && !s.deferredQuestionCount && !s.revive?.due && !s.startRetryAt &&
+      s.incompleteTurn !== s.turnCount && !recoveringPlanChats.has(s.id) &&
+      !externalCli(s) && !providerReserved(s) && !liveBackgrounds(s.id).length && !rt.get(s.id)?.bgHosts?.size &&
+      s.queue.every(item => manualFollowups.has(item) && freshUserInput(item, records, s.turnCount));
+  }
+
+  function startAfterWarning(s) {
+    if (!s.queue.length || closed || admission.isPaused() || !canStartAfterWarning(s)) return false;
+    const previous = s.interrupted;
+    const first = s.queue[0];
+    first.afterUnconfirmed = true;
+    s.interrupted = null;
+    try { store.commitDb(); } catch { s.interrupted = previous; delete first.afterUnconfirmed; return false; }
+    startTurn(s);
+    return true;
   }
 
   function canReviewPublication(s, allowQueued = false) {
@@ -897,6 +926,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ...(round?.workerSessionId === s.id && { assignmentReview: { state: round.state, attempt: round.attempt, reviewerSessionId: round.reviewerSessionId } }) }),
       steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
       ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s, batch),
+      ...(s.interrupted?.reason === 'unknown_result' && { interrupted: { ...s.interrupted, pullReview: undefined,
+        noticeOnly: canStartAfterWarning(s) } }),
       ...(s.acpRecovery && s.launcherId === 'gigacode' && gigaContextTooLarge(s.acpRecovery.detail) &&
         { acpRecovery: { ...s.acpRecovery, contextTooLarge: true } }),
       ...(s.atRoot && hooks.canSelectOutput?.(s) && { canSelectOutput: true }),
@@ -1421,7 +1452,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     turn.recoveredGit = scoped.recoveredGit;
   }
 
-  function markInterrupted(s, reason, cause, pendingPrs = []) {
+  function markInterrupted(s, reason, cause, pendingPrs = [], finished = false) {
     const msgs = store.messages(s.id);
     const tool = cause ?? msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'tool' && m.tool)?.tool;
     const said = msgs.findLast((m) => m.turn === s.turnCount && m.kind === 'assistant' && m.text);
@@ -1448,10 +1479,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       tools.some((tool) => tool.status === 'running' || mutationTool(tool)) ||
       (!readOnly && turn.some((m) => m.deliveryState === 'unknown_delivery')));
     s.interrupted = { at: Date.now(), reason: reason ?? (unknownResult ? 'unknown_result' : interruptReason({ startedAt: s.pidStartedAt || s.lastActivityAt, bootTime: Date.now() - os.uptime() * 1000, crashed })), lastActivity };
-    if (pendingPrs.length && canReviewPublication(s)) {
-      // The compact PR check is the only notice. Keep the failed tool in
-      // history but don't add a second, permanently alarming transcript row.
-      runtime(s.id).cur.prReview = { interruption: s.interrupted, revision: reconciliationRevision(s), pending: pendingPrs };
+    if (finished && canReviewPublication(s, true)) {
+      s.interrupted.noticeOnly = true;
+      const source = pendingPrs.length && pullReviewScope(config);
+      if (source) s.interrupted.pullReview = { source, revision: reconciliationRevision(s, []), pending: pendingPrs.map(pullKeyHash) };
+      const text = createsPull(tool) ? '⚠ Создание PR не подтверждено. Перед повтором проверьте список открытых PR.'
+        : tool?.status === 'error' && !tool.unconfirmed && tool.output !== UNFINISHED_TOOL
+          ? '⚠ Инструмент сообщил об ошибке. Перед повтором проверьте, что успело выполниться.'
+          : '⚠ Результат действия не подтверждён. Перед повтором проверьте, что успело выполниться.';
+      addMessage(s, { kind: 'system', text, systemInfo: 'operation-review' });
       return;
     }
     const text = s.interrupted.reason !== 'unknown_result' ? INTERRUPTED
@@ -4916,6 +4952,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         !documentation && !cmd && hooks.assignmentHint?.(s, items);
       if (assignment) prompt += '\n\n' + assignment;
       if (r.compressing) prompt = compress;
+      if (items[0]?.afterUnconfirmed && !r.compressing) {
+        prompt = '[harness] Не повторяй предыдущее действие автоматически. Выполни новый запрос. Если он зависит от результата прошлого действия, сначала проверь, что уже выполнено. Если проверить нельзя, сообщи об этом и уточни перед повтором.\n\n' + prompt;
+      }
       if (s.investigationOnly && !r.compressing) {
         const taskContext = nextInvestigation === true && investigationTaskContext(db.tasks.find((task) => task.id === s.taskId));
         prompt = ['[harness] Исследование на чтение. Объясни причины или расхождения и укажи источники. Не меняй файлы, ветку или статус задачи и не запускай исполнителей для правок.', prompt, taskContext].filter(Boolean).join('\n\n');
@@ -6591,15 +6630,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       emit(v);
     }
     if (unknownResult) {
-      const canCheckPulls = status === 'idle' && mutationError && res.sawResult && !res.error && !res.stopped &&
-        !r.cur?.prIdentityConflict;
+      const finished = status === 'idle' && res.sawResult && !res.error && !res.stopped;
+      const canCheckPulls = finished && mutationError && !r.cur?.prIdentityConflict;
       const pending = canCheckPulls ? pendingPullKeys({ ...r.cur, tools: new Map([...r.cur.tools].filter(([id, message]) => {
         const retry = r.cur.recoveredGit?.get(message.tool);
         return !retry || retry.message.tool !== retry.proof || r.cur.tools.get(retry.proof.id) !== retry.message;
       })) }, config.integrations?.pr) : [];
       s.status = status = 'error';
       s.errorKind = 'turn';
-      const text = markInterrupted(s, 'unknown_result', mutationError ?? unfinished.at(-1), pending);
+      const text = markInterrupted(s, 'unknown_result', mutationError ?? unfinished.at(-1), pending, finished);
       if (text) hooks.notify?.({ kind: 'recovery', sessionId: s.id, taskId: s.taskId ?? null,
         text, actions: ['open'] });
     }
@@ -6673,6 +6712,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const resumeAfterStop = r.resumeAfterStop;
     r.resumeAfterStop = false;
     if (s.workerMcpRequest) applyWorkerMcp(s);
+    if (unknownResult) startAfterWarning(s);
     if (s.acpRecovery || s.sandboxBlocked || unknownResult || reconcileStop || s.startBlocked === 'reconciliation') return;
     if (!stopped && s.lastRecovery?.turn === r.turn) resumeWriters(s);
     if (stopped) {
@@ -7989,7 +8029,7 @@ ${note.trim()}` : text });
       emit(s);
     },
 
-    deliver(sid, { from = 'user', text, reply, displayText, options, report = false, cut = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks, manualSend, sourceId, planReceiptFields, commitPlanInput }) {
+    deliver(sid, { from = 'user', text, reply, displayText, options, report = false, cut = false, force = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks, manualSend, sourceId, planReceiptFields, commitPlanInput }) {
       const s = get(sid);
       const planHash = planUserInput && deliveryHash(text, cut, deliveryMode, undefined, reply);
       if (from === 'user' && userInputRestriction(s)) fail(409, userInputRestriction(s));
@@ -8068,6 +8108,8 @@ ${note.trim()}` : text });
         if (reply) item.reply = reply;
         if (agentMessage) item.agentMessage = agentMessage;
         if (planUserInput) item.planUserInput = planUserInput;
+        if (manualSend === true && humanSteer && sourceId === sid && from === 'user' &&
+            !force && !options && !report && !question && !internalDeliveryId && !questionWake) manualFollowups.add(item);
         const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
         if (from === 'harness' && report && internalDeliveryId && planTasks) item.planTasks = planTasks;
         // A pending permission or question delays delivery, not eligibility. reserveSteerReply checks it again.
@@ -8103,6 +8145,7 @@ ${note.trim()}` : text });
         if (from === 'user' && s.interrupted?.dismissedAt) delete s.interrupted.dismissedAt;
         enqueue();
         s.queued = s.queue.length;
+        if (startAfterWarning(s)) return result({ queued: admission.waiting(sid) });
         emit(s);
         store.flush();
         return result({ queued: true });
@@ -8989,7 +9032,7 @@ ${note.trim()}` : text });
      * lead: its own interrupted descendants and the running background sub-agents they started.
      */
     recoveryList() {
-      const visible = (s) => s.interrupted && !s.interrupted.dismissedAt;
+      const visible = (s) => s.interrupted && !s.interrupted.dismissedAt && !canStartAfterWarning(s);
       const leadIds = new Set(recoveryGroups(db.sessions.filter((s) => visible(s) && !s.virtual), true).map((g) => g.lead.id));
       const groups = recoveryGroups(db.sessions.filter((s) => visible(s) || (s.background && s.status === 'running' && leadIds.has(leadOf(s).id))), true);
       return {
@@ -9119,20 +9162,17 @@ ${note.trim()}` : text });
           runtime(s.id).running ? 'running' : s.acpRecovery ? 'acp_recovery' : 'reconciliation' }));
       return { resumed, ...(blocked.length ? { blocked } : {}) };
     },
-    // Reuse a fresh observation from the normal PR screen. A cache hit,
-    // another turn, or additional work in the queue must not lift a hold.
-    confirmOpenPulls(started, observed) {
-      for (const [id, r] of rt) {
-        const check = r.cur?.prReview;
-        if (!check || check.interruption.at >= started || !check.pending.every(key => observed.has(key))) continue;
-        const s = find(id);
-        if (!s || s.interrupted !== check.interruption || !canReviewPublication(s) ||
-            reconciliationRevision(s) !== check.revision || externalCli(s) || providerReserved(s) ||
-            liveBackgrounds(id).length || r.bgHosts?.size) continue;
+    confirmOpenPulls(started, observed, source) {
+      const found = new Set([...observed].map(pullKeyHash));
+      for (const s of db.sessions) {
+        const check = s.interrupted?.pullReview;
+        if (!source || check?.source !== source || !(s.interrupted.at < started) ||
+            !Array.isArray(check.pending) || !check.pending.length || !check.pending.every(key => found.has(key))) continue;
+        if (!canReviewPublication(s) || reconciliationRevision(s, []) !== check.revision || externalCli(s) ||
+            providerReserved(s) || liveBackgrounds(s.id).length || rt.get(s.id)?.bgHosts?.size) continue;
         const prior = { interrupted: s.interrupted, status: s.status, errorKind: s.errorKind };
         Object.assign(s, { interrupted: null, status: 'idle', errorKind: null });
         try { store.commitDb(); } catch { Object.assign(s, prior); continue; }
-        delete r.cur.prReview;
         emit(s);
       }
     },

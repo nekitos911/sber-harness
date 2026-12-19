@@ -15,14 +15,17 @@ export const deliveryHash = (text, cut, mode, agentMessage, reply) =>
 export const deliveryReceipt = ({ id, clientMessageId, state, at, via }) => ({ id, clientMessageId, state, at, ...(via ? { via } : {}) });
 
 // Only ordinary, never-dispatched messages may take the place of a recovery continuation.
-export function freshUserInput(item, records) {
+export function freshUserInput(item, records, finishedTurn) {
+  const mode = item.deliveryMode ?? 'queue';
   if (item.from !== 'user' || item.agentMessage || item.answerTo || item.reply || item.intent || item.planUserInput ||
-      item.recorded || item.recoveryReadOnly || item.cut || item.steer || item.deliveryMode === 'steer' || item.inBandTurn ||
+      item.recorded || item.recoveryReadOnly || item.cut || item.steer ||
+      (item.inBandTurn && item.inBandTurn !== finishedTurn) || (item.promptSteerTurn && item.promptSteerTurn !== finishedTurn) ||
+      (mode !== 'queue' && !(finishedTurn && mode === 'steer')) ||
       item.executionText || item.afterNativeStep || !validId(item.clientMessageId) || !item.text?.trim() ||
       item.text.trimStart().startsWith('/')) return false;
   const receipt = records?.[deliveryKey(item.clientMessageId)];
   return receipt?.state === 'queued' && !receipt.via && receipt.id === item.id &&
-    receipt.clientMessageId === item.clientMessageId && receipt.hash === deliveryHash(item.text, false, 'queue');
+    receipt.clientMessageId === item.clientMessageId && receipt.hash === deliveryHash(item.text, false, mode);
 }
 
 // The outcome is still unknown. Only the relationship to the retired process

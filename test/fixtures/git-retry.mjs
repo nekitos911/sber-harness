@@ -1,5 +1,7 @@
 // Synthetic tool receipts, never executed as shell commands.
 import { createInterface } from 'node:readline';
+import { existsSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const acp = process.argv.some(a => a === '--acp' || a === '--experimental-acp');
 const sessionId = 'retry-' + process.env.HARNESS_SESSION_ID;
@@ -24,14 +26,21 @@ function run() {
   }
 }
 
-if (acp) createInterface({ input: process.stdin }).on('line', line => {
-  const { id, method } = JSON.parse(line);
+if (acp) createInterface({ input: process.stdin }).on('line', async line => {
+  const { id, method, params } = JSON.parse(line);
   const reply = result => emit({ jsonrpc: '2.0', id, result });
   if (method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
   if (method === 'session/new' || method === 'session/load') return reply({ sessionId });
   if (method === 'session/prompt') {
-    run();
-    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Готово' } });
+    const { TEST_INITIAL_PROMPT, TEST_FINISH_GATE } = process.env;
+    if (!TEST_INITIAL_PROMPT || params.prompt.some(part => part.text?.includes(TEST_INITIAL_PROMPT))) {
+      run();
+      if (TEST_FINISH_GATE) {
+        const deadline = Date.now() + 10000;
+        while (!existsSync(TEST_FINISH_GATE) && Date.now() < deadline) await delay(20);
+      }
+    }
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: params.prompt.some(part => part.text?.includes('Не повторяй предыдущее действие')) ? 'Принято без повтора' : 'Готово' } });
     return reply({ stopReason: 'end_turn' });
   }
   if (id !== undefined) reply({});

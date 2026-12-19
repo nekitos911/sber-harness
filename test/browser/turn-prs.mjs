@@ -23,6 +23,7 @@ const page = `
   import { createRoot } from 'react-dom/client'
   import { getState } from './store'
   import { ChatFailure } from './components/chat/ChatFailure'
+  import { StatusIcon } from './components/bits'
   import { TurnPulls } from './components/chat/TurnPulls'
   import './styles/tokens.css'
   import './styles/base.css'
@@ -30,10 +31,11 @@ const page = `
   import './styles/ui.css'
   import './styles/chat-failure.css'
   const mode = new URLSearchParams(location.search).get('mode')
-  const session = { id: mode, status: mode === 'success' ? 'idle' : 'error', turnCount: 3 }
+  const session = { id: mode, kind: 'chat', status: mode === 'success' ? 'idle' : 'error', turnCount: 3 }
   if (mode !== 'success') session.interrupted = { at: 1, reason: 'unknown_result', lastActivity: 'git_create_pull_request' }
   window.screenName = () => getState().view.screen
   createRoot(document.getElementById('root')).render(<main className="chat"><div className="chat-bottom"><div className="chat-col">
+    <StatusIcon session={session} />
     {mode === 'success' ? <TurnPulls session={session} /> :
       <ChatFailure session={session} summary="" reviveOn={false} reset={() => {}} onRecoveryStart={() => {}} />}
   </div></div></main>)
@@ -139,6 +141,8 @@ try {
         throw new Error(JSON.stringify({ mode, info, calls }), { cause: error });
       });
       assert.equal(await evaluate(() => document.querySelector('.turn-pulls button').getAttribute('aria-expanded')), 'false');
+      if (mode !== 'success') assert.equal(await evaluate(() =>
+        document.querySelector('.chat-col > .st').getAttribute('aria-label')), 'Нужно сверить PR');
       await evaluate(() => document.querySelector('.turn-pulls button').focus());
       await call('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', text: ' ', windowsVirtualKeyCode: 32 });
       await call('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });

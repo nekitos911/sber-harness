@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from 'react'
 import { ChevronRight, GitPullRequest } from 'lucide-react'
 import { api, ApiError } from '../../api'
 import { openScreen } from '../../store'
+import { needsPullReview } from '../../lib/sessionState'
 import type { Session } from '../../types'
 import { Button } from '../ui'
 
@@ -20,11 +21,6 @@ interface Pull {
 }
 
 interface TurnPullPage { sessionId: string; turn: number; items: Pull[] }
-
-export function needsPullReview(session: Session) {
-  return session.interrupted?.reason === 'unknown_result' && !session.pushReviewRevision &&
-    /^(?:mcp__[\w.-]+__)?git_create_pull_request(?:\s|$)/i.test(session.interrupted.lastActivity ?? '')
-}
 
 export function TurnPulls({ session, active = true }: { session: Session; active?: boolean }) {
   const { id, turnCount, status, turnClosing, interrupted } = session

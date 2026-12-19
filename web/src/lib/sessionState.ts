@@ -27,6 +27,11 @@ type StateInput = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session,
 
 export const incompleteState = (state: VisualState) => state === 'plan_incomplete' || state === 'turn_incomplete'
 
+export function needsPullReview(session: Pick<Session, 'interrupted' | 'pushReviewRevision'>) {
+  return session.interrupted?.reason === 'unknown_result' && !session.pushReviewRevision &&
+    /^(?:mcp__[\w.-]+__)?git_create_pull_request(?:\s|$)/i.test(session.interrupted.lastActivity ?? '')
+}
+
 // Old records do not distinguish a stale checklist from a failed operation. Name only the incomplete turn.
 function legacyOpenPlan(s: StateInput) {
   const { lastAcpTurn: acp, planProgress: plan, orchestrationPlan: team } = s

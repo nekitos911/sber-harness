@@ -37,7 +37,7 @@ export function groupLauncherErrors(list: Message[], reviewSince: number | null 
     const first = list[i]
     // Keep the original warning in diagnostics without presenting an old turn
     // as a new failure after the user has completed reconciliation.
-    if (first.kind === 'system' && first.systemInfo === 'operation-review' &&
+    if (first.kind === 'system' && first.systemInfo === 'operation-review' && !first.text.startsWith('⚠') &&
         (reviewSince === null || first.at < reviewSince) && !first.action && !first.link && !first.options?.length) {
       grouped ??= list.slice(0, i)
       continue

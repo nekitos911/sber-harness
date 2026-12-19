@@ -3,11 +3,12 @@ import { test } from 'node:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { failedMutation, mutationTool, recordGitResult, recordedOptionRetry } from '../server/turn-mutations.js';
+import { failedMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry } from '../server/turn-mutations.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { createStore } from '../server/store.js';
 import { createSessions, settledTool } from '../server/sessions.js';
 import { loadConfig } from '../server/config.js';
+import { startServer } from '../server/index.js';
 
 const provider = fileURLToPath(new URL('./fixtures/git-retry.mjs', import.meta.url));
 const failedCommit = ['git add -A && git commit -F - <<"EOF"\nОписание\nEOF', 1];
@@ -32,11 +33,15 @@ const opened = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_cre
 const listed = JSON.parse(readFileSync(new URL('./fixtures/sourcecontrol.git_list_pull_requests.json', import.meta.url), 'utf8'));
 const request = { project: 'PROJ', repository: 'demo-service', head: opened.head.name, base: opened.base.name, title: opened.title };
 
-async function attempt(t, transport, steps, fixtures, initRepo = makeRepo) {
+async function attempt(t, transport, steps, fixtures, initRepo = makeRepo, during) {
   const cwd = tmpDir();
-  const agent = { launcher: 'mock', transport, command: [process.execPath, provider], env: { TEST_TOOL_STEPS: JSON.stringify(steps) } };
+  const gate = during && path.join(fixtures, 'finish');
+  const agent = { launcher: 'mock', transport, command: [process.execPath, provider], env: {
+    TEST_TOOL_STEPS: JSON.stringify(steps), TEST_INITIAL_PROMPT: 'Сохрани изменения', ...(gate && { TEST_FINISH_GATE: gate }),
+  } };
   const h = await startTestServer({ agents: { fixture: agent }, recovery: { autoResume: true },
     ...(fixtures && { mcpServers: { sourcecontrol: { transport: 'stdio', command: process.execPath,
+      env: { MOCK_MCP_LOG: path.join(fixtures, 'calls.log') },
       args: [fileURLToPath(new URL('../scripts/mock-mcp.js', import.meta.url)), '--fixtures', fixtures, '--server', 'sourcecontrol'] } } }),
   });
   t.after(async () => { await h.close(); rmrf(cwd); });
@@ -51,6 +56,10 @@ async function attempt(t, transport, steps, fixtures, initRepo = makeRepo) {
   const send = () => h.api('POST', route + '/messages', { text: 'Сохрани изменения', clientMessageId });
   assert.equal((await send()).status, 200);
   const state = async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === chat.id);
+  if (during) {
+    await waitFor(async () => (await h.api('GET', route + '/messages')).body.some(m => m.tool?.status === 'error'));
+    try { await during(h.api, route); } finally { writeFileSync(gate, 'done'); }
+  }
   const session = await waitFor(async () => {
     const s = await state();
     return s.turnCount && !s.turnClosing && !s.executionQueued && s.status !== 'running' && s;
@@ -59,7 +68,7 @@ async function attempt(t, transport, steps, fixtures, initRepo = makeRepo) {
   const receipt = (await h.api('GET', route + '/delivery/' + clientMessageId)).body.receipt;
   assert.equal(messages.filter(m => m.tool).length, steps.length);
   assert.equal(messages.find(m => m.clientMessageId === clientMessageId)?.deliveryState, receipt.state);
-  return { session, receipt, messages, state, send, api: h.api };
+  return { session, receipt, messages, state, send, api: h.api, server: h.srv };
 }
 
 for (const transport of ['acp', 'headless']) test(transport + ': a rejected commit lookup is not a failed write', async t => {
@@ -384,6 +393,118 @@ test('свежий список открытых PR снимает сомнен�
   assert.equal(log.filter(m => m.tool).length, 1);
   assert.equal(log.find(m => m.tool).tool.status, 'error');
   assert.ok(!log.some(m => m.kind === 'system' && /Ход прервался|Инструмент сообщил об ошибке/.test(m.text)));
+});
+
+test('после перезапуска только свежий точный список PR закрывает сверку без повторной отправки', async t => {
+  const fixtures = tmpDir();
+  t.after(() => rmrf(fixtures));
+  const { session, server, messages } = await attempt(t, 'acp', [[request, 1, prTool, { status: 409 }]], fixtures);
+  assert.equal(session.interrupted?.reason, 'unknown_result');
+  assert.equal(session.interrupted.pullReview, undefined, 'review proof is local to the Runtime');
+  await server.close();
+  const { dataDir, configFile } = server.config;
+  const next = await startServer({ dataDir, configFile, configOverrides: server.config, port: 0 });
+  try {
+    const read = async route => {
+      const r = await fetch(next.url + '/api/' + route, { headers: { 'x-harness-token': next.token } });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+    const current = async () => (await read('state')).sessions.find(s => s.id === session.id);
+    const refresh = async pulls => {
+      writeFileSync(path.join(fixtures, 'sourcecontrol.git_list_pull_requests.json'), JSON.stringify({ pulls }));
+      assert.deepEqual((await read('prs?scope=all&refresh=1')).errors, []);
+    };
+    assert.equal((await current()).interrupted?.reason, 'unknown_result');
+    await refresh([{ ...opened, base: { name: 'other' } }]);
+    assert.equal((await current()).interrupted?.reason, 'unknown_result');
+    await refresh([opened, { ...opened, index: 563, html_url: opened.html_url.replace(/562$/, '563') }]);
+    assert.equal((await current()).interrupted?.reason, 'unknown_result');
+    const config = next.config.mcpServers.sourcecontrol;
+    const args = config.args;
+    config.args = [...args, '--changed-connection'];
+    await refresh([opened]);
+    assert.equal((await current()).interrupted?.reason, 'unknown_result', 'changed PR provider');
+    config.args = args;
+    await refresh([opened]);
+    const after = await current();
+    assert.equal(after.status, 'idle');
+    assert.ok(!after.interrupted);
+    assert.equal(after.turnCount, session.turnCount);
+    const history = await read('sessions/' + session.id + '/messages');
+    assert.deepEqual(history.map(m => m.id), messages.map(m => m.id));
+    assert.equal(history.find(m => m.tool).tool.status, 'error');
+  } finally { await next.close(); }
+});
+
+test('сверка PR не закрывает неизвестный результат другой команды со статусом ok', () => {
+  const tool = { name: prTool, status: 'error', input: request, id: 'create' };
+  const command = { name: 'run_shell_command', status: 'ok', input: { command: push[0] }, id: 'other', unconfirmed: true };
+  const turn = { tools: new Map([[tool.id, { tool }], [command.id, { tool: command }]]) };
+  recordGitResult(turn, { tool }, true);
+  assert.equal(failedMutation(turn), command);
+  assert.deepEqual(pendingPullKeys(turn), []);
+});
+
+test('подтверждённый отказ чтения не мешает сверке PR, неопределённая запись её блокирует', async t => {
+  const fixtures = tmpDir();
+  t.after(() => rmrf(fixtures));
+  writeFileSync(path.join(fixtures, 'sourcecontrol.git_list_pull_requests.json'), JSON.stringify({ pulls: [opened] }));
+  for (const extra of [['git push origin other', 1], statusReads[0]]) {
+    const { state, api } = await attempt(t, 'acp', [extra, [request, 1, prTool, { status: 409 }]], fixtures);
+    assert.equal((await state()).interrupted?.reason, 'unknown_result');
+    assert.equal((await api('GET', '/api/prs?scope=all&refresh=1')).body.items[0].index, opened.index);
+    assert.equal((await state()).status, extra === statusReads[0] ? 'idle' : 'error');
+  }
+});
+
+for (const [label, step] of [
+  ['нет результата push', [push[0], null]],
+  ['команда вернула ошибку', [push[0], 1]],
+  ['создание PR отклонено', [request, 1, prTool, { status: 409 }]],
+]) test('только предупреждение и новый ход без повтора — ' + label, async t => {
+  const fixtures = tmpDir();
+  t.after(() => rmrf(fixtures));
+  const { session, state, api, messages } = await attempt(t, 'acp', [step], fixtures);
+  const route = '/api/sessions/' + session.id;
+  assert.equal(session.interrupted?.noticeOnly, true);
+  assert.equal(messages.filter(m => m.kind === 'system' && m.text.startsWith('⚠')).length, 1);
+  assert.equal(session.turnCount, 1);
+  const next = { text: 'Внеси изменения в документацию', manualSend: true, clientMessageId: 'new-after-warning', deliveryMode: 'steer' };
+  const send = () => api('POST', route + '/messages', next);
+  const sent = await send();
+  assert.equal(sent.status, 200);
+  assert.notEqual(sent.body.wait, 'review');
+  await waitFor(async () => (await api('GET', route + '/delivery/' + next.clientMessageId)).body.receipt.state === 'completed',
+    { timeout: 5000, what: 'fresh turn after warning' });
+  assert.equal((await send()).body.receipt.id, sent.body.receipt.id);
+  const after = await state();
+  assert.equal(after.turnCount, 2);
+  assert.equal(after.queued, 0);
+  assert.ok(!after.interrupted);
+  const history = (await api('GET', route + '/messages')).body;
+  assert.deepEqual(history.filter(m => m.kind === 'user').map(m => m.text), ['Сохрани изменения', next.text]);
+  assert.equal(history.filter(m => m.tool).length, 1);
+  assert.equal(history.at(-1).text, 'Принято без повтора');
+});
+
+test('явное уточнение во время хода доставляется один раз без повторного создания PR', async t => {
+  const fixtures = tmpDir();
+  t.after(() => rmrf(fixtures));
+  writeFileSync(path.join(fixtures, 'sourcecontrol.git_list_pull_requests.json'), JSON.stringify({ pulls: [opened] }));
+  const next = { text: 'Проверь документацию', manualSend: true, clientMessageId: 'fresh-while-pending', deliveryMode: 'steer' };
+  const { session, state, api } = await attempt(t, 'acp', [[request, 1, prTool, { status: 409 }]], fixtures,
+    makeRepo, async (call, route) => {
+      const sent = await call('POST', route + '/messages', next);
+      assert.equal(sent.body.receipt.state, 'queued');
+    });
+  const route = '/api/sessions/' + session.id;
+  await waitFor(async () => (await api('GET', route + '/delivery/' + next.clientMessageId)).body.receipt.state === 'completed',
+    { timeout: 5000, what: 'undelivered clarification after warning' });
+  assert.equal((await state()).turnCount, 2);
+  const rows = (await api('GET', route + '/messages')).body;
+  assert.equal(rows.filter(m => m.tool?.name === prTool).length, 1);
+  assert.equal(rows.filter(m => m.clientMessageId === next.clientMessageId).length, 1);
 });
 
 test('список PR не снимает неопределённый результат другого действия и не запускает очередь', async t => {

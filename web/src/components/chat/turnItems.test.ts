@@ -379,6 +379,12 @@ test('CLI history without turn ends at the recorded ReadFile call', () => {
   assert.deepEqual(row.msgs, [last])
 })
 
+test('a saved operation warning stays visible outside technical messages', () => {
+  const warning = { id: 'notice', kind: 'system', systemInfo: 'operation-review', turn: 1, at: 20,
+    text: 'Ход прервался во время работы инструмента. Сверьте результат перед продолжением.' } as Message
+  assert.deepEqual(buildItems([warning], null, null).map(row => row.kind), ['msg'])
+})
+
 test('a trailing technical group without turn stops at the end of the page', () => {
   const note = { id: 'mcp', kind: 'system', text: 'MCP: mock' }
   const row = buildItems([...history, note], null, null, 0, undefined, undefined, 'detailed').at(-1)

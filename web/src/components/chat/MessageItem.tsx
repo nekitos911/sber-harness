@@ -42,7 +42,8 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
     receiptId={m.outgoingMessage.receiptId} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Исходящее сообщение'} />
     : hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
-      : m.kind === 'system' ? <><SystemNote text={m.text} count={count} launcher={launcher} at={m.at} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
+      : m.kind === 'system' ? <><SystemNote text={m.systemInfo === 'operation-review' && !m.text.startsWith('⚠') ? '⚠ ' + m.text : m.text}
+          count={count} launcher={launcher} at={m.at} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
         : <MessageBody m={m} launcher={launcher} reply={reply} />
   // Messages that arrive while the chat is open fade in; the loaded history does not replay.
   return (
@@ -263,7 +264,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
 }
 
 /** System lines: "⚠ …" is a warning (amber, not an error); "MCP: a ✓, b ✗" is a compact status line. */
-function SystemNote({ text, count, launcher, at = 0, contextCompactions = false }: {
+export function SystemNote({ text, count, launcher, at = 0, contextCompactions = false }: {
   text: string; count?: number; launcher?: string | null; at?: number; contextCompactions?: boolean
 }) {
   const t = text.trim()

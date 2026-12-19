@@ -31,17 +31,17 @@ import { ChatAppearanceButton } from '../components/chat/ChatAppearanceButton'
 import { RequestStarters } from '../components/RequestStarters'
 import { McpChip } from '../components/chat/ChatMcpPolicy'
 import { ChatFailure, RecoveryCompletion, recoveryInHistory } from '../components/chat/ChatFailure'
-import { needsPullReview, TurnPulls } from '../components/chat/TurnPulls'
+import { TurnPulls } from '../components/chat/TurnPulls'
 import { ChatManagement } from '../components/chat/ChatManagement'
 import { OutputRequest, OutputSettings } from '../components/chat/OutputFolder'
 import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { ActiveToolTurnContext, CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
 import { confirmedEdit, indexTurnEdits, liveTurnEdits, localEdit, pendingActivity, supplementEdits, transcriptRunningTurn } from '../components/chat/turnItems'
-import { MessageItem, PlanDeliveryStatus } from '../components/chat/MessageItem'
+import { MessageItem, PlanDeliveryStatus, SystemNote } from '../components/chat/MessageItem'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { readTurnEditPages } from '../lib/turnEditPages'
-import { changeReviewLabel, incompleteState, missingReply, sessionVisualState, workflowStage } from '../lib/sessionState'
+import { changeReviewLabel, incompleteState, missingReply, needsPullReview, sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, tryPatchSession, unseenDone, unseenReply, WorkerCloseNotice } from '../lib/sessionActions'
 import { canKeepWorker } from '../lib/finishedSubagents'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
@@ -809,7 +809,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     !session.userInputRestriction && !session.orchestrationPlan && !session.interrupted && !session.waitingFor && !session.workRoute
   const historyRecovery = recoveryInHistory(session)
   const unfinished = missingReply(session)
-  const failure = <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
+  const noticeOnly = session.interrupted?.noticeOnly
+  const failure = noticeOnly ? null : <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
     session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
     reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
   return (
@@ -981,6 +982,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           </div>}
           {running && session.phase === 'auth' && <AuthCard session={session} messages={tail} />}
           {!after && historyRecovery && failure}
+          {!after && noticeOnly && messages && !list.some(m => m.turn === session.turnCount && m.systemInfo === 'operation-review') &&
+            <SystemNote text="⚠ Результат действия не подтверждён. Перед повтором проверьте, что успело выполниться." />}
         </div>
       </div>
 
@@ -1012,7 +1015,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           ) : active && (!compacting || session.stopping || session.waitingFor || after) && !(session.executionQueued && session.queue?.some(q => queueLocation(session, q, paused) === 'queue')) && (running || session.turnClosing || session.executionQueued || session.startWait || session.waitingFor ||
             session.stopping || !!session.bgShells?.length || waitingTeam)
             ? <div className="chat-activity-slot"><ActivityLine session={session} list={tail} runningTurn={runningTurn} waitingTeam={waitingTeam} /></div> : null)}
-          {(!needsPullReview(session) || historyRecovery && !!after) && <TurnPulls session={session} active={active} />}
+          {(noticeOnly || !needsPullReview(session) || historyRecovery && !!after) && <TurnPulls session={session} active={active} />}
           {showQuestions && <QuestionDock key={id} ref={questionDock} sessionId={id} questions={questions} />}
           {session.chatManagement?.state === 'pending' && !session.archived &&
             <ChatManagement key={session.chatManagement.id} sessionId={id} proposal={session.chatManagement} />}

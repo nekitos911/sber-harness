@@ -2,7 +2,7 @@ import * as git from './git.js';
 import { limiter } from './execution-admission.js';
 import { getPath } from './integrations/tasks.js';
 import { pendingMutations } from './integrations/mutations.js';
-import { prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState, openPullKeys } from './integrations/pr.js';
+import { prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState, openPullKeys, pullReviewScope } from './integrations/pr.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
 export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions }) {
@@ -32,6 +32,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
    * tasks (a task key in the head branch) and agents (an agent-made worktree / the task's assignee). Cached 3 min.
    */
   const prsCache = new Map(); // `${scope}|${state}` -> { at, data: Promise }
+  // Only an explicit or scheduled list read can resolve a previous PR notice.
   /** scope: mine (my PRs), review (where I am a reviewer), tracked (task branches / worktrees), all; state: open|merged|declined|all. */
   async function collectPrs(scope, state = 'open', fresh = false) {
     if (closed) fail(409, 'Harness останавливается');
@@ -43,6 +44,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
     collecting++;
     const data = (async () => {
       const started = Date.now();
+      const source = pullReviewScope(config);
       const observed = new Set();
       const errors = [];
       let me = null;
@@ -75,7 +77,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
         }
       })));
       const items = dedupePrs(lists.flat()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      if (observed.size) sessions?.confirmOpenPulls(started, observed);
+      if (observed.size && source && source === pullReviewScope(config)) sessions?.confirmOpenPulls(started, observed, source);
       return { me, meSource, items, errors, at: Date.now() };
     })().finally(() => { collecting--; });
     prsCache.set(cacheKey, { at: Date.now(), data });

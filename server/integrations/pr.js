@@ -35,6 +35,7 @@
  * ============================================================================================
  */
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { toolResultValue, serverDefs } from '../mcp-client.js';
 import { git, remoteInfo } from '../git.js';
 import { redactHistory } from '../acp-recovery.js';
@@ -355,6 +356,14 @@ function identifies(p, target) {
 const validRef = v => typeof v === 'string' && v.length > 0 && v === v.trim();
 const requestKey = (cfg, project, repository, head, base) =>
   JSON.stringify([cfg?.server ?? 'sourcecontrol', repoKey({ project, repository }), head, base]);
+
+// A server name can be reassigned to another host between Runtime launches.
+export function pullReviewScope(config) {
+  const cfg = config.integrations?.pr;
+  const server = cfg?.server && serverDefs(config)[cfg.server];
+  if (!server?.enabled || !cfg.listTool) return null;
+  return createHash('sha256').update(JSON.stringify([cfg, server])).digest('hex');
+}
 
 function turnPullOrigin(remote) {
   try {

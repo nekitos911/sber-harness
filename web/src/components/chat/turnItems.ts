@@ -100,7 +100,8 @@ export function pendingActivity(messages: Message[], sessionId: string, turn: nu
 }
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
-const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' && isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
+const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' && m.systemInfo !== 'operation-review' &&
+  isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
   m.deliveryState !== 'unknown_delivery' && !/[⚠✗×]|ошибк|не подтвержд|неизвест|недоступ|fail(?:ed|ure)?|unknown|unavailable|timeout/i.test(m.text)
 
 /**

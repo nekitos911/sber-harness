@@ -9,7 +9,7 @@ import { loadWorktrees, loadWorktreesOf, worktreeLoader } from '../ws'
 import { api } from '../api'
 import { runJob } from '../lib/jobs'
 import { useCurrentTool, useStateLine } from '../lib/live'
-import { teamProgress, sessionIndicatorState, sessionVisualState } from '../lib/sessionState'
+import { teamProgress, needsPullReview, sessionIndicatorState, sessionVisualState } from '../lib/sessionState'
 import { useSettings } from '../lib/agents'
 import { attemptLabel, workerName, workerPlan } from '../lib/workerName'
 import { planHeadline } from '../lib/planCaption'
@@ -1482,7 +1482,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
   const watching = s.role === 'coordinator' && v === 'running' && !tool
   const cards = useSbPrefs() // «Отображение карточек»
   // the activity slot also says «прервана», «нет вывода 3 мин», «запуск · 12 с»: no pills on the row
-  const doing = !cards.showAction ? ''
+  const doing = !cards.showAction || (v === 'interrupted' && needsPullReview(s)) ? ''
     : v === 'interrupted' ? `прервана${s.interrupted?.lastActivity ? ` на: ${s.interrupted.lastActivity}` : ''}`
       : v === 'stalled' || v === 'starting' ? line
         : v === 'running' ? (tool ? `Выполняет: ${tool}` : watching ? 'Наблюдает за исполнителями' : '') : !nested && (v === 'idle' || v === 'done') && cards.cards === 'detailed' ? preview : '' // a compact row: the title, not the tail of the last answer

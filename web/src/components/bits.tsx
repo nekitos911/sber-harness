@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
-import { Activity, ClipboardCheck, GitMerge, SearchCheck, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
-import { answerWaitLabel, missingReply, sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
+import { Activity, ClipboardCheck, GitMerge, GitPullRequest, SearchCheck, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleSlash, CircleX, Clock, GitBranch, KeyRound, Lock, LoaderCircle, MessageCircle, RotateCw, ShieldAlert, Square, SquareTerminal, TriangleAlert, type LucideIcon } from 'lucide-react'
+import { answerWaitLabel, missingReply, needsPullReview, sessionIndicatorState, STATE_LABEL, type IndicatorState, type VisualState } from '../lib/sessionState'
 import type { Session, SubAgentState } from '../types'
 
 // CSS restarts an animation after display:none. Anchor each new instance to
@@ -34,6 +34,8 @@ function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   ].filter(Boolean).join(' · ') }
   if (state === 'error' && s.workerLiveness?.state === 'unverifiable') return { state: 'unknown' as const, label: 'Процесс не подтверждён' }
   if (state === 'interrupted' && s.workerLiveness?.state === 'lost') return { state, label: 'Попытка прервана' }
+  if (state === 'interrupted' && needsPullReview(s)) return { state, label: 'Нужно сверить PR', icon: GitPullRequest }
+  if (state === 'interrupted' && s.interrupted?.noticeOnly) return { state, label: 'Есть предупреждение', icon: TriangleAlert }
   if (state === 'idle' && !s.turnCount && !hasMessages && !s.queued && s.origin !== 'cli' && !s.preview && !s.finishedAt && !s.externalSessionId) {
     return { state, label: 'Ждёт первого сообщения' }
   }
@@ -64,12 +66,12 @@ const ICONS: Record<IndicatorState, LucideIcon> = {
 
 /** The session's state as an icon whose colour and shape differ per state; the words are in aria-label. */
 export function StatusIcon({ session, kidsWorking = 0, hasMessages = false, tip }: { session: StatusLike; kidsWorking?: number; hasMessages?: boolean; tip?: string }) {
-  const { state: v, label } = indicator(session, kidsWorking, hasMessages)
-  return <StateIcon state={v} label={label} tip={tip} />
+  const { state: v, label, icon } = indicator(session, kidsWorking, hasMessages)
+  return <StateIcon state={v} label={label} icon={icon} tip={tip} />
 }
 
-export function StateIcon({ state, label, tip }: { state: IndicatorState; label: string; tip?: string }) {
-  const Icon = state === 'idle' && label === STATE_LABEL.idle ? MessageCircle : ICONS[state]
+export function StateIcon({ state, label, tip, icon }: { state: IndicatorState; label: string; tip?: string; icon?: LucideIcon }) {
+  const Icon = icon ?? (state === 'idle' && label === STATE_LABEL.idle ? MessageCircle : ICONS[state])
   return <Icon className="st" data-s={state} role="img" aria-label={label} data-tip={tip ?? label} />
 }
 
