@@ -13,6 +13,17 @@ export function projectLogName(raw) {
   return name;
 }
 
+export const mavenInvocation = command => /^(?:mvn(?:\.cmd)?|(?:"[^"]+\\bin\\mvn(?:\.cmd)?"|[^\s"]+\\bin\\mvn(?:\.cmd)?))(?:[ \t]|$)/iu.test(command);
+
+// Separate a trailing log option for progress parsing only. The OS check
+// still compares the original command and the full Java argument list.
+export function mavenFileLog(command) {
+  if (!command || command.length > 4096 || !mavenInvocation(command)) return null;
+  const m = /^([^<>&|\r\n]+?)[ \t]+(?:-l|--log-file)[ \t]+(?:"([^"]+)"|([^\s"]+))$/u.exec(command);
+  const name = m && projectLogName(m[2] ?? m[3]);
+  return name ? { invocation: m[1], name } : null;
+}
+
 // Server IDs are case sensitive. A display alias is never a grant or an execution receipt.
 export function harnessDisplayMethod(name) {
   if (typeof name !== 'string') return '';

@@ -161,6 +161,8 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp, shared } = {}) 
     'class Fixture {',
     '  public static void Main(string[] args) {',
     '    bool leaf = Array.IndexOf(args, "-jar") >= 0;',
+    '    int log = Array.IndexOf(args, "-l");',
+    '    if (log >= 0) Console.SetOut(new StreamWriter(args[log+1]) { AutoFlush = true });',
     '    File.WriteAllText(leaf ? "fork-pid" : "launcher-pid", Process.GetCurrentProcess().Id.ToString());',
     '    if (!leaf) Console.WriteLine("[INFO] Running sample.SmokeTest");',
     '    Process child = null;',
@@ -229,11 +231,23 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp, shared } = {}) 
   return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true, ...(shared && { temp: cwd }) };
 }
 
-for (const projectLog of [false, true]) test('Windows native ACP is_background exposes Maven progress even with an empty provider output, project log=' + projectLog, windows, async t => {
+for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', 'idle-wrong-args']) test('Windows native ACP Maven progress and stop: ' + mode, windows, async t => {
+  const idle = mode.startsWith('idle');
+  const wrapped = mode.startsWith('idle-');
   const { cwd, command: original } = await startMaven(t, { acp: true, log: 2 });
-  const command = projectLog ? 'mvn -o clean verify > .mvn-verify.log 2>&1' : original;
+  const command = idle ? '"' + path.join(cwd, 'maven', 'bin', 'mvn.cmd') + '" -o clean verify ' +
+    (mode === 'idle-log' ? '-l verify-user-recovery-4.log' : '> verify-candidate.log 2>&1')
+    : mode === 'project' ? 'mvn -o clean verify > .mvn-verify.log 2>&1' : original;
   const shim = path.join(cwd, 'fixture.cmd');
-  const peer = path.join(cwd, 'peer.cjs');
+  const peer = path.join(cwd, 'cli.js');
+  const entry = path.join(cwd, 'cli-entry.js');
+  if (wrapped) fs.writeFileSync(entry, [
+    'const args = process.argv.slice(2);',
+    mode === 'idle-wrong-args' ? 'args.push("--other");' : '',
+    'const child = require("node:child_process").spawn(process.execPath, ["--max-old-space-size=512", "--expose-gc",',
+    '  require("node:path").join(__dirname, "cli.js"), ...args], {stdio:"inherit", windowsHide:true});',
+    'child.on("exit", () => process.exit(0));',
+  ].join('\n'));
   const file = path.join(cwd, '.gigacode', 'sandbox', 'output', 'shell-5b1e7c9a-0d3f-4a52-9f61-2c8e4b7d1a30');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file + '.output', '');
@@ -251,6 +265,7 @@ for (const projectLog of [false, true]) test('Windows native ACP is_background e
     '  if(method==="session/new")return reply({sessionId:"local-test-peer"});',
     '  if(method!=="session/prompt")return reply({});',
     '  if(sent)return reply({stopReason:"end_turn"}); sent=true;',
+    idle ? '  reply({stopReason:"end_turn"}); setTimeout(()=>{' : '',
     '  const command=' + JSON.stringify(command) + ', file=' + JSON.stringify(file) + ';',
     '  process.env.PATH = require("node:path").join(process.cwd(),"maven","bin")+";"+process.env.PATH;',
     '  const event = data => send({method:"session/update",params:{sessionId:params.sessionId,update:{toolCallId:"cmd",',
@@ -263,11 +278,12 @@ for (const projectLog of [false, true]) test('Windows native ACP is_background e
     '  fs.writeFileSync(file+".status",JSON.stringify({id:"bg_fixture",status:"running",pid,cwd:process.cwd(),command}));',
     '  event({sessionUpdate:"tool_call_update",status:"completed",content:[{type:"content",content:{type:"text",',
     '    text:["Background shell started.","id: bg_fixture","pid: "+pid,"output file: "+file+".output","status file: "+file+".status"].join("\\n")}}]});',
-    '  reply({stopReason:"end_turn"});',
+    idle ? '  },400);' : '  reply({stopReason:"end_turn"});',
     '});',
   ].join('\n'));
   const h = await startTestServer({ agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
-    transport: 'acp', cliEntry: peer, isolatedHome: true, modelsDiscovery: null, userSettingsPath: config } } });
+    transport: 'acp', cliEntry: wrapped ? entry : peer, nodeArgs: ['--max-old-space-size=512'],
+    isolatedHome: true, modelsDiscovery: null, userSettingsPath: config } } });
   t.after(async () => {
     fs.writeFileSync(path.join(cwd, 'finish'), '');
     await h.close();
@@ -282,6 +298,12 @@ for (const projectLog of [false, true]) test('Windows native ACP is_background e
     return row?.tool.bgShell.checkingStop === false && row;
   }, { timeout: 18000 });
   const shell = initial.tool.bgShell;
+  if (idle) assert.ok((await h.api('GET', base + '/messages')).body.some(m => m.kind === 'system' && m.text.includes('Агент продолжил сам')));
+  if (mode === 'idle-wrong-args') {
+    assert.equal(shell.canStop, false);
+    assert.equal((await h.api('POST', base + '/background/' + initial.id + '/stop', {})).status, 409);
+    return;
+  }
   assert.equal(shell.canStop, true, shell.stopReason);
   assert.equal(shell.command, command);
   fs.writeFileSync(path.join(cwd, 'report'), '');

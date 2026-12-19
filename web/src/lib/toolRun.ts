@@ -230,6 +230,23 @@ export function mcpFailure(tool: ToolCall): { reason: string; status?: number; c
   } catch { return null }
 }
 
+export function stoppedToolDetails(messages: Message[], notice: Pick<Message, 'sessionId' | 'turn' | 'stoppedToolMessageId'>) {
+  const { sessionId, turn, stoppedToolMessageId: messageId } = notice
+  const errors = messages.filter(m => m.sessionId === sessionId && m.turn === turn && m.kind === 'tool' && m.tool?.status === 'error')
+  // Old sessions did not record which parallel call completed last.
+  const tool = (messageId === undefined && errors.length === 1 ? errors[0] : errors.find(m => m.id === messageId))?.tool
+  if (!tool) return !messageId && errors.length > 1
+    ? 'В этом ходе было несколько ошибок. Какая из них остановила работу, не записано.'
+    : 'В истории нет подробностей этой ошибки.'
+  const failure = mcpFailure(tool)
+  const shell = commandTool(tool) ? shellDetails(tool) : null
+  const code = shell?.exitCode ?? tool.exitCode
+  const label = [safeToolText(harnessMethod(tool) || tool.name), failure?.code, code != null && 'код ' + code].filter(Boolean).join(' · ')
+  const output = tool.output?.includes('reported tool error for function call:') ? '' : tool.output
+  const reason = failure?.reason || shell?.stderr || shell?.output || safeToolText(output || '').trim()
+  return [label, reason || 'Инструмент не сообщил причину ошибки.', failure?.hint].filter(Boolean).join('\n')
+}
+
 /** Older transcripts use the harness's synthetic end-of-turn result for unacknowledged calls. */
 export const missingToolResult = (tool: ToolCall, live: boolean) =>
   !!tool.unconfirmed || (!live && tool.status === 'running') || (tool.status === 'error' && tool.output === 'Ход закончился без результата этого вызова.')

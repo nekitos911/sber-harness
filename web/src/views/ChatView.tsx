@@ -808,7 +808,6 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     !session.parentId && !session.virtual && !session.archived && !cliLive && !session.continuedTo && !session.taskId &&
     !session.userInputRestriction && !session.orchestrationPlan && !session.interrupted && !session.waitingFor && !session.workRoute
   const historyRecovery = recoveryInHistory(session)
-  const unfinished = missingReply(session)
   const noticeOnly = session.interrupted?.noticeOnly
   const failure = noticeOnly ? null : <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
     session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
@@ -929,7 +928,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {renderTranscript && items.map((it) => {
             switch (it.kind) {
               case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
-                <MessageItem key={it.key} m={it.m}
+                <MessageItem key={it.key} m={it.m} stopDetails={it.stopDetails}
                   reply={canReply ? changeReply : undefined} until={it.until} count={it.count}
                   fresh={it.m.at > shownAt.current && !(it.m.kind === 'user' && it.m.clientMessageId)} />
               case 'technical': return <TechnicalEvents key={it.key} msgs={it.msgs} diagnostic={mode === 'diagnostic'}
@@ -1034,22 +1033,6 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             {cliLive && <div className="virtual-bar" role="status">
               <span>История внешнего CLI. Состояние его процесса неизвестно. Сообщения сохраняются в очереди до передачи управления.</span>
               <button type="button" className="btn btn-sm" onClick={() => void branchCli()}>Ответвить чат</button>
-            </div>}
-            {unfinished && !cliLive && !session.queued && !session.acpRecovery && !outgoing.length && <div className="chat-alert chat-stall" role="status">
-              <TriangleAlert aria-hidden />
-              <span className="chat-alert-text">{unfinished === 'file_arguments'
-                ? 'Не удалось прочитать файл. Проверьте параметры запроса.'
-                : 'Агент остановился после ошибки. Сверьте результат последнего действия.'}</span>
-              {!hasDraft && !reply && <button type="button" className="link-btn" onClick={() => {
-                const current = getState().sessions.find(s => s.id === id)
-                if (!current || current.turnCount !== session.turnCount || !missingReply(current) || getState().drafts[id] ||
-                    current.queued || current.archived) return
-                const hint = unfinished === 'file_arguments'
-                  ? 'Сверь схему чтения файла, укажи path и убери лишние поля. '
-                  : ''
-                setDraft(id, hint + 'Сверь уже выполненное и продолжи с места остановки. Не повторяй операции с неизвестным результатом. Сообщи итог.')
-                requestAnimationFrame(() => chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')?.focus())
-              }}>Подготовить уточнение</button>}
             </div>}
             {fresh && !hasDraft && !outgoing.length && <div className="chat-starters"><RequestStarters choose={text => {
               if (getState().drafts[id]) return

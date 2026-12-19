@@ -2,7 +2,7 @@ import { Copy } from 'lucide-react'
 import { toast } from '../../store'
 import { Button } from '../ui'
 
-export function ErrorDetails({ text, metadata, source, warning }: { text: string | null; metadata?: string; source?: string | null; warning?: boolean }) {
+export function ErrorDetails({ text, metadata, source, warning, label = 'Подробности' }: { text: string | null; metadata?: string; source?: string | null; warning?: boolean; label?: string }) {
   if (!text) return null
   const copy = async () => {
     try {
@@ -11,7 +11,7 @@ export function ErrorDetails({ text, metadata, source, warning }: { text: string
     } catch { toast('Буфер обмена недоступен', 'error') }
   }
   return <details className="error-details chat-failure-details">
-    <summary>{source && <b>{source}</b>}{' '}Подробности</summary>
+    <summary>{source && <b>{source}</b>}{' '}{label}</summary>
     <pre tabIndex={0} aria-label={warning ? 'Подробности предупреждения' : 'Подробности ошибки'}>{text}</pre>
     <div className="error-details-footer">
       {metadata && <span>{metadata}</span>}

@@ -1055,15 +1055,31 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
     const priorDraft = saved.drafts[id] || '';
     const values = {};
     try {
+      setDraft(id, 'Мой черновик');
+      const step = (key, name, status, output) => ({ id: key, sessionId: id, turn: 2, at: Date.now(), kind: 'tool', text: name,
+        tool: { id: key, name, status, output, input: {} } });
       setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...c, turnCount: 2, status: 'idle',
-        incompleteTurn: 2, incompleteReason: 'file_arguments' } : c) }));
+        incompleteTurn: 2, incompleteReason: 'tool_error' } : c),
+        messages: { ...s.messages, [id]: [step('stopped', 'mcp__harness__check_in', 'error', 'Сбой связи'),
+          step('other', 'mcp__harness__plan_status', 'error', 'Другая ошибка'), step('ok', 'run_shell_command', 'ok', 'OK'),
+          { id: 'notice', sessionId: id, turn: 2, at: Date.now(), kind: 'system', systemInfo: 'tool-stop',
+            stoppedToolMessageId: 'stopped', text: 'Агент остановился после ошибки инструмента. Нет итогового ответа.' }] } }));
       await tick();
       values.status = find('.chat-head-state')?.textContent;
-      const draft = find('.chat-alert button.link-btn');
-      draft?.click();
+      const notice = '[data-mid="notice"] .msg-warn';
+      const details = find(notice + ' details');
+      values.closed = details && !details.open && details.querySelector('summary').textContent.trim() === 'Подробнее' &&
+        !find(notice).innerText.includes('Сбой связи') && !find('.chat-alert');
+      setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...chat, turnCount: 3, status: 'idle' } : c),
+        messages: { ...s.messages, [id]: [...s.messages[id],
+          { id: 'next', sessionId: id, turn: 3, at: Date.now(), kind: 'user', text: 'Продолжай' }] } }));
       await tick();
-      values.draft = getState().drafts[id];
-      values.preserved = !find('.chat-alert button.link-btn');
+      values.history = !!find(notice) && !!find('[data-mid="next"]') && !find('.chat-alert');
+      details?.querySelector('summary').click();
+      await tick();
+      values.cause = details?.querySelector('pre')?.innerText;
+      details?.querySelector('summary').click();
+      values.preserved = !details?.open && getState().drafts[id] === 'Мой черновик' && !find('.chat-alert button.link-btn');
       setDraft(id, priorDraft);
       const command = 'mvn -o clean verify > .mvn-verify.log 2>&1';
       const change = canStop => setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...chat, bgShells: ['bg-check'] } : c),
@@ -1105,7 +1121,8 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
   }, id);
   assert.equal(controls.status, 'Нет итогового ответа');
   assert.ok(controls.redirect && controls.count && controls.progress, JSON.stringify(controls));
-  assert.match(controls.draft, /укажи path/);
+  assert.ok(controls.closed && controls.history, JSON.stringify(controls));
+  assert.equal(controls.cause, 'check_in\nСбой связи');
   assert.ok(controls.preserved && controls.compact && controls.reason && controls.stop, JSON.stringify(controls));
   assert.equal((await server.api('GET', '/api/sessions/' + id + '/messages')).body.length, 0, 'draft does not submit a request');
   await evaluate(async id => {

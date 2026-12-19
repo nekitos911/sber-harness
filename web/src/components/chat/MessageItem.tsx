@@ -35,7 +35,7 @@ import { workerPlan } from '../../lib/workerName'
 import { clarificationCancellation, deliveryCancelled, readDelivery, requestCancelDelivery } from '../../lib/outbox'
 
 /** `until`: for a thought, when it ended (null = still thinking); the thought shows how long it took. */
-export const MessageItem = memo(function MessageItem({ m, fresh = false, until, count, reply }: { reply?: (value: MessageReply) => void; m: Message; fresh?: boolean; until?: number | null; count?: number }) {
+export const MessageItem = memo(function MessageItem({ m, fresh = false, until, count, reply, stopDetails }: { reply?: (value: MessageReply) => void; m: Message; fresh?: boolean; until?: number | null; count?: number; stopDetails?: string }) {
   const launcher = useStore((s) => m.kind === 'error' || m.kind === 'system' ? s.sessions.find((session) => session.id === m.sessionId)?.launcherId : null)
   const hook = !m.action && !m.link ? hookDiagnostic(m, launcher) : null
   // An `ask` with options (from this agent or a worker) is a question card like the CLI's own question tool.
@@ -43,6 +43,10 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
     receiptId={m.outgoingMessage.receiptId} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Исходящее сообщение'} />
     : hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
+      : stopDetails ? <div className="msg msg-warn">
+          <div className="notice-heading" role="note"><TriangleAlert aria-hidden /><div>{m.text}</div></div>
+          <ErrorDetails label="Подробнее" text={stopDetails} warning />
+        </div>
       : m.kind === 'system' ? <><SystemNote text={m.systemInfo === 'operation-review' && !m.text.startsWith('⚠') ? '⚠ ' + m.text : m.text}
           count={count} launcher={launcher} at={m.at} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
         : <MessageBody m={m} launcher={launcher} reply={reply} />

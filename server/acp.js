@@ -966,7 +966,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         const invalidatesFollowup = events.some((event) => ['text', 'thought', 'tool_call', 'tool_result', 'init', 'session'].includes(event.type));
         if (invalidatesFollowup) c.followup = null;
         if (!c.turn) {
-          onIdleEvents(o.sid, events, invalidatesFollowup);
+          const shellSource = withoutId && process.platform === 'win32' && o.ctx.agentCfg?.launcher === 'gigacode'
+            ? { parent: c.child, update: params.update } : null;
+          onIdleEvents(o.sid, events, invalidatesFollowup, shellSource);
           return;
         }
         // Some providers attach their only sample to a non-message update.

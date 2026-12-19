@@ -494,7 +494,8 @@ export interface Message extends PlanDelivery {
   attemptId?: string
   reply?: MessageReply
   planTasks?: { id: string; title: string; role?: string; project?: string; sessionId?: string; verification?: string }[]
-  systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission' | 'operation-review'
+  systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission' | 'operation-review' | 'tool-stop'
+  stoppedToolMessageId?: string | null
   toolSyntaxError?: boolean
   autoPermissionToolId?: string
   teamIntent?: 'assignment' | 'message' | 'report' | 'question'

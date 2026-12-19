@@ -82,6 +82,19 @@ test('служебные опросы видны в диагностике, вн
   assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
 })
 
+test('в старой истории остановка остаётся в своём ходе, а служебный вызов не раскрывается в ленте', () => {
+  const m = { sessionId: 's', turn: 1, at: 1, text: '' }
+  const entries = [
+    { ...m, kind: 'tool', id: 'hidden', tool: { id: 't', name: 'mcp__harness__check_in', status: 'error', output: 'Access denied' } },
+    { ...m, kind: 'system', id: 'notice', text: 'После ошибки инструмента нет итогового ответа. Проверьте последние действия перед продолжением.' },
+    { ...m, kind: 'user', id: 'next', turn: 2, text: 'Продолжай' },
+    { ...m, kind: 'tool', id: 'later', turn: 2, tool: { id: 't', name: 'mcp__harness__check_in', status: 'error', output: 'Timeout' } },
+  ] as Message[]
+  const items = buildItems(entries, null, null)
+  assert.deepEqual(items.map(i => i.key), ['notice', 'next'])
+  assert.equal(items[0].kind === 'msg' && items[0].stopDetails, 'check_in\nAccess denied')
+})
+
 test('повторный показ истории не разбирает тот же ответ опроса и сразу замечает ошибку', t => {
   const output = JSON.stringify({ ok: true, value: 'x'.repeat(8192) })
   const tool = { name: 'mcp__harness__assess_work', status: 'ok' as const, id: 'check', output }

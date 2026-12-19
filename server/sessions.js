@@ -21,7 +21,7 @@ import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry, recordedPushRetry } from './turn-mutations.js';
 import { contradictsReadRefusal, pullRequestKeys, pullReviewScope, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
-import { conflictingMcpIdentity, GIGA_LONG_CHECK, gigaBackgroundFlag, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
+import { conflictingMcpIdentity, GIGA_LONG_CHECK, gigaAcpBridge, gigaBackgroundFlag, gigaShellInput, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills, startupSkillPrompt } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
@@ -367,14 +367,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     },
     onFileWritten: (sid, file, text) => recordGitWrite(store, file, createHash('sha256').update(text).digest('hex'), sid),
     blocksNative: () => managedDelegation(),
-    onIdleEvents(sid, evs, invalidatesFollowup) {
+    onIdleEvents(sid, evs, invalidatesFollowup, shellSource) {
       const current = rt.get(sid);
       if (current?.followup && invalidatesFollowup) {
         current.followup = null;
         const s = find(sid);
         if (s) emit(s);
       }
-      selfTurn(sid, evs);
+      selfTurn(sid, evs, shellSource);
     },
     idleFullAccess: (sid) => { const s = find(sid); return !!s && fullAccess(s); },
     onWarm(sid, warm) {
@@ -2934,16 +2934,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * the running turn). It ends after SELF_IDLE_MS without output.
    */
   const SELF_IDLE_MS = 20000;
-  function selfTurn(sid, evs) {
+  function selfTurn(sid, evs, shellSource) {
     const s = find(sid);
-    if (!s || !evs.length) return;
+    if (!s) return;
     const r = runtime(sid);
     if (r.running && !r.selfTurn) return; // a turn of ours is running: its own handler takes the output
-    if (evs.every(ev => ev.type === 'tool_identity')) {
-      if (r.selfTurn) for (const ev of evs) applyEvent(s, ev);
-      return;
-    }
+    const metadataOnly = evs.every(ev => ev.type === 'tool_identity');
     if (!r.selfTurn) {
+      if (metadataOnly) return;
       Object.assign(r, { selfTurn: true, running: true, closedEarly: false, lastSelfAt: Date.now() });
       beginMcpAttempt(s, 'acp');
       r.cur = { assistant: null, thought: null, raw: null, tools: new Map(), subTools: new Map(), gotText: false };
@@ -2951,12 +2949,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       Object.assign(s, { status: 'running', phase: 'streaming' });
       emit(s);
     }
+    // A provider-initiated turn has no prompt handle. Bind its native frames
+    // to one live connection, including updates without a visible event.
+    const update = shellSource?.update;
+    if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
+      r.cur.idleParent ??= shellSource.parent;
+      if (r.cur.idleParent === shellSource.parent) gigaShellInput(r.cur.idleShells ??= new Map(), update);
+      else r.cur.idleShells?.clear();
+    }
+    if (metadataOnly) {
+      for (const ev of evs) applyEvent(s, ev);
+      return;
+    }
     r.lastSelfAt = Date.now();
     if (s.shellWakes?.some((w) => w.deferUntil && w.at <= r.lastSelfAt)) {
       s.shellWakes = s.shellWakes.filter((w) => !w.deferUntil || w.at > r.lastSelfAt);
       store.save();
     }
-    for (const ev of evs) applyEvent(s, ev);
+    for (const ev of evs) {
+      const receipt = ev.type === 'tool_result' && shellSource && r.cur.idleParent === shellSource.parent &&
+        !ev.isError && !ev.unconfirmed && r.cur.idleShells?.get(ev.id);
+      applyEvent(s, receipt?.settled ? { ...ev, nativeShell: receipt } : ev);
+    }
     clearTimeout(r.selfTimer);
     r.selfTimer = setTimeout(() => endSelfTurn(sid), SELF_IDLE_MS);
     r.selfTimer.unref?.();
@@ -2967,6 +2981,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!r.selfTurn) return;
     clearTimeout(r.selfTimer);
     Object.assign(r, { selfTurn: false, running: false, selfTimer: null });
+    delete r.cur?.idleShells;
+    delete r.cur?.idleParent;
     if (!s) return;
     if (r.cur?.usage?.reported) settleUsage(s, r.cur, r.cur.usage.total(null, s.status === 'stopped'));
     revokeMcpAttempt(s, r);
@@ -3093,8 +3109,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           .some(v => v != null && (typeof v !== 'string' || /^(?:[\\/]{2}|[a-z]+:\/\/)/i.test(v)))) {
       return explain('Не удалось подтвердить, что команда выполняется локально.');
     }
-    const parent = r.handle?.resourceHandle ?? acp.processes().find(p => p.sid === s.id && p.pid === r.handle?.pid)?.handle;
-    if (!parent || parent.pid !== r.handle?.pid) return explain('Нет подтверждённого процесса агента для этой команды.');
+    const idleParent = r.selfTurn && nativeLaunch ? r.cur.idleParent : null;
+    const owner = () => idleParent
+      ? r.selfTurn && r.cur.idleParent === idleParent && acp.processes().find(p => p.sid === s.id && p.handle === idleParent)?.handle
+      : r.handle?.resourceHandle ?? acp.processes().find(p => p.sid === s.id && p.pid === r.handle?.pid)?.handle;
+    const parent = owner();
+    if (!parent || !idleParent && parent.pid !== r.handle?.pid) return explain('Нет подтверждённого процесса агента для этой команды.');
     const approvedBatch = approvedInput === input && s.launcherId === 'gigacode' && sessionTransport(s) === 'acp';
     const nativeMaven = nativeLaunch && mavenInvocation(shell.command);
     const temp = nativeMaven ? os.tmpdir() : undefined;
@@ -3102,7 +3122,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const cwd = nativeMaven && directories.length ? path.resolve(s.cwd, directories[0]) : s.cwd;
     if (nativeMaven && directories.some(dir => !samePath(path.resolve(s.cwd, dir), cwd))) return explain('Папка запуска команды изменилась.');
     const mayRetry = approvedInput === input || s.launcherId === 'mock' || nativeLaunch;
-    const sameLaunch = () => r.running && r.turn === m.turn && r.handle?.pid === parent.pid &&
+    const sameLaunch = () => r.running && r.turn === m.turn && owner() === parent &&
       parent.exitCode === null && parent.signalCode === null;
     (r.checkingShells ??= new Set()).add(m.id);
     const currentShell = () => {
@@ -3119,7 +3139,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       let reason = defaultReason;
       let unavailable = true;
       const measure = () => proveShellChild({ parent, shell, at: m.at, cwd, mock: s.launcherId === 'mock',
-        approvedBatch, nativeMaven, nativeLaunch, temp, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
+        approvedBatch, nativeMaven, nativeLaunch, bridge: nativeMaven ? gigaAcpBridge(parent) : undefined,
+        temp, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
         .catch(() => { reason = measurementError; return null; });
       let proof = await measure();
       // Only a missing measurement can be retried. Keep the original PID, launch window and parent.
@@ -6709,9 +6730,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         sourceReadKind(last, config.integrations?.pr) === 'file' && gigaFileArgumentsRejected(last.output);
       s.incompleteReason = args ? 'file_arguments' : 'tool_error';
       const text = args
-        ? 'Нет итогового ответа. Инструмент чтения файла отклонил параметры. Проверьте обязательный path и лишние поля.'
-        : 'После ошибки инструмента нет итогового ответа. Проверьте последние действия перед продолжением.';
-      addMessage(s, { kind: 'system', text });
+        ? 'Нет итогового ответа. Инструмент чтения файла отклонил параметры.'
+        : 'Агент остановился после ошибки инструмента. Нет итогового ответа.';
+      // Parallel calls appear in start order. Link the actual failure to its turn in history.
+      addMessage(s, { kind: 'system', text, systemInfo: 'tool-stop',
+        stoppedToolMessageId: last?.status === 'error' ? r.cur.lastCompletedTool.id : null });
       hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text, actions: ['open'] });
     }
     emit(s);

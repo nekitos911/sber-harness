@@ -258,6 +258,23 @@ test('a background shell launch: its id, pid and files; its status file in any l
   assert.equal(shellStatus(''), null);
 });
 
+test('GigaCode supplies the background exit code in the final error field', () => {
+  const raw = fs.readFileSync(new URL('./fixtures/gigacode.background-shell-failed.json', import.meta.url), 'utf8');
+  assert.deepEqual(shellStatus(raw), { status: 'failed', exitCode: 1 });
+  const failed = fields => shellStatus(JSON.stringify({ ...JSON.parse(raw), ...fields }));
+  assert.equal(failed({ exit_code: 3 }).exitCode, 3);
+  assert.equal(failed({ exitCode: '12' }).exitCode, 12);
+  assert.equal(failed({ error: 'exited with code -2' }).exitCode, -2);
+  for (const error of ['timeout', 'exited with code 0', 'exited with code 1 after cancellation',
+    'child exited with code 1', 'exited with code 999999999999999999', { code: 3 }]) {
+    assert.equal(failed({ error }).exitCode, null);
+  }
+  assert.deepEqual(shellStatus(JSON.stringify({ command: 'echo status: completed exitCode: 0', ...JSON.parse(raw) })),
+    { status: 'failed', exitCode: 1 });
+  assert.deepEqual(failed({ status: 'running' }), { status: 'running', exitCode: null });
+  assert.equal(shellStatus('{"status":"failed","error":"exited with code 1"'), null);
+});
+
 test('a Windows crash code says what it is; any other code stays a number', () => {
   assert.equal(exitCodeText(1073741845), '1073741845 = 0x40000015, процесс CLI аварийно остановился сам (abort): сбой внутри GigaCode, не харнесса');
   assert.match(exitCodeText(-1073741819), /0xC0000005, .*памяти/);

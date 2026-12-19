@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { projectLogName } from './command-tools.js';
+import { mavenFileLog, projectLogName } from './command-tools.js';
 
 const READ_LIMIT = 64 * 1024;
 const LINE_LIMIT = 512;
@@ -28,8 +28,9 @@ function localAbsolute(value) {
 function logPath(command, cwd, home, temp) {
   if (typeof command !== 'string' || command.length > 4096 || /[\x00-\x08\x0a-\x1f\x60\x7f^!]/.test(command)) return null;
   const redirect = /^[ \t]*([^<>|&]+?)>[ \t]*(?:"([^"]+)"|([^ \t"<>&|]+))(?=[ \t]|$)(?:[ \t]+2>&1)?(.*)$/.exec(command);
-  if (!redirect) return null;
-  const [, invocation, quoted, bare, suffix] = redirect;
+  const option = !redirect && mavenFileLog(command);
+  if (!redirect && !option) return null;
+  const [, invocation, quoted, bare, suffix] = redirect ?? [null, option.invocation, option.name, null, ''];
   const prefix = invocation.trim().replace(/([ \t])(-D[\w.-]+=)"([^"]+)"/gu, '$1"$2$3"');
   if (prefix.includes('%')) return null;
   const words = prefix.match(/"[^"]+"|[^" \t]+/g) ?? [];

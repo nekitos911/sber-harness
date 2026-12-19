@@ -6,6 +6,7 @@
 // is in the file: a result line, or (GigaCode writes none) the last text-only assistant message once the file is quiet.
 import fs from 'node:fs';
 import { readTail } from './runner.js';
+import { gigaShellStatusJson } from './launchers.js';
 
 const TAIL_BYTES = 256 * 1024;
 
@@ -144,11 +145,11 @@ export function backgroundShell(output) {
 }
 
 /**
- * The status file of a background shell: «status: running|completed|failed|cancelled» (its exact layout is not known:
- * a key line, JSON, or the bare word are all read), with an exit code when there is one. → { status, exitCode } or null.
+ * The status file can contain JSON, key lines or a bare status. → { status, exitCode } or null.
  */
 export function shellStatus(text) {
-  const t = String(text ?? '');
+  const t = String(text ?? '').trim();
+  if (t.startsWith('{')) return gigaShellStatusJson(t);
   const status = (/"?status"?\s*[:=]\s*"?([a-z_]+)/i.exec(t)?.[1] ?? /^\s*(running|completed|failed|cancelled|canceled|killed|exited)\s*$/i.exec(t)?.[1])?.toLowerCase();
   if (!status) return null;
   const code = /"?exit_?code"?\s*[:=]\s*"?(-?\d+)/i.exec(t)?.[1];

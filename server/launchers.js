@@ -116,6 +116,33 @@ export function gigaBackgroundFlag(input) {
     input?.run_in_background === true && input.is_background === undefined;
 }
 
+// Read the JSON fields, never strings echoed by the command or nested output.
+export function gigaShellStatusJson(text) {
+  let data;
+  try { data = JSON.parse(text); } catch { return null; }
+  if (typeof data?.status !== 'string' || !/^[a-z_]+$/i.test(data.status)) return null;
+  const status = data.status.toLowerCase();
+  let code = data.exitCode ?? data.exit_code;
+  if (code == null && status === 'failed' && typeof data.error === 'string') {
+    code = /^exited with code (-?[1-9]\d*)$/.exec(data.error)?.[1];
+  }
+  if (typeof code === 'string' && /^-?\d+$/.test(code)) code = Number(code);
+  return { status, exitCode: Number.isSafeInteger(code) ? code : null };
+}
+
+// Only the installed ACP entry point can delegate to the sibling CLI.
+// Derive both scripts from the process we spawned, never from a tool result.
+export function gigaAcpBridge(parent) {
+  const node = parent?.spawnfile;
+  const args = parent?.spawnargs;
+  if (!Array.isArray(args) || !node || !path.win32.isAbsolute(node) || path.win32.basename(node).toLowerCase() !== 'node.exe') return;
+  const i = /^--max-old-space-size=\d+$/.test(args[1]) ? 2 : 1;
+  const entry = args[i];
+  if (!entry || !path.win32.isAbsolute(entry) || path.win32.basename(entry) !== 'cli-entry.js' ||
+      !['--experimental-acp', '--acp'].includes(args[i + 1])) return;
+  return { node, entry, cli: path.win32.join(path.win32.dirname(entry), 'cli.js') };
+}
+
 // Only request a separate OS inspection. This receipt never authorizes a signal.
 export function gigaShellReceipt(row, shell, displayed) {
   if (!row?.settled || !gigaBackgroundFlag(row.input) || typeof row.input.command !== 'string' || !row.input.command.trim() ||

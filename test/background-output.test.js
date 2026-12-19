@@ -38,6 +38,11 @@ test('a project Maven log only exposes recognised progress in the launch directo
   assert.equal(observed?.progress.tests, 3);
   assert.doesNotMatch(JSON.stringify(observed.progress), /private output|\.log/);
   assert.equal(check('".mvn-verify.log"')?.progress.reports, 1);
+  const logged = args => poll(1500, undefined, 'mvn.cmd -o clean verify ' + args);
+  assert.equal(logged('-l .mvn-verify.log')?.progress.tests, 3);
+  assert.equal(logged('--log-file ".mvn-verify.log"')?.progress.tests, 3);
+  for (const arg of ['-l ../.mvn-verify.log', '-l .mvn-verify.log & echo done',
+    '-l .mvn-verify.log -l .mvn-verify.log', '-l .mvn-verify.log > .mvn-verify.log 2>&1']) assert.equal(logged(arg), null);
   for (const name of ['build.log', 'прогон API 77.log', '.custom.log']) {
     fs.writeFileSync(path.join(cwd, name), firstReport + '\n');
     assert.equal(check('"' + name + '"')?.progress.tests, 3, name);

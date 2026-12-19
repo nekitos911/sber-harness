@@ -4,7 +4,7 @@ import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { chatEditSummary, confirmedEditor, pathOf } from '../../../../server/chat-diff.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { harnessMethod, isChatTechnicalNote, isSubagentTool, mcpFailure, missingToolResult, obj, reservationOutcome, safeToolText, toolFileKey, toolKind } from '../../lib/toolRun.ts'
+import { harnessMethod, isChatTechnicalNote, isSubagentTool, mcpFailure, missingToolResult, obj, reservationOutcome, safeToolText, stoppedToolDetails, toolFileKey, toolKind } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
@@ -16,7 +16,7 @@ export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnCl
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
   | { kind: 'recovery'; key: string; m: Message }
-  | { kind: 'msg'; key: string; m: Message; until?: number | null; count?: number } // until: when a thought ended; count: a repeated ⚠
+  | { kind: 'msg'; key: string; m: Message; until?: number | null; count?: number; stopDetails?: string } // until: when a thought ended; count: a repeated ⚠
   | { kind: 'technical'; key: string; msgs: Message[] }
   | { kind: 'thoughts'; key: string; msgs: Message[]; until: number | null }
   | { kind: 'tools'; key: string; anchor: string; growing: boolean; msgs: Message[] }
@@ -435,6 +435,13 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
         until: list[i + 1]?.at ?? (m.turn === runningTurn ? null : list[i].at) })
     } else {
       const item: Extract<Item, { kind: 'msg' }> = { kind: 'msg', key: m.id, m }
+      if (m.kind === 'system' && (m.systemInfo === 'tool-stop' || !m.systemInfo && (
+        m.text === 'После ошибки инструмента нет итогового ответа. Проверьте последние действия перед продолжением.' ||
+        m.text === 'Нет итогового ответа. Инструмент чтения файла отклонил параметры. Проверьте обязательный path и лишние поля.'
+      ))) {
+        // Use the unfiltered transcript. The failed tool may be a diagnostic-only call.
+        item.stopDetails = stoppedToolDetails(messages, m)
+      }
       if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
       out.push(item)
     }

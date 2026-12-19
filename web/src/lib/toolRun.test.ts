@@ -3,10 +3,25 @@ import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Message, ToolCall } from '../types.ts'
-import { mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, toolKind, toolRunSummary, toolStatus, webQuery } from './toolRun.ts'
+import { mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, stoppedToolDetails, toolKind, toolRunSummary, toolStatus, webQuery } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
+
+test('остановка показывает только ошибку завершившего ход вызова, не его аргументы', () => {
+  const cause: Message = msg('mcp__harness__check_in', { text: 'private' }, 'error', 'Timeout. Bearer fake')
+  const other: Message = msg('read_file', {}, 'error', 'unrelated error')
+  const history = [cause, other, msg('run_shell_command', {}, 'ok', 'git ls-remote')]
+  const notice = { turn: 1, sessionId: 's', stoppedToolMessageId: cause.id }
+  const text = stoppedToolDetails(history, notice)
+  assert.match(text, /check_in.*\nTimeout/)
+  assert.doesNotMatch(text, /private|fake|unrelated|ls-remote/)
+  assert.doesNotMatch(stoppedToolDetails(history, { turn: 1, sessionId: 's' }), /Timeout|unrelated/)
+  assert.doesNotMatch(stoppedToolDetails(history, { ...notice, turn: 2 }), /Timeout|unrelated/)
+  assert.doesNotMatch(stoppedToolDetails(history, { ...notice, sessionId: 'other' }), /Timeout|unrelated/)
+  assert.doesNotMatch(stoppedToolDetails([other], notice), /unrelated/)
+  assert.match(stoppedToolDetails([cause], { turn: 1, sessionId: 's' }), /Timeout/)
+})
 
 test('only routine session metadata moves out of the conversation', () => {
   const start = 'WorkRun 00000000-0000-4000-8000-0123456789ab. Сначала нужна проверка цели и репозитория.'
@@ -346,6 +361,9 @@ test('Ошибку Harness извлекаем из ответа, даже есл
     JSON.stringify({ name, args }) + ' with response: ' + JSON.stringify(response)
   const tool = { id: 'mcp', name: 'mcp__harness__submit_plan', input: args, status: 'error' as const, output }
   assert.deepEqual(mcpFailure(tool), { reason: failure.error, hint: failure.hint, code: failure.code })
+  const stopped: Message = msg(tool.name, args, 'error', output)
+  assert.equal(stoppedToolDetails([stopped], { turn: 1, sessionId: 's', stoppedToolMessageId: stopped.id }),
+    ['submit_plan · ADMISSION_REJECTED', failure.error, failure.hint].join('\n'))
   assert.equal(mcpFailure({ ...tool, name: 'mcp__harness__assess_work' }), null)
   assert.equal(mcpFailure({ ...tool, output: output.slice(0, 300) }), null)
   assert.equal(mcpFailure({ ...tool, status: 'ok' }), null)

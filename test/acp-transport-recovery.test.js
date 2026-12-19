@@ -179,6 +179,18 @@ for (const order of ['ab', 'ba']) test('parallel tools report the last completio
   await until(() => !f.sessions.isRunning(f.chat.id) && f.chat.finishedAt, 'parallel read results');
   assert.equal(f.calls().length, 1);
   assert.equal(f.chat.incompleteReason, 'tool_error');
+  const history = f.store.messages(f.chat.id);
+  const stops = history.filter(m => m.systemInfo === 'tool-stop');
+  assert.equal(stops.length, 1);
+  const cause = history.find(m => m.id === stops[0].stoppedToolMessageId);
+  assert.equal(cause?.tool?.id, 'a');
+  assert.equal(cause.tool.status, 'error');
+  assert.equal(stops[0].turn, cause.turn);
+  f.queue();
+  await until(() => f.calls().length === 2 && !f.sessions.isRunning(f.chat.id), 'second turn');
+  const after = f.store.messages(f.chat.id).filter(m => m.systemInfo === 'tool-stop');
+  assert.equal(after[0].stoppedToolMessageId, cause.id);
+  assert.notEqual(after[1].stoppedToolMessageId, cause.id);
 });
 
 test('resuming a lead does not clear an unconfirmed outcome in a child chat', async t => {
