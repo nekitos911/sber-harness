@@ -229,8 +229,9 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp, shared } = {}) 
   return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true, ...(shared && { temp: cwd }) };
 }
 
-test('Windows native ACP is_background exposes Maven progress even with an empty provider output', windows, async t => {
-  const { cwd, command } = await startMaven(t, { acp: true, log: 2 });
+for (const projectLog of [false, true]) test('Windows native ACP is_background exposes Maven progress even with an empty provider output, project log=' + projectLog, windows, async t => {
+  const { cwd, command: original } = await startMaven(t, { acp: true, log: 2 });
+  const command = projectLog ? 'mvn -o clean verify > .mvn-verify.log 2>&1' : original;
   const shim = path.join(cwd, 'fixture.cmd');
   const peer = path.join(cwd, 'peer.cjs');
   const file = path.join(cwd, '.gigacode', 'sandbox', 'output', 'shell-5b1e7c9a-0d3f-4a52-9f61-2c8e4b7d1a30');
@@ -251,6 +252,7 @@ test('Windows native ACP is_background exposes Maven progress even with an empty
     '  if(method!=="session/prompt")return reply({});',
     '  if(sent)return reply({stopReason:"end_turn"}); sent=true;',
     '  const command=' + JSON.stringify(command) + ', file=' + JSON.stringify(file) + ';',
+    '  process.env.PATH = require("node:path").join(process.cwd(),"maven","bin")+";"+process.env.PATH;',
     '  const event = data => send({method:"session/update",params:{sessionId:params.sessionId,update:{toolCallId:"cmd",',
     '    _meta:{toolName:"run_shell_command",provenance:"builtin"}, ...data}}});',
     '  event({sessionUpdate:"tool_call",status:"pending",title:"Shell",rawInput:{}});',
@@ -333,6 +335,9 @@ for (const options of [{ log: 2, fork: true, wrapper: true }, { log: 1, fork: tr
         run.shell.command.replace(' -o ', ' '),
         run.shell.command.replace(run.logfile, '\\\\server\\share\\test.log'),
         run.shell.command.replace(run.logfile, 'C:\\local\\..\\test.log'),
+        run.shell.command.replace(run.logfile, '..\\.mvn-verify.log'),
+        run.shell.command.replace(run.logfile, 'NUL.log'),
+        run.shell.command.replace(run.logfile, '.mvn-test.log:stream'),
       ]) {
         assert.equal(await proveShellChild({ ...run, shell: { ...run.shell, command }, rejected }), null);
         assert.match(reason, /форма локальной команды Maven/);

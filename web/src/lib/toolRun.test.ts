@@ -151,6 +151,30 @@ test('a completed log search with no match does not mark the build as failed or 
   }
 })
 
+test('Windows directory search reports an empty result without hiding shell errors', async () => {
+  const { shellDetails } = await import('./toolRun.ts')
+  const dir = '"C:\\Projects\\sample"'
+  const search = 'dir /s /b /a ' + dir + ' | findstr /i "log pr42 verify"'
+  const both = 'dir /b /a ' + dir + ' && ' + search
+  const call = (command: string, stdout = '(empty)', err = '(none)') => ({
+    id: 'tool', name: 'run_shell_command', status: 'ok' as const, input: { command }, exitCode: 1,
+    output: 'Command: ' + command + '\nDirectory: (root)\nOutput: ' + stdout + '\nError: ' + err +
+      '\nExit Code: 1\nSignal: (none)\nProcess Group PGID: (none)',
+  })
+  for (const t of [call(search), call(search, '(none)'), call(both, 'a.js\r\nsrc\r\n')]) {
+    assert.equal(shellDetails(t).noMatches, true)
+    assert.equal(shellDetails(t).status, 'ok')
+    assert.equal(shellDetails(t, 'summary').exitCode, 1)
+  }
+  for (const t of [call(search, 'Access denied'), call(search, '', 'not found'), call(search + ' && exit 1'),
+    call(both, 'Отказано в доступе.'), call(both, 'C:\\Projects\\sample\\log'), call('mvn test | findstr /i "log"'),
+    { ...call(search), outputTruncated: true }, { ...call(search), unconfirmed: true },
+    { ...call(search), output: '' }, { ...call(search), status: 'error' as const }]) {
+    assert.equal(shellDetails(t).status, 'error')
+    assert.equal(shellDetails(t).noMatches, undefined)
+  }
+})
+
 test('tool display masks credentials without obscuring ordinary arguments', async () => {
   const { safeToolInput, safeToolText, shellCommand } = await import('./toolRun.ts')
   const input = safeToolInput({ ticket: 'QA-12', headers: { authorization: 'synthetic secret', 'X-Api-Key': 'secret2' }, password: 'secret3' })

@@ -116,8 +116,19 @@ export function backgroundStatus(shell: BackgroundShell) {
 // A literal, read-only log probe. Its exit code describes findstr, not the command writing that log.
 const LOG_PROBE = /^(?:ping(?:\.exe)? -n \d{1,4} 127\.0\.0\.1 *> *nul *& *)?findstr(?:\.exe)? +\/c:"BUILD SUCCESS" +\/c:"BUILD FAILURE" +(?:"[a-z]:[\\/][\p{L}\d_ .()\\/-]+\.(?:log|txt)"|[a-z]:[\\/][\p{L}\d_.\\/-]+\.(?:log|txt))$/iu
 
+// A leading dir prints bare names even when the subsequent filter finds nothing.
+function emptyDirectorySearch(command: string, stdout: string) {
+  const parts = command.trim().split(/\s+&&\s+/)
+  const search = /^dir +\/s +\/b +\/a +("[a-z]:\\[\p{L}\d_.() \\/-]+") *\| *findstr(?:\.exe)? +\/i +"[\w -]+"$/iu.exec(parts.at(-1)!)
+  if (!search) return false
+  const output = stdout.trim()
+  if (parts.length === 1) return !output || output === '(empty)'
+  return parts.length === 2 && /^dir +\/b +\/a +/i.test(parts[0]) &&
+    parts[0].replace(/^dir +\/b +\/a +/i, '') === search[1] && /^[\w.-]+(?:\r?\n[\w.-]+)*$/.test(output)
+}
+
 /** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
-export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'): { output: string; status: ToolCall['status']; difference?: boolean; logPending?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
+export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'): { output: string; status: ToolCall['status']; difference?: boolean; logPending?: boolean; noMatches?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
   // Closed groups only show the result code. Format the body once its row opens.
   const full = view === 'full'
   if (tool.status === 'running' && tool.liveOutput) return { output: full ? safeToolText(tool.liveOutput) : '', status: 'running' }
@@ -146,14 +157,17 @@ let structured: Record<string, unknown> = {}
     : typeof structured.output === 'string' ? [structured.output, separate ? stderr : ''].filter(Boolean).join('\n')
       : typeof structured.text === 'string' ? structured.text : raw
   const signal = confirmed?.[6] ?? structured.signal
-  const logPending = exitCode === 1 && tool.status === 'ok' && tool.name === 'run_shell_command' &&
-    typeof command === 'string' && !tool.outputTruncated && LOG_PROBE.test(command.trim()) &&
-    confirmed?.[5] === '1' && signal === '(none)' && stderr === '(none)' && !stdout
+  const searchExit = exitCode === 1 && tool.status === 'ok' && tool.name === 'run_shell_command' &&
+    typeof command === 'string' && !tool.outputTruncated && !tool.unconfirmed &&
+    confirmed?.[5] === '1' && signal === '(none)' && stderr === '(none)'
+  const logPending = searchExit && LOG_PROBE.test(command.trim()) && !stdout
+  const noMatches = searchExit && typeof stdout === 'string' && emptyDirectorySearch(command, stdout)
   const difference = exitCode === 1 && (tool.status === 'ok' || tool.status === 'error') &&
     (!signal || signal === '(none)') && !structured.timedOut && (!frame || !!confirmed) &&
     gitDifference(command, result, stderr)
   return {
-    output: full ? safeToolText(result) : '', status: difference || logPending ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    output: full ? safeToolText(result) : '', status: difference || logPending || noMatches ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
+    ...(noMatches && { noMatches: true }),
     ...(logPending && { logPending: true }),
     ...(difference && { difference }),
     ...(exitCode !== undefined ? { exitCode } : {}), ...(durationMs !== undefined ? { durationMs } : {}),
@@ -232,19 +246,19 @@ export function missingEditTarget(tool: ToolCall, live: boolean) {
 }
 
 // A growing run revisits previous receipts. Cache only the resulting state, never parsed logs.
-const commandStatus = new WeakMap<ToolCall, Pick<ToolCall, 'name' | 'status' | 'input' | 'output' | 'exitCode' | 'outputTruncated'> & {
+const commandStatus = new WeakMap<ToolCall, Pick<ToolCall, 'name' | 'status' | 'input' | 'output' | 'exitCode' | 'outputTruncated' | 'unconfirmed'> & {
   result: ToolCall['status']
 }>()
 export function toolStatus(tool: ToolCall): ToolCall['status'] {
   const kind = toolKind(tool)
   if (kind === 'shell') {
-    const { name, status, input, output, exitCode, outputTruncated } = tool
+    const { name, status, input, output, exitCode, outputTruncated, unconfirmed } = tool
     if (status === 'running' || status === 'skipped') return status
     const hit = commandStatus.get(tool)
     if (hit && hit.name === name && hit.status === status && hit.input === input && hit.output === output &&
-        hit.exitCode === exitCode && hit.outputTruncated === outputTruncated) return hit.result
+        hit.exitCode === exitCode && hit.outputTruncated === outputTruncated && hit.unconfirmed === unconfirmed) return hit.result
     const result = shellDetails(tool, 'summary').status
-    commandStatus.set(tool, { name, status, input, output, exitCode, outputTruncated, result })
+    commandStatus.set(tool, { name, status, input, output, exitCode, outputTruncated, unconfirmed, result })
     return result
   }
   if (kind === 'mcp' && /worktree_claim$/i.test(tool.name) && mcpFailure(tool)) return 'error'

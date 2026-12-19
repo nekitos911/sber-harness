@@ -293,6 +293,7 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
             {t.autoApproved && <AutoApproval />}
             {grouped && shell && status === 'error' && !unknown && exitCode != null && exitCode !== 0
               ? <span className="sr-only">Ошибка команды</span>
+              : shellResult?.noMatches ? <span className="muted">Совпадений нет</span>
               : shellResult?.logPending ? <span className="muted">Итог в логе не найден</span> : notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
               <OperationStatus state={unknown ? 'unknown' : status} label={unknown ? undefined : shellResult?.difference ? 'Есть различия' : failure?.status ? `Ошибка ${failure.status}` : undefined} />}
             {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}

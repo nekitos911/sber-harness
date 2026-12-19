@@ -14,6 +14,12 @@ test('a live process and an empty log are independent observations', () => {
   assert.match(live.check, /подтверждён/)
   assert.match(live.note, /Вывода пока нет/)
   assert.equal(live.lines, '')
+  const redirected = commandOutput({ ...shell, command: 'mvn -o clean verify > .mvn-verify.log 2>&1' }, true, now)
+  assert.equal(redirected.note, 'Вывод перенаправлен в .mvn-verify.log')
+  assert.equal(redirected.count, '')
+  assert.equal(commandOutput({ ...shell, command: 'node build.js > "quality run.log" 2>&1' }, true, now).note,
+    'Вывод перенаправлен в quality run.log')
+  assert.equal(commandOutput({ ...shell, command: 'node build.js > hidden.log && echo done' }, true, now).note, live.note)
   assert.match(commandOutput(shell, false, now).check, /Нет связи/)
   assert.match(commandOutput(shell, true, now + 60000).check, /не подтверждено/)
 })

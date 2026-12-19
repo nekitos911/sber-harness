@@ -29,6 +29,30 @@ const firstReport = '[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 1, Ti
 const secondReport = '[ERROR] Tests run: 4, Failures: 1, Errors: 1, Skipped: 0, Time elapsed: 0.004 s <<< FAILURE! - in demo.SecondTest';
 const cleared = updatedAt => ({ updatedAt, tests: null, failed: null, errors: null, skipped: null, reports: null, partial: true, lines: [] });
 
+test('a project Maven log only exposes recognised progress in the launch directory', t => {
+  const { cwd, poll } = fixture(t);
+  const file = path.join(cwd, '.mvn-verify.log');
+  fs.writeFileSync(file, 'private output\n' + firstReport + '\n');
+  const check = name => poll(1500, undefined, 'mvn -o clean verify > ' + name + ' 2>&1');
+  const observed = check('.mvn-verify.log');
+  assert.equal(observed?.progress.tests, 3);
+  assert.doesNotMatch(JSON.stringify(observed.progress), /private output|\.log/);
+  assert.equal(check('".mvn-verify.log"')?.progress.reports, 1);
+  for (const name of ['build.log', 'прогон API 77.log', '.custom.log']) {
+    fs.writeFileSync(path.join(cwd, name), firstReport + '\n');
+    assert.equal(check('"' + name + '"')?.progress.tests, 3, name);
+  }
+  for (const name of ['.env', 'private.txt', 'dir/../.mvn-verify.log']) {
+    if (!name.includes('/')) fs.writeFileSync(path.join(cwd, name), firstReport + '\n');
+    assert.equal(check(name), null, name);
+  }
+  fs.linkSync(file, path.join(cwd, 'other'));
+  assert.equal(check('.mvn-verify.log'), null);
+  assert.equal(check('NUL.log'), null);
+  assert.equal(check('other.log:stream'), null);
+  assert.equal(check('build.log & echo changed'), null);
+});
+
 test('a verified Maven redirect reads one fresh log below TEMP, never an arbitrary variable or nested file', t => {
   const { cwd, home, root, startedAt } = fixture(t);
   fs.writeFileSync(path.join(root, 'build.log'), firstReport + '\n');

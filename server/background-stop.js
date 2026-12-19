@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { projectLogName } from './command-tools.js';
 
 const exec = promisify(execFile);
 const demoFile = fileURLToPath(new URL('../scripts/mock-background.js', import.meta.url));
@@ -32,9 +33,11 @@ function mavenLaunch(command, cwd, temp) {
   const file = /^mvn(?:\.cmd)?$/i.test(executable) ? null : executable.replace(/mvn(?:\.cmd)?$/iu, 'mvn.cmd');
   const rawLog = log && literal(log);
   const tempLog = /^%TEMP%\\([\p{L}\d_-][\p{L}\d_. -]{0,120}\.(?:log|txt))$/iu.exec(rawLog);
-  const logFile = tempLog && localPath(temp) ? path.win32.join(temp, tempLog[1]) : rawLog;
+  const projectLog = projectLogName(rawLog);
+  const logFile = projectLog ? path.win32.join(cwd, projectLog)
+    : tempLog && localPath(temp) ? path.win32.join(temp, tempLog[1]) : rawLog;
   if (file && (!localPath(file) || (/[()]/u.test(file) && !program.startsWith('"'))) ||
-      (log && (!localPath(logFile) || !/\.(?:log|txt)$/i.test(logFile) || (/[\s()]/u.test(logFile) && !log.startsWith('"')))) ||
+      (log && (!localPath(logFile) || !/\.(?:log|txt)$/i.test(logFile) || (!projectLog && /[\s()]/u.test(logFile) && !log.startsWith('"')))) ||
       (source && (literal(source) !== rawLog || (/[()]/u.test(rawLog) && !source.startsWith('"'))))) return null;
   const args = tokens.map(literal);
   if (args[0] !== '-o' || !['test', 'verify', 'install'].includes(args.at(-1))) return null;

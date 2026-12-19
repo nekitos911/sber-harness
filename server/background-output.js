@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { projectLogName } from './command-tools.js';
 
 const READ_LIMIT = 64 * 1024;
 const LINE_LIMIT = 512;
@@ -59,6 +60,8 @@ function logPath(command, cwd, home, temp) {
     return localAbsolute(temp) && LOG_NAME.test(name) && !DEVICE_NAME.test(name) ? path.join(temp, name) : null;
   }
   if (raw.includes('%')) return null;
+  const local = projectLogName(raw);
+  if (local && path.basename(raw) === local) return path.join(cwd, local);
   const absolute = localAbsolute(raw);
   if (!absolute && (/^[/\\]/.test(raw) || raw.includes(':'))) return null;
   const file = path.resolve(cwd, raw);

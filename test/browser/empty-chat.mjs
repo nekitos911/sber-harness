@@ -1065,10 +1065,11 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
       values.draft = getState().drafts[id];
       values.preserved = !find('.chat-alert button.link-btn');
       setDraft(id, priorDraft);
+      const command = 'mvn -o clean verify > .mvn-verify.log 2>&1';
       const change = canStop => setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...chat, bgShells: ['bg-check'] } : c),
         messages: { ...s.messages, [id]: [{ id: 'bg-check', sessionId: id, turn: 1, at: Date.now(), kind: 'tool', text: 'run_shell_command',
-          tool: { id: 'cmd', name: 'run_shell_command', status: 'ok', input: { command: 'mvn.cmd -o test', is_background: true },
-            bgShell: { command: 'mvn.cmd -o test', state: 'running', verifiedAt: Date.now(), startedAt: Date.now(), canStop,
+          tool: { id: 'cmd', name: 'run_shell_command', status: 'ok', input: { command, is_background: true },
+            bgShell: { command, state: 'running', verifiedAt: Date.now(), startedAt: Date.now(), canStop,
               buildProgress: canStop ? { lines: ['Running sample.Test'], updatedAt: Date.now() - 15000, reports: 1, tests: 8,
                 failed: 0, errors: 0, skipped: 0, partial: false } : undefined,
               stopReason: canStop ? undefined : 'Не подтверждён процесс' } } }] } }));
@@ -1081,6 +1082,7 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
       lock?.click();
       await tick();
       const line = lock?.closest('.chat-activity-row');
+      values.redirect = line?.innerText.includes('Вывод перенаправлен в .mvn-verify.log');
       const reason = document.querySelector('.chat-stop-reason small');
       values.reason = reason?.getBoundingClientRect().height > 0 && reason.innerText.includes('Не подтверждён процесс') &&
         line.scrollWidth <= line.clientWidth + 1;
@@ -1102,7 +1104,7 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
     return values;
   }, id);
   assert.equal(controls.status, 'Нет итогового ответа');
-  assert.ok(controls.count && controls.progress, JSON.stringify(controls));
+  assert.ok(controls.redirect && controls.count && controls.progress, JSON.stringify(controls));
   assert.match(controls.draft, /укажи path/);
   assert.ok(controls.preserved && controls.compact && controls.reason && controls.stop, JSON.stringify(controls));
   assert.equal((await server.api('GET', '/api/sessions/' + id + '/messages')).body.length, 0, 'draft does not submit a request');
