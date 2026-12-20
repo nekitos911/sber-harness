@@ -1,0 +1,1 @@
+Filesystem Guard denied edit: workspace_escape

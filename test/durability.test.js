@@ -143,6 +143,11 @@ test('a background shell finishing during restart keeps its row and delivers its
     assert.deepEqual((await h.session(chat.id)).bgShells, []);
     assert.deepEqual(await claim(second.id), { ok: true });
     await h.api('POST', '/api/sessions/' + second.id + '/stop');
+    // The terminal shell receipt can precede admission of the notification turn.
+    await waitFor(async () => {
+      const current = await h.session(chat.id);
+      return current.turnCount > original.turn && current.status === 'idle' && !current.queued;
+    }, { what: 'notification turn after shell completion' });
     const wakes = (await h.messages(chat.id)).filter((m) => m.kind === 'user' && m.from === 'harness' && m.text.includes('код выхода 3'));
     assert.equal(wakes.length, 1);
   } finally { await h.srv.close(); rmrf(cwd); rmrf(dataDir); }

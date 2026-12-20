@@ -474,6 +474,14 @@ if (question) {
 // the turn's own work runs first (#hang), then the call waits: it must not be swallowed by the busy case below
 const ownWork = lines.map((l) => l.match(/^#hang\s+(\d+)/)).filter(Boolean).pop();
 if (ownWork) await sleep(Number(ownWork[1]));
+// Let the test acknowledge the background result before the newer answer ends.
+if (lines.includes('#wait-shell-receipt')) {
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync('shell-mock.received')) {
+    if (Date.now() > deadline) throw new Error('Missing fixture acknowledgement');
+    await sleep(30);
+  }
+}
 // GigaCode reports usage per model step on its assistant events (input includes the cached part)
 if (has(/#usagehigh\b/)) emit({ type: 'assistant', message: { role: 'assistant', content: [], usage: { input_tokens: 230000, total_tokens: 230000 } } });
 if (has(/#usage\b/)) emit({ type: 'assistant', message: { role: 'assistant', content: [], usage: { input_tokens: 120000, output_tokens: 500, cache_read_input_tokens: 100000, total_tokens: 120500 } } });

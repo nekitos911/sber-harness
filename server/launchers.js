@@ -1477,7 +1477,7 @@ export function gigaNativeRefusal(tool, output) {
   if (tool.name === 'run_command' && /^Tool (?:run_command|"run_command") not found in registry\.?$/.test(output.trim())) return 'shell_alias';
   if (tool.name === 'run_shell_command' && output.trim() === 'Tool "run_shell_command" not found in registry.') return 'shell_missing';
   if (tool.name === 'exec' && output.trim() === 'Code Mode is no longer enabled.') return 'code_mode';
-  if (tool.name === 'write_file' && output.trim() === 'Filesystem Guard denied write_file: workspace_escape') return 'editor';
+  if (ROOT_EDITORS.includes(tool.name) && output.trim() === `Filesystem Guard denied ${tool.name}: workspace_escape`) return 'editor';
   return null;
 }
 

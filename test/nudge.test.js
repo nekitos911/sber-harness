@@ -62,7 +62,7 @@ test('a command finishing while the agent answers a newer user message retains i
   const state = async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === id);
   const idle = async () => (await state()).status === 'idle';
   await waitFor(async () => (await shellCard(id))?.state === 'running' && await idle(), { timeout: 10000 });
-  const followup = { text: 'Уточни состав проверки\n#hang 4500', clientMessageId: 'during-background', manualSend: true };
+  const followup = { text: 'Уточни состав проверки\n#wait-shell-receipt', clientMessageId: 'during-background', manualSend: true };
   assert.equal((await h.api('POST', '/api/sessions/' + id + '/messages', followup)).status, 200);
   await waitFor(async () => (await state()).turnCount === 2 && (await state()).status === 'running');
   fs.writeFileSync(path.join(cwd, 'shell-mock.status'), 'status: completed\nexit_code: 0\n');
@@ -70,6 +70,7 @@ test('a command finishing while the agent answers a newer user message retains i
   assert.equal((await state()).turnCount, 2);
   assert.equal((await shellWakes(id)).length, 0);
   assert.match((await shellCard(id)).tail, /Tests run: 42/);
+  fs.writeFileSync(path.join(cwd, 'shell-mock.received'), '');
   await waitFor(async () => await idle() && (await state()).turnCount >= 2, { timeout: 10000 });
   const rows = await messages(id);
   assert.equal(rows.filter(m => m.clientMessageId === followup.clientMessageId).length, 1);

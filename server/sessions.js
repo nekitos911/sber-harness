@@ -2637,6 +2637,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             }
           }
           updateMessage(s, m);
+          // A native CLI may continue without another permission request. Ordinary chats
+          // have no scoped plan repair step: stop this turn before it tries another tool.
+          if (nativeDenial === 'editor' && !deniedByHarness && !s.plan && r.running && !r.stopRequested && !s.virtual) {
+            addMessage(s, { kind: 'system', text: 'Редактор отклонил запись за пределами рабочей области. Harness запросил остановку хода. Проверьте изменения и откройте чат в папке нужного проекта.' });
+            api.stop(s.id);
+            break;
+          }
           if (wasRunning && !denied && !protectedCall && !r.recoveringAcp && status === 'ok' &&
               !ev.unconfirmed && !m.tool.exitCode && commandTool(m.tool)) {
             const command = m.tool.input?.command ?? m.tool.input?.cmd;

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createAcp } from '../server/acp.js';
+import { gigaNativeRefusal } from '../server/launchers.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 // Synthetic permission requests using the envelope of the existing reconstructed ACP fixture.
@@ -23,9 +24,9 @@ function permission(_meta = meta, extra = {}) {
 
 const peer = fileURLToPath(new URL('./fixtures/acp-external-permission.mjs', import.meta.url));
 
-function setup(t, standalone = false) {
+function setup(t, standalone = false, pool = {}) {
   const cwd = tmpDir();
-  const acp = createAcp({ idleFullAccess: () => standalone });
+  const acp = createAcp({ idleFullAccess: () => standalone, ...pool });
   t.after(async () => { acp.close(); await acp.waitForRetired('owner'); rmrf(cwd); });
   const session = { kind: 'chat', atRoot: true, role: 'coordinator', routingId: 'r', readOnly: true, workspaceFence: true,
     approvalMode: 'default', delegatedApprovalMode: 'auto', workRoute: { state: 'ready', executionMode: 'solo' } };
@@ -91,16 +92,36 @@ test('full access distinguishes a process option from a policy change', { timeou
   assert.ok(!events.some(e => e.type === 'permission'));
 });
 
-test('external MCP uses the current turn grant on a warm fenced connection, including revocation', { timeout: 15000 }, async t => {
-  const { acp, run } = setup(t);
+for (const evict of [false, true]) test('external MCP uses the current turn grant including revocation, ' +
+  (evict ? 'after idle eviction' : 'on a warm fenced connection'), { timeout: 15000 }, async t => {
+  let pressure = false;
+  const evictions = [];
+  const { acp, run } = setup(t, false, {
+    memoryPressure: () => pressure,
+    beforeEvict: (_, record) => evictions.push(record.reason),
+  });
   const auto = await run([permission({ toolName: name })], (server, tool) => server === 'fixture' && tool === name ? 'auto' : null).finish();
   assert.deepEqual(auto.outcomes, [selected(allow)]);
   assert.equal(auto.events.find(e => e.type === 'permission_auto').tool, name);
-  const pid = acp.pid('owner');
+  const initialPid = acp.pid('owner');
+  assert.ok(initialPid);
+  if (evict) {
+    pressure = true;
+    acp.changed();
+    await waitFor(() => evictions.length > 0);
+    pressure = false;
+    await acp.waitForRetired('owner');
+  }
+  let pid = evict ? null : initialPid;
   let right = 'ask';
   for (const choice of [allow, reject, 'revoke']) {
     const offered = run([permission()], () => right, choice === allow ? 'end_turn' : 'cancelled');
     const card = await waitFor(() => offered.events.find(e => e.type === 'permission'));
+    if (!pid) {
+      pid = acp.pid('owner');
+      assert.ok(pid);
+      assert.notEqual(pid, initialPid);
+    }
     assert.equal(acp.pid('owner'), pid);
     assert.deepEqual(card.options.map(o => o.id), [allow, reject]);
     assert.equal(card.tool, name);
@@ -113,6 +134,7 @@ test('external MCP uses the current turn grant on a warm fenced connection, incl
     assert.equal(events.some(e => e.type === 'workspace_denied'), !right);
     assert.equal(!!events.find(e => e.type === 'result').workspaceDenied, !right);
   }
+  assert.deepEqual(evictions, evict ? ['memory'] : []);
 });
 
 test('external identity never comes from a local call, title, raw input, another server or conflicting update', { timeout: 15000 }, async t => {
@@ -604,6 +626,29 @@ test('a missing direct MCP observation can be retried, reopening its blocked rev
   assert.equal(result.body.revision, 2);
   assert.equal(result.body.nodes[1].state, 'pending');
   assert.deepEqual(result.body.nodes[0].requiredMcp, node.requiredMcp);
+});
+
+test('only the matching native editor can report this workspace refusal', () => {
+  const reason = fs.readFileSync(new URL('./fixtures/gigacode.edit-workspace-escape.txt', import.meta.url), 'utf8');
+  assert.equal(gigaNativeRefusal({ name: 'edit' }, reason), 'editor');
+  for (const other of [{ name: 'run_shell_command' }, { name: 'write_file' }, { name: 'edit', mcpCall: 'editor' },
+    { name: 'edit', mcpIdentityConflict: true }]) assert.equal(gigaNativeRefusal(other, reason), null);
+  assert.equal(gigaNativeRefusal({ name: 'edit' }, 'Tool edit was canceled by the user'), null);
+  assert.equal(gigaNativeRefusal({ name: 'edit' }, 'Log: ' + reason), null);
+});
+
+test('ordinary GigaCode chat cancels a confirmed workspace escape before the next action', async t => {
+  const { h, state, lead, log } = await routedFixture(t, { project: true, prompt: 'Check the project #end-turn' });
+  const route = '/api/sessions/' + lead.id + '/messages';
+  assert.equal((await h.api('POST', route, { text: 'Check the edit #editor-boundary' })).status, 200);
+  await waitFor(() => fs.existsSync(log + '.cancelled') || fs.existsSync(log + '.continued'));
+  assert.ok(fs.existsSync(log + '.cancelled'), 'the active provider received session/cancel');
+  await waitFor(async () => (await state()).some(s => s.id === lead.id && s.status === 'stopped' && !s.stopping));
+  const rows = (await h.api('GET', route)).body;
+  assert.equal(rows.find(m => m.tool?.id === 'refused-edit')?.tool.status, 'error');
+  assert.ok(rows.some(m => m.kind === 'system' && /за пределами рабочей области/.test(m.text)));
+  assert.ok(!fs.existsSync(log + '.continued'));
+  assert.equal((await state()).find(s => s.id === lead.id).turnCount, 2);
 });
 
 for (const denial of ['#disabled-editor', '#guard-no-write']) test('a plan writer gets an output-specific repair instruction in the same attempt ' + denial, async t => {

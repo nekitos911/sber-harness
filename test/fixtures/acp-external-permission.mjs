@@ -12,6 +12,7 @@ const bridges = new Map();
 const retryMode = process.env.MOCK_RETRY_COMPRESSION;
 let next = 0;
 let replacement;
+let guardedPrompt;
 
 async function chooseTeam(bridge, update, localEdit = false) {
   if (!bridge) throw new Error('Harness MCP bridge unavailable');
@@ -62,6 +63,12 @@ createInterface({ input: process.stdin }).on('line', async line => {
     fs.writeFileSync(process.env.MOCK_PERMISSION_LOG + '.replacement', '');
     return;
   }
+  if (method === 'session/cancel' && guardedPrompt?.sessionId === params.sessionId) {
+    const active = guardedPrompt;
+    guardedPrompt = null;
+    fs.writeFileSync(process.env.MOCK_PERMISSION_LOG + '.cancelled', 'yes');
+    return send({ id: active.id, result: { stopReason: 'cancelled' } });
+  }
   if (method === 'session/cancel' && replacement) {
     send(replacement);
     replacement = null;
@@ -81,6 +88,18 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (process.env.MOCK_PERMISSION_LOG) fs.appendFileSync(process.env.MOCK_PERMISSION_LOG,
     JSON.stringify({ sessionId, pid: process.pid, text }) + '\n');
   const update = update => send({ method: 'session/update', params: { sessionId, update } });
+  if (text.endsWith('#editor-boundary')) {
+    guardedPrompt = { id, sessionId };
+    update({ sessionUpdate: 'tool_call', toolCallId: 'refused-edit', title: 'Edit', status: 'pending',
+      rawInput: { file_path: '../example.java' }, _meta: { toolName: 'edit', provenance: 'builtin' } });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'refused-edit', status: 'failed',
+      content: [{ type: 'content', content: { type: 'text', text: fs.readFileSync(new URL('./gigacode.edit-workspace-escape.txt', import.meta.url), 'utf8').trim() } }] });
+    await pause(1200);
+    if (guardedPrompt?.id !== id) return;
+    guardedPrompt = null;
+    fs.writeFileSync(process.env.MOCK_PERMISSION_LOG + '.continued', 'yes');
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (retryMode && (text.trimEnd().endsWith('#shrink-test') || text === '/compress')) {
     const n = attempts.get(sessionId) ?? 0;
     attempts.set(sessionId, n + 1);
