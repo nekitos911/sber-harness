@@ -2046,7 +2046,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
     let earlierKey;
     const base = '/api/sessions/' + id;
     const original = window.fetch;
-    let reads = 0, key, verifying = false, admitted = false;
+    let reads = 0, key, verifying = false, admitted = false, background = false;
     const versions = [];
     const ack = () => Response.json({ receipt: { id: 'local', state: 'completed', clientMessageId: key } });
     window.fetch = async (input, init) => {
@@ -2071,6 +2071,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
         if (scenario === 'empty-send') return ack();
         if (scenario === 'invalid-status') return Response.json({ receipt: { clientMessageId: key, state: 'bad' } });
         if (scenario === 'slow-read' && admitted) return ack();
+        if (scenario === 'slow-read' && background) throw new TypeError('first background receipt lost');
         if (scenario === 'slow-read') return new Promise((resolve, reject) => {
           init.signal.addEventListener('abort', () => reject(new TypeError('no receipt response')), { once: true });
         });
@@ -2102,10 +2103,15 @@ async function verifyDeliveryRecovery(server, evaluate) {
       const interactiveReads = reads;
       let neutral;
       if (scenario === 'slow-read' || scenario === 'connection-lost') {
+        if (scenario === 'slow-read') {
+          background = true;
+          const limit = performance.now() + 4000;
+          while (reads === interactiveReads && performance.now() < limit) await new Promise(resolve => setTimeout(resolve, 50));
+        }
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const row = Array.from(document.querySelectorAll('.tabpanel:not([hidden]) .msg-out'))
           .find(node => node.textContent.includes('Продолжай с отмеченной группы'));
-        neutral = first?.checking === 'receipt' && !first.error && !!row &&
+        neutral = first?.checking === 'receipt' && !first.error && current()?.checking === 'receipt' && !current()?.error && !!row &&
           row.dataset.failed === undefined && /Проверяем приём/.test(row.querySelector('[role=status]')?.textContent ?? '');
         admitted = true;
         if (scenario === 'connection-lost') setState({ conn: 'open' });
@@ -2139,6 +2145,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
   assert.equal((await run('release-answer')).reads, 0, 'answering a release question has its own confirmation');
   const slow = await run('slow-read');
   assert.equal(slow.posts, 1, 'a receipt timeout does not allow resubmission');
+  assert.ok(slow.reads >= slow.interactiveReads + 2, 'one failed background check before the matching receipt');
   assert.ok(slow.neutral && slow.interactiveReads <= 2 && slow.elapsed < 6500, JSON.stringify(slow));
   assert.equal(slow.state, 'completed', 'the original ID is accepted through a subsequent GET');
   const reconnect = await run('connection-lost');

@@ -439,9 +439,10 @@ async function watchLateReceipt(id: string, pending: PendingReceipt) {
     if (pendingReceipts.get(id) !== pending) return
     pending.requested = true
     await scheduleReceiptCheck(id, pending)
-    if (pendingReceipts.get(id) === pending && !active.has(id) && find(id)?.checking === 'receipt') {
-      patch(id, { checking: false, error: 'Приём сообщения не подтверждён' })
-    }
+  }
+  // A missed probe is still pending while the remaining receipt checks can resolve it.
+  if (pendingReceipts.get(id) === pending && !active.has(id) && find(id)?.checking === 'receipt') {
+    patch(id, { checking: false, error: 'Приём сообщения не подтверждён' })
   }
 }
 

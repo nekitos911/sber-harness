@@ -5406,7 +5406,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         // Only the stdio bridge can reserve a correction and attach it to the result.
         const next = [smartEnabled(config, 'advice') && guidance.current(c, TOOLS, name => toolAllowed(name, c)),
           sessions.currentPlanAdvice?.(c), sessions.projectBatchAdvice?.(c),
-          c.bgShells?.length && 'Harness отслеживает фоновую команду. Не опрашивай лог в цикле и не жди через ping или sleep. Если независимых дел не осталось, закончи ход словами «Жду фоновую команду». Harness сообщит результат.'].filter(Boolean).join(' ');
+          c.bgShells?.length && 'Harness отслеживает фоновую команду. До её завершения не запускай проверку с той же папкой результатов. Не опрашивай лог в цикле и не жди через ping или sleep. Если независимых дел не осталось, закончи ход словами «Жду фоновую команду». Harness сообщит результат.'].filter(Boolean).join(' ');
         return { ok: true, ...(next && { next }) };
       },
     },

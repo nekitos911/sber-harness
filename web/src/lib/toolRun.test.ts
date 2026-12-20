@@ -2,8 +2,8 @@
 import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import type { Message, ToolCall } from '../types.ts'
-import { mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, stoppedToolDetails, toolKind, toolRunSummary, toolStatus, webQuery } from './toolRun.ts'
+import type { BackgroundShell, Message, ToolCall } from '../types.ts'
+import { backgroundStatus, mcpFailure, missingToolResult, missingEditTarget, isChatTechnicalNote, isMcpStatus, mcpParts, mcpServers, runImages, stoppedToolDetails, toolKind, toolRunHeader, toolRunSummary, toolStatus, webQuery } from './toolRun.ts'
 
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
@@ -21,6 +21,25 @@ test('остановка показывает только ошибку заве
   assert.doesNotMatch(stoppedToolDetails(history, { ...notice, sessionId: 'other' }), /Timeout|unrelated/)
   assert.doesNotMatch(stoppedToolDetails([other], notice), /unrelated/)
   assert.match(stoppedToolDetails([cause], { turn: 1, sessionId: 's' }), /Timeout/)
+})
+
+test('a trailing shell command cannot turn failed or unconfirmed Maven output into a green build', () => {
+  const command = 'cd /d "C:\\Example Workspace" && "C:\\Program Files\\Maven\\bin\\mvn.cmd" -B test -Dtest=RouteTest > "C:\\Temp\\build.log" 2>&1'
+  const direct: BackgroundShell = { command, state: 'completed', exitCode: 0, id: 'bg', startedAt: 1, statusFile: 'status', outputFile: null }
+  assert.equal(backgroundStatus(direct), 'ok')
+  const chained = { ...direct, command: command + ' & echo EXIT=%ERRORLEVEL%' }
+  assert.equal(backgroundStatus(chained), 'unknown')
+  assert.equal(backgroundStatus({ ...chained, state: 'running' }), 'running')
+  assert.equal(backgroundStatus({ ...chained, exitCode: 1 }), 'error')
+  assert.equal(backgroundStatus({ ...direct, command: 'mvn -o test | findstr result' }), 'unknown')
+  assert.equal(backgroundStatus({ ...direct, command: 'mvn -o test -Dname="a & b"' }), 'ok')
+  assert.equal(backgroundStatus({ ...direct, command: 'git status && echo ok' }), 'ok')
+  const m: Message = msg('run_shell_command', { command: chained.command })
+  m.tool!.bgShell = chained
+  assert.equal(toolRunHeader([m], false, false).uncertain, 1)
+  chained.buildProgress = { updatedAt: 2, tests: 6, failed: 2, errors: 0, skipped: 0, reports: 1, partial: false, lines: ['BUILD FAILURE'] }
+  assert.equal(backgroundStatus(chained), 'error')
+  assert.equal(toolRunHeader([m], false, false).failed, 1)
 })
 
 test('only routine session metadata moves out of the conversation', () => {

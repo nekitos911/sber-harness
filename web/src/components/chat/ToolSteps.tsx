@@ -1,4 +1,5 @@
 import { StopCommand } from './StopActivity'
+import { mavenResultNotice } from '../../../../server/command-tools.js'
 import { commandPreview } from '../../lib/commandPreview'
 import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
@@ -346,6 +347,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
   const running = connected && sh.state === 'running' && !sh.goneAt && backgroundActivityRunning({ verifiedAt: sh.verifiedAt ?? null }, Date.now())
   const observedDuration = sh.endedAt != null && sh.endedAt >= sh.startedAt ? longDur(sh.endedAt - sh.startedAt) : null
   const result = backgroundStatus(sh)
+  const notice = mavenResultNotice(sh)
   const difference = result === 'difference'
   const failed = result === 'error'
   const state = result === 'difference' ? 'ok' : result === 'running' && !running ? 'unknown' : result
@@ -361,7 +363,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
       <span className="step-icon"><SquareTerminal aria-hidden /><span className="sr-only">Фоновая команда</span></span>
       <span className="step-text step-command">{invocation || 'Фоновая команда'}</span>
       <span className="step-meta">{message.tool?.autoApproved && <AutoApproval />}<OperationStatus state={state} label={running ? 'В фоне' : difference ? 'Есть различия' : undefined} />
-        {sh.exitCode != null && <span className="num step-exit" data-failed={failed || undefined}>код {sh.exitCode}</span>}
+        {sh.exitCode != null && <span className="num step-exit" data-failed={failed || undefined}>{notice ? 'код оболочки' : 'код'} {sh.exitCode}</span>}
         {(running || observedDuration) && <span className="num">{running ? longDur(elapsed * 1000) : observedDuration}</span>}
       </span>
     </>}>
@@ -372,6 +374,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
       <div className="step-detail-meta">{typeof directory === 'string' ? `Папка команды · ${safeToolText(directory)}` : cwd ? `Папка команды не указана · папка чата ${cwd}` : 'Папка команды не указана'}</div>
       <span>Запуск · {fullTime(sh.startedAt)}{sh.endedAt != null && ` · результат получен ${fullTime(sh.endedAt)}`}</span>
       {sh.exitCode == null && sh.state !== 'running' && <span>Код выхода не получен</span>}
+      {notice && <span className="chat-command-note">{notice.text}</span>}
       <BackgroundOutput shell={sh} />
       {relative && cwd ? <button className="step-link" onClick={() => openTab({ kind: 'file', cwd, path: relative })}>Открыть файл лога</button>
         : sh.outputFile && <div className="mono">Файл лога · {safeToolText(sh.outputFile)}

@@ -48,6 +48,23 @@ export function mavenFileLog(command) {
   return { invocation: words.join(' '), name, file, index: i - 1 };
 }
 
+// The shell receipt is still authoritative for the shell. Never infer a
+// successful build from a later command's exit code or a chat message.
+export function mavenResultNotice(shell) {
+  if (!['completed', 'exited'].includes(shell.state) || shell.exitCode != null && shell.exitCode !== 0) return null;
+  const command = mavenSetup(shell.command)?.command;
+  if (!command) return null;
+  const progress = shell.buildProgress;
+  if (!progress?.partial && progress?.lines?.includes('BUILD FAILURE')) {
+    return { status: 'error', text: 'В журнале Maven есть BUILD FAILURE. Проверьте отчёт сборки.' };
+  }
+  const operators = command.replace(/"[^"]*"|2>&1(?=\s|$)/g, '');
+  if (/[&|]/.test(operators)) {
+    return { status: 'unknown', text: 'Статус относится к цепочке команд. Проверьте результат Maven в журнале сборки.' };
+  }
+  return null;
+}
+
 // Server IDs are case sensitive. A display alias is never a grant or an execution receipt.
 export function harnessDisplayMethod(name) {
   if (typeof name !== 'string') return '';

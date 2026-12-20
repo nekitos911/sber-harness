@@ -109,6 +109,8 @@ test('new and warm turns offer the same route to the catalogue without choosing 
     assert.equal(actual.split('check_in({})').length - 1, 1);
     assert.equal(actual.split('is_background:true').length - 1, 1);
     assert.ok(actual.includes('код выхода') && actual.includes('не запускай повторно'));
+    assert.match(actual, /не запускай.*общую папку результатов/i);
+    assert.match(actual, /проверяй журнал отдельным вызовом/i);
     assert.ok(actual.includes('workflow_procedure'));
     for (const stage of ['apply', 'verify', 'validate', 'sync', 'archive']) assert.ok(actual.includes(stage), stage);
     assert.doesNotMatch(actual, /PRIVATE-METHOD-BODY|synthetic-suite|m-one|m-two/);

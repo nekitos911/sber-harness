@@ -1,5 +1,5 @@
 import { createPlanInbox, planDeliveryFields } from './plan-chat.js';
-import { checkShellName, commandTool, gitShellName, harnessDisplayMethod } from './command-tools.js';
+import { checkShellName, commandTool, gitShellName, harnessDisplayMethod, mavenResultNotice } from './command-tools.js';
 import { keepsWorkerOpen, managedWorkerChat, retainedWorkSessions, settledWorkSession, workerVisibility, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
@@ -3323,10 +3323,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !sh.attemptId && Number.isInteger(message.turn) && message.turn < r.turn &&
       r.lastItems?.some(item => item.from === 'user' && !item.agentMessage && !item.answerTo);
     const how = userStop ? 'остановлена пользователем' : { completed: 'закончилась', failed: 'завершилась с ошибкой', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась: её процесса больше нет, а status-файл так и не сказал, чем она кончилась' }[sh.state] ?? `завершилась (${sh.state})`;
+    const notice = mavenResultNotice(sh);
     const next = userStop ? 'Не запускай остановленную команду повторно без просьбы пользователя.'
       : laterRequest ? 'Учти результат предыдущего хода и последние указания пользователя. Не повторяй команду и не возобновляй отменённую работу.'
       : 'Продолжай задачу с этим результатом.';
-    const text = `[harness] Фоновая команда${sh.command ? ` \`${safeToolText(sh.command).slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${safeToolText(sh.tail)}\n\`\`\`` : ''}\n\n${next}`;
+    const text = `[harness] Фоновая команда${sh.command ? ` \`${safeToolText(sh.command).slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${notice ? ' ' + notice.text : ''}${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${safeToolText(sh.tail)}\n\`\`\`` : ''}\n\n${next}`;
     const during = !userStop && !laterRequest && !!(r.running && !r.closedEarly);
     const at = Date.now();
     const deferUntil = !userStop && !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;

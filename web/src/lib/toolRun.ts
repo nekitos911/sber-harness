@@ -1,7 +1,7 @@
 // What a tool call is, in people's words (pure: also run by node --test, so no runtime imports).
 import type { BackgroundShell, Message, ToolCall } from '../types'
 import { EDIT_TOOL, obj, pathOf, safeToolText } from '../../../server/chat-diff.js'
-import { commandName, commandTool, harnessDisplayMethod } from '../../../server/command-tools.js'
+import { commandName, commandTool, harnessDisplayMethod, mavenResultNotice } from '../../../server/command-tools.js'
 
 export { obj, pathOf, safeToolText }
 
@@ -110,6 +110,8 @@ export function backgroundStatus(shell: BackgroundShell) {
   if (backgroundDifference(shell)) return 'difference'
   if (shell.state === 'failed' || shell.exitCode != null && shell.exitCode !== 0) return 'error'
   if (shell.state === 'running') return 'running'
+  const notice = mavenResultNotice(shell)
+  if (notice) return notice.status
   return shell.state === 'completed' || shell.state === 'exited' && shell.exitCode === 0 ? 'ok' : 'unknown'
 }
 
