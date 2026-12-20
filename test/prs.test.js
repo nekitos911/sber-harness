@@ -6,10 +6,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CODE_ROOT } from '../server/config.js';
+import { hostedRemote } from '../server/git.js';
 import { startTestServer, tmpDir, rmrf, makeRepo, gitIn } from './helpers.js';
 
 const root = tmpDir();
 const fixtures = path.join(root, 'fixtures');
+const calls = path.join(root, 'sourcecontrol.jsonl');
 let h;
 let wsDemo;
 let wsLedger;
@@ -35,7 +37,7 @@ before(async () => {
     gitIn(repos[name], 'remote', 'add', 'origin', `ssh://git@code.example:7998/PROJ/${name}.git`);
   }
   h = await startTestServer({
-    mcpServers: { sourcecontrol: { transport: 'stdio', command: process.execPath, args: [path.join(CODE_ROOT, 'scripts', 'mock-mcp.js'), '--fixtures', fixtures, '--server', 'sourcecontrol'] } },
+    mcpServers: { sourcecontrol: { transport: 'stdio', command: process.execPath, args: [path.join(CODE_ROOT, 'scripts', 'mock-mcp.js'), '--fixtures', fixtures, '--server', 'sourcecontrol'], env: { MOCK_MCP_LOG: calls } } },
   });
   wsDemo = (await h.api('POST', '/api/workspaces', { path: repos['demo-service'] })).body;
   wsLedger = (await h.api('POST', '/api/workspaces', { path: repos['ledger-service'] })).body;
@@ -80,6 +82,26 @@ test('GET /api/prs?scope=mine: my open PRs of every repository, linked to tasks;
   writePulls([]);
   assert.equal((await h.api('GET', '/api/prs?scope=mine')).body.items.length, 2, 'cached for 3 minutes');
   assert.equal((await h.api('GET', '/api/prs?scope=mine&refresh=1')).body.items.length, 0);
+});
+
+test('PR discovery never sends local clone paths to the code host', async () => {
+  for (const local of ['../trees/combo', '/tmp/trees/combo', 'C:\\trees\\combo', 'D://trees/combo', 'file:///tmp/trees/combo', '\\\\server\\share\\combo']) {
+    assert.equal(hostedRemote(local), null, local);
+  }
+  for (const remote of ['git@code.example:PROJ/sample.git', 'https://code.example/scm/PROJ/sample.git', 'ssh://git@code.example:7998/PROJ/sample.git']) {
+    assert.deepEqual(hostedRemote(remote), { project: 'PROJ', repository: 'sample' });
+  }
+  const clone = makeRepo(path.join(root, 'local-comparison'));
+  gitIn(clone, 'remote', 'add', 'origin', path.join(root, 'sample-worktrees', 'combination'));
+  const ws = await h.api('POST', '/api/workspaces', { path: clone });
+  assert.equal(ws.body.isGit, true);
+  const offset = fs.existsSync(calls) ? fs.statSync(calls).size : 0;
+  assert.deepEqual((await h.api('GET', '/api/git/pr-status?cwd=' + encodeURIComponent(clone))).body, { pr: null });
+  const result = await h.api('GET', '/api/prs?scope=all&refresh=1');
+  assert.equal(result.status, 200);
+  const requests = fs.readFileSync(calls).subarray(offset).toString().trim().split('\n').map(line => JSON.parse(line));
+  const hosts = requests.filter(r => r.tool === 'git_list_pull_requests').map(r => r.args.project + '/' + r.args.repository);
+  assert.deepEqual(hosts.sort(), ['PROJ/demo-service', 'PROJ/ledger-service']);
 });
 
 test('a repository registered twice (main checkout + worktree) lists each of its PRs once', async () => {

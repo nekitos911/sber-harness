@@ -998,10 +998,19 @@ export function parseRemote(url) {
   return parts.length ? { project: parts.length > 1 ? parts.at(-2) : null, repository: parts.at(-1) } : null;
 }
 
-/** { project, repository, repo } of cwd's origin; falls back to the folder name. */
-export async function remoteInfo(cwd) {
+// A local clone can point at another worktree. Its directory names are not
+// project and repository keys on the code host.
+export function hostedRemote(url) {
+  const origin = url.trim();
+  if (path.win32.isAbsolute(origin)) return null;
+  return /^(?!file:)[a-z][a-z0-9+.-]*:\/\/[^/]+\/|^[^@/\\]+@[^:/\\]+:/i.test(origin) ? parseRemote(origin) : null;
+}
+
+/** { project, repository, repo } of cwd's origin; only local callers need the folder fallback. */
+export async function remoteInfo(cwd, { hostedOnly = false } = {}) {
   const r = await git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] });
-  const parsed = r.code ? null : parseRemote(r.stdout);
+  const parsed = r.code ? null : hostedOnly ? hostedRemote(r.stdout) : parseRemote(r.stdout);
+  if (hostedOnly && !parsed) return null;
   const repository = parsed?.repository || path.basename(await out(cwd, ['rev-parse', '--show-toplevel']));
   const project = parsed?.project ?? null;
   return { project, repository, repo: project ? `${project}/${repository}` : repository };

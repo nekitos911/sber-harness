@@ -99,8 +99,8 @@ export function MinePrs() {
   if (nFilters) filterItems.push({ label: 'Сбросить фильтры', divider: true, onSelect: () => setFilters(NO_PR_FILTERS) })
 
   const scopes = [
-    ...(filtersOn ? [{ value: 'all' as const, label: 'Все', hint: 'Все PR зарегистрированных репозиториев' }] : []),
-    { value: 'mine' as const, label: 'Мои', hint: 'Мои PR во всех репозиториях' },
+    ...(filtersOn ? [{ value: 'all' as const, label: 'Все', hint: 'Все PR проектов с origin на сервере' }] : []),
+    { value: 'mine' as const, label: 'Мои', hint: 'Мои PR в проектах с origin на сервере' },
     ...(filtersOn ? [{ value: 'review' as const, label: 'Я в ревьюерах', hint: 'PR, где вам назначено ревью' }] : []),
     { value: 'tracked' as const, label: 'По задачам', hint: 'PR веток задач и рабочих деревьев harness' },
   ]

@@ -28,8 +28,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     ]);
     refreshBranch(cwd, st.branch);
     const origin = remoteUrl ? remoteUrl.stdout.trim() : '';
-    // only a code host remote (scheme://host/… or user@host:…), never a local folder
-    const remote = /^(?!file:)[a-z][a-z0-9+.-]*:\/\/|^[^@/\\]+@[^:/\\]+:/i.test(origin) ? git.parseRemote(origin) : null;
+    const remote = git.hostedRemote(origin);
     const webUrl = tpl && remote?.repository ? fillTemplate(tpl, { project: remote.project ?? '', repository: remote.repository, branch: st.branch ?? '' }) : null;
     return { ...st, webUrl };
   });

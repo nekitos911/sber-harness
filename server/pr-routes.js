@@ -5,7 +5,9 @@ import { pendingMutations } from './integrations/mutations.js';
 import { prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState, openPullKeys, pullReviewScope } from './integrations/pr.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
-export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions }) {
+export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions, demo = false }) {
+  // The offline demo pairs local bare repositories with a fixture server.
+  const discoverRemote = cwd => git.remoteInfo(cwd, { hostedOnly: !demo });
 
   // ---- PR status of tasks (observe-only) ----
   let prTimer = null;
@@ -58,7 +60,8 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
       // one that has an origin; the host's project keys ignore case (ssh …/PROJ/x and https …/scm/proj/x are one repository)
       const first = new Map(); // lower-case repo -> workspace
       for (const ws of db.workspaces.filter((w) => w.isGit && !w.kind)) {
-        const info = await git.remoteInfo(ws.path).catch(() => ({}));
+        const info = await discoverRemote(ws.path).catch(() => null);
+        if (!info) continue;
         const key = info.repo?.toLowerCase();
         if (info.project && info.repository && !first.has(key)) first.set(key, { ws, ...info });
       }
@@ -150,7 +153,8 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
     const branch = await git.currentBranch(cwd);
     if (!branch) return { pr: null };
     try {
-      return await prStatus({ config, mcp, branch, ...(await git.remoteInfo(cwd)) });
+      const remote = await discoverRemote(cwd);
+      return remote ? await prStatus({ config, mcp, branch, ...remote }) : { pr: null };
     } catch (e) {
       if (e.status === 501) throw e;
       return { pr: null, error: e.message }; // observe-only: the code host being down is not an API error

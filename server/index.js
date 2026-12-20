@@ -1388,7 +1388,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   });
   registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake });
   registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, registeredFolder, openableRoot, getUrl: () => url });
-  const prs = registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions });
+  const prs = registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions, demo: opts.demo });
   const closeHistory = registerHistoryRoutes({ route, config, store, sessions, wss });
   const closeFiles = registerFileRoutes({ route, config, store, sessions, tasks, bus, wss, projectSettings, reservedPath });
 
