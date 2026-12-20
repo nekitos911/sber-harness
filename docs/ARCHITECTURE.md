@@ -694,6 +694,11 @@ GET    /api/state                         -> { tasks, workspaces, sessions, noti
                                               defaultAgent, shell: {command, profiles}, integrations: {tasks: bool, pr: bool, tasksProblem: {error, at} | null} }
 POST   /api/workspaces          {path, name?}            -> Workspace
 DELETE /api/workspaces/:id
+  Снятие регистрации сохраняет путь в db.hiddenProjectPaths. Автопоиск под корнем пропускает эти пути, связанные рабочие деревья, локальные клоны соседних папок и повторные origin. Явное добавление снимает исключение. Файлы не удаляются.
+POST   /api/git/compare {cwd,branch}                         -> BranchCheck + {runningHere,same?,different?,localOnly?,incoming?,canAlign?}
+  Флаг git-compare. Явный запрос выполняет проверку origin и обновляет только отслеживаемую ссылку. Списки путей вычисляются только для verified через временный индекс. Время проверки — current.checkedAt.
+POST   /api/git/fast-forward {cwd,branch,head,target,alignOnly?}
+  Только подтверждённое обновление одноимённой ветки без расхождений истории. Сервер повторно сверяет SHA, индекс и активность. При alignOnly все входящие изменения должны уже совпадать с рабочими файлами. Обновляются только локальная ветка и индекс, без перезаписи файлов. Ветка управляемой задачи обновляется в её процессе.
 GET    /api/workspaces/:id/worktrees                     -> Worktree[]
 GET    /api/projects/settings?workspaceId=<id>            -> { projects: [ProjectSettingsSummary] }
 GET    /api/projects/:id/hooks                            -> { trusted: boolean, hooks: "inherit" | "off" }

@@ -1,3 +1,19 @@
+/** Presentation only. A group never changes which paths are eligible for a commit. */
+export function changesByKind<T extends { path: string }>(files: T[]) {
+  const groups = new Map<string, T[]>()
+  for (const file of files) {
+    const p = file.path.replaceAll('\\', '/')
+    const label = p.endsWith('/') ? 'Вложенные репозитории и деревья'
+      : /(?:^|\/)(?:tmp|temp|\.cache|target|node_modules|coverage|dist)\/|\.(?:tmp|bak|log|swp)$|~$/i.test(p) ? 'Временные файлы и сборки'
+      : /(?:^|\/)(?:docs?\/|readme(?:\.|$)|changelog(?:\.|$))|\.(?:mdx?|rst|adoc|pdf)$/i.test(p) ? 'Документация'
+      : 'Исходники и другие файлы'
+    const items = groups.get(label)
+    if (items) items.push(file)
+    else groups.set(label, [file])
+  }
+  return [...groups].map(([label, files]) => ({ dir: label, label, files }))
+}
+
 export function changedFolders<T extends { path: string }>(files: T[]) {
   const groups = new Map<string, T[]>()
   for (const file of files) {

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../server/index.js';
-import { tmpDir, rmrf, makeRepo, startTestServer } from './helpers.js';
+import { tmpDir, rmrf, makeRepo, startTestServer, gitIn } from './helpers.js';
 
 const root = tmpDir('харнесс репы ');
 after(() => rmrf(root));
@@ -27,6 +27,29 @@ test('workspaces.repos picks only the listed ones and skips missing paths', asyn
     const { body } = await h.api('GET', '/api/state');
     assert.deepEqual(body.workspaces.filter((w) => !w.kind).map((w) => w.name), ['ledger']);
   } finally { await h.close(); }
+});
+
+test('discovery ignores linked trees and local copies and respects removing a project across restarts', async t => {
+  const dir = tmpDir();
+  const main = makeRepo(path.join(dir, 'service'));
+  const linked = path.join(dir, 'linked');
+  const clone = path.join(dir, 'local');
+  gitIn(main, 'worktree', 'add', '-q', '-b', 'trial', linked);
+  gitIn(dir, 'clone', '-q', linked, clone);
+  const configOverrides = { workspaces: { root: dir, repos: [] }, history: { adopt: false }, mcpServersFrom: null };
+  const h = await startTestServer(configOverrides);
+  let restarted;
+  t.after(async () => { await restarted?.close(); await h.close(); rmrf(dir); });
+  const workspaces = (await h.api('GET', '/api/state')).body.workspaces.filter(w => !w.kind);
+  assert.deepEqual(workspaces.map(w => w.path), [main]);
+  assert.equal((await h.api('DELETE', '/api/workspaces/' + workspaces[0].id)).status, 200);
+  const added = await h.api('POST', '/api/workspaces', { path: linked });
+  assert.equal(added.status, 200);
+  await h.srv.close();
+  restarted = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides });
+  const state = await (await fetch(restarted.url + '/api/state', { headers: { 'x-harness-token': restarted.token } })).json();
+  assert.deepEqual(state.workspaces.filter(w => !w.kind).map(w => w.path), [linked]);
+  assert.ok(fs.existsSync(path.join(main, '.git')));
 });
 
 test('a saved workspace becomes a Git repository without losing its id or linked trees', async () => {

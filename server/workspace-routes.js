@@ -252,6 +252,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     // Two windows can pick the same directory while Git is running.
     if (db.workspaces.some(w => samePath(w.path, p))) return addWorkspace(p, name, kind, requireGitRoot);
     const ws = { id: newId('w', 3), name: name?.trim() || path.basename(p), path: p, isGit, ...(kind ? { kind } : {}) };
+    if (db.hiddenProjectPaths) db.hiddenProjectPaths = db.hiddenProjectPaths.filter(dir => !samePath(dir, p));
     db.workspaces.push(ws);
     emitWorkspaces();
     if (!kind) syncRootWorkspace();
@@ -311,14 +312,32 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     rememberFolder(dir);
     return ws;
   });
-  // config.workspaces: { root, repos } — repos are names under root (or absolute paths); empty repos = every git repo directly under root
+  // Only passive discovery is filtered. An explicit project or worktree is always allowed.
+  async function discoverProjects(root) {
+    if (!root || !fs.existsSync(root)) return [];
+    const dirs = fs.readdirSync(root, { withFileTypes: true })
+      .filter(d => d.isDirectory()).map(d => path.join(root, d.name))
+      .filter(p => fs.existsSync(path.join(p, '.git')) && !db.hiddenProjectPaths?.some(dir => samePath(dir, p)));
+    const known = p => db.workspaces.some(w => samePath(w.path, p));
+    if (dirs.every(known)) return [];
+    const seen = new Set();
+    const projects = [];
+    for (const dir of dirs.sort((a, b) => Number(known(b)) - Number(known(a)))) {
+      if (git.localWorktree(dir)?.linked) continue;
+      const { stdout } = await git.git(dir, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] }).catch(() => ({ stdout: '' }));
+      const origin = stdout.trim();
+      if (origin && !git.hostedRemote(origin) && insidePath(root, path.resolve(dir, origin))) continue;
+      if (!known(dir) && (!origin || !seen.has(origin))) projects.push(dir);
+      if (origin) seen.add(origin);
+    }
+    return projects;
+  }
+
   async function registerConfiguredWorkspaces() {
     const { repos = [] } = config.workspaces || {};
     const root = expandHome(config.workspaces?.root ?? null);
     const list = repos.length ? repos.map((r) => (path.isAbsolute(r) ? r : path.join(root || '', r)))
-      : root && fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && fs.existsSync(path.join(root, d.name, '.git'))).map((d) => path.join(root, d.name))
-        : [];
+      : await discoverProjects(root);
     const stale = db.workspaces.filter((w) => !w.kind && !w.isGit && fs.existsSync(path.join(w.path, '.git')));
     for (const p of new Set([...list, ...stale.map((w) => w.path)])) await addWorkspace(p).catch((e) => console.warn(`workspaces: skip ${p}: ${e.message}`));
   }
@@ -328,7 +347,8 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   sessions.autoArchive();
   sessions.purge();
   route('DELETE', '/api/workspaces/:id', ({ params }) => {
-    getWs(params.id);
+    const ws = getWs(params.id);
+    if (!ws.kind) (db.hiddenProjectPaths ??= []).push(ws.path);
     db.workspaces = db.workspaces.filter((w) => w.id !== params.id);
     emitWorkspaces();
     syncRootWorkspace();

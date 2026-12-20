@@ -98,6 +98,78 @@ test('the setting is opt-in. A fast-forward needs the same clean idle checkout a
   assert.equal((await update(next)).status, 409);
 });
 
+test('compare and reconcile files already delivered outside Git without touching unrelated edits', async t => {
+  const { repo, origin, initial } = staleRepo(t);
+  const extra = 'часть 2.bin';
+  fs.writeFileSync(path.join(origin, extra), Buffer.from([0, 128, 255]));
+  gitIn(origin, 'add', extra);
+  gitIn(origin, 'commit', '-qm', 'binary');
+  const target = gitIn(origin, 'rev-parse', 'HEAD');
+  const { api, close } = await startTestServer();
+  t.after(close);
+  await api('POST', '/api/workspaces', { path: repo });
+  const request = { cwd: repo, branch: 'develop' };
+  const compare = () => api('POST', '/api/git/compare', request);
+  const sync = () => api('POST', '/api/git/fast-forward', { ...request, head: initial, target, alignOnly: true });
+  const file = path.join(repo, 'README.md');
+  fs.writeFileSync(file, 'local');
+  fs.writeFileSync(path.join(repo, 'notes.txt'), 'preserve');
+  fs.copyFileSync(path.join(origin, extra), path.join(repo, extra));
+  const index = path.join(repo, '.git', 'index');
+  const originalIndex = fs.readFileSync(index);
+  const info = await compare();
+  assert.equal(info.status, 200, JSON.stringify(info.body));
+  assert.equal(info.body.current.behind, 2);
+  assert.deepEqual(info.body.same, [extra]);
+  assert.deepEqual(info.body.localOnly, ['notes.txt']);
+  assert.deepEqual(info.body.different, ['README.md']);
+  assert.equal(info.body.canAlign, false);
+  assert.deepEqual(fs.readFileSync(index), originalIndex);
+  assert.equal((await sync()).status, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'local');
+  fs.copyFileSync(path.join(origin, 'README.md'), file);
+  const preview = (await compare()).body;
+  assert.equal(preview.canAlign, true);
+  assert.equal(preview.incoming.length, 2);
+  fs.writeFileSync(file, 'edit after preview');
+  assert.equal((await sync()).status, 409);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  fs.copyFileSync(path.join(origin, 'README.md'), file);
+  gitIn(repo, 'add', 'notes.txt');
+  assert.equal((await sync()).status, 409);
+  assert.equal(gitIn(repo, 'diff', '--cached', '--name-only'), 'notes.txt');
+  gitIn(repo, 'restore', '--staged', 'notes.txt');
+  const aligned = await sync();
+  assert.equal(aligned.status, 200, JSON.stringify(aligned.body));
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), target);
+  assert.equal(gitIn(repo, 'status', '--porcelain'), '?? notes.txt');
+  assert.equal(fs.readFileSync(path.join(repo, 'notes.txt'), 'utf8'), 'preserve');
+  assert.deepEqual(fs.readFileSync(path.join(repo, extra)), Buffer.from([0, 128, 255]));
+});
+
+test('a stale preview, different server path or hidden index flag cannot authorize alignment', async t => {
+  const { repo, initial, origin, latest, advance } = staleRepo(t);
+  const options = { branch: 'develop', head: initial, target: latest, alignOnly: true };
+  const apply = () => git.fastForward(repo, options, () => {});
+  const file = path.join(repo, 'README.md');
+  fs.copyFileSync(path.join(origin, 'README.md'), file);
+  assert.equal((await git.compareCheckout(repo, options)).canAlign, true);
+  gitIn(repo, 'update-index', '--assume-unchanged', 'README.md');
+  assert.equal((await git.compareCheckout(repo, options)).canAlign, false);
+  await assert.rejects(apply, { status: 409 });
+  gitIn(repo, 'update-index', '--no-assume-unchanged', 'README.md');
+  await assert.rejects(git.fastForward(repo, options, () => { throw new Error('busy'); }), /busy/);
+  advance();
+  await assert.rejects(apply, { status: 409 });
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  assert.equal(gitIn(repo, 'diff', '--cached', '--name-only'), '');
+  assert.equal(fs.existsSync(path.join(repo, '.git', 'index.lock')), false);
+  gitIn(repo, 'remote', 'set-url', 'origin', path.join(repo, 'absent'));
+  const offline = await git.compareCheckout(repo, options);
+  assert.equal(offline.current.state, 'offline');
+  assert.equal(offline.same, undefined);
+});
+
 test('a shared-folder plan pins an isolated writer to the fetched project base and not the dirty unrelated checkout', async t => {
   const { repo, latest, initial } = staleRepo(t);
   gitIn(repo, 'switch', '-qc', 'feature/elsewhere');

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ArrowRight, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, Folder, FolderOpen, GitBranch, GitCompare, GitPullRequest, List, ListTree, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
+import { Check, Layers, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, Folder, FolderOpen, GitBranch, GitCompare, GitPullRequest, List, ListTree, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
 import { api, qs } from '../../api'
 import { getState, openDialog, openTab, showPanel, openTask, setState, toast, useFeature, useStore, wtKey } from '../../store'
-import { normPath, plural, relTime, shortHash } from '../../lib/format'
+import { normPath, relTime, shortHash } from '../../lib/format'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { gsLetter, refreshGit, splitPath, useGit, useGitWatch } from '../../lib/git'
 import { parseDiff, type DiffFile } from '../../lib/diff'
@@ -17,7 +17,8 @@ import { currentVia, gitAction, gitActionKey, type GitVia } from '../../lib/agen
 import { runAction, useActionJob } from '../../lib/jobs'
 import { BranchPicker } from '../pickers/BranchPicker'
 import { copy, openFile, openFolder, REVEAL } from '../WorktreeMenu'
-import { changedFolders } from '../../lib/changedFolders'
+import { changedFolders, changesByKind } from '../../lib/changedFolders'
+import { CompareOrigin } from './CompareOrigin'
 import { flowState } from '../../lib/flow'
 import { PanelRows } from './PanelRows'
 import { groupStats, orderedChanges } from './changeOrder'
@@ -44,6 +45,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const prEnabled = useStore((s) => s.integrations.pr)
   const prSupported = useFeature('pr-status')
   const stageOn = useFeature('git-stage')
+  const compareOn = useFeature('git-compare')
   const git = useGit(cwd)
   const [choice, setChoice] = useState<{ cwd: string; preview: CommitPreview; andPush: boolean; message: string; staged: boolean } | null>(null)
   useEffect(() => { setChoice(null) }, [cwd])
@@ -70,9 +72,13 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const busy = (!!gitJob && !gitJob.error) || agentRunning
   const gitBlocked = busy || !!gitJob?.error
   const groupModeKey = `scm-grouped:${normPath(cwd)}`
-  const [byFolder, setByFolder] = useState(() => loadDraft<boolean>(groupModeKey) === true)
+  const [grouping, setGrouping] = useState(() => {
+    const saved = loadDraft<boolean | 'kind'>(groupModeKey)
+    return saved === true ? 'folders' : saved === 'kind' ? 'kind' : 'list'
+  })
   const [query, setQuery] = useState<string | null>(null) // null = the search field is closed
   const [showExcluded, setShowExcluded] = useState(false)
+  const [collapsedAt, setCollapsedAt] = useState('')
   const [menu, setMenu] = useState<'more' | 'split' | null>(null)
   const moreRef = useRef<HTMLButtonElement>(null)
   const splitRef = useRef<HTMLButtonElement>(null)
@@ -290,6 +296,8 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const totals = status.totals
   const visibleService = service.filter(match)
   const taskKey = suggest?.taskId ? suggest.key ?? suggest.taskId : null
+  const reviewKey = JSON.stringify([cwd, branch, status.upstream, indexSig, filesSig])
+  const foldCommit = collapsedAt === reviewKey && !msg && !gen.running && !busy && !choice && !gitJob?.error
 
   return (
     <div className="scm">
@@ -309,15 +317,13 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           <LineCounts added={totals.added} removed={totals.removed} />
         )}
       </div>}
-      {status.upstream && (
-        <div className="scm-upstream">
-          <ArrowRight aria-hidden /><span className="mono ellipsis">{status.upstream}</span>
-          <span className="num muted" data-tip="Впереди / позади upstream">↑{status.ahead} ↓{status.behind}</span>
-          {status.webUrl && <a className="icon-btn icon-btn-sm" href={status.webUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в репозитории" data-tip="Открыть ветку в репозитории"><ExternalLink /></a>}
-        </div>
-      )}
+      <CompareOrigin key={reviewKey} cwd={cwd} status={status} blocked={gitBlocked} enabled={compareOn}
+        onAlign={available => setCollapsedAt(available ? reviewKey : '')} />
 
-      {hasChanges && <>
+      {foldCommit && hasChanges && <button type="button" className="scm-show-commit" onClick={() => setCollapsedAt('')}>
+        <ChevronRight aria-hidden />Создать коммит
+      </button>}
+      {hasChanges && !foldCommit && <>
         <div className="scm-message" data-generating={gen.running || undefined}>
           <textarea className="textarea" aria-label="Сообщение коммита" placeholder="Сообщение коммита" rows={3} value={msg} disabled={gen.running} onChange={(e) => edit(e.target.value)}
             data-busy={gen.running || undefined}
@@ -335,18 +341,18 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         {showAdvice && advice && <CommitSuggestion advice={advice} />}
       </>}
 
-      {hasChanges && <div className="scm-commit-scope">
-        <span>{staged.length ? `В индексе: ${staged.length} из ${files.length}` : `Изменено: ${files.length} ${plural(files.length, 'файл', 'файла', 'файлов')}`}
+      {hasChanges && (staged.length > 0 || service.length > 0) && <div className="scm-commit-scope">
+        <span>{staged.length ? `В индексе: ${staged.length} из ${files.length}` : `Доступно для коммита: ${files.length}`}
           {service.length > 0 && ` · исключено: ${service.length}`}</span>
         {staged.some(f => f.y !== ' ') && <span>Правки после индексации останутся.</span>}
       </div>}
-      {showPrimary && <div className="split-btn">
+      {showPrimary && !foldCommit && <div className="split-btn">
         <Button size="sm" variant={primaryDisabled ? 'secondary' : 'primary'} busy={busy} disabled={primaryDisabled} onClick={primary}>{primaryLabel}</Button>
         <button ref={splitRef} type="button" className={'btn btn-sm split-more' + (primaryDisabled ? '' : ' btn-primary')} aria-label="Другие действия" aria-expanded={menu === 'split'} disabled={!!busy}
           onClick={() => setMenu(menu === 'split' ? null : 'split')}><ChevronDown /></button>
         <Menu anchor={splitRef} open={menu === 'split'} onClose={() => setMenu(null)} items={splitItems} label="Коммит и отправка" placement="bottom-end" />
       </div>}
-      {showPrimary && blockedReason && <p className="scm-disabled-reason" role="status">{blockedReason}</p>}
+      {showPrimary && !foldCommit && blockedReason && <p className="scm-disabled-reason" role="status">{blockedReason}</p>}
       <AgentGitLine cwd={cwd} />
       <div className="scm-list-view" role="group" aria-label="Действия со списком файлов">
         {files.length ? <span className="scm-summary">Файлы</span> : <span className="scm-summary">
@@ -354,10 +360,11 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           {service.length ? 'Только исключённые файлы' : log?.length === 0 && !logError ? 'Новый репозиторий' : 'Нет изменений'}
         </span>}
         <span className="grow" />
-        {files.length > 0 && <Segmented size="sm" label="Вид изменённых файлов" value={byFolder ? 'folders' : 'list'} options={[
+        {files.length > 0 && <Segmented size="sm" label="Вид изменённых файлов" value={grouping} options={[
           { value: 'list', label: <><List aria-hidden /><span className="sr-only">Список</span></>, hint: 'Список' },
           { value: 'folders', label: <><ListTree aria-hidden /><span className="sr-only">По папкам</span></>, hint: 'По папкам' },
-        ]} onChange={(v) => { setByFolder(v === 'folders'); saveDraft(groupModeKey, v === 'folders' ? true : null) }} />}
+          { value: 'kind', label: <><Layers aria-hidden /><span className="sr-only">По типу</span></>, hint: 'По типу файлов' },
+        ]} onChange={(v) => { setGrouping(v); saveDraft(groupModeKey, v === 'folders' ? true : v === 'kind' ? 'kind' : null) }} />}
         {(hasChanges || query !== null) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Искать файл" aria-pressed={query !== null} data-tip="Искать в изменённых файлах" onClick={() => setQuery(query === null ? '' : null)}><Search /></button>}
         <button ref={moreRef} type="button" className="icon-btn icon-btn-sm" aria-label="Ещё" aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis /></button>
         <Menu anchor={moreRef} open={menu === 'more'} onClose={() => setMenu(null)} items={moreItems} label="Изменения" placement="bottom-end" />
@@ -372,12 +379,12 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         {!inline && <Button size="sm" icon={<FolderOpen />} onClick={() => showPanel('files')}>Открыть файлы</Button>}
       </div>}
       {staged.length > 0 && (
-        <FileGroup label="Проиндексировано" files={q ? staged.filter(match) : staged} total={staged.length} groupedByFolder={byFolder && !q} cwd={cwd} staged stageOn={stageOn} blocked={gitBlocked}
+        <FileGroup label="Проиндексировано" files={q ? staged.filter(match) : staged} total={staged.length} grouping={q ? 'list' : grouping} cwd={cwd} staged stageOn={stageOn} blocked={gitBlocked}
           stats={stagedStats}
           onAll={() => void stage('all', false)} onStage={(f) => void stage([f.path], false)} onDiscard={discard} />
       )}
       {unstaged.length > 0 && (
-        <FileGroup label="Изменения" files={q ? unstaged.filter(match) : unstaged} total={unstaged.length} groupedByFolder={byFolder && !q} cwd={cwd} stageOn={stageOn} blocked={gitBlocked}
+        <FileGroup label="Изменения" files={q ? unstaged.filter(match) : unstaged} total={unstaged.length} grouping={q ? 'list' : grouping} cwd={cwd} stageOn={stageOn} blocked={gitBlocked}
           stats={unstagedStats}
           onAll={() => void stage('all', true)} onStage={(f) => void stage([f.path], true)} onDiscard={discard} onDiscardAll={() => discardAll(unstaged)} />
       )}
@@ -471,15 +478,15 @@ function saveVia(v: GitVia) {
 }
 
 /** «ПРОИНДЕКСИРОВАНО n» / «ИЗМЕНЕНИЯ n»: collapsible, «＋/− всё» and «Просмотреть всё» in the header. */
-function FileGroup({ label, files, total, stats, groupedByFolder, cwd, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
+function FileGroup({ label, files, total, stats, grouping, cwd, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
   stats: { added?: number; removed?: number; partial: boolean }
-  label: string; files: GitFile[]; total: number; groupedByFolder: boolean; cwd: string; staged?: boolean; stageOn: boolean; blocked: boolean
+  label: string; files: GitFile[]; total: number; grouping: string; cwd: string; staged?: boolean; stageOn: boolean; blocked: boolean
   onAll: () => void; onStage: (f: GitFile) => void; onDiscard: (f: GitFile) => void; onDiscardAll?: () => void
 }) {
   const [open, setOpen] = useState(true)
   const folderKey = `scm-folders:${normPath(cwd)}:${staged ? 'staged' : 'unstaged'}`
   const [expanded, setExpanded] = useState(() => loadDraft<string[]>(folderKey) ?? [])
-  const grouped = useMemo(() => groupedByFolder ? changedFolders(files) : null, [groupedByFolder, files])
+  const grouped = useMemo(() => grouping === 'kind' ? changesByKind(files) : grouping === 'folders' ? changedFolders(files) : null, [grouping, files])
   const toggleFolder = (dir: string) => {
     const next = expanded.includes(dir) ? expanded.filter((d) => d !== dir) : [...expanded, dir]
     setExpanded(next)
@@ -513,7 +520,7 @@ function FileGroup({ label, files, total, stats, groupedByFolder, cwd, staged = 
               <ChevronRight className="chev" aria-hidden /><Folder aria-hidden />
               <span className="ellipsis">{label}</span><span className="num muted">{files.length}</span>
             </button>
-            {unfolded && rows(files, false)}
+            {unfolded && rows(files, grouping === 'kind')}
           </li>
         }}</PanelRows>
       </ul> : rows(files, true))}

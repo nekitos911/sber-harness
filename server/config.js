@@ -57,8 +57,12 @@ export const localFileFor = (file) => file.replace(/(\.json)?$/i, '.local.json')
 
 /** @returns {object} config with absolute `root`, `dataDir`, `configFile`, `localConfigFile` */
 export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFile } = {}) {
-  const asked = configFile || process.env.HARNESS_CONFIG;
+  const profile = !configFile && !process.env.HARNESS_CONFIG && !fs.existsSync(path.join(root, 'harness.config.json'))
+    ? readJsonFile(path.join(root, 'harness.profile.local.json')) : {};
+  const asked = configFile || process.env.HARNESS_CONFIG || profile.configFile;
   let file = path.resolve(root, expandHome(asked || 'harness.config.json'));
+  if (profile.configFile && (!path.isAbsolute(profile.configFile) || !fs.existsSync(file)))
+    throw new Error('Не найден исходный файл настроек профиля Harness.');
   // the stock config is part of the product, the person's own is not: a copy that lost it (the folder was rebuilt, the
   // file was never brought along) is served by the tracked one — with no agents and no MCP list the app only shows
   // «Проверяем…» forever. An explicitly asked file is never substituted
@@ -77,7 +81,7 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
   cfg.configFile = file;
   cfg.configSource = configFile ? 'explicit-file' : process.env.HARNESS_CONFIG ? 'environment' : 'bundled';
   cfg.localConfigFile = localFile;
-  cfg.dataDir = path.resolve(root, expandHome(dataDir || cfg.dataDir || './data'));
+  cfg.dataDir = path.resolve(profile.configFile ? path.dirname(file) : root, expandHome(dataDir || cfg.dataDir || './data'));
   cfg.host ||= '127.0.0.1';
   cfg.agents ||= {};
   const limits = executionLimits();

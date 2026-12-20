@@ -859,8 +859,36 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .scope-diff { max-height: 210px; overflow: auto; background: var(--well); }
 .scope-diff pre { margin: 0; padding: var(--sp-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .scope-error { display: grid; justify-items: start; color: var(--lamp-fail); }
-.scm-upstream { color: var(--ink-3); }
-.scm-upstream .num { margin-left: auto; }
+.scm-compare { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; padding: 3px 0 4px; font-size: 12.5px; }
+.scm-compare p { margin: 0; overflow-wrap: anywhere; }
+.scm-compare [role="alert"] { color: var(--lamp-fail); overflow-wrap: anywhere; }
+.scm-upstream strong { color: var(--ink); margin-right: auto; font-size: 14px; font-weight: 600; }
+.scm-distance { display: flex; align-items: center; gap: 8px; color: var(--ink-2); }
+.scm-distance > span:first-child { margin-right: auto; }
+.scm-distance .scm-tip-state { font-size: 12px; }
+.scm-distance > span:not(:first-child) { display: inline-flex; gap: 3px; align-items: center; color: var(--ink); font-variant-numeric: tabular-nums; }
+.scm-distance svg, .scm-compare summary svg, .scm-show-commit svg { width: 14px; height: 14px; color: var(--ink-3); flex: none; }
+.scm-compare summary { display: flex; align-items: center; gap: 8px; min-height: 28px; cursor: pointer; color: var(--ink-2); list-style: none; }
+.scm-compare summary::-webkit-details-marker { display: none; }
+.scm-compare summary:hover, .scm-show-commit:hover { color: var(--ink); }
+.scm-compare details[open] > summary svg { transform: rotate(90deg); }
+.scm-compare summary strong { color: var(--ink); margin-left: auto; font-size: 13px; font-weight: 600; }
+.scm-compare ul { max-height: 150px; overflow: auto; padding: 0 0 0 16px; margin: 4px 0; list-style: none; }
+.scm-compare li { overflow-wrap: anywhere; padding: 2px 0; }
+.scm-breakdown { padding-bottom: 6px; border-bottom: 1px solid var(--rule); }
+.scm-ratio { display: flex; height: 6px; gap: 2px; margin: 2px 0 6px; overflow: hidden; border-radius: 3px; }
+.scm-ratio i { min-width: 4px; }
+.scm-breakdown summary i { width: 8px; height: 8px; border-radius: 50%; }
+.scm-breakdown .match { background: var(--lamp-done); }
+.scm-breakdown .unique { background: var(--lamp-wait); }
+.scm-breakdown .mismatch { background: var(--lamp-run); }
+.scm-compare-more { min-width: 0; }
+.scm-compare-more > summary { min-height: 20px; flex-wrap: wrap; justify-content: space-between; font-size: 12px; }
+.scm-compare-more > summary span { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.scm-compare-more p { color: var(--ink-2); padding-top: 5px; }
+.scm-compare .btn { width: 100%; min-height: 30px; font-weight: 500; }
+.scm-keep { color: var(--ink-2); text-align: center; font-size: 11.5px; }
+.scm-show-commit { display: flex; align-items: center; gap: 5px; color: var(--ink-2); min-height: 28px; font-size: 12.5px; background: none; border: none; padding: 0; cursor: pointer; }
 .scm-message { position: relative; }
 .scm-message .textarea { width: 100%; min-height: 64px; max-height: 260px; padding-right: 30px; font-size: 12.5px; }
 .scm-gen { position: absolute; top: 4px; right: 4px; }

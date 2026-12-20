@@ -18,8 +18,17 @@
 .sbp-project .checkbox-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .sbp-project small { display: block; color: var(--ink-3); font-size: var(--fs-xs); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; text-align: left; }
 .sidebar .sb-params[data-dot]::after { display: none; }
-.sidebar .sb-params[data-dot] { grid-auto-flow: column; width: auto; gap: 4px; padding-inline: 5px; background: var(--deck-3); }
-.sbp-count { font-size: var(--fs-sm); line-height: 1; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); }
+.sidebar .sb-params[data-dot] {
+  grid-auto-flow: column; width: auto; gap: 5px; padding-inline: 6px 4px;
+  color: var(--lamp-wait); background: color-mix(in srgb, currentColor 14%, var(--ground));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 40%, transparent);
+}
+.sidebar .sb-params[data-dot]:is(:hover, [aria-expanded="true"]) { background: color-mix(in srgb, currentColor 22%, var(--ground)); }
+.sbp-count {
+  display: grid; place-items: center; min-width: 17px; height: 17px; padding-inline: 4px; border-radius: 9px;
+  font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums; font-weight: 700;
+  color: var(--ground); background: var(--lamp-wait);
+}
 @media (max-width: 390px) {
   .popover.sbp .segmented { flex-wrap: wrap; height: auto; }
   .popover.sbp .segmented button { flex-basis: 45%; }

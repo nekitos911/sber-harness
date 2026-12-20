@@ -110,10 +110,18 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     if (automatic && config.git.autoFetch !== 'active') fail(409, 'Фоновое обновление выключено');
     return git.branchFreshness(cwd, { branch, base, timeout: config.git.networkTimeoutSec });
   });
-  route('POST', '/api/git/fast-forward', async ({ body }) => {
-    const { cwd, branch, head, target } = check(body, { cwd: 'string', branch: 'string', head: 'string', target: 'string' });
+  route('POST', '/api/git/compare', async ({ body }) => {
+    const { cwd, branch } = check(body, { cwd: 'string', branch: 'string' });
     await checkCheckout(cwd);
-    return git.fastForward(cwd, { branch, head, target, timeout: config.git.networkTimeoutSec }, () => {
+    const comparison = await git.compareCheckout(cwd, { branch, timeout: config.git.networkTimeoutSec });
+    return { ...comparison, runningHere: insidePath(cwd, config.root) };
+  });
+  route('POST', '/api/git/fast-forward', async ({ body }) => {
+    const { cwd, branch, head, target, alignOnly } = check(body, { cwd: 'string', branch: 'string', head: 'string', target: 'string', alignOnly: 'boolean?' });
+    await checkCheckout(cwd);
+    if (!alignOnly && insidePath(cwd, config.root)) fail(409, 'Запущенный Harness использует файлы этой копии. Обновите приложение отдельно.');
+    if (await orch.delivery.managedWorktree(cwd)) fail(409, 'Рабочее дерево закреплено за задачей. Обновите его в рамках задачи.');
+    return git.fastForward(cwd, { branch, head, target, alignOnly, timeout: config.git.networkTimeoutSec }, () => {
       if (sessionsIn(cwd).some(s => s.status === 'running' || s.bgShells?.length || s.executionQueued))
         fail(409, 'В этой копии идёт работа. Дождитесь её завершения.');
     });

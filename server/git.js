@@ -686,7 +686,7 @@ async function currentTracking(cwd, branch) {
   return upstream ? (upstream.startsWith('refs/remotes/origin/') ? upstream.slice(20) : null) : branch;
 }
 
-export const branchFreshness = serialized(async (cwd, { branch, base, timeout }) => {
+async function readBranchFreshness(cwd, { branch, base, timeout }) {
   const head = await resolveCommit(cwd, 'HEAD');
   if (!head || await currentBranch(cwd) !== branch) fail(409, 'Текущая ветка изменилась');
   const tracking = await currentTracking(cwd, branch);
@@ -698,9 +698,86 @@ export const branchFreshness = serialized(async (cwd, { branch, base, timeout })
   }
   if (await currentBranch(cwd) !== branch || await resolveCommit(cwd, 'HEAD') !== head) fail(409, 'Ветка изменилась во время проверки');
   return { branch, head, current: tips.get(tracking) ?? null, base: tips.get(base) ?? null };
+}
+
+export const branchFreshness = serialized(readBranchFreshness);
+
+// Seed a separate index from the server so even a new, untracked local file
+// is compared by Git using its normal filters, line endings and file modes.
+async function compareFiles(cwd, head, target, inspect) {
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'harness-compare-'));
+  const indexFile = path.join(tmp, 'index');
+  try {
+    await git(cwd, ['read-tree', target], { indexFile });
+    const [local, incoming, remote, delta, flags] = await Promise.all([
+      status(cwd),
+      git(cwd, ['diff', '--name-only', '--no-renames', '-z', head, target, '--']),
+      git(cwd, ['ls-files', '-z'], { indexFile }),
+      git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--name-only', '--no-renames', '-z', target, '--'], { indexFile }),
+      git(cwd, ['ls-files', '-v', '-z']),
+    ]);
+    const names = result => result.stdout.split('\0').filter(Boolean);
+    const paths = new Set(names(remote));
+    const changed = new Set(names(delta));
+    const report = { same: [], different: [], localOnly: [], incoming: names(incoming) };
+    const removed = new Set(local.files.filter(f => f.y === 'D' || f.x === 'D').map(f => f.path));
+    for (const f of local.files) if (f.x === '?') removed.delete(f.path);
+    for (const f of local.files) {
+      if (paths.has(f.path)) report[changed.has(f.path) ? 'different' : 'same'].push(f.path);
+      else report[removed.has(f.path) ? 'same' : 'localOnly'].push(f.path);
+    }
+    const same = new Set(report.same);
+    report.canAlign = local.files.length > 0 && !local.files.some(f => f.staged || f.status === 'U') &&
+      names(flags).every(row => row.startsWith('H ')) && report.incoming.every(p => same.has(p));
+    return await inspect(report, indexFile);
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true });
+  }
+}
+
+export const compareCheckout = serialized(async (cwd, options) => {
+  const data = await readBranchFreshness(cwd, options);
+  if (data.current?.state !== 'verified') return data;
+  const report = await compareFiles(cwd, data.head, data.current.head, result => result);
+  if (await currentBranch(cwd) !== options.branch || await resolveCommit(cwd, 'HEAD') !== data.head)
+    fail(409, 'Ветка изменилась во время сравнения.');
+  return { ...data, ...report };
 });
 
-export const fastForward = serialized(async (cwd, { branch, head, target, timeout }, ensureIdle) => {
+// Only for files already in place. Never overwrite, stash or remove a working file.
+async function alignDelivered(cwd, branch, head, target, ensureIdle) {
+  const index = await out(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+  const ref = 'refs/heads/' + branch;
+  let lock, replaced = false;
+  try {
+    try { lock = await fs.promises.open(index + '.lock', 'wx'); }
+    catch (e) { if (e.code === 'EEXIST') fail(409, 'Индекс Git занят'); throw e; }
+    await withLockedRef(cwd, ref, 'fast-forward: already delivered files', target, head, async () => {
+      await compareFiles(cwd, head, target, async (report, indexFile) => {
+        if (!report.canAlign || await currentBranch(cwd) !== branch ||
+            (await git(cwd, ['diff', '--cached', '--quiet', head, '--'], { ok: [0, 1] })).code)
+          fail(409, 'Файлы или индекс изменились. Сравните с сервером ещё раз.');
+        await lock.writeFile(await fs.promises.readFile(indexFile));
+      });
+      await assertPortIdle(cwd);
+      ensureIdle();
+    });
+    try {
+      await lock.close();
+      await fs.promises.rename(index + '.lock', index);
+      replaced = true;
+    } catch (error) {
+      await git(cwd, ['update-ref', '-m', 'rollback fast-forward: index update failed', ref, head, target]);
+      throw error;
+    }
+    return { branch, head: target };
+  } finally {
+    await lock?.close().catch(() => {});
+    if (lock && !replaced) await fs.promises.rm(index + '.lock', { force: true });
+  }
+}
+
+export const fastForward = serialized(async (cwd, { branch, head, target, timeout, alignOnly }, ensureIdle) => {
   ensureIdle();
   if (!isCommitId(head) || !isCommitId(target) || head === target || await currentBranch(cwd) !== branch ||
       await resolveCommit(cwd, 'HEAD') !== head) fail(409, 'Текущая ветка изменилась. Проверьте её ещё раз.');
@@ -710,6 +787,7 @@ export const fastForward = serialized(async (cwd, { branch, head, target, timeou
   if (tip.state !== 'verified' || tip.head !== target || !await isAncestor(cwd, head, target))
     fail(409, 'Ветка на сервере изменилась или недоступна. Проверьте её ещё раз.');
   await assertPortIdle(cwd);
+  if (alignOnly) return alignDelivered(cwd, branch, head, target, ensureIdle);
   const current = await status(cwd);
   if (current.files.length || current.branch !== branch || await resolveCommit(cwd, 'HEAD') !== head)
     fail(409, 'Для обновления нужна та же ветка без локальных изменений.');

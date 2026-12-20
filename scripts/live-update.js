@@ -64,7 +64,7 @@ export function livePlan(old, next) {
 }
 
 function resolve(root, name) {
-  assert.ok(path.isAbsolute(root) && safeRelative(name));
+  assert.ok(path.isAbsolute(root) && (safeRelative(name) || name === '.gitignore' || name === '.gitattributes'));
   const parts = name.split('/');
   const dir = path.resolve(root);
   for (let p = dir; ; p = path.dirname(p)) {
@@ -89,6 +89,43 @@ function value(root, name, expected) {
   const bytes = read(root, name);
   assert.ok(bytes && validHash(expected) && digest(bytes) === expected, 'Unexpected source: ' + name);
   return bytes;
+}
+
+// A release copy is immutable with respect to the checkout. The profile stays
+// in its original location, including its writer lock and Electron identity.
+export function installRuntime(root, dest, bytes, sha, offline = false) {
+  assert.ok(path.isAbsolute(root) && path.isAbsolute(dest) && validHash(sha) && digest(bytes) === sha, 'Проверьте путь и SHA256 квитанции');
+  const release = JSON.parse(bytes.toString());
+  stableReceipt(release);
+  const configFile = resolve(root, 'harness.config.json');
+  assert.ok(fs.existsSync(configFile), 'Запустите установку из исходной папки с настройками');
+  const target = path.resolve(dest);
+  assert.ok(!fs.lstatSync(target, { throwIfNoEntry: false }), 'Папка назначения уже существует');
+  for (let dir = path.dirname(target); ; dir = path.dirname(dir)) {
+    assert.ok(fs.lstatSync(dir).isDirectory() && !fs.existsSync(path.join(dir, '.git')) &&
+      !fs.existsSync(path.join(dir, 'harness.config.json')), 'Выберите папку вне рабочей копии Git и текущей установки');
+    if (path.dirname(dir) === dir) break;
+  }
+  for (const name of ['package.json', 'package-lock.json', 'scripts/desktop.js', 'server/index.js'])
+    assert.ok(release.product[name], 'Не хватает файла релиза ' + name);
+  const files = [...Object.entries(release.product), ...Object.entries(release.dist)];
+  for (const [name, hash] of files) {
+    assert.ok(product.test(name) || Object.hasOwn(release.dist, name) || ['.gitignore', '.gitattributes', 'start-harness.sh'].includes(name),
+      'Файл вне комплекта установки: ' + name);
+    value(root, name, hash);
+  }
+  fs.mkdirSync(target);
+  for (const [name, hash] of files) {
+    const file = resolve(target, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, value(root, name, hash), { flag: 'wx' });
+  }
+  if (offline) {
+    const deps = fs.realpathSync(path.join(root, 'node_modules'));
+    fs.cpSync(deps, path.join(target, 'node_modules'), { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
+  }
+  fs.writeFileSync(path.join(target, 'harness.profile.local.json'), JSON.stringify({ configFile }), { flag: 'wx' });
+  return release.version;
 }
 
 function write(root, name, bytes, prior = null) {

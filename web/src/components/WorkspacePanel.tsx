@@ -59,7 +59,7 @@ export function WorkspacePanel() {
   const tabs = [
     { key: 'overview' as const, label: 'Работа', Icon: LayoutList, count: issues, countLabel: 'открытых замечаний', countClass: 'count-fail' },
     { key: 'files' as const, label: 'Файлы', Icon: Files },
-    { key: 'changes' as const, label: 'Git', Icon: GitCompareArrows, count: changed, countLabel: 'изменённых файлов', countClass: 'count-run' },
+    { key: 'changes' as const, label: 'Git', Icon: GitCompareArrows, count: changed, countLabel: 'локальных изменений', countClass: 'count-run' },
     ...(historyOn ? [{ key: 'history' as const, label: 'История', Icon: History }] : []),
   ]
   const active = resolvePanelTab(tab, tabs.map((item) => item.key), overviewByDefault)
