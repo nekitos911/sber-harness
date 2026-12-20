@@ -5,16 +5,23 @@ import { commandOutput, shellNotices } from './backgroundProgress.ts'
 
 const now = 1000000
 
+test('a provider completion does not certify every command in a chain', () => {
+  const command = 'cd /d C:\\work\\sample && mvn.cmd -B clean verify -l C:\\temp\\verify.log && echo EXIT=0 || echo EXIT=%errorlevel%'
+  const rows = shellNotices('Background shell "' + command + '" completed. Background shell "check | filter" completed. Background shell "check && report" completed. Background shell "check | filter" failed.')
+  assert.deepEqual(rows?.map(row => row.status), ['unknown', 'unknown', 'completed', 'failed'])
+  assert.equal(rows?.[0].command, command)
+})
+
 test('joined shell notices keep quoted commands, individual outcomes and the final reply', () => {
   const command = '"C:\\Program Files\\build.cmd" clean verify'
   const first = 'Background shell "' + command + '" failed.Первая проверка завершилась ошибкой.'
   const last = 'Background shell "check --all" completed.Тесты прошли.\n\n**Готово**'
   assert.deepEqual(shellNotices(first + first + last), [
-    { command, failed: true, text: 'Первая проверка завершилась ошибкой.' },
-    { command, failed: true, text: 'Первая проверка завершилась ошибкой.' },
-    { command: 'check --all', failed: false, text: 'Тесты прошли.\n\n**Готово**' },
+    { command, status: 'failed', text: 'Первая проверка завершилась ошибкой.' },
+    { command, status: 'failed', text: 'Первая проверка завершилась ошибкой.' },
+    { command: 'check --all', status: 'completed', text: 'Тесты прошли.\n\n**Готово**' },
   ])
-  assert.deepEqual(shellNotices('Background shell "test" failed.'), [{ command: 'test', failed: true, text: '' }])
+  assert.deepEqual(shellNotices('Background shell "test" failed.'), [{ command: 'test', status: 'failed', text: '' }])
   for (const plain of ['Обсудим ' + last, '    ' + first, '~~~\n' + last + '\n~~~',
     'Background shell started.', 'Background shell "a" cancell', 'Background shell "a" failed\nno dot']) {
     assert.equal(shellNotices(plain), null)

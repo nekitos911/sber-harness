@@ -48,19 +48,37 @@ export function mavenFileLog(command) {
   return { invocation: words.join(' '), name, file, index: i - 1 };
 }
 
-// The shell receipt is still authoritative for the shell. Never infer a
-// successful build from a later command's exit code or a chat message.
-export function mavenResultNotice(shell) {
+// Display only. A successful && chain requires each step to succeed. A pipe
+// or an unconditional next command can hide an earlier failure.
+function canMaskExit(command) {
+  const text = command.trim();
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === quote) quote = '';
+      else if (quote === '"' && (c === '\\' || c === '`') && text[i + 1] === quote) i++;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '&') {
+      if (text[i + 1] === '&') { i++; continue; }
+      if (!i || text[i - 1] === '>' || text[i - 1] === '<' || text[i + 1] === '>') continue;
+      return true;
+    }
+    if (c === '|' || c === ';' || c === '\n' || c === '\r') return true;
+  }
+  return false;
+}
+
+export function shellResultNotice(shell) {
   if (!['completed', 'exited'].includes(shell.state) || shell.exitCode != null && shell.exitCode !== 0) return null;
-  const command = mavenSetup(shell.command)?.command;
-  if (!command) return null;
   const progress = shell.buildProgress;
   if (!progress?.partial && progress?.lines?.includes('BUILD FAILURE')) {
     return { status: 'error', text: 'В журнале Maven есть BUILD FAILURE. Проверьте отчёт сборки.' };
   }
-  const operators = command.replace(/"[^"]*"|2>&1(?=\s|$)/g, '');
-  if (/[&|]/.test(operators)) {
-    return { status: 'unknown', text: 'Статус относится к цепочке команд. Проверьте результат Maven в журнале сборки.' };
+  if (typeof shell.command === 'string' && canMaskExit(shell.command)) {
+    return { status: 'unknown', text: 'Код оболочки не подтверждает успех всех команд. Проверьте вывод или журнал нужного шага.' };
   }
   return null;
 }

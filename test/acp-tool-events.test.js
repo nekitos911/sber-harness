@@ -106,11 +106,13 @@ test('a background wake redacts sensitive JVM options before shortening the comm
   tr.runtime.running = false;
 });
 
-test('a shell wake distinguishes a pipeline exit from a Maven result', t => {
+test('a shell wake distinguishes the shell exit from the individual steps', t => {
   const tr = transcript(t);
   tr.runtime.running = true;
   tr.shellDone({ command: 'mvn test > run.log 2>&1 & echo EXIT=%ERRORLEVEL%', state: 'completed', exitCode: 0 });
   assert.match(tr.session.shellWakes[0].text, /код выхода 0.*проверь.*журнал/i);
+  tr.shellDone({ command: 'check | report', state: 'completed', exitCode: 0 });
+  assert.match(tr.session.shellWakes.at(-1).text, /код выхода 0.*Код оболочки/);
   tr.runtime.running = false;
 });
 

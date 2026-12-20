@@ -1,5 +1,5 @@
 import { StopCommand } from './StopActivity'
-import { mavenResultNotice } from '../../../../server/command-tools.js'
+import { shellResultNotice } from '../../../../server/command-tools.js'
 import { commandPreview } from '../../lib/commandPreview'
 import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
@@ -253,7 +253,8 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const shell = toolKind(t) === 'shell'
   const shellResult = useMemo(() => shell ? shellDetails(t, 'summary') : undefined, [shell, t])
   const detail = shellResult ?? { status: toolStatus(t), exitCode: undefined, durationMs: t.durationMs, output: t.output ?? '' }
-  const { status, exitCode, durationMs } = detail
+  const { exitCode, durationMs } = detail
+  const status = detail.status === 'unknown' ? t.status : detail.status
   const mode = useContext(ChatModeContext)
   const { icon, text } = useMemo(() => stepLine(t.status === status ? t : { ...t, status }, mode === 'diagnostic'), [t, status, mode])
   const mcp = toolKind(t) === 'mcp'
@@ -261,7 +262,7 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const notice = mcp ? keepNotice(t) : null
   const question = mcp && /^mcp__harness__ask$|^harness\.ask$/i.test(t.name) && obj(t.input).question
   const running = live && status === 'running'
-  const unknown = missingToolResult(t, live)
+  const unknown = missingToolResult(t, live) || !!shellResult?.notice
   const pendingFile = unknown ? missingEditTarget(t, live) : null
   const grouped = mode === 'normal' && !standalone
   const editedFile = grouped && !unknown && status === 'ok' && toolKind(t) === 'edit'
@@ -297,7 +298,7 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
               : shellResult?.noMatches ? <span className="muted">Совпадений нет</span>
               : shellResult?.logPending ? <span className="muted">Итог в логе не найден</span> : notice ? <OperationStatus state="skipped" label="Не требуется" /> : (!shell || exitCode === undefined || status === 'error' || unknown || shellResult?.difference) &&
               <OperationStatus state={unknown ? 'unknown' : status} label={unknown ? undefined : shellResult?.difference ? 'Есть различия' : failure?.status ? `Ошибка ${failure.status}` : undefined} />}
-            {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>код {exitCode}</span>}
+            {exitCode !== undefined && <span className="num step-exit" data-failed={status === 'error' || undefined}>{shellResult?.notice ? 'код оболочки' : 'код'} {exitCode}</span>}
             {exitCode !== undefined && duration && <span aria-hidden>·</span>}
             {duration && <span className="num">{duration}</span>}
             {running && !duration && elapsed > 0 && <span className="num">{longDur(elapsed * 1000)}</span>}
@@ -326,6 +327,7 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
             <p>Подтверждения записи нет. Перед повтором сверьте файл с ожидаемым результатом.</p>
             <code className="step-target">{pendingFile}</code>
           </div>}
+          {shellResult?.notice && <p className="chat-command-note">{shellResult.notice}</p>}
           <StepDetails message={m} status={status} />
         </>}
       </Disclosure>
@@ -347,7 +349,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
   const running = connected && sh.state === 'running' && !sh.goneAt && backgroundActivityRunning({ verifiedAt: sh.verifiedAt ?? null }, Date.now())
   const observedDuration = sh.endedAt != null && sh.endedAt >= sh.startedAt ? longDur(sh.endedAt - sh.startedAt) : null
   const result = backgroundStatus(sh)
-  const notice = mavenResultNotice(sh)
+  const notice = shellResultNotice(sh)
   const difference = result === 'difference'
   const failed = result === 'error'
   const state = result === 'difference' ? 'ok' : result === 'running' && !running ? 'unknown' : result

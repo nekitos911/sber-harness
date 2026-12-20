@@ -147,15 +147,17 @@
 .msg-assistant { color: var(--ink); }
 .chat-col .msg-wrap:has(.shell-notices), .msg-assistant:has(> .shell-notices) { width: 100%; }
 .shell-notices { border: 1px solid var(--rule); border-radius: var(--r-2); background: var(--ground); font-size: var(--fs-sm); }
-.shell-notices + .md { margin-top: 10px; }
+.md + .shell-notices { margin-top: 10px; }
 .shell-notices > .disclosure-head .disclosure-toggle { flex-wrap: wrap; gap: 6px 14px; padding: 10px 12px; color: var(--ink-2); }
 .shell-notices-title { margin-right: auto; font-weight: 500; color: var(--ink); }
 .shell-notices-title .num { margin-left: 4px; color: var(--ink-3); }
 .shell-result { display: flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
 .shell-result > svg { width: 14px; height: 14px; flex: none; color: var(--lamp-done); }
 .shell-result.failed > svg { color: var(--lamp-fail); }
+.shell-result.unknown > svg { color: var(--ink-2); }
 .shell-notice-row { padding: 10px 12px; border-top: 1px solid var(--rule); }
-.shell-notice-row .shell-result { align-items: flex-start; }
+.shell-notice-row .shell-result { align-items: flex-start; flex-wrap: wrap; }
+.shell-step-label { color: var(--ink-2); font-weight: 500; }
 .shell-notice-row code { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .shell-notice-row > .md { margin: 5px 0 0 19px; color: var(--ink-2); }
 @container chat (max-width: 470px) {

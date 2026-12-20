@@ -1,5 +1,5 @@
 import { memo, useContext, useEffect, useRef, useState, type MouseEvent } from 'react'
-import { CornerUpLeft, Bot, Check, CircleAlert, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, TriangleAlert, X } from 'lucide-react'
+import { CornerUpLeft, Bot, Check, CircleAlert, CircleHelp, CircleMinus, Clock3, Copy, ExternalLink, GitCompare, LoaderCircle, PlugZap, RotateCcw, TriangleAlert, X } from 'lucide-react'
 import { errorText, tryApi } from '../../api'
 import { openSession, useFeature, useStore } from '../../store'
 import { ChatAttachment } from './ChatAttachment'
@@ -19,7 +19,7 @@ import { isSubagentTool, SubagentCard } from './SubagentCard'
 import { AutoApproval, AutomaticPermission, BackgroundShellStep, ChatModeContext, ThoughtBlock, ToolOutput, ToolStep } from './ToolSteps'
 import { shellNotices } from '../../lib/backgroundProgress'
 import { attachmentName, copyMessageBody, splitAttachments } from '../../lib/attachments'
-import { safeToolText } from '../../lib/toolRun'
+import { safeToolText, shellPreview } from '../../lib/toolRun'
 import { useActionJob } from '../../lib/jobs'
 import { reconnectMcp } from '../../lib/sessionActions'
 import { MessageQuestion, PermissionCard } from './Attention'
@@ -68,28 +68,40 @@ function ReplyButton({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     onClick={() => reply({ id: m.id, author, turn: m.turn, text: safeToolText(m.displayText || m.text).trim().replace(/\s+/gu, ' ').slice(0, 960) })} />
 }
 
+const shellResults = {
+  completed: { icon: Check, label: 'Завершено' },
+  unknown: { icon: CircleHelp, label: 'Итог не подтверждён' },
+  failed: { icon: CircleAlert, label: 'С ошибкой' },
+}
+
 function AssistantText({ text }: { text: string }) {
   const mode = useContext(ChatModeContext)
   const notices = mode !== 'diagnostic' && shellNotices(text)
   if (!notices) return <Markdown text={text} contextCompactions />
-  const failed = notices.filter(n => n.failed).length
+  const counts = { completed: 0, unknown: 0, failed: 0 }
+  for (const row of notices) counts[row.status]++
   const last = notices[notices.length - 1]
   return <>
-    <Disclosure className="shell-notices" chevron="end" defaultOpen={mode === 'detailed'} summary={<>
-      <span className="shell-notices-title">Фоновые команды <span className="num">{notices.length}</span></span>
-      {failed < notices.length && <span className="shell-result"><Check aria-hidden /> Завершено {notices.length - failed}</span>}
-      {failed > 0 && <span className="shell-result failed"><CircleAlert aria-hidden /> С ошибкой {failed}</span>}
-    </>}>
-      {notices.map((row, i) => <div key={i} className="shell-notice-row">
-        <div className={row.failed ? 'shell-result failed' : 'shell-result'}>
-          {row.failed ? <CircleAlert aria-hidden /> : <Check aria-hidden />}
-          <span className="sr-only">{row.failed ? 'С ошибкой' : 'Завершено'}</span>
-          <code>{safeToolText(row.command)}</code>
-        </div>
-        {row !== last && row.text && <Markdown text={row.text} contextCompactions />}
-      </div>)}
-    </Disclosure>
     {last.text && <Markdown text={last.text} contextCompactions />}
+    <Disclosure className="shell-notices" chevron="end" defaultOpen={mode === 'detailed'} summary={<>
+      <span className="shell-notices-title">История фоновых команд <span className="num">{notices.length}</span></span>
+      {(['completed', 'unknown', 'failed'] as const).map(status => {
+        const { icon: Icon, label } = shellResults[status]
+        return counts[status] > 0 && <span key={status} className={`shell-result ${status}`}><Icon aria-hidden /> {label} {counts[status]}</span>
+      })}
+    </>}>
+      {notices.map((row, i) => {
+        const { icon: Icon, label } = shellResults[row.status]
+        return <div key={i} className="shell-notice-row">
+          <div className={`shell-result ${row.status}`}>
+            <Icon aria-hidden />
+            <span className="shell-step-label">№{i + 1} · {label}</span>
+            <code title={safeToolText(row.command)}>{shellPreview(row.command, true)}</code>
+          </div>
+          {row !== last && row.text && <Markdown text={row.text} contextCompactions />}
+        </div>
+      })}
+    </Disclosure>
   </>
 }
 

@@ -1072,9 +1072,16 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
         !find(notice).innerText.includes('Сбой связи') && !find('.chat-alert');
       setState(s => ({ sessions: s.sessions.map(c => c.id === id ? { ...chat, turnCount: 3, status: 'idle' } : c),
         messages: { ...s.messages, [id]: [...s.messages[id],
-          { id: 'next', sessionId: id, turn: 3, at: Date.now(), kind: 'user', text: 'Продолжай' }] } }));
+          { id: 'next', sessionId: id, turn: 3, at: Date.now(), kind: 'user', text: 'Продолжай' },
+          { id: 'shell-summary', sessionId: id, turn: 3, at: Date.now(), kind: 'assistant',
+            text: 'Background shell "compile" failed. Первая попытка. Background shell "compile && report || recover" completed. Последний ответ.' }] } }));
       await tick();
       values.history = !!find(notice) && !!find('[data-mid="next"]') && !find('.chat-alert');
+      const summary = find('[data-mid="shell-summary"] .shell-notices');
+      values.unconfirmed = !!summary && summary.textContent.includes('Итог не подтверждён') && !summary.querySelector('.shell-result.completed');
+      values.historyAfterReply = summary?.previousElementSibling?.textContent.includes('Последний ответ.') &&
+        summary.textContent.includes('История') && summary.querySelector('.shell-result.failed') != null;
+      if (!values.unconfirmed) values.summary = find('.chat-scroll')?.innerText.slice(-450);
       details?.querySelector('summary').click();
       await tick();
       values.cause = details?.querySelector('pre')?.innerText;
@@ -1120,6 +1127,8 @@ async function verifyUnknownContextLimit(server, evaluate, call) {
     return values;
   }, id);
   assert.equal(controls.status, 'Нет итогового ответа');
+  assert.ok(controls.unconfirmed, JSON.stringify(controls));
+  assert.ok(controls.historyAfterReply, JSON.stringify(controls));
   assert.ok(controls.redirect && controls.count && controls.progress, JSON.stringify(controls));
   assert.ok(controls.closed && controls.history, JSON.stringify(controls));
   assert.equal(controls.cause, 'check_in\nСбой связи');

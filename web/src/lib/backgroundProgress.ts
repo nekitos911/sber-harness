@@ -1,7 +1,7 @@
 import type { BackgroundShell } from '../types'
 import { plural } from './format.ts'
 import { backgroundActivityRunning, clock } from './overview.ts'
-import { mavenFileLog, mavenSetup, projectLogName } from '../../../server/command-tools.js'
+import { mavenFileLog, mavenSetup, projectLogName, shellResultNotice } from '../../../server/command-tools.js'
 
 // Display only. These provider notices are prose, not process receipts.
 export function shellNotices(text: string) {
@@ -10,7 +10,8 @@ export function shellNotices(text: string) {
   if (headers[0]?.index !== 0) return null
   return headers.map((header, i) => ({
     command: header[1],
-    failed: header[2] === 'failed',
+    status: header[2] === 'failed' ? 'failed' as const
+      : shellResultNotice({ command: header[1], state: 'completed' }) ? 'unknown' as const : 'completed' as const,
     text: text.slice(header.index + header[0].length, headers[i + 1]?.index).trim(),
   }))
 }

@@ -1,7 +1,7 @@
 // What a tool call is, in people's words (pure: also run by node --test, so no runtime imports).
 import type { BackgroundShell, Message, ToolCall } from '../types'
 import { EDIT_TOOL, obj, pathOf, safeToolText } from '../../../server/chat-diff.js'
-import { commandName, commandTool, harnessDisplayMethod, mavenResultNotice } from '../../../server/command-tools.js'
+import { commandName, commandTool, harnessDisplayMethod, shellResultNotice } from '../../../server/command-tools.js'
 
 export { obj, pathOf, safeToolText }
 
@@ -110,7 +110,7 @@ export function backgroundStatus(shell: BackgroundShell) {
   if (backgroundDifference(shell)) return 'difference'
   if (shell.state === 'failed' || shell.exitCode != null && shell.exitCode !== 0) return 'error'
   if (shell.state === 'running') return 'running'
-  const notice = mavenResultNotice(shell)
+  const notice = shellResultNotice(shell)
   if (notice) return notice.status
   return shell.state === 'completed' || shell.state === 'exited' && shell.exitCode === 0 ? 'ok' : 'unknown'
 }
@@ -130,7 +130,7 @@ function emptyDirectorySearch(command: string, stdout: string) {
 }
 
 /** Use provider metadata or the confirmed shell wrapper, never a line in ordinary stdout. */
-export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'): { output: string; status: ToolCall['status']; difference?: boolean; logPending?: boolean; noMatches?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
+export function shellDetails(tool: ToolCall, view: 'summary' | 'full' = 'full'): { output: string; status: ToolCall['status']; notice?: string; difference?: boolean; logPending?: boolean; noMatches?: boolean; exitCode?: number; durationMs?: number; directory?: string; stdout?: string; stderr?: string } {
   // Closed groups only show the result code. Format the body once its row opens.
   const full = view === 'full'
   if (tool.status === 'running' && tool.liveOutput) return { output: full ? safeToolText(tool.liveOutput) : '', status: 'running' }
@@ -167,7 +167,10 @@ let structured: Record<string, unknown> = {}
   const difference = exitCode === 1 && (tool.status === 'ok' || tool.status === 'error') &&
     (!signal || signal === '(none)') && !structured.timedOut && (!frame || !!confirmed) &&
     gitDifference(command, result, stderr)
+  const notice = tool.status === 'ok' && typeof command === 'string'
+    ? shellResultNotice({ command, state: 'completed', exitCode }) : null
   return {
+    ...(notice && { notice: notice.text }),
     output: full ? safeToolText(result) : '', status: difference || logPending || noMatches ? 'ok' : tool.status === 'ok' && exitCode !== undefined && exitCode !== 0 ? 'error' : tool.status,
     ...(noMatches && { noMatches: true }),
     ...(logPending && { logPending: true }),
@@ -266,9 +269,9 @@ export function missingEditTarget(tool: ToolCall, live: boolean) {
 
 // A growing run revisits previous receipts. Cache only the resulting state, never parsed logs.
 const commandStatus = new WeakMap<ToolCall, Pick<ToolCall, 'name' | 'status' | 'input' | 'output' | 'exitCode' | 'outputTruncated' | 'unconfirmed'> & {
-  result: ToolCall['status']
+  result: ToolCall['status'] | 'unknown'
 }>()
-export function toolStatus(tool: ToolCall): ToolCall['status'] {
+export function toolStatus(tool: ToolCall): ToolCall['status'] | 'unknown' {
   const kind = toolKind(tool)
   if (kind === 'shell') {
     const { name, status, input, output, exitCode, outputTruncated, unconfirmed } = tool
@@ -276,7 +279,8 @@ export function toolStatus(tool: ToolCall): ToolCall['status'] {
     const hit = commandStatus.get(tool)
     if (hit && hit.name === name && hit.status === status && hit.input === input && hit.output === output &&
         hit.exitCode === exitCode && hit.outputTruncated === outputTruncated && hit.unconfirmed === unconfirmed) return hit.result
-    const result = shellDetails(tool, 'summary').status
+    const detail = shellDetails(tool, 'summary')
+    const result = detail.notice ? 'unknown' : detail.status
     commandStatus.set(tool, { name, status, input, output, exitCode, outputTruncated, unconfirmed, result })
     return result
   }
@@ -447,10 +451,14 @@ export function toolRunHeader(msgs: Message[], live: boolean, growing: boolean, 
     } else if (missingToolResult(tool, live)) uncertain++
     else if (tool.status === 'skipped') skipped++
     else if (tool.status === 'running') { liveCalls++; current = tool; continue }
-    else if (toolStatus(tool) === 'error') {
-      failed++
-      if (toolKind(tool) === 'shell') continue
-    } else continue
+    else {
+      const state = toolStatus(tool)
+      if (state === 'unknown') uncertain++
+      else if (state === 'error') {
+        failed++
+        if (toolKind(tool) === 'shell') continue
+      } else continue
+    }
     neutral.add(summaryKind(tool))
   }
   const kind = groups.size === 1 ? groups.keys().next().value : undefined

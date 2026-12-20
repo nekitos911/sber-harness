@@ -42,6 +42,29 @@ test('a trailing shell command cannot turn failed or unconfirmed Maven output in
   assert.equal(toolRunHeader([m], false, false).failed, 1)
 })
 
+test('foreground and background receipts distinguish a shell exit from individual command results', () => {
+  for (const [command, expected] of [
+    ['cd /d "C:\\Temp" & mvn test > run.log 2>&1 & echo EXIT=%ERRORLEVEL%', 'unknown'],
+    ['npm test | tee result.log', 'unknown'],
+    ['first || fallback', 'unknown'],
+    ['first; second', 'unknown'],
+    ['first\nsecond', 'unknown'],
+    ['cd repo && npm test > run.log 2>&1', 'ok'],
+    ['& "C:\\tools\\run.exe" --name "A & B"', 'ok'],
+    ["git log --format='a|b;c' 2>&1", 'ok'],
+    ['printf "%s" "a && b"', 'ok'],
+  ] as const) {
+    const m: Message = msg('run_shell_command', { command })
+    const tool = m.tool!
+    tool.exitCode = 0
+    assert.equal(toolStatus(tool), expected, command)
+    assert.equal(toolRunHeader([m], false, false).uncertain, Number(expected === 'unknown'), command)
+    assert.equal(backgroundStatus({ command, state: 'completed', exitCode: 0, id: 'bg', startedAt: 1, statusFile: 'status', outputFile: null }), expected, command)
+    assert.equal(toolStatus({ ...tool, exitCode: 1 }), 'error')
+    assert.equal(toolStatus({ ...tool, status: 'running' }), 'running')
+  }
+})
+
 test('only routine session metadata moves out of the conversation', () => {
   const start = 'WorkRun 00000000-0000-4000-8000-0123456789ab. Сначала нужна проверка цели и репозитория.'
   assert.equal(isChatTechnicalNote({ kind: 'system', text: start }), true)

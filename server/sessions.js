@@ -1,5 +1,5 @@
 import { createPlanInbox, planDeliveryFields } from './plan-chat.js';
-import { checkShellName, commandTool, gitShellName, harnessDisplayMethod, mavenResultNotice } from './command-tools.js';
+import { checkShellName, commandTool, gitShellName, harnessDisplayMethod, shellResultNotice } from './command-tools.js';
 import { keepsWorkerOpen, managedWorkerChat, retainedWorkSessions, settledWorkSession, workerVisibility, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
@@ -3323,7 +3323,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !sh.attemptId && Number.isInteger(message.turn) && message.turn < r.turn &&
       r.lastItems?.some(item => item.from === 'user' && !item.agentMessage && !item.answerTo);
     const how = userStop ? 'остановлена пользователем' : { completed: 'закончилась', failed: 'завершилась с ошибкой', cancelled: 'отменена', canceled: 'отменена', killed: 'убита', lost: 'оборвалась: её процесса больше нет, а status-файл так и не сказал, чем она кончилась' }[sh.state] ?? `завершилась (${sh.state})`;
-    const notice = mavenResultNotice(sh);
+    const notice = shellResultNotice(sh);
     const next = userStop ? 'Не запускай остановленную команду повторно без просьбы пользователя.'
       : laterRequest ? 'Учти результат предыдущего хода и последние указания пользователя. Не повторяй команду и не возобновляй отменённую работу.'
       : 'Продолжай задачу с этим результатом.';
