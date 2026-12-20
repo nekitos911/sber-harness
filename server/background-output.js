@@ -41,6 +41,7 @@ function logPath(command, cwd, home, temp, sentDir) {
   if (words.join(' ') !== prefix.replace(/"[^"]+"|[ \t]+/g, match => match[0] === '"' ? match : ' ') ||
       !installed && !MAVEN.test(executable)) return null;
   const args = words.slice(1).map(unquote);
+  while (OPTION.test(args.at(-1) ?? '')) args.pop();
   const goal = args.pop();
   if (!['test', 'verify', 'install'].includes(goal)) return null;
   const verifyOnly = goal === 'verify' && args.at(-1) !== 'clean';
@@ -74,6 +75,7 @@ function logPath(command, cwd, home, temp, sentDir) {
   if (!LOG_NAME.test(base) || DEVICE_NAME.test(base)) return null;
   const parent = pathKey(path.dirname(file));
   if (chatLog && file === raw) return file;
+  if (option && localAbsolute(temp) && path.dirname(file) === temp && file === raw && projectLogName(base)) return file;
   if (parent !== pathKey(path.resolve(home, '.gigacode', 'tmp')) &&
       parent !== pathKey(path.resolve(cwd, 'target'))) return null;
   return file;

@@ -15,6 +15,23 @@ export function projectLogName(raw) {
 
 export const mavenInvocation = command => /^(?:mvn(?:\.cmd)?|(?:"[^"]+\\bin\\mvn(?:\.cmd)?"|[^\s"]+\\bin\\mvn(?:\.cmd)?))(?:[ \t]|$)/iu.test(command);
 
+// Recognize literal setup only. The caller must still check cwd, Java and
+// the original command against the process actually launched.
+export function mavenSetup(command) {
+  if (!command || command.length > 4096 || /[\0\r\n]/.test(command)) return null;
+  const setup = {};
+  while (!mavenInvocation(command)) {
+    const cd = /^cd[ \t]+\/d[ \t]+(?:"([a-z]:[\\/][^"&|<>%!\x60^$;]+)"|([a-z]:[\\/][^"\s&|<>%!\x60^$;()]+))[ \t]+&&[ \t]+/iu.exec(command);
+    const set = !cd && /^set[ \t]+"(JAVA_HOME|MAVEN_OPTS)=([^"&|<>%!\x60^$;]+)"[ \t]+&&[ \t]+/i.exec(command);
+    if (!cd && !set) return null;
+    const key = cd ? 'cwd' : set[1].toUpperCase();
+    if (Object.hasOwn(setup, key)) return null;
+    setup[key] = cd ? (cd[1] ?? cd[2]).replaceAll('/', '\\') : set[2];
+    command = command.slice((cd || set)[0].length);
+  }
+  return { ...setup, command };
+}
+
 // Separate one literal log option for progress parsing only. The OS check
 // still compares the original command and the full Java argument list.
 export function mavenFileLog(command) {

@@ -88,6 +88,9 @@ test('a verified Maven redirect reads one fresh log below TEMP, never an arbitra
     'mvn -o -f "' + path.join(cwd, 'pom.xml') + '" -pl module -am -Dtest="SampleTest" ' + goal + ' > ' + file + ' 2>&1',
     { cwd, home, startedAt, now: Date.now(), temp });
   assert.equal(read('%TEMP%\\build.log')?.progress.tests, 3);
+  const logged = cmd => observeBuildLog(cmd, { cwd, home, startedAt, now: Date.now(), temp: root });
+  assert.equal(logged('mvn clean verify -l "' + path.join(root, 'build.log') + '"')?.progress.tests, 3);
+  assert.equal(logged('mvn clean verify -l "' + path.join(root, 'nested', 'build.log') + '"'), null);
   assert.equal(read('"%TEMP%\\build.log"', root, 'install')?.progress.tests, 3);
   for (const file of ['%USERPROFILE%\\build.log', '%TEMP%\\..\\build.log', '%TEMP%\\folder\\build.log', '%TEMP%\\build.log:stream',
     '"' + path.join(root, 'build.log') + '"']) assert.equal(read(file), null);

@@ -199,6 +199,16 @@ if (mode === 'headless') {
     return reply({ sessionId });
   }
   if (method === 'session/prompt') {
+    if (params.prompt[0].text.endsWith('#self-check-in')) {
+      append('prompts.jsonl', 'initial');
+      reply({ stopReason: 'end_turn' });
+      await gate('self.begin');
+      for (const [step, name] of [['busy', 'whoami'], ['checkpoint', 'check_in']]) {
+        const messages = await tool(step, name, {});
+        append('operations.jsonl', [step, ...messages.map(m => m.text)]);
+      }
+      return;
+    }
     try { cancelled = false; await prompt(params.prompt[0].text); return reply({ stopReason: cancelled ? 'cancelled' : 'end_turn' }); }
     catch (error) { emit({ jsonrpc: '2.0', id, error: { code: -32603, message: error.message } }); }
   }

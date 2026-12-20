@@ -527,6 +527,53 @@ test('после ручной остановки повторный выбор �
   assert.equal((await f.h.api('GET', '/api/runtime/status')).body.mode, 'paused');
 });
 
+test('Сейчас в самопродолжении ACP передаёт только выбранный текст через check_in, без отмены и повтора', async t => {
+  const f = await fixture(t, 'acp', { launcher: 'gigacode' });
+  await f.send('#self-check-in', 'original-001');
+  await waitFor(async () => (await f.receipt('original-001')).state === 'completed');
+  f.gate('self.begin');
+  await f.tool('busy');
+  await f.send('Останется в очереди', 'queued-001', 'queue');
+  const now = await f.send('Заверши текущую проверку', 'priority-001', 'queue');
+  const select = turn => f.h.api('POST', f.route + '/queue/send', { targetId: now.id, expectedTurn: turn, manualSend: true });
+  assert.equal((await select(0)).status, 409);
+  assert.equal((await select(1)).status, 200);
+  assert.equal((await select(1)).status, 200);
+  f.gate('busy.open');
+  f.gate('busy.publish');
+  await f.tool('checkpoint');
+  assert.deepEqual(f.records('operations'), [['busy']]);
+  assert.equal((await f.receipt('priority-001')).state, 'queued');
+  f.gate('checkpoint.open');
+  await waitFor(async () => (await f.receipt('priority-001')).state === 'dispatching');
+  f.gate('checkpoint.publish');
+  await waitFor(async () => (await f.receipt('priority-001')).state === 'completed');
+  assert.deepEqual(f.records('operations'), [['busy'], ['checkpoint', 'Заверши текущую проверку']]);
+  assert.equal((await f.receipt('queued-001')).state, 'queued');
+  assert.equal(f.records('prompts').length, 1);
+});
+
+test('остановка самопродолжения без квитанции check_in не повторяет выбранный текст', async t => {
+  const f = await fixture(t, 'acp', { launcher: 'gigacode' });
+  await f.send('#self-check-in', 'original-001');
+  await waitFor(async () => (await f.receipt('original-001')).state === 'completed');
+  for (const step of ['self.begin', 'busy.open', 'busy.publish']) f.gate(step);
+  await f.tool('checkpoint');
+  const now = await f.send('Проверь результат один раз', 'priority-001', 'queue');
+  const url = f.route + '/queue/send';
+  const target = { targetId: now.id, expectedTurn: 1 };
+  assert.equal((await f.h.api('POST', url, { ...target, interrupt: true })).status, 409);
+  assert.equal((await f.h.api('POST', url, { ...target, manualSend: true })).status, 200);
+  f.gate('checkpoint.drop');
+  f.gate('checkpoint.open');
+  await waitFor(async () => (await f.receipt('priority-001')).state === 'dispatching');
+  f.gate('checkpoint.publish');
+  await waitFor(() => f.records('operations').length === 2);
+  assert.equal((await f.h.api('POST', f.route + '/stop')).status, 200);
+  assert.equal((await f.receipt('priority-001')).state, 'unknown_delivery');
+  assert.equal(f.records('prompts').length, 1);
+});
+
 test('Сейчас не отменяет занятую оболочку и передаёт выбранное сообщение первым после естественного завершения', async t => {
   const f = await fixture(t, 'acp');
   await f.send('#steer-shell', 'shell-original');

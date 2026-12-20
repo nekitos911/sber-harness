@@ -3,6 +3,7 @@ import { checkShellName, commandTool, gitShellName, harnessDisplayMethod } from 
 import { keepsWorkerOpen, managedWorkerChat, retainedWorkSessions, settledWorkSession, workerVisibility, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
+import { safeToolText } from './chat-diff.js';
 import { acpLookup } from './orchestration-policy.js';
 import { pendingWorktreeCreation } from './worktree-creation.js';
 // Session manager: chat sessions (one CLI process per turn, queue of deliveries that wakes the session),
@@ -2984,6 +2985,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     delete r.cur?.idleShells;
     delete r.cur?.idleParent;
     if (!s) return;
+    settleSteerReply(s, 'unknown_delivery');
     if (r.cur?.usage?.reported) settleUsage(s, r.cur, r.cur.usage.total(null, s.status === 'stopped'));
     revokeMcpAttempt(s, r);
     settleVirtuals(s);
@@ -3324,7 +3326,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const next = userStop ? 'Не запускай остановленную команду повторно без просьбы пользователя.'
       : laterRequest ? 'Учти результат предыдущего хода и последние указания пользователя. Не повторяй команду и не возобновляй отменённую работу.'
       : 'Продолжай задачу с этим результатом.';
-    const text = `[harness] Фоновая команда${sh.command ? ` \`${sh.command.slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${sh.tail}\n\`\`\`` : ''}\n\n${next}`;
+    const text = `[harness] Фоновая команда${sh.command ? ` \`${safeToolText(sh.command).slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${safeToolText(sh.tail)}\n\`\`\`` : ''}\n\n${next}`;
     const during = !userStop && !laterRequest && !!(r.running && !r.closedEarly);
     const at = Date.now();
     const deferUntil = !userStop && !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
@@ -4034,12 +4036,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function prepareInTurn(s, r, item) {
     if (r.running && isPeerQuestion(r.lastItems?.[0])) return;
     const text = item.liveAnswer?.text ?? item.text;
-    if (item.displayText || item.executionText || !r.running || r.selfTurn || r.closedEarly ||
+    if (r.selfTurn && (item.from !== 'user' || item.priorityTurn !== r.turn || item.planUserInput || item.liveAnswer || item.reply)) return;
+    if (item.displayText || item.executionText || !r.running || r.closedEarly ||
         r.stopRequested || r.compressing || r.recoveringAcp || s.acpRecovery || s.interrupted ||
         s.startBlocked === 'reconciliation' || /data:(?:image|audio|video)\//i.test(text) ||
         (item.from === 'user' && (s.investigationOnly ? authorizesInvestigationEdit(text) : investigationRequest(text)))) return;
     if (/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) || text.includes(attachmentsDir(s.id))) {
-      if (!r.sentDir || item.from !== 'user' || item.answerTo || item.agentMessage || item.planUserInput || !acceptsChatFiles(s)) return;
+      if (r.selfTurn || !r.sentDir || item.from !== 'user' || item.answerTo || item.agentMessage || item.planUserInput || !acceptsChatFiles(s)) return;
       try {
         const sent = sentAttachmentText(runDir(s.id), text);
         if (!sent || sent.includes(attachmentsDir(s.id))) return;
@@ -4106,10 +4109,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const r = rt.get(sid);
     const lease = api.mcpAttempt(sid)?.id;
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
-        !s || !r?.running || !lease || r.closedEarly || r.selfTurn || r.compressing || r.recoveringAcp ||
+        !s || !r?.running || !lease || r.closedEarly || r.compressing || r.recoveringAcp ||
         s.waitingFor || s.interrupted || s.acpRecovery || r.cur?.yielding || db.steerInFlight?.[sid]) return null;
+    // An unsolicited ACP continuation has no prompt to interrupt. Only an
+    // explicit selection can ride the same chat's next check_in receipt.
+    if (r.selfTurn && (tool !== 'check_in' || !noArguments)) return null;
     if (!discardStaleCheckpoints(s, r)) return null;
     const target = s.queue.find(item => item.interruptTurn === r.turn || item.priorityTurn === r.turn);
+    if (r.selfTurn && (!target || target.priorityTurn !== r.turn || target.from !== 'user' || target.steerText ||
+        target.reply || target.planUserInput || target.liveAnswer)) return null;
     if (r.cutTimer && target?.id !== r.cutTarget) return null;
     const calls = [...(r.cur?.tools?.values() ?? [])].map(m => m.tool).filter(call => call.status === 'running' &&
       [`mcp__harness__${tool}`, `harness.${tool}`].includes(call.name));
@@ -8353,7 +8361,7 @@ ${note.trim()}` : text });
         const single = admission.isPaused() && db.runtimePaused && manualSend && !interrupt;
         if (admission.isPaused() && !single) fail(409, 'Запуски приостановлены. Сообщение осталось в очереди.', { wait: 'paused' });
         if (closed || s.archived || r.continuing || r.cliHandoff || r.recoveringAcp || r.retryItems || (admission.waiting(sid) && !single) ||
-            (!prioritize && r.running !== interrupt) || r.closedEarly || r.selfTurn || r.compressing || s.startWait ||
+            (!prioritize && (r.running !== interrupt || r.selfTurn)) || r.closedEarly || r.compressing || s.startWait ||
             s.startRetryNotBefore > Date.now() || worktreeReserved(s) || recoveringPlanChats.has(sid))
           fail(409, 'Ход изменился или не принимает сообщение. Проверьте очередь.');
         if (target.answerTo || target.questionWake || target.agentMessage || target.options || target.report || target.intent ||

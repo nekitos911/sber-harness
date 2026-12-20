@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { mavenFileLog, mavenInvocation as directMaven, projectLogName } from './command-tools.js';
+import { mavenFileLog, mavenSetup, projectLogName } from './command-tools.js';
 
 const exec = promisify(execFile);
 const demoFile = fileURLToPath(new URL('../scripts/mock-background.js', import.meta.url));
@@ -16,24 +17,23 @@ function batchLaunch(command) {
   return /^(?:(?:cmd(?:\.exe)?\s+(?:\/d\s+)?(?:\/s\s+)?\/c|call)\s+)?(?:"[^"]+\.(?:cmd|bat)"|[^\s"]+\.(?:cmd|bat))(?:\s+(?:"[^"]*"|[^\s"]+))*$/iu.test(body);
 }
 
-// cmd may repeat the launch directory before invoking Maven. Never use a
-// directory from shell text to grant access to a different project or log.
-const cdPrefix = /^cd[ \t]+\/d[ \t]+(?:"([a-z]:[\\/][^"&|<>%!\x60^$;\r\n]+)"|([a-z]:[\\/][^"\s&|<>%!\x60^$;()]+))[ \t]+&&[ \t]+/iu;
 export function mavenInvocation(command) {
-  return directMaven(command.replace(cdPrefix, ''));
+  return !!mavenSetup(command);
 }
 
-function mavenLaunch(command, cwd, temp, sentDir) {
+const fingerprint = text => createHash('sha256').update(text).digest('hex');
+const mavenSwitches = new Set(['-am', '-amd', '-B', '-q', '-ntp', '-e']);
+function mavenLaunch(setup, cwd, temp, sentDir) {
+  if (!setup || setup.cwd && setup.cwd !== cwd) return null;
+  const { command, JAVA_HOME: javaHome, MAVEN_OPTS: options } = setup;
   const local = /^[a-z]:\\(?:[\p{L}\d_.() -]+\\)*[\p{L}\d_.() -]+$/iu;
   const localPath = value => typeof value === 'string' && local.test(value) &&
     value.slice(3).split(path.win32.sep).every(part => !/[. ]$|^ |^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part));
-  const cd = cdPrefix.exec(command);
-  if (cd) {
-    if ((cd[1] ?? cd[2]).replaceAll('/', '\\') !== cwd) return null;
-    command = command.slice(cd[0].length);
-  }
+  if (javaHome && !localPath(javaHome)) return null;
+  const jvm = options?.split(' ') ?? [];
+  if (jvm.some(arg => !/^-D(?:javax\.net\.ssl\.trustStore(?:Type|Password)?|file\.encoding|sun\.jnu\.encoding)=[\p{L}\d_.:/\\=+@#-]+$/u.test(arg))) return null;
   const match = /^(?<launch>[^&|<>%]+?)(?:[ \t]+>[ \t]*(?<log>"[^"]+"|[^\s"]+)[ \t]+2>&1(?:[ \t]+&[ \t]+findstr(?:\.exe)?[ \t]+\/i[ \t]+"BUILD ERROR FAIL"(?:[ \t]+(?<source>"[^"]+"|[^\s|"]+))?(?:[ \t]+\|[ \t]+findstr(?:\.exe)?[ \t]+(?:\/v(?:[ \t]+\/i)?|\/i[ \t]+\/v)[ \t]+"jacoco instrument")?)?)?$/iu.exec(command);
-  if (!match || !directMaven(command) || !localPath(cwd)) return null;
+  if (!match || !localPath(cwd)) return null;
   const { launch, log, source } = match.groups;
   const words = launch.replace(/([ \t])(-D[\w.-]+=)"([^"]+)"/gu, '$1"$2$3"');
   if (!/^(?:"[^"]+"|[^\s"]+)(?:[ \t]+(?:"[^"]+"|[^\s"]+))+$/u.test(words)) return null;
@@ -49,21 +49,24 @@ function mavenLaunch(command, cwd, temp, sentDir) {
   const logFile = projectLog ? path.win32.join(cwd, projectLog)
     : tempLog && localPath(temp) ? path.win32.join(temp, tempLog[1]) : rawLog;
   const chatLog = sentDir && rawLog && path.win32.dirname(rawLog) === sentDir && projectLogName(path.win32.basename(rawLog));
-  if (option && !projectLog && !chatLog) return null;
+  const directTemp = option && localPath(temp) && path.win32.dirname(rawLog) === temp;
+  if (option && !projectLog && !chatLog && !directTemp) return null;
   if (file && (!localPath(file) || (/[()]/u.test(file) && !program.startsWith('"'))) ||
       (logToken && (!localPath(logFile) || !/\.(?:log|txt)$/i.test(logFile) || (!projectLog && /[\s()]/u.test(logFile) && !logToken.startsWith('"')))) ||
       (source && (literal(source) !== rawLog || (/[()]/u.test(rawLog) && !source.startsWith('"'))))) return null;
   const argv = tokens.map(literal);
   if (option && (!['-l', '--log-file'].includes(argv[option.index]) || argv[option.index + 1] !== option.file)) return null;
   if (option) tokens.splice(option.index, 2);
-  const args = option ? tokens.map(literal) : argv;
+  const args = option ? tokens.map(literal) : argv.slice();
+  while (mavenSwitches.has(args.at(-1))) args.pop();
   const offline = args[0] === '-o';
   const goal = args.at(-1);
-  if (!['test', 'verify', 'install'].includes(goal) || !offline && !(chatLog && goal === 'verify')) return null;
+  if (!['test', 'verify', 'install'].includes(goal)) return null;
+  if (!offline && !(goal === 'verify' && (chatLog || args.at(-2) === 'clean' && (javaHome || option)))) return null;
   let pom;
   for (let i = offline ? 1 : 0; i < args.length - 1; i++) {
     const arg = args[i];
-    if (arg === 'clean' && i === args.length - 2 || ['-am', '-amd', '-B', '-q', '-ntp', '-e'].includes(arg)) continue;
+    if (arg === 'clean' && i === args.length - 2 || mavenSwitches.has(arg)) continue;
     if (arg === '-f' || arg === '--file') {
       if (pom || ++i >= args.length - 1 || !localPath(args[i]) || !/\\pom\.xml$/iu.test(args[i]) ||
           /[()]/u.test(args[i]) && !tokens[i].startsWith('"')) return null;
@@ -73,6 +76,7 @@ function mavenLaunch(command, cwd, temp, sentDir) {
     } else if (!/^-D[\p{L}\d_.-]+(?:=[\p{L}\d_.,:+/\\=@#* -]+)?$/u.test(arg) || /[\\/]{2}/u.test(arg)) return null;
   }
   return { launch, file, args: argv, home: file && path.win32.dirname(path.win32.dirname(file)),
+    javaHome, ...(options && { optionCount: jvm.length, optionDigest: fingerprint(options) }),
     cwd: pom ? path.win32.dirname(pom) : cwd, pom, log: logFile };
 }
 
@@ -129,6 +133,11 @@ function children($p) {
   }
 }
 function quoted($arg) { if ($arg -match '\s') { return '"' + $arg + '"' }; return $arg }
+function fingerprint($text) {
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try { return [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '') }
+  finally { $hash.Dispose() }
+}
 function checkShell($info) {
   $line = $info.CommandLine -replace '^("[^"]+"|\S+)\s+', ''
   if ($info.ExecutablePath -eq "$env:SystemRoot\System32\cmd.exe") {
@@ -138,6 +147,13 @@ function checkShell($info) {
   } else { deny 'command' }
   if ($line -notmatch $prefix) { deny 'command' }
   $cmd = $line -replace $prefix, ''
+  if ($x.commandDigest) {
+    if ($info.ExecutablePath -ne "$env:SystemRoot\System32\cmd.exe") { deny 'command' }
+    if ((fingerprint $cmd) -eq $x.commandDigest) { return }
+    if ($cmd.Length -gt 2 -and $cmd.StartsWith('"') -and $cmd.EndsWith('"') -and
+        (fingerprint $cmd.Substring(1,$cmd.Length-2)) -eq $x.commandDigest) { return }
+    deny 'command'
+  }
   if ($cmd -ceq $x.command -or $cmd -ceq ('"' + $x.command + '"')) { return }
   if (($x.test -or $x.native) -and $info.ExecutablePath -eq "$PSHOME\powershell.exe" -and
       $cmd -ceq ('"' + $x.command.Replace('"','\"') + '"')) { return }
@@ -207,8 +223,17 @@ function checkMavenJava($info, $argv) {
 }
 function checkedJvmMain($argv, $main, $surefire) {
   $index = 1
+  $pending = !$surefire -and $x.maven.optionCount
   for (; $index -lt $argv.Count -and $argv[$index] -cne $main; $index++) {
     $arg = $argv[$index]
+    if ($pending -and $arg.StartsWith('-D')) {
+      $end = $index + $x.maven.optionCount - 1
+      if ($end -lt $argv.Count -and (fingerprint ($argv[$index..$end] -join ' ')) -eq $x.maven.optionDigest) {
+        $pending = $false
+        $index = $end
+        continue
+      }
+    }
     if ($arg -cmatch '^-(?:X(?:ms|mx|ss)\d+[kKmMgG]?|ea|esa)$|^--enable-native-access=ALL-UNNAMED$|^-XX:[+-]Use(?:G1|Parallel|Serial|Z)GC$') { continue }
     if ($arg -cmatch '^-D(?:maven\.wagon\.[\w.-]+|maven\.resolver\.transport|file\.encoding|sun\.jnu\.encoding|java\.awt\.headless|user\.(?:language|country|timezone)|jansi\.(?:mode|force|strip|passthrough))=[\w.+-]+$') { continue }
     if ($surefire -and $arg -cmatch '^-javaagent:(?<jar>[a-zA-Z]:\\.+\\org\\jacoco\\org\.jacoco\.agent\\(?<version>[\d.]+)\\org\.jacoco\.agent-\k<version>-runtime\.jar)=destfile=(?<dest>[^,]+)(?:,append=(?:true|false))?$') {
@@ -222,12 +247,14 @@ function checkedJvmMain($argv, $main, $surefire) {
     }
     deny 'mavenChild'
   }
+  if ($pending) { deny 'mavenOptions' }
   if ($index -ge $argv.Count) { deny 'mavenChild' }
   return $index
 }
 function checkMavenLauncher($info) {
   $argv = @(mavenArgv $info.CommandLine)
   checkMavenJava $info $argv
+  if ($x.maven.javaHome -and $info.ExecutablePath -ne "$($x.maven.javaHome)\bin\java.exe") { deny 'javaHome' }
   $i = checkedJvmMain $argv '-classpath' $false
   $mavenHome = $x.maven.home
   if (!$mavenHome) {
@@ -499,6 +526,8 @@ const reasons = {
   children: 'У команды есть дочерние процессы, которые нельзя безопасно остановить.',
   command: 'Не удалось точно сопоставить программу и её аргументы с командой чата.',
   mavenCommand: 'Не подтверждена разрешённая форма локальной команды Maven.',
+  javaHome: 'Запущенная JVM не совпадает с JAVA_HOME этой команды.',
+  mavenOptions: 'Аргументы JVM не совпадают с MAVEN_OPTS этой команды.',
   mavenPath: 'Не подтверждены локальные пути Maven 3.9, рабочего каталога, журнала или JVM.',
   mavenChild: 'Не подтверждена цепочка запуска Maven 3.9 и Surefire с ожидаемыми аргументами.',
   mavenChanged: 'Состав процессов Maven изменился после проверки запуска.',
@@ -536,10 +565,15 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, temp, sent
     Object.assign(input, { demo: id, seconds: command.split(' ').at(-1), node: process.execPath, demoFile });
   } else if (process.platform === 'win32') {
     const test = nodeTest(command, cwd);
-    const maven = nativeMaven === true && mavenLaunch(command, cwd, temp, nativeLaunch === true && sentDir);
+    const setup = nativeMaven === true && mavenSetup(command);
+    const maven = setup && mavenLaunch(setup, cwd, temp, nativeLaunch === true && sentDir);
     if (test) Object.assign(input, { test, node: process.execPath });
     else if (maven) {
       input.maven = maven;
+      if (maven.optionDigest) {
+        input.commandDigest = fingerprint(command);
+        delete input.command;
+      }
       if (nativeLaunch === true && bridge) input.bridge = bridge;
     }
     else if (nativeMaven === true && mavenInvocation(command)) {
@@ -568,6 +602,6 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, temp, sent
   const workers = {};
   for (let i = 4; i < fields.length; i += 2) workers[fields[i]] = fields[i + 1];
   return { pid, pidStartedAt: Number(born),
-    ...(input.maven && { buildCommand: command.replace(cdPrefix, '') }),
+    ...(input.maven && { buildCommand: mavenSetup(command).command }),
     stop: async stopRejected => await inspect({ ...input, stamp, identity, workers }, stopRejected) === identity };
 }

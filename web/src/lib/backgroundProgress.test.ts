@@ -36,6 +36,10 @@ test('a live process and an empty log are independent observations', () => {
   assert.equal(commandOutput({ ...shell, command: 'mvn.cmd -o clean verify -l run.log' }, true, now).note,
     'Вывод перенаправлен в run.log')
   assert.equal(commandOutput({ ...shell, command: 'another -l run.log' }, true, now).note, 'Вывода пока нет')
+  const setup = 'set "JAVA_HOME=C:\\Program Files\\Example JDK" && set "MAVEN_OPTS=-Dfile.encoding=UTF-8" && '
+  const run = 'mvn.cmd -B clean verify -am > "C:\\profile\\run-utf8.log" 2>&1'
+  assert.equal(commandOutput({ ...shell, command: setup + run }, true, now).note, 'Вывод перенаправлен в run-utf8.log')
+  assert.equal(commandOutput({ ...shell, command: setup + 'echo text && ' + run }, true, now).note, live.note)
   assert.equal(commandOutput({ ...shell, command: '"C:\\Program Files\\Maven\\bin\\mvn.cmd" verify -l "C:\\runs\\chat\\sent\\result.log"' }, true, now).note,
     'Вывод перенаправлен в result.log')
   assert.equal(commandOutput({ ...shell, command: 'node build.js > "quality run.log" 2>&1' }, true, now).note,

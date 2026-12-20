@@ -15,7 +15,7 @@ const hook = registerHooks({
     if (url === acpUrl) return { ...result, source: String(result.source) + '\nexport { compressionTools, workspaceQuestion, externalPermissionTool };' };
     if (url !== sessionsUrl) return result;
     return { ...result, source: String(result.source).replace('  return api;',
-      '  return { ...api, applyEvent, runtime, finishTurn, selfTurn, planCheck, settledForContinuation };') };
+      '  return { ...api, applyEvent, runtime, finishTurn, selfTurn, shellDone, planCheck, settledForContinuation };') };
   },
 });
 const { acpEvents, acpToolCall, autoApprove, compressionTools, workspaceQuestion, externalPermissionTool } = await import(acpUrl);
@@ -62,6 +62,7 @@ function transcript(t, agent = {}) {
   return {
     begin, observed, session: s, runtime: r, hooks: api.hooks, messages: store.messages,
     idleUpdate: update => api.selfTurn(s.id, acpEvents(update)),
+    shellDone: bgShell => api.shellDone(s, { turn: r.turn, tool: { bgShell } }),
     emit: event => api.applyEvent(s, event),
     push(update) {
       tracker.observeUpdate(update);
@@ -93,6 +94,17 @@ function transcript(t, agent = {}) {
 const updatesFor = id => frames.map(p => p.update).filter(u => u?.toolCallId === id);
 const [shell, shellInput, shellResult] = updatesFor('call_shell4');
 const [glob, globInput, globResult] = updatesFor('call_glob1');
+
+test('a background wake redacts sensitive JVM options before shortening the command', t => {
+  const tr = transcript(t);
+  tr.runtime.running = true;
+  tr.shellDone({ command: 'set "MAVEN_OPTS=-Djavax.net.ssl.trustStorePassword=synthetic" && mvn clean verify',
+    state: 'failed', exitCode: 1, tail: 'Authorization: Bearer synthetic' });
+  const [{ text }] = tr.session.shellWakes;
+  assert.doesNotMatch(text, /synthetic/);
+  assert.match(text, /mvn clean verify.*код выхода 1/);
+  tr.runtime.running = false;
+});
 
 test('a wait reminder cannot strand queue mail after the plan closes its worker attempt', t => {
   const tr = transcript(t);

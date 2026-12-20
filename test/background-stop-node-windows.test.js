@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { proveShellChild } from '../server/background-stop.js';
@@ -195,6 +196,7 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp, shared } = {}) 
   if (fork) fs.writeFileSync(path.join(cwd, 'fork'), '');
   fs.writeFileSync(mvn, ['@echo off', [
     quote(java), '-Xmx1g', '--enable-native-access=ALL-UNNAMED', '-Dmaven.wagon.http.retryHandler.count=2',
+    '%FIXTURE_JVM_OPTS%',
     '-classpath', quote(boot), quote('-Dclassworlds.conf=' + config), quote('-Dmaven.home=' + home),
     quote('-Dlibrary.jansi.path=' + path.join(home, 'lib', 'jansi-native')),
     quote('-Dmaven.multiModuleProjectDirectory=' + cwd), 'org.codehaus.plexus.classworlds.launcher.Launcher', '%*',
@@ -231,9 +233,10 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp, shared } = {}) 
   return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true, ...(shared && { temp: cwd }) };
 }
 
-for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', 'idle-cd', 'idle-sent', 'idle-wrong-sent', 'idle-wrong-args']) test('Windows native ACP Maven progress and stop: ' + mode, windows, async t => {
+for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', 'idle-cd', 'idle-sent',
+  'idle-wrong-sent', 'idle-wrong-args', 'idle-temp', 'java-home', 'wrong-home', 'java-env', 'wrong-env', 'external-env']) test('Windows native ACP Maven progress and stop: ' + mode, windows, async t => {
   const idle = mode.startsWith('idle');
-  const wrapped = mode.startsWith('idle-');
+  const wrapped = mode.startsWith('idle-') || mode.endsWith('-home') || mode.endsWith('-env');
   const { cwd, command: original } = await startMaven(t, { acp: true, log: 2 });
   const shim = path.join(cwd, 'fixture.cmd');
   const peer = path.join(cwd, 'cli.js');
@@ -265,7 +268,19 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
   const sentLog = path.join(h.dataDir, 'runs', mode === 'idle-wrong-sent' ? 'other' : session.body.id, 'sent', 'build.log');
   if (mode === 'idle-wrong-sent') fs.mkdirSync(path.dirname(sentLog), { recursive: true });
   const mvn = '"' + path.join(cwd, 'maven', 'bin', 'mvn.cmd') + '"';
-  const command = mode.endsWith('-sent') ? mvn + ' verify -l "' + sentLog + '"'
+  const javaHome = path.join(cwd, mode === 'wrong-home' ? 'other-jdk' : 'jdk');
+  const options = '-Djavax.net.ssl.trustStore=C:\\fixture\\cacerts -Djavax.net.ssl.trustStorePassword=synthetic';
+  const tmpLog = path.join(os.tmpdir(), 'test-' + path.basename(cwd) + '.log');
+  if (mode === 'idle-temp') {
+    assert.equal(fs.existsSync(tmpLog), false);
+    t.after(() => fs.rmSync(tmpLog, { force: true }));
+  }
+  const log = mode === 'external-env' ? path.join(h.dataDir, 'outside.log') : sentLog;
+  const command = mode.endsWith('-env') ? 'set "JAVA_HOME=' + javaHome + '" && set "MAVEN_OPTS=' + options + '" && ' + mvn +
+    ' -B -Dorg.slf4j.simpleLogger.defaultLogLevel=info -Dmaven.resolver.transport=wagon -Dproject.build.sourceEncoding=UTF-8 -Dfile.encoding=UTF-8 clean verify -am > "' + log + '" 2>&1'
+    : mode === 'idle-temp' ? mvn + ' clean verify -l "' + tmpLog + '"'
+    : mode.endsWith('-home') ? 'set "JAVA_HOME=' + javaHome + '" && ' + mvn + ' -o clean verify > verify.log 2>&1'
+    : mode.endsWith('-sent') ? mvn + ' verify -l "' + sentLog + '"'
     : mode === 'idle-cd' ? 'cd /d "' + cwd + '" && ' + mvn + ' -o clean verify > "' + sentLog + '" 2>&1'
     : idle ? mvn + ' -o clean verify ' + (mode === 'idle-log' ? '-l verify-user-recovery-4.log' : '> verify-candidate.log 2>&1')
     : mode === 'project' ? 'mvn -o clean verify > .mvn-verify.log 2>&1' : original;
@@ -282,6 +297,7 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
     '  if(sent)return reply({stopReason:"end_turn"}); sent=true;',
     idle ? '  reply({stopReason:"end_turn"}); setTimeout(()=>{' : '',
     '  const command=' + JSON.stringify(command) + ', file=' + JSON.stringify(file) + ';',
+    '  process.env.FIXTURE_JVM_OPTS=' + JSON.stringify(['java-env', 'external-env'].includes(mode) ? options : '') + ';',
     '  process.env.PATH = require("node:path").join(process.cwd(),"maven","bin")+";"+process.env.PATH;',
     '  const event = data => send({method:"session/update",params:{sessionId:params.sessionId,update:{toolCallId:"cmd",',
     '    _meta:{toolName:"run_shell_command",provenance:"builtin"}, ...data}}});',
@@ -304,8 +320,10 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
   }, { timeout: 18000 });
   const shell = initial.tool.bgShell;
   if (idle) assert.ok((await h.api('GET', base + '/messages')).body.some(m => m.kind === 'system' && m.text.includes('Агент продолжил сам')));
-  if (mode.startsWith('idle-wrong-')) {
+  if (mode.startsWith('idle-wrong-') || mode.startsWith('wrong-')) {
     assert.equal(shell.canStop, false);
+    if (mode === 'wrong-home') assert.match(shell.stopReason, /JAVA_HOME/);
+    if (mode === 'wrong-env') assert.match(shell.stopReason, /MAVEN_OPTS/);
     if (mode === 'idle-wrong-sent') assert.match(shell.stopReason, /форма локальной команды Maven/);
     assert.equal((await h.api('POST', base + '/background/' + initial.id + '/stop', {})).status, 409);
     return;
@@ -313,6 +331,13 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
   assert.equal(shell.canStop, true, shell.stopReason);
   assert.equal(shell.command, command);
   fs.writeFileSync(path.join(cwd, 'report'), '');
+  if (mode === 'external-env') {
+    await waitFor(async () => (await card()).tool.bgShell.verifiedAt > shell.verifiedAt, { timeout: 14000 });
+    assert.equal((await card()).tool.bgShell.buildProgress, undefined);
+    assert.equal((await h.api('POST', base + '/background/' + initial.id + '/stop', {})).status, 200);
+    await waitPidGone(shell.pid);
+    return;
+  }
   const state = await waitFor(async () => {
     const current = (await card()).tool.bgShell;
     return current.buildProgress?.tests === 6 && current;

@@ -1,7 +1,7 @@
 import type { BackgroundShell } from '../types'
 import { plural } from './format.ts'
 import { backgroundActivityRunning, clock } from './overview.ts'
-import { mavenFileLog, projectLogName } from '../../../server/command-tools.js'
+import { mavenFileLog, mavenSetup, projectLogName } from '../../../server/command-tools.js'
 
 // Display only. These provider notices are prose, not process receipts.
 export function shellNotices(text: string) {
@@ -26,8 +26,10 @@ export function commandOutput(shell: BackgroundShell, connected: boolean, now: n
   const build = shell.buildProgress
   const lines = [build?.lines?.join('\n'), shell.tail?.trim()].filter(Boolean).join('\n').slice(-4000)
   const at = Math.max(build?.lines?.length ? build.updatedAt : 0, shell.outputAt ?? 0)
-  const redirect = !lines && shell.command?.match(/^[^|&<>\r\n]+\s+>\s*(?:"([^"]+)"|(\S+))(?:\s+2>&1)?\s*$/)
-  const log = redirect ? projectLogName(redirect[1] ?? redirect[2]) : mavenFileLog(shell.command)?.name
+  const maven = mavenSetup(shell.command)?.command
+  const redirect = !lines && (maven ?? shell.command)?.match(/^[^|&<>\r\n]+\s+>\s*(?:"([^"]+)"|(\S+))(?:\s+2>&1)?\s*$/)
+  const file = redirect && (redirect[1] ?? redirect[2])
+  const log = file ? projectLogName(maven ? file.split(/[\\/]/).at(-1) : file) : mavenFileLog(maven)?.name
   const note = !active ? '' : log ? 'Вывод перенаправлен в ' + log
     : !lines ? 'Вывода пока нет' : at ? 'Вывод обновлён ' + since(at) : 'Последний вывод'
   const n = (value: number, a: string, b: string, c: string) => value + ' ' + plural(value, a, b, c)
