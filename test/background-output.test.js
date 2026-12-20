@@ -58,6 +58,29 @@ test('a project Maven log only exposes recognised progress in the launch directo
   assert.equal(check('build.log & echo changed'), null);
 });
 
+test('a Maven file option may precede the goals, but only the owning chat can observe its direct log', t => {
+  const { root, cwd, home, startedAt } = fixture(t);
+  const sentDir = path.join(root, 'runs', 'chat-a', 'sent');
+  const other = path.join(root, 'runs', 'chat-b', 'sent');
+  for (const dir of [sentDir, other, path.join(sentDir, 'nested')]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'result.log'), firstReport + '\n');
+  }
+  const log = path.join(sentDir, 'result.log');
+  const read = (command, sentDir) => observeBuildLog(command, { cwd, home, startedAt, now: Date.now(), sentDir });
+  for (const command of ['mvn -o -l "' + log + '" clean verify', 'mvn -o clean verify --log-file "' + log + '"',
+    'mvn -o clean verify > "' + log + '" 2>&1']) {
+    assert.equal(read(command, sentDir)?.progress.tests, 3, command);
+    assert.equal(read(command), null);
+    assert.equal(read(command, other), null);
+    assert.equal(read(command.replace(log, path.join(sentDir, 'nested', 'result.log')), sentDir), null);
+  }
+  for (const tail of ['-l x.log clean verify -l "' + log + '"', '-l "' + log + '" test && echo bad',
+    '-l "' + log + '" clean verify > target/another.log', '-l "' + log + '" --log-file x.log test']) {
+    assert.equal(read('mvn -o ' + tail, sentDir), null, tail);
+  }
+});
+
 test('a verified Maven redirect reads one fresh log below TEMP, never an arbitrary variable or nested file', t => {
   const { cwd, home, root, startedAt } = fixture(t);
   fs.writeFileSync(path.join(root, 'build.log'), firstReport + '\n');

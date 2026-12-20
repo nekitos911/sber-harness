@@ -94,6 +94,28 @@ const updatesFor = id => frames.map(p => p.update).filter(u => u?.toolCallId ===
 const [shell, shellInput, shellResult] = updatesFor('call_shell4');
 const [glob, globInput, globResult] = updatesFor('call_glob1');
 
+test('a wait reminder cannot strand queue mail after the plan closes its worker attempt', t => {
+  const tr = transcript(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    tr.session.turnCount = tr.runtime.turn;
+    tr.session.plan = { planId: 'p', nodeId: 'n1', attemptId: 'a' };
+    let closed = false;
+    tr.hooks.frozenPlanAttempt = () => closed;
+    tr.runtime.running = true;
+    tr.emit({ type: 'text', text: 'Жду результат проверки.' });
+    tr.emit({ type: 'result', deliveryCompleted: true });
+    tr.finish();
+    assert.ok(tr.runtime.waitNudge);
+    closed = true;
+    t.mock.timers.tick(600000);
+    assert.equal(tr.runtime.waitNudge, null);
+    assert.deepEqual(tr.session.queue, []);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
 test('preparing a turn does not count as silence from a newly started process', t => {
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now });

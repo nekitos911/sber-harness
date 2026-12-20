@@ -15,13 +15,20 @@ export function projectLogName(raw) {
 
 export const mavenInvocation = command => /^(?:mvn(?:\.cmd)?|(?:"[^"]+\\bin\\mvn(?:\.cmd)?"|[^\s"]+\\bin\\mvn(?:\.cmd)?))(?:[ \t]|$)/iu.test(command);
 
-// Separate a trailing log option for progress parsing only. The OS check
+// Separate one literal log option for progress parsing only. The OS check
 // still compares the original command and the full Java argument list.
 export function mavenFileLog(command) {
-  if (!command || command.length > 4096 || !mavenInvocation(command)) return null;
-  const m = /^([^<>&|\r\n]+?)[ \t]+(?:-l|--log-file)[ \t]+(?:"([^"]+)"|([^\s"]+))$/u.exec(command);
-  const name = m && projectLogName(m[2] ?? m[3]);
-  return name ? { invocation: m[1], name } : null;
+  if (!command || command.length > 4096 || !mavenInvocation(command) || /[<>&|\r\n]/.test(command)) return null;
+  const words = command.match(/"[^"]+"|[^\s"]+/gu);
+  if (!words || words.join(' ') !== command.replace(/"[^"]+"|[ \t]+/g, part => part[0] === '"' ? part : ' ')) return null;
+  const flag = word => word === '-l' || word === '--log-file';
+  const i = words.findIndex(flag);
+  if (i < 1 || !words[i + 1] || words.findLastIndex(flag) !== i) return null;
+  const file = words[i + 1].replace(/^"(.*)"$/u, '$1');
+  const name = projectLogName(file) ?? (/^(?:[a-z]:\\|\/(?!\/))/i.test(file) && projectLogName(file.split(/[\\/]/).at(-1)));
+  if (!name || /(?:^|[\\/])\.\.(?:[\\/]|$)|[%!*?^]/.test(file)) return null;
+  words.splice(i, 2);
+  return { invocation: words.join(' '), name, file, index: i - 1 };
 }
 
 // Server IDs are case sensitive. A display alias is never a grant or an execution receipt.

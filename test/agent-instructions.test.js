@@ -44,6 +44,17 @@ test('Git planning keeps fast-forward publication separate from merging', () => 
   assert.ok(preamble.includes('git push') && preamble.includes('без --ff-only'));
 });
 
+test('Git writers keep commit receipts separate from subsequent checks and preserve worktrees', () => {
+  for (const role of ['solo', 'coordinator']) {
+    const text = buildAgentInstructions({ role }, { canPrepareGit: true });
+    assert.match(text, /git commit.*git push.*отдельными вызовами/);
+    assert.match(text, /git show -s --format=%T HEAD/);
+    assert.match(text, /рабочие деревья.*прямого поручения/);
+  }
+  const read = buildAgentInstructions({ role: 'reviewer', readOnly: true }, { managed: true });
+  assert.doesNotMatch(read, /git commit|git show -s/);
+});
+
 test('a direct question gets read-only instructions without scheduling a plan', () => {
   const prompt = buildAgentInstructions({ routingId: 'r', role: 'coordinator', readOnly: true },
     { hints: 'docs/format.md', route: { id: 'r', strategy: 'direct' } });

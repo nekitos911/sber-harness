@@ -36,6 +36,8 @@ test('a live process and an empty log are independent observations', () => {
   assert.equal(commandOutput({ ...shell, command: 'mvn.cmd -o clean verify -l run.log' }, true, now).note,
     'Вывод перенаправлен в run.log')
   assert.equal(commandOutput({ ...shell, command: 'another -l run.log' }, true, now).note, 'Вывода пока нет')
+  assert.equal(commandOutput({ ...shell, command: '"C:\\Program Files\\Maven\\bin\\mvn.cmd" verify -l "C:\\runs\\chat\\sent\\result.log"' }, true, now).note,
+    'Вывод перенаправлен в result.log')
   assert.equal(commandOutput({ ...shell, command: 'node build.js > "quality run.log" 2>&1' }, true, now).note,
     'Вывод перенаправлен в quality run.log')
   assert.equal(commandOutput({ ...shell, command: 'node build.js > hidden.log && echo done' }, true, now).note, live.note)

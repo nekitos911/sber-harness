@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { mavenFileLog, mavenInvocation, projectLogName } from './command-tools.js';
+import { mavenFileLog, mavenInvocation as directMaven, projectLogName } from './command-tools.js';
 
 const exec = promisify(execFile);
 const demoFile = fileURLToPath(new URL('../scripts/mock-background.js', import.meta.url));
@@ -16,14 +16,24 @@ function batchLaunch(command) {
   return /^(?:(?:cmd(?:\.exe)?\s+(?:\/d\s+)?(?:\/s\s+)?\/c|call)\s+)?(?:"[^"]+\.(?:cmd|bat)"|[^\s"]+\.(?:cmd|bat))(?:\s+(?:"[^"]*"|[^\s"]+))*$/iu.test(body);
 }
 
-export { mavenInvocation };
+// cmd may repeat the launch directory before invoking Maven. Never use a
+// directory from shell text to grant access to a different project or log.
+const cdPrefix = /^cd[ \t]+\/d[ \t]+(?:"([a-z]:[\\/][^"&|<>%!\x60^$;\r\n]+)"|([a-z]:[\\/][^"\s&|<>%!\x60^$;()]+))[ \t]+&&[ \t]+/iu;
+export function mavenInvocation(command) {
+  return directMaven(command.replace(cdPrefix, ''));
+}
 
-function mavenLaunch(command, cwd, temp) {
+function mavenLaunch(command, cwd, temp, sentDir) {
   const local = /^[a-z]:\\(?:[\p{L}\d_.() -]+\\)*[\p{L}\d_.() -]+$/iu;
   const localPath = value => typeof value === 'string' && local.test(value) &&
     value.slice(3).split(path.win32.sep).every(part => !/[. ]$|^ |^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part));
+  const cd = cdPrefix.exec(command);
+  if (cd) {
+    if ((cd[1] ?? cd[2]).replaceAll('/', '\\') !== cwd) return null;
+    command = command.slice(cd[0].length);
+  }
   const match = /^(?<launch>[^&|<>%]+?)(?:[ \t]+>[ \t]*(?<log>"[^"]+"|[^\s"]+)[ \t]+2>&1(?:[ \t]+&[ \t]+findstr(?:\.exe)?[ \t]+\/i[ \t]+"BUILD ERROR FAIL"(?:[ \t]+(?<source>"[^"]+"|[^\s|"]+))?(?:[ \t]+\|[ \t]+findstr(?:\.exe)?[ \t]+(?:\/v(?:[ \t]+\/i)?|\/i[ \t]+\/v)[ \t]+"jacoco instrument")?)?)?$/iu.exec(command);
-  if (!match || !mavenInvocation(command) || !localPath(cwd)) return null;
+  if (!match || !directMaven(command) || !localPath(cwd)) return null;
   const { launch, log, source } = match.groups;
   const words = launch.replace(/([ \t])(-D[\w.-]+=)"([^"]+)"/gu, '$1"$2$3"');
   if (!/^(?:"[^"]+"|[^\s"]+)(?:[ \t]+(?:"[^"]+"|[^\s"]+))+$/u.test(words)) return null;
@@ -32,20 +42,26 @@ function mavenLaunch(command, cwd, temp) {
   const executable = literal(program);
   const file = /^mvn(?:\.cmd)?$/i.test(executable) ? null : executable.replace(/mvn(?:\.cmd)?$/iu, 'mvn.cmd');
   const option = mavenFileLog(command);
-  const rawLog = option?.name ?? (log && literal(log));
+  const logToken = option ? tokens[option.index + 1] : log;
+  const rawLog = option?.file ?? (log && literal(log));
   const tempLog = /^%TEMP%\\([\p{L}\d_-][\p{L}\d_. -]{0,120}\.(?:log|txt))$/iu.exec(rawLog);
   const projectLog = projectLogName(rawLog);
   const logFile = projectLog ? path.win32.join(cwd, projectLog)
     : tempLog && localPath(temp) ? path.win32.join(temp, tempLog[1]) : rawLog;
+  const chatLog = sentDir && rawLog && path.win32.dirname(rawLog) === sentDir && projectLogName(path.win32.basename(rawLog));
+  if (option && !projectLog && !chatLog) return null;
   if (file && (!localPath(file) || (/[()]/u.test(file) && !program.startsWith('"'))) ||
-      (log && (!localPath(logFile) || !/\.(?:log|txt)$/i.test(logFile) || (!projectLog && /[\s()]/u.test(logFile) && !log.startsWith('"')))) ||
+      (logToken && (!localPath(logFile) || !/\.(?:log|txt)$/i.test(logFile) || (!projectLog && /[\s()]/u.test(logFile) && !logToken.startsWith('"')))) ||
       (source && (literal(source) !== rawLog || (/[()]/u.test(rawLog) && !source.startsWith('"'))))) return null;
   const argv = tokens.map(literal);
-  const args = option ? argv.slice(0, -2) : argv;
-  if (option && (!['-l', '--log-file'].includes(argv.at(-2)) || projectLogName(argv.at(-1)) !== option.name)) return null;
-  if (args[0] !== '-o' || !['test', 'verify', 'install'].includes(args.at(-1))) return null;
+  if (option && (!['-l', '--log-file'].includes(argv[option.index]) || argv[option.index + 1] !== option.file)) return null;
+  if (option) tokens.splice(option.index, 2);
+  const args = option ? tokens.map(literal) : argv;
+  const offline = args[0] === '-o';
+  const goal = args.at(-1);
+  if (!['test', 'verify', 'install'].includes(goal) || !offline && !(chatLog && goal === 'verify')) return null;
   let pom;
-  for (let i = 1; i < args.length - 1; i++) {
+  for (let i = offline ? 1 : 0; i < args.length - 1; i++) {
     const arg = args[i];
     if (arg === 'clean' && i === args.length - 2 || ['-am', '-amd', '-B', '-q', '-ntp', '-e'].includes(arg)) continue;
     if (arg === '-f' || arg === '--file') {
@@ -508,7 +524,7 @@ async function inspect(input, rejected) {
 }
 
 // The returned capability is kept only in the runtime. Never reconstruct it from saved chat data.
-export async function proveShellChild({ parent, shell, at, mock, cwd, temp, bridge, approvedBatch = false, nativeMaven = false, nativeLaunch = false, rejected }) {
+export async function proveShellChild({ parent, shell, at, mock, cwd, temp, sentDir, bridge, approvedBatch = false, nativeMaven = false, nativeLaunch = false, rejected }) {
   const { pid, startedAt, command, id } = shell;
   if (!Number.isSafeInteger(pid) || pid <= 4 || pid > 0x7fffffff || [process.pid, process.ppid, parent?.pid].includes(pid) ||
       !Number.isSafeInteger(parent?.pid) || parent.pid <= 4 || parent.exitCode !== null || parent.signalCode !== null ||
@@ -520,7 +536,7 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, temp, brid
     Object.assign(input, { demo: id, seconds: command.split(' ').at(-1), node: process.execPath, demoFile });
   } else if (process.platform === 'win32') {
     const test = nodeTest(command, cwd);
-    const maven = nativeMaven === true && mavenLaunch(command, cwd, temp);
+    const maven = nativeMaven === true && mavenLaunch(command, cwd, temp, nativeLaunch === true && sentDir);
     if (test) Object.assign(input, { test, node: process.execPath });
     else if (maven) {
       input.maven = maven;
@@ -552,5 +568,6 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, temp, brid
   const workers = {};
   for (let i = 4; i < fields.length; i += 2) workers[fields[i]] = fields[i + 1];
   return { pid, pidStartedAt: Number(born),
+    ...(input.maven && { buildCommand: command.replace(cdPrefix, '') }),
     stop: async stopRejected => await inspect({ ...input, stamp, identity, workers }, stopRejected) === identity };
 }

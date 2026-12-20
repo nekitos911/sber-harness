@@ -3046,6 +3046,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false) return;
       if (!x || x.archived || x.status === 'stopped' || runtime(s.id).running || x.queue?.length || x.waitingFor) return;
       if (x.lastActivityAt !== at) return; // something happened since: not the same wait
+      // The plan can close this attempt after the timer was armed. It can no longer consume reminders.
+      if (x.plan && hooks.frozenPlanAttempt?.(x)) return;
       // its own harness work (sub-agents, workers) still running: that wait is real, the harness wakes it itself
       if (db.sessions.some((k) => k.parentId === s.id && !k.archived && k.status === 'running')) return;
       if (x.bgShells?.length) return; // a background command the harness watches: its end wakes the agent
@@ -3118,6 +3120,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const approvedBatch = approvedInput === input && s.launcherId === 'gigacode' && sessionTransport(s) === 'acp';
     const nativeMaven = nativeLaunch && mavenInvocation(shell.command);
     const temp = nativeMaven ? os.tmpdir() : undefined;
+    const sentDir = nativeMaven ? r.sentDir : undefined;
     const directories = [launch.directory, launch.cwd, launch.dir_path, launch.working_directory].filter(v => v != null);
     const cwd = nativeMaven && directories.length ? path.resolve(s.cwd, directories[0]) : s.cwd;
     if (nativeMaven && directories.some(dir => !samePath(path.resolve(s.cwd, dir), cwd))) return explain('Папка запуска команды изменилась.');
@@ -3140,7 +3143,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       let unavailable = true;
       const measure = () => proveShellChild({ parent, shell, at: m.at, cwd, mock: s.launcherId === 'mock',
         approvedBatch, nativeMaven, nativeLaunch, bridge: nativeMaven ? gigaAcpBridge(parent) : undefined,
-        temp, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
+        temp, sentDir, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
         .catch(() => { reason = measurementError; return null; });
       let proof = await measure();
       // Only a missing measurement can be retried. Keep the original PID, launch window and parent.
@@ -3155,7 +3158,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!current) return;
       if (!proof || proof.pid !== shell.pid || !Number.isFinite(proof.pidStartedAt) ||
           current.pidStartedAt != null && current.pidStartedAt !== proof.pidStartedAt) return explain(reason);
-      (r.shellStops ??= new Map()).set(m.id, { ...proof, shell, ...(nativeMaven && { build: { cwd, temp, startedAt: m.at } }) });
+      (r.shellStops ??= new Map()).set(m.id, { ...proof, shell, ...(nativeMaven && { build: { cwd, temp, sentDir, startedAt: m.at } }) });
       const canStop = shellStatus(readTail(shell.statusFile, 4096))?.status === 'running';
       m.tool = { ...m.tool, bgShell: { ...current, canStop, checkingStop: !canStop, pidStartedAt: proof.pidStartedAt, verifiedAt: canStop ? Date.now() : null,
         stopReason: canStop ? undefined : 'Проверяем, появился ли статус выполнения команды.' } };
@@ -3270,7 +3273,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       let buildProgress = sh.buildProgress;
       if (proof?.build && !reused && proof.pid === sh.pid && proof.shell.command === sh.command &&
           (verifiedAt && proof.pidStartedAt === birth || state && proof.build.cursor)) {
-        const observed = observeBuildLog(sh.command, { cwd: proof.build.cwd, temp: proof.build.temp, home: os.homedir(),
+        const observed = observeBuildLog(proof.buildCommand ?? sh.command, { cwd: proof.build.cwd, temp: proof.build.temp, sentDir: proof.build.sentDir, home: os.homedir(),
           startedAt: proof.build.startedAt, now: Date.now() }, proof.build.cursor);
         if (observed) {
           proof.build.cursor = observed.cursor;

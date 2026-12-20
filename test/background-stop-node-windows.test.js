@@ -231,13 +231,10 @@ async function startMaven(t, { log, fork, wrapper, foreign, acp, shared } = {}) 
   return { parent, shell, at, cwd, launcher, forkPid: () => pidFrom('fork-pid'), logfile, nativeMaven: true, ...(shared && { temp: cwd }) };
 }
 
-for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', 'idle-wrong-args']) test('Windows native ACP Maven progress and stop: ' + mode, windows, async t => {
+for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', 'idle-cd', 'idle-sent', 'idle-wrong-sent', 'idle-wrong-args']) test('Windows native ACP Maven progress and stop: ' + mode, windows, async t => {
   const idle = mode.startsWith('idle');
   const wrapped = mode.startsWith('idle-');
   const { cwd, command: original } = await startMaven(t, { acp: true, log: 2 });
-  const command = idle ? '"' + path.join(cwd, 'maven', 'bin', 'mvn.cmd') + '" -o clean verify ' +
-    (mode === 'idle-log' ? '-l verify-user-recovery-4.log' : '> verify-candidate.log 2>&1')
-    : mode === 'project' ? 'mvn -o clean verify > .mvn-verify.log 2>&1' : original;
   const shim = path.join(cwd, 'fixture.cmd');
   const peer = path.join(cwd, 'cli.js');
   const entry = path.join(cwd, 'cli-entry.js');
@@ -254,6 +251,24 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
   fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
   const config = path.join(cwd, 'user.json');
   fs.writeFileSync(config, '{}');
+  const h = await startTestServer({ agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
+    transport: 'acp', cliEntry: wrapped ? entry : peer, nodeArgs: ['--max-old-space-size=512'],
+    isolatedHome: true, modelsDiscovery: null, userSettingsPath: config } } });
+  t.after(async () => {
+    fs.writeFileSync(path.join(cwd, 'finish'), '');
+    await h.close();
+    rmrf(cwd);
+  });
+  const session = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd });
+  assert.equal(session.status, 200);
+  const base = '/api/sessions/' + session.body.id;
+  const sentLog = path.join(h.dataDir, 'runs', mode === 'idle-wrong-sent' ? 'other' : session.body.id, 'sent', 'build.log');
+  if (mode === 'idle-wrong-sent') fs.mkdirSync(path.dirname(sentLog), { recursive: true });
+  const mvn = '"' + path.join(cwd, 'maven', 'bin', 'mvn.cmd') + '"';
+  const command = mode.endsWith('-sent') ? mvn + ' verify -l "' + sentLog + '"'
+    : mode === 'idle-cd' ? 'cd /d "' + cwd + '" && ' + mvn + ' -o clean verify > "' + sentLog + '" 2>&1'
+    : idle ? mvn + ' -o clean verify ' + (mode === 'idle-log' ? '-l verify-user-recovery-4.log' : '> verify-candidate.log 2>&1')
+    : mode === 'project' ? 'mvn -o clean verify > .mvn-verify.log 2>&1' : original;
   fs.writeFileSync(peer, [
     'const fs=require("node:fs"), cp=require("node:child_process");',
     'const send = data => console.log(JSON.stringify({jsonrpc:"2.0", ...data}));',
@@ -281,17 +296,7 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
     idle ? '  },400);' : '  reply({stopReason:"end_turn"});',
     '});',
   ].join('\n'));
-  const h = await startTestServer({ agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
-    transport: 'acp', cliEntry: wrapped ? entry : peer, nodeArgs: ['--max-old-space-size=512'],
-    isolatedHome: true, modelsDiscovery: null, userSettingsPath: config } } });
-  t.after(async () => {
-    fs.writeFileSync(path.join(cwd, 'finish'), '');
-    await h.close();
-    rmrf(cwd);
-  });
-  const session = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd, prompt: 'Run the local check' });
-  assert.equal(session.status, 200);
-  const base = '/api/sessions/' + session.body.id;
+  assert.equal((await h.api('POST', base + '/messages', { text: 'Run the local check' })).status, 200);
   const card = async () => (await h.api('GET', base + '/messages')).body.find(m => m.tool?.bgShell);
   const initial = await waitFor(async () => {
     const row = await card();
@@ -299,8 +304,9 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
   }, { timeout: 18000 });
   const shell = initial.tool.bgShell;
   if (idle) assert.ok((await h.api('GET', base + '/messages')).body.some(m => m.kind === 'system' && m.text.includes('Агент продолжил сам')));
-  if (mode === 'idle-wrong-args') {
+  if (mode.startsWith('idle-wrong-')) {
     assert.equal(shell.canStop, false);
+    if (mode === 'idle-wrong-sent') assert.match(shell.stopReason, /форма локальной команды Maven/);
     assert.equal((await h.api('POST', base + '/background/' + initial.id + '/stop', {})).status, 409);
     return;
   }
@@ -352,6 +358,8 @@ for (const options of [{ log: 2, fork: true, wrapper: true }, { log: 1, fork: tr
     assert.match(reason, /владелец/);
     if (options.log === 2) {
       for (const command of [
+        'cd /d "' + path.dirname(run.cwd) + '" && ' + run.shell.command,
+        'cd /d "' + run.cwd + '" && ' + run.shell.command + ' && echo skip',
         run.shell.command + ' & echo unexpected',
         run.shell.command.replace('findstr /v', 'more /v'),
         run.shell.command.replace(' -o ', ' '),

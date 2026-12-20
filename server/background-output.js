@@ -25,12 +25,12 @@ function localAbsolute(value) {
   return typeof value === 'string' && (process.platform === 'win32' ? /^[a-z]:[/\\]/i.test(value) : /^\/(?!\/)/.test(value));
 }
 
-function logPath(command, cwd, home, temp) {
+function logPath(command, cwd, home, temp, sentDir) {
   if (typeof command !== 'string' || command.length > 4096 || /[\x00-\x08\x0a-\x1f\x60\x7f^!]/.test(command)) return null;
   const redirect = /^[ \t]*([^<>|&]+?)>[ \t]*(?:"([^"]+)"|([^ \t"<>&|]+))(?=[ \t]|$)(?:[ \t]+2>&1)?(.*)$/.exec(command);
   const option = !redirect && mavenFileLog(command);
   if (!redirect && !option) return null;
-  const [, invocation, quoted, bare, suffix] = redirect ?? [null, option.invocation, option.name, null, ''];
+  const [, invocation, quoted, bare, suffix] = redirect ?? [null, option.invocation, option.file, null, ''];
   const prefix = invocation.trim().replace(/([ \t])(-D[\w.-]+=)"([^"]+)"/gu, '$1"$2$3"');
   if (prefix.includes('%')) return null;
   const words = prefix.match(/"[^"]+"|[^" \t]+/g) ?? [];
@@ -42,13 +42,17 @@ function logPath(command, cwd, home, temp) {
       !installed && !MAVEN.test(executable)) return null;
   const args = words.slice(1).map(unquote);
   const goal = args.pop();
-  if (goal === 'verify' && args.pop() !== 'clean' || !['test', 'verify', 'install'].includes(goal)) return null;
+  if (!['test', 'verify', 'install'].includes(goal)) return null;
+  const verifyOnly = goal === 'verify' && args.at(-1) !== 'clean';
+  if (goal === 'verify' && !verifyOnly) args.pop();
   for (let i = 0; i < args.length; i++) {
     if (OPTION.test(args[i]) || PROPERTY.test(args[i])) continue;
     if (!OPTION_VALUE.test(args[i]) || !/^[\p{L}\p{N}_.:/\\,+ -]+$/u.test(args[++i] ?? '')) return null;
   }
 
   const raw = quoted ?? bare;
+  const chatLog = localAbsolute(sentDir) && localAbsolute(raw) && path.dirname(raw) === sentDir && projectLogName(path.basename(raw));
+  if (verifyOnly && !chatLog) return null;
   const suffixMatch = suffix.trim() && FILTER_TAIL.exec(suffix);
   if (suffix.trim() && !suffixMatch) return null;
   const filterFile = suffixMatch && (suffixMatch[1] ?? suffixMatch[2]);
@@ -69,6 +73,7 @@ function logPath(command, cwd, home, temp) {
   const base = path.basename(file);
   if (!LOG_NAME.test(base) || DEVICE_NAME.test(base)) return null;
   const parent = pathKey(path.dirname(file));
+  if (chatLog && file === raw) return file;
   if (parent !== pathKey(path.resolve(home, '.gigacode', 'tmp')) &&
       parent !== pathKey(path.resolve(cwd, 'target'))) return null;
   return file;
@@ -162,8 +167,8 @@ function summarize(progress, raw) {
 }
 
 /** For a confirmed live process. Keep the returned cursor in memory for that process only. */
-export function observeBuildLog(command, { cwd, home, temp, startedAt, now }, prior) {
-  const file = logPath(command, cwd, home, temp);
+export function observeBuildLog(command, { cwd, home, temp, sentDir, startedAt, now }, prior) {
+  const file = logPath(command, cwd, home, temp, sentDir);
   if (!file || !Number.isFinite(startedAt) || !Number.isFinite(now) || now < startedAt) return null;
   const previous = prior?.startedAt === startedAt ? prior : null;
   if (previous?.lost) return { progress: previous.progress, cursor: previous };
