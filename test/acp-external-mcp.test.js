@@ -250,6 +250,7 @@ test('a lead that looked up the team but ended before dispatch gets one targeted
   }, { what: 'one team continuation', timeout: 8500 });
   assert.equal(completed.turnCount, 2);
   assert.ok(!completed.orchestrationPlan);
+  assert.equal(completed.incompleteReason, 'turn_incomplete');
   const msgs = (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body;
   assertTeamAssessment(msgs, 1);
   const follow = msgs.filter(m => m.kind === 'user' && m.from === 'harness');
@@ -257,6 +258,49 @@ test('a lead that looked up the team but ended before dispatch gets one targeted
   assert.match(follow[0].text, /submit_plan/);
   assert.match(follow[0].text, /plan_status/);
   assert.equal(msgs.filter(m => m.kind === 'user' && m.from === 'user').length, 1);
+});
+
+test('shared folder: a shell survey does not complete an assessed team assignment', async t => {
+  const { h, state, lead } = await routedFixture(t, {
+    prompt: 'Check the selected sources. #local-permission #end-turn\n#fixture-choose-team',
+  });
+  const owner = await waitFor(async () => {
+    const s = (await state()).find(s => s.id === lead.id);
+    return s.status === 'idle' && !s.turnClosing && !s.queued && s;
+  });
+  const messages = (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body;
+  assertTeamAssessment(messages, 1);
+  assert.equal(messages.filter(m => m.tool?.name === 'run_shell_command' && m.tool.status === 'ok').length, 1);
+  assert.equal(owner.turnCount, 2);
+  assert.equal(owner.incompleteTurn, 2);
+  assert.equal(owner.incompleteReason, 'turn_incomplete');
+  assert.match(messages.find(m => m.kind === 'user' && m.from === 'harness').text, /submit_plan/);
+  assert.ok(messages.some(m => m.kind === 'system' && /исполнители не запущены/i.test(m.text)));
+});
+
+test('a shared team lead cannot edit a common template instead of dispatching independent work', async t => {
+  const { h, lead, call, root } = await routedFixture(t, {
+    prompt: 'Document each component. #local-permission #disabled-editor #end-turn\n#fixture-choose-team',
+  });
+  const messages = (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body;
+  assertTeamAssessment(messages, 1);
+  const edit = messages.find(m => m.tool?.name === 'write_file')?.tool;
+  assert.ok(edit && !edit.autoApproved);
+  assert.match(edit.output, /submit_plan/);
+  const write = await call('workspace_ops', { action: 'write', zone: 'workspace', path: 'template.md', text: 'wrong' });
+  assert.equal(write.body.execution, 'not_executed');
+  assert.match(write.body.hint, /submit_plan/);
+  assert.ok(!fs.existsSync(path.join(root, 'template.md')));
+});
+
+test('a shared local edit remains a single turn after a command', async t => {
+  const { lead, state } = await routedFixture(t, {
+    prompt: 'Inspect one local file. #local-permission #end-turn\n#fixture-choose-local',
+  });
+  const owner = (await state()).find(s => s.id === lead.id);
+  assert.equal(owner.workRoute.executionMode, 'solo');
+  assert.equal(owner.turnCount, 1);
+  assert.equal(owner.incompleteReason, undefined);
 });
 
 test('a direct full access ACP helper keeps its shell in a new worktree without a plan', async t => {

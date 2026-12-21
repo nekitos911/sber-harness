@@ -762,6 +762,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 
   const planning = () => config.orchestration?.strategy === 'plan';
   const teamLead = s => !s.parentId && s.role === 'coordinator' && s.workRoute?.executionMode === 'team';
+  const dispatchHint = 'Командная работа выбрана. До правок передай независимые части исполнителям через submit_plan и проверь запуск через plan_status. Не подменяй работу по проектам общей правкой.';
+  function needsSharedPlan(s) {
+    return s.atRoot && teamLead(s) && !s.workflow && !s.orchestrationPlan && !s.workRoute.planId &&
+      !s.workRoute.assessmentPending && (s.workRoute.batch ||
+        s.workAssessment?.turn === s.turnCount && s.workAssessment.finding === 'independent_parts' ||
+        rt.get(s.id)?.lastItems?.some(item => item.followThrough?.dispatch)) &&
+      hooks.workspaceToolAllowed?.(s, 'submit_plan');
+  }
   // A regular coordinator in a project keeps the mode selected for that chat.
   // Assigned workflows and reviews keep their own policy.
   // Adaptive local edits may acquire an actual plan without changing the
@@ -1217,6 +1225,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const current = find(s.id);
       if (!current || current.agent !== s.agent || current.cwd !== s.cwd || current.routingId !== s.routingId ||
           current.workspaceId !== s.workspaceId || !rootToolsFor(current).includes(name)) return false;
+      // The ACP connection can predate assess_work. Check the current decision at use time.
+      if (ROOT_EDITORS.includes(name) && needsSharedPlan(current)) return false;
       const selected = current.workRoute?.workspaceIds;
       return files.every(file => insidePath(store.dataDir, file) ? !!scratchRoot(file) : !db.workspaces.some(w =>
         w.kind !== 'root' && w.path && insidePath(w.path, file) &&
@@ -2202,6 +2212,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ? 'Команда отклонена. Изменять или обходить политику запуска нельзя. Продолжай разрешённые шаги без изменения политики.'
           : ev.external
           ? 'Harness не разрешил вызов внешнего инструмента. Проверьте доступ к сервису в меню MCP этого чата.'
+          : editor && needsSharedPlan(s) ? dispatchHint
           : shared && areas ? sharedWriteHint
           : (editor ? 'Редактор не получил разрешение на запись.' : 'Harness не подтвердил разрешение на вызов инструмента.') +
             (areas ? ' Сверь доступные области через workspace_ops(action="areas").' : '');
@@ -3836,14 +3847,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const sig = review ? 'review:' + s.planProgress.revision + ':' + s.planProgress.updatedAt : open.join('\n');
     // Discovery is not dispatch. Give the same coordinator one chance to
     // finish a requested split, without inventing steps or replaying calls.
-    const dispatch = !prior && teamLead(s) && fullTeamAccess(s) && !s.orchestrationPlan && !s.workRoute.planId &&
-      !r.cur?.unsettledStep && !r.stopRequested && !s.stopping && !db.runtimePaused && !s.shellWakes?.length &&
-      r.lastItems?.some(item => item.from === 'user' && !item.answerTo && !item.agentMessage && item.requestText) &&
+    const waitingForPlan = teamLead(s) && (fullTeamAccess(s) || needsSharedPlan(s)) && !s.orchestrationPlan && !s.workRoute.planId &&
+      !r.stopRequested && !s.stopping && !db.runtimePaused && !s.shellWakes?.length &&
       hooks.workspaceToolAllowed?.(s, 'submit_plan') &&
-      (s.workRoute.batch || actions.some(tool => /^(?:mcp__harness__|harness\.)(?:workspace_list|plan_status|submit_plan|assess_work)$/.test(tool.name))) &&
-      !actions.some(tool => tool.status === 'ok' && (ROOT_EDITORS.includes(tool.name) || mutationTool(tool) ||
-        tool.name === 'run_shell_command' || ['write', 'export', 'save_result'].includes(tool.input?.action))) &&
       !api.children(s.id).some(child => !child.archived && !db.closedTeamPlans?.[child.plan?.planId]);
+    const dispatch = waitingForPlan && !prior &&
+      r.lastItems?.some(item => item.from === 'user' && !item.answerTo && !item.agentMessage && item.requestText) &&
+      (s.workRoute.batch || s.workAssessment?.turn === s.turnCount && s.workAssessment.finding === 'independent_parts' ||
+        actions.some(tool => /^(?:mcp__harness__|harness\.)(?:workspace_list|plan_status|submit_plan|assess_work)$/.test(tool.name)));
+    const missingDispatch = dispatch || waitingForPlan && prior?.dispatch;
     const record = db.nativeWorkflows?.[s.id];
     const mandatoryVerify = flow?.phase === 'implementing' && record?.automaticVerify && !s.parentId && !s.plan;
     const report = !s.planConversation && (!r.flags.communicated || r.cur?.reportCorrection) && !s.workerMcpRequest && !r.lastItems?.some(item => item.agentMessage?.subtype === 'info') &&
@@ -3872,7 +3884,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !actions.some(tool => tool.bgShell || tool.stillRunning || tool.unconfirmed || ['running', 'unknown'].includes(tool.status)) &&
       !api.children(s.id).some(child => !child.archived && (child.status === 'running' || child.queued || child.executionQueued || child.turnClosing))
       ? stage : null;
-    if (!open.length && !checks.length && !report && !review && !dispatch && !workflowStep) return false;
+    if (!open.length && !checks.length && !report && !review && !missingDispatch && !workflowStep) return false;
+    if (missingDispatch && !workflowStep && (prior?.dispatch || !cleanWorkflowResult || r.cur?.unsettledStep ||
+        res.untrackedSideEffect || res.error || res.permissionRejected || res.workspaceDenied || res.cancelUnsettled ||
+        actions.some(tool => unfinishedEffect(tool) || tool.status === 'unknown' || tool.bgShell || tool.timedOut ||
+          mutationTool(tool) || ROOT_EDITORS.includes(tool.name) || ['write', 'export', 'save_result', 'replace', 'remove'].includes(tool.input?.action)) ||
+        !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false)) {
+      s.incompleteTurn = s.turnCount;
+      s.incompleteReason = 'turn_incomplete';
+      const text = 'Исполнители не запущены. Координатор не передал план. Проверьте уже выполненные действия перед продолжением.';
+      addMessage(s, { kind: 'system', text });
+      hooks.notify?.({ kind: 'escalation', sessionId: s.id, taskId: s.taskId ?? null, text, actions: ['open'] });
+      return false;
+    }
     if (!s.parentId && !s.plan) {
       const last = store.messages(s.id).findLast(m => m.turn === s.turnCount &&
         (m.kind === 'assistant' || m.tool && !TODO_TOOL.test(m.tool.name)));
@@ -3956,7 +3980,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       workflowStep === 'workflow_prepare' && s.workflow?.automaticSdd?.external &&
         'Установи точный внешний репозиторий, ревизию и change из поручения. Сверь каждую указанную цель отдельно. При needsChange сообщи, какую привязку ещё нужно подтвердить. Не подставляй одноимённый change из другого дерева или ревизии.',
       workflowStep === 'workflow_begin_verify' && 'Запусти workflow_begin_verify на точном финальном снимке, даже если правки не потребовались. Дождись принятого независимого ревью и обязательной проверки. Если запуск заблокирован, сообщи причину и остаток.',
-      !workflowStep && dispatch && 'Исполнители ещё не запущены. Сверь plan_status. Распредели оставшиеся независимые части через submit_plan и проверь запуск через plan_status. Выполни техническую подготовку сам. Не повторяй сделанное.',
+      !workflowStep && dispatch && 'Исполнители ещё не запущены. Сверь plan_status и уже собранные сведения. Передай оставшиеся независимые части разным исполнителям в одном submit_plan и проверь запуск через plan_status. Не повторяй предыдущие команды, правки и публикации. При невозможности запуска укажи причину.',
       checkpoint && checkpoint.files > 0 && r.cur?.turnLimit &&
         `Достигнут лимит запросов модели. В этой попытке зарегистрировано файлов — ${checkpoint.files}. Сверь уже сохранённое через workspace_ops, используй list_results для прежних ответов. Продолжи со следующей незакрытой части.`,
       review, open.length && `В твоём плане не закрыты пункты: ${list}.`,
@@ -6447,7 +6471,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return;
     }
     const workspaceRefusal = ['editor', 'workspace'].includes(r.cur.refusal);
-    const hint = workspaceRefusal && !hooks.workspaceToolAllowed?.(s, 'workspace_ops')
+    const hint = workspaceRefusal && needsSharedPlan(s) ? dispatchHint
+      : workspaceRefusal && !hooks.workspaceToolAllowed?.(s, 'workspace_ops')
       ? 'Не повторяй отклонённое действие. Сверь доступные инструменты и сообщи, что осталось недоступным.'
       : workspaceRefusal && s.atRoot
       ? 'Не повторяй отклонённый вызов и не обходи ограничения. ' + scratchHint + ' Для файла проекта сверь назначенную область. Если нет доступа, сообщи об ограничении.'
@@ -7185,6 +7210,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return false;
     },
     rootToolsFor, fullTeamAccess, directProjectAccess, projectTeam, skipTests,
+    pendingDispatch: s => needsSharedPlan(s) ? dispatchHint : null,
     attachedZip(actor, file) {
       const owner = actor.parentId && fullTeamAccess(actor) ? find(actor.parentId) : actor;
       if (!owner || !acceptsChatFiles(owner) || !chatAccess(owner).trusted || api.peerTurn(actor.id)) fail(403, 'Вложения недоступны для этого хода.');
@@ -7235,7 +7261,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (current && !current.remindedTeam && teamLead(s) && !s.orchestrationPlan && !s.workRoute?.planId &&
           !s.investigationOnly && !planning() && !s.openQuestionCount && hooks.workspaceToolAllowed?.(s, 'submit_plan')) {
         current.remindedTeam = true;
-        return 'Командный план ещё не принят. Сверь plan_status и workspace_list. Для независимых результатов используй один submit_plan до их обработки.';
+        return dispatchHint;
       }
       if (!current || !s.planProgress?.needsReview || current.advisedPlan === s.planProgress ||
           !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false) return;

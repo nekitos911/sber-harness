@@ -32,6 +32,7 @@ test('the capability hint depends only on access and publishes no connection nam
     permission: name => ({ available: allowed.has(name) }) };
   const hint = capabilityHint(access);
   assert.match(hint, /tool_search.*описани.*област/);
+  assert.match(hint, /версию в каждом проекте.*параметр.*документации.*без кода, путей и внутренних имён/);
   assert.doesNotMatch(hint, /docs-local|code_index|disabled|unsafe/);
   allowed.delete('docs-local');
   assert.equal(capabilityHint(access), hint);

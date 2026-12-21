@@ -27,6 +27,17 @@ test('общая папка принимает чтение по полному 
   const file = path.join(project, 'README.md');
   const read = await run(actor, { action: 'read', path: file, if_read: 'new' });
   assert.match(read.content, /line 1/);
+  const search = path => run(actor, { action: 'search', zone: 'workspace', path, text: 'line 1' });
+  for (const dir of ['project', project]) {
+    await assert.rejects(search(dir), error => {
+      assert.equal(error.details.code, 'ADMISSION_REJECTED');
+      assert.equal(error.details.execution, 'not_executed');
+      assert.match(error.details.hint, /list/);
+      return true;
+    });
+  }
+  assert.ok((await search(file)).matches.length);
+  await assert.rejects(search(other), { status: 403 });
   assert.equal((await run(actor, { action: 'read', path: 'project/README.md', if_read: read.readId })).unchanged, true);
   for (const dir of ['project', project]) {
     assert.match((await run(actor, { action: 'git_status', path: dir })).stdout, /^## develop/);

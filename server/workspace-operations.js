@@ -172,8 +172,14 @@ export function nativeWritePath(root, input) {
   return path.join(root, ...parts);
 }
 
-function opened(root, relative, mode, perform) {
+function opened(root, relative, mode, perform, action) {
   const item = locate(root, relative);
+  if (action === 'search' && item.st.isDirectory()) {
+    throw Object.assign(new Error('Для поиска в тексте нужен файл. В path указана папка.'), { status: 400, details: {
+      tool: 'workspace_ops', code: 'ADMISSION_REJECTED', execution: 'not_executed', retry: 'after_correction',
+      hint: 'Вызовите workspace_ops с action="list" для папки, затем search с путём конкретного файла.',
+    } });
+  }
   ordinaryFile(item.st);
   const fd = fs.openSync(item.abs, mode | (fs.constants.O_NOFOLLOW || 0));
   try {
@@ -309,7 +315,7 @@ function outputOperation(area, args, dataDir, actor) {
     fail(403, 'Ревьюеру доступны только принятые результаты его зависимостей.');
   }
   const read = rel => {
-    const bytes = opened(root, rel, fs.constants.O_RDONLY, bytesOf);
+    const bytes = opened(root, rel, fs.constants.O_RDONLY, bytesOf, action);
     if (area.evidence && area.evidence.get(rel) !== hash(bytes)) fail(409, 'Проверяемый файл изменился после приёмки.');
     return bytes;
   };
@@ -557,6 +563,12 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     if (args.zone === undefined && typeof args.path === 'string' && path.isAbsolute(args.path) &&
         insidePath(areas.temp, args.path) && ['stat', 'list', 'read', 'search', 'write', 'keep'].includes(args.action)) {
       return operate(actor, { ...args, zone: 'temp', path: path.relative(areas.temp, args.path) }, stillAuthorized);
+    }
+    if (actor.atRoot && zone === 'workspace' && ['write', 'mkdir', 'remove', 'copy'].includes(args.action)) {
+      const hint = sessions?.pendingDispatch?.(actor);
+      if (hint) throw Object.assign(new Error('Для правки нужен принятый план команды.'), { status: 409, details: {
+        tool: 'workspace_ops', code: 'ADMISSION_REJECTED', execution: 'not_executed', retry: 'after_correction', hint,
+      } });
     }
     if (args.action === 'areas') {
       const output = outputFolders?.access(actor, context.write);
@@ -808,7 +820,7 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
           ...(args.offset != null || args.limit != null ? [args.offset, args.limit] : [])]));
         if (args.if_read === readId) return { unchanged: true, version };
         return { ...page(bytes.toString(encoding), args), version, readId };
-      });
+      }, action);
     }
     // Validate the entire target and the existing ancestors first. A missing
     // parent is not a separate grant to create directories in the project.

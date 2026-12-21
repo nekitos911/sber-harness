@@ -33,7 +33,10 @@ test('Auto evaluates ambiguous work once, RU and EN questions stay direct, Plan 
   assert.equal(owner.workRoute.assessmentPending, true);
   const assess = finding => call(owner.id, 'assess_work', { finding });
   assert.equal((await assess('arbitrary')).status, 400);
-  assert.equal((await assess('independent_parts')).body.executionMode, 'team');
+  const team = (await assess('independent_parts')).body;
+  assert.equal(team.executionMode, 'team');
+  assert.equal(team.nextAction, 'submit_plan');
+  assert.match(team.hint, /workspace_list.*разным исполнителям.*plan_status/);
   assert.equal((await assess('independent_parts')).status, 200);
   assert.equal((await assess('answer')).status, 409);
   const local = await open('Fix the typo in README.md', repo);

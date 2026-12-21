@@ -4793,7 +4793,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workspace_ops',
-      description: 'With full access use absolute paths without folder prompts. areas shows roots and scoped Git write guidance. For an existing assigned file use stat or read for version, then write with that version and the same workspace-relative path. write creates parents. For one exact edit use replace in output with find, text and destination version from stat. read and search are paged by default. Continue only when needed at nextOffset. For large MCP replies use list_results then save_result with message_id and path. For a terminal worker of this plan provide source_node and source_attempt to both calls. To recover a declared untracked report from its worktree, use export with these fields and path. Recovery never certifies a new call. For an attached ZIP use zip_list (text filters names), zip_read (entry), zip_extract (new temp directory). No shell needed. Use copy within output, export from temp, artifact_copy from accepted source_node. verify_files checks a folder. Use write and keep in temp for handoff. Project files need no keep. Remove only own temp files.',
+      description: 'With full access use absolute paths without folder prompts. areas shows roots and scoped Git write guidance. For an existing assigned file use stat or read for version, then write with that version and the same workspace-relative path. write creates parents. For one exact edit use replace in output with find, text and destination version from stat. read and search take a single file, never a directory. Use list for folders. search matches literal text. Continue only when needed at nextOffset. For large MCP replies use list_results then save_result with message_id and path. For a terminal worker of this plan provide source_node and source_attempt to both calls. To recover a declared untracked report from its worktree, use export with these fields and path. Recovery never certifies a new call. For an attached ZIP use zip_list (text filters names), zip_read (entry), zip_extract (new temp directory). No shell needed. Use copy within output, export from temp, artifact_copy from accepted source_node. verify_files checks a folder. Use write and keep in temp for handoff. Project files need no keep. Remove only own temp files.',
       inputSchema: obj({ action: str('operation', { enum: ['areas', 'list', 'stat', 'read', 'search', 'git_status', 'write', 'copy', 'replace', 'mkdir', 'keep', 'artifact_read', 'artifact_list', 'artifact_copy', 'remove', 'check_start', 'check_status', 'check_wait', 'request_output', 'export', 'verify_files', 'list_results', 'save_result', 'zip_list', 'zip_read', 'zip_extract'] }),
         entry: str('zip_read: exact entry name returned by zip_list'),
         find: str('replace: exact unique text fragment', { minLength: 1 }),
@@ -5239,7 +5239,12 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         source_message_id: str('exact current user message ID'), action: str('relationship to prior work', { enum: ['new', 'continue', 'rework', 'clarify'] }),
         target_session_id: str('For continue or rework omit to stay in this chat. A different exact candidate ID only proposes a user choice.'),
         delegation: str('Set solo only when the current request explicitly rules out delegating the work', { enum: ['solo'] }) }, ['finding']), additionalProperties: false },
-      run: (args, caller, scoped, stillAuthorized) => routing.assess(caller, args.finding, args, stillAuthorized),
+      run: async (args, caller, scoped, stillAuthorized) => {
+        const result = await routing.assess(caller, args.finding, args, stillAuthorized);
+        if (result.executionMode !== 'team' || result.state !== 'ready' || result.planId || caller.orchestrationPlan ||
+            nativeLead(caller) || !toolAllowed('submit_plan', caller)) return result;
+        return { ...result, nextAction: 'submit_plan', hint: teamPlanGuide(caller, false) };
+      },
     },
     {
       name: 'submit_plan',
