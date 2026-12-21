@@ -205,6 +205,7 @@ export function WorkerCloseNotice({ session: s, hasDraft }: { session: Session; 
       : hasDraft ? 'Вкладка с черновиком останется открытой'
       : s.workerAutoClosed ? s.sidebarHidden ? 'Чат скрыт из списка' : 'Вкладка осталась открытой'
       : s.workerClosesAt ? <>Автозакрытие через <strong role="timer">{Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}</strong></>
+      : s.plan ? 'Автозакрытие через 2 мин после приёмки шага или завершения плана'
       : 'Автозакрытие через 2 мин после успешного отчёта'}</span>
     <Button size="sm" busy={busy} tip={tip} onClick={() => void toggleWorkerKeep(s)}>
       {s.workerKeepOpen ? 'Включить автозакрытие' : 'Оставить'}

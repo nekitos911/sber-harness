@@ -10,9 +10,10 @@ export function managedWorkerChat(s) {
 }
 
 // Taskless workers are also marked persistent when a plan only needs a reader in the owner's checkout.
-export function keepsWorkerOpen(s, find) {
+export function keepsWorkerOpen(s, find, assignment) {
   if (s.workerKeepOpen != null) return s.workerKeepOpen;
   if (!s.persistent) return false;
+  if (assignment && s.plan?.access === 'write' && s.inWorktree) return false;
   if (s.taskId || s.placement !== 'current' || s.plan?.access !== 'read') return true;
   const owner = find(s.parentId);
   return !owner?.cwd || !s.cwd || owner.workspaceId !== s.workspaceId ||
@@ -25,21 +26,28 @@ export function workerVisibility({ db, config, find, busy, changed }) {
   const timers = new Map();
   const keepFinished = () => config.orchestration?.showFinishedSubagents ?? config.orchestration?.subagentRetention === 'keep';
   function settled(s) {
-    if (!managedWorkerChat(s) || keepFinished() || keepsWorkerOpen(s, find) || s.pinnedAt ||
-        !['done', 'idle'].includes(s.status) || s.report?.status !== 'done' ||
-        s.report.turn != null && s.report.turn !== s.turnCount ||
-        s.report.verdict && s.report.verdict !== 'APPROVED' || s.askedParent || s.awaitedBy ||
+    if (!managedWorkerChat(s) || keepFinished() || s.pinnedAt || s.askedParent || s.awaitedBy ||
+        s.report?.turn != null && s.report.turn !== s.turnCount ||
         s.stopping || s.turnClosing || s.pid || s.waitingFor || s.openQuestionCount || s.pendingQuestion ||
         s.deferredQuestionCount || s.queued || s.queue?.length || s.bgShells?.length || s.shellWakes?.length ||
         s.interrupted || s.acpRecovery || s.startBlocked || s.reconciliation || s.startRetryAt || s.revive?.due ||
         s.workerLiveness && s.workerLiveness.state !== 'settled' ||
         s.workerMcpRequest || db.acpInFlight?.[s.id] || db.headlessInFlight?.[s.id] || db.steerInFlight?.[s.id] ||
         busy(s) || !find(s.parentId)) return false;
-    if (!s.plan) return true;
+    const assignment = s.plan && s.taskId && db.tasks.find(t => t.id === s.taskId && t.planAssignment);
+    if (keepsWorkerOpen(s, find, assignment)) return false;
+    const success = ['done', 'idle'].includes(s.status) && s.report?.status === 'done' &&
+      (!s.report.verdict || s.report.verdict === 'APPROVED');
+    if (!s.plan) return success;
     const plan = db.orchestrationPlans?.[s.plan.planId];
     const node = plan?.nodes.find(n => n.id === s.plan.nodeId);
-    return plan?.owner === s.parentId && node?.state === 'accepted' && !node.unknown && !node.recovery &&
-      node.sessionId === s.id && node.attemptId === s.plan.attemptId;
+    if (plan?.owner !== s.parentId || !node || node.unknown || node.recovery || node.clarification ||
+        node.sessionId !== s.id || node.attemptId !== s.plan.attemptId) return false;
+    if (node.state === 'accepted') return success;
+    // Keep an unsuccessful attempt visible until its outcome belongs to the parent's completed plan.
+    return !!(assignment && plan.settledAt && ['failed', 'blocked', 'cancelled'].includes(node.state) &&
+      ['failed', 'idle', 'done', 'stopped'].includes(s.status) && s.finishedAt &&
+      (s.turnStartedAt ?? s.finishedAt) <= plan.settledAt);
   }
   function cancel(s) {
     clearTimeout(timers.get(s.id));
@@ -84,7 +92,7 @@ export function workerVisibility({ db, config, find, busy, changed }) {
     sync,
     restore() {
       for (const s of db.sessions) {
-        if (s.workerClosesAt || s.workerAutoClosed || (s.plan?.access === 'read' && s.report?.status === 'done')) sync(s);
+        if (s.workerClosesAt || s.workerAutoClosed || s.plan && (s.report || s.finishedAt)) sync(s);
       }
     },
     close() { for (const timer of timers.values()) clearTimeout(timer); timers.clear(); },

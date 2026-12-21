@@ -154,6 +154,41 @@ test('a taskless plan reader sharing its owner checkout closes after acceptance,
   }
 });
 
+test('isolated plan workers close after acceptance or settled failure without losing reports or closing a live chat', async t => {
+  const { sessions, store, create } = fixture(t, 1);
+  const lead = await create(undefined, { role: 'coordinator' });
+  const nodes = [];
+  const plan = { id: 'group', owner: lead.id, nodes };
+  store.db.orchestrationPlans = { group: plan };
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  for (const id of ['accepted', 'failed', 'blocked', 'question', 'kept', 'later']) {
+    const taskId = 'assignment_' + id;
+    store.db.tasks.push({ id: taskId, planAssignment: { branchKey: id } });
+    const state = id === 'accepted' ? id : id === 'failed' ? id : 'blocked';
+    nodes.push({ id, state, sessionId: id, attemptId: id });
+    store.db.sessions.push({ id, kind: 'chat', agent: 'mock', parentId: lead.id, role: 'worker',
+      taskId, placement: 'new-top-level', inWorktree: true, persistent: true, queue: [], turnCount: 1,
+      finishedAt: Date.now(), status: id === 'failed' ? 'failed' : 'idle',
+      report: { status: id === 'failed' ? 'failed' : 'done', turn: 1, at: Date.now() },
+      plan: { planId: plan.id, access: 'write', nodeId: id, attemptId: id },
+      ...(id === 'question' && { openQuestionCount: 1 }), ...(id === 'kept' && { workerKeepOpen: true }) });
+    sessions.update(id, {});
+  }
+  assert.ok(sessions.get('accepted').workerClosesAt);
+  assert.ok(!sessions.get('failed').workerClosesAt);
+  plan.settledAt = Date.now();
+  sessions.update(lead.id, { orchestrationPlan: { ...plan } });
+  assert.equal(sessions.get('failed').workerClosesAt, Date.now() + 120000);
+  sessions.update('later', { status: 'running', turnCount: 2 });
+  t.mock.timers.tick(120000);
+  for (const id of ['accepted', 'failed', 'blocked']) {
+    assert.equal(sessions.get(id).sidebarHidden, true, id);
+    assert.ok(!sessions.get(id).archived);
+    assert.ok(sessions.get(id).report);
+  }
+  for (const id of ['kept', 'question', 'later']) assert.ok(!sessions.get(id).sidebarHidden, id);
+});
+
 test('a dedicated service worker stays open by default while a helper can be kept for later', async t => {
   const { sessions, create } = fixture(t, 1);
   const lead = await create(undefined, { role: 'solo' });

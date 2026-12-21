@@ -220,6 +220,47 @@ test('a shared-folder plan pins an isolated writer to the fetched project base a
   assert.equal(suggest.body.key, 'PROJ-960');
 });
 
+test('a shared-folder PR writer starts at the verified source tip, never the default or a stale checkout', async t => {
+  const { repo, origin, initial, latest } = staleRepo(t);
+  const root = path.dirname(repo);
+  gitIn(origin, 'switch', '-qc', 'feature/contracts');
+  fs.writeFileSync(path.join(origin, 'api.yaml'), 'openapi: 3.0.3\n');
+  gitIn(origin, 'add', 'api.yaml');
+  gitIn(origin, 'commit', '-qm', 'API contract');
+  const head = gitIn(origin, 'rev-parse', 'HEAD');
+  gitIn(origin, 'update-ref', 'refs/pull/42/head', head);
+  const h = await startTestServer({ workspaces: { root, repos: [repo] } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const workspaceId = (await state()).workspaces.find(ws => ws.path === repo).id;
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    prompt: 'Document the selected pull requests. #hang 60000' });
+  const submit = (index, branch, extra = {}) => h.api('POST', '/api/agent/submit_plan', { scopeFromNodes: true,
+    nodes: [{ id: 'dev', workspaceId, sourcePull: { index, branch }, goal: 'Write #fail',
+      acceptance: ['Done'], access: 'write', writePaths: ['GUIDE.md'], ...extra }] }, { 'x-harness-session': lead.id });
+  const trees = () => gitIn(repo, 'worktree', 'list', '--porcelain');
+  const before = trees();
+  const fetchHead = path.join(repo, '.git', 'FETCH_HEAD');
+  fs.writeFileSync(fetchHead, 'other work');
+  assert.equal((await submit(42, 'feature/contracts', { baseRevision: initial })).status, 400);
+  assert.equal((await submit(42, 'feature/contracts', { access: 'read' })).status, 400);
+  assert.equal((await submit(42, 'bad..branch')).status, 400);
+  assert.equal((await submit(42, 'develop')).status, 409);
+  assert.equal((await submit(41, 'feature/contracts')).status, 409);
+  assert.equal(trees(), before);
+  const accepted = await submit(42, 'feature/contracts');
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  assert.deepEqual(accepted.body.nodes[0].sourcePull, { index: 42, branch: 'feature/contracts' });
+  assert.equal(accepted.body.nodes[0].baseRevision, head);
+  const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === lead.id && s.plan));
+  assert.equal(gitIn(worker.cwd, 'rev-parse', 'HEAD'), head);
+  assert.notEqual(head, latest);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  assert.equal(gitIn(repo, 'rev-parse', 'origin/develop'), initial);
+  assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'other work');
+  assert.equal(fs.readFileSync(path.join(worker.cwd, 'api.yaml'), 'utf8').trim(), 'openapi: 3.0.3');
+});
+
 test('a plan can use a separate user-selected implementation commit without refreshing it to the newer remote', async t => {
   const { repo, initial } = staleRepo(t);
   const root = path.dirname(repo);

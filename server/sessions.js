@@ -930,7 +930,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ? preparing.items.filter(item => item.clientMessageId && !deliveryCancelled(s.id, item)).map(item => item.clientMessageId) : [];
     const assignment = s.taskId && (snapshot ? snapshot.assignments.get(s.taskId) : db.tasks.find(t => t.id === s.taskId && t.planAssignment));
     const round = assignment?.review;
-    return { ...s, ...(managedWorkerChat(s) && { workerKeepOpen: keepsWorkerOpen(s, find) }),
+    return { ...s, ...(managedWorkerChat(s) && { workerKeepOpen: keepsWorkerOpen(s, find, assignment) }),
       ...(assignment && { taskId: null, assignmentId: assignment.id,
       ...(round?.workerSessionId === s.id && { assignmentReview: { state: round.state, attempt: round.attempt, reviewerSessionId: round.reviewerSessionId } }) }),
       steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
@@ -7638,7 +7638,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     update(sid, patch) {
       const s = get(sid);
       if (s.workerAutoClosed && patch.sidebarHidden === false) s.workerKeepOpen = true;
+      const plan = patch.orchestrationPlan;
+      const settled = plan?.settledAt && plan.settledAt !== s.orchestrationPlan?.settledAt;
       Object.assign(s, patch);
+      if (settled) for (const node of plan.nodes) {
+        const child = node.sessionId && find(node.sessionId);
+        if (child?.parentId !== sid || child.plan?.planId !== plan.id) continue;
+        visibility.sync(child);
+        publishSession(child);
+      }
       return emit(s);
     },
 

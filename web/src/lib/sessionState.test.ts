@@ -159,6 +159,13 @@ test('an idle chat with a collapsed past plan does not pass a red team warning t
   assert.equal(sessionIndicatorState({ ...owner, openQuestionCount: 1 }), 'waiting_answer')
 })
 
+test('the owner keeps the result of a settled plan when its failed worker row is hidden', () => {
+  const plan = { id: 'p', revision: 1, settledAt: 10, nodes: [
+    { id: 'n', state: 'failed' as const, sessionId: 'w', goal: 'write' },
+  ] }
+  assert.equal(teamProgress([], plan, { activeIssuesOnly: true }).issue, 'Ошибки узлов: 1')
+})
+
 test('a new plan counts current failures among the same children and retains earlier outcomes in its summary', () => {
   const members = [
     { id: 'old', status: 'failed', plan: { planId: 'old-plan', nodeId: 'n', attemptId: 'old', revision: 1, access: 'read' as const } },

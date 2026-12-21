@@ -89,6 +89,7 @@ const planNodes = { type: 'array', minItems: 1, items: obj({
   workspaceId: str('admitted workspace ID'), access: str('Project file ownership. Reviews check the unchanged snapshot with read access.', { enum: ['read', 'write'] }),
   read_only: { type: 'boolean', description: 'Set true when the user explicitly requires a read-only agent without command execution. Omit for routine review and testing.' },
   baseRevision: str('Set on a writer only when the user explicitly named the starting commit for the implementation (not the SDD revision). All writers in that project use this same base.', { pattern: '^[a-fA-F0-9]{7,64}$' }),
+  sourcePull: obj({ index: { type: 'integer', minimum: 1 }, branch: str('Exact PR source branch name without origin/ or refs/heads/. Use sourcePull for work on an existing PR. Harness verifies both origin refs and starts an isolated copy at their shared commit.') }, ['index', 'branch']),
   suggestedSkills: strArr('Optional skill names for this worker to consider. Respect explicit user choices. Recommendations do not restrict other methods or trigger a load.'),
   teamRole: str('Responsibility for this step. Repeat a role for independent assignments. Reviewer and auditor require read access. Omit for integration.', { enum: Object.keys(TEAM_ROLES) }),
   agent: str('allowed provider profile from the capability preview'),
@@ -1466,6 +1467,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         '. Проверь применимость и выбери любые нужные навыки. Прямые указания пользователя имеют приоритет.',
       `Роль в команде — ${responsibility.teamRoleLabel}. ${TEAM_ROLES[responsibility.teamRole][1]} Соблюдай назначенный доступ и область шага.`,
       `Задание ${node.id}: ${node.goal}`,
+      binding?.sourcePull && node.access === 'write' && !source &&
+        `Рабочая копия изолирована от ветки PR #${binding.sourcePull.index}. Её исходный коммит ${planHead(binding)}. Работай в назначенной копии, не переключай ветку.`,
       node.retryOfAttempt && `Это повтор незавершённого шага. Сначала сверь результаты через workspace_ops. Для list_results, save_result и export предыдущей работы укажи source_node="${node.id}" и source_attempt="${node.retryOfAttempt}". Не повторяй внешние действия с неизвестным исходом. Обработай только недостающее.`,
       `Критерии приёмки:\n${node.acceptance.map((rule) => '- ' + rule).join('\n')}`,
       node.requiredMcp && 'Обязательная проверка MCP в этой попытке: ' + node.requiredMcp.map(mcpRequirementLabel)
@@ -2242,6 +2245,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           ...(worker?.archived && { previousChat: 'archived' }) }),
         ...teamRole(node),
         dependencies, taskId, workspaceId, workspace: findWs(workspaceId)?.name, ...(node.agent && { agent: node.agent }),
+        ...(node.access === 'write' && plan.baselines?.[workspaceId]?.sourcePull && {
+          sourcePull: plan.baselines[workspaceId].sourcePull, baseRevision: planHead(plan.baselines[workspaceId]),
+        }),
         ...(waitReason && { waitReason }), ...(resourceWait && { resourceWait }), ...(attemptRevision && { attemptRevision }),
         ...(summary && { evidence: { summary } }), ...(profileIssue && { profileIssue }),
         ...(recovery && { recovery: recovery.kind }), ...(unknown && { unknown: true }),
@@ -4550,12 +4556,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         caller.workRoute.workspaceIds?.length && nodes.some(node => !caller.workRoute.workspaceIds.includes(node.workspaceId))) fail(403, 'Узел вне репозитория координатора');
     if (caller.approvalMode === 'plan' && nodes.some(node => node.access === 'write')) fail(409, 'Режим plan допускает только узлы чтения');
     if (!routed && !nodes.some((node) => node.kind === 'integration' || node.writePaths || node.checkpointPaths ||
-        isPlainProject(findWs(node.workspaceId)) || node.access === 'write' && (node.baseRevision || autoFetch() || previous[node.workspaceId]?.kind === 'git'))) return undefined;
+        isPlainProject(findWs(node.workspaceId)) || node.access === 'write' && (node.sourcePull || node.baseRevision || autoFetch() || previous[node.workspaceId]?.kind === 'git'))) return undefined;
     const clean = validatePlan(nodes, planProject);
     const run = routed && routing.authorizePlan(caller, clean);
     const byId = new Map(clean.map((node) => [node.id, node]));
     for (const node of clean) {
       if (node.baseRevision && isPlainProject(findWs(node.workspaceId))) fail(400, 'baseRevision требует Git-проекта');
+      if (node.sourcePull && isPlainProject(findWs(node.workspaceId))) fail(400, 'sourcePull требует Git-проекта');
       if (isPlainProject(findWs(node.workspaceId))) assertPlainPaths(node.writePaths ?? [], config.git?.excludeFromCommit);
       if (isPlainProject(findWs(node.workspaceId)) && (node.kind === 'integration' || node.checkpointPaths)) {
         fail(409, 'Папка без Git не поддерживает integration и checkpointPaths. Свяжите шаги через dependencies.');
@@ -4587,17 +4594,30 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const pins = [...new Set(selected.map(n => n.baseRevision).filter(Boolean))];
       if (pins.length > 1) fail(409, 'Для исполнителей одного проекта нужна одна исходная ревизия');
       const pin = pins[0];
+      const pull = selected.find(n => n.sourcePull)?.sourcePull;
+      if (pull && (pin || selected.some(n => n.sourcePull &&
+          (n.sourcePull.index !== pull.index || n.sourcePull.branch !== pull.branch)))) {
+        fail(409, 'Для исполнителей одного проекта нужен один исходный PR без baseRevision');
+      }
+      const priorPull = previous[id]?.sourcePull;
+      if (previous[id] && (pull || pin && priorPull) &&
+          (priorPull?.index !== pull?.index || priorPull?.branch !== pull?.branch)) {
+        fail(409, 'Нельзя заменить исходный PR принятого плана');
+      }
       if (pin && previous[id] && !previous[id].tips?.every(t => t.state === 'pinned' && t.head.startsWith(pin))) {
         fail(409, 'План уже принят с другой исходной ревизией');
       }
-      if (!previous[id] && (pin || autoFetch())) {
+      if (!previous[id] && (pull || pin || autoFetch())) {
         const ws = findWs(id);
         const targets = new Set(selected.map(n => {
           const task = n.taskId && tasks.find(n.taskId);
           return task && !task.targetsAuto ? task.targets[0] : defaultTarget(id);
         }));
         const tips = [];
-        if (pin) {
+        if (pull) {
+          const tip = await inspectRepo(() => git.pullBase(ws.path, pull, gitCfg().networkTimeoutSec));
+          for (const branch of targets) tips.push({ ...tip, branch });
+        } else if (pin) {
           const request = sessions.messages(caller.id).findLast(m => m.kind === 'user' && m.from === 'user' && !m.imported && !m.agentMessage && !m.answerTo);
           const declared = (request?.requestText ?? request?.text ?? '').toLowerCase().match(/\b[a-f0-9]{7,64}\b/g) ?? [];
           const sha = await git.resolveCommit(ws.path, pin);
@@ -4608,7 +4628,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         } else {
           for (const name of targets) tips.push(await inspectRepo(() => freshBase(ws.path, name)));
         }
-        baselines[id] = { ...repos[ids.indexOf(id)], kind: 'git', tips };
+        baselines[id] = { ...repos[ids.indexOf(id)], kind: 'git', tips, ...(pull && { sourcePull: pull }) };
         return;
       }
       try {

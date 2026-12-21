@@ -184,6 +184,10 @@ export function validatePlan(nodes, workspaceExists, baselines) {
     if (node.access !== 'read' && ['reviewer', 'auditor'].includes(node.teamRole)) fail(400, 'Независимое ревью и аудит требуют доступа только для чтения');
     if (node.baseRevision != null && (node.access !== 'write' || node.kind || typeof node.baseRevision !== 'string' ||
         !/^[a-f0-9]{7,64}$/i.test(node.baseRevision))) fail(400, 'baseRevision требует SHA исходного коммита для записи');
+    const pull = node.sourcePull;
+    if (pull !== undefined && (node.access !== 'write' || node.kind || node.baseRevision || !Number.isSafeInteger(pull?.index) ||
+        pull.index < 1 || typeof pull.branch !== 'string' || !pull.branch || pull.branch.length > 1024 ||
+        /[\s\p{Cc}]/u.test(pull.branch))) fail(400, 'sourcePull требует номер PR и исходную ветку пишущего узла без baseRevision');
     const suggestions = Array.isArray(node.suggestedSkills) ? node.suggestedSkills.filter(name =>
       typeof name === 'string' && /^[a-z0-9][\w.-]{0,79}(?::[a-z0-9][\w.-]{0,79})?$/i.test(name)) : [];
     if (node.kind != null && (node.kind !== 'integration' || node.access !== 'write' || node.profile || node.taskId)) {
@@ -214,6 +218,7 @@ export function validatePlan(nodes, workspaceExists, baselines) {
     return {
       id: node.id, goal: node.goal.trim(),
       ...(node.baseRevision && { baseRevision: node.baseRevision.toLowerCase() }),
+      ...(pull && { sourcePull: { index: pull.index, branch: pull.branch } }),
       ...(suggestions.length && { suggestedSkills: [...new Set(suggestions)].slice(0, 16) }),
       ...(node.teamRole && { teamRole: node.teamRole }),
       ...(node.read_only && { read_only: true }),

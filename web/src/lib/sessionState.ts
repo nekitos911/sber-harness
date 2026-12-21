@@ -188,8 +188,11 @@ export function teamProgress(members: TeamMember[], plan?: SessionPlan, { active
         : activeWorkerIssue(w, plan, settledAt)
     }).length
   }
-  const issue = [settledAt == null && blocked && `Заблокировано узлов: ${blocked}`,
-    settledAt == null && failedNodes && `Ошибки узлов: ${failedNodes}`,
+  // When the last row of a failed step disappears, keep its outcome on the owner.
+  const showOutcome = settledAt == null || nodes.some(n => (n.state === 'failed' || n.state === 'blocked') &&
+    n.sessionId && !workers.some(w => w.id === n.sessionId))
+  const issue = [showOutcome && blocked && `Заблокировано узлов: ${blocked}`,
+    showOutcome && failedNodes && `Ошибки узлов: ${failedNodes}`,
     issueWorkers && `Исполнителей с ошибкой: ${issueWorkers}`].filter(Boolean).join(' · ')
   const summary = [
     plan && `Принято ${accepted} из ${nodes.length}`, stopped && `Остановлено ${stopped}`,

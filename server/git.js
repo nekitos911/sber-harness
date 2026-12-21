@@ -681,6 +681,26 @@ async function readFreshBase(cwd, name, timeout) {
 
 export const freshBase = serialized(readFreshBase);
 
+// An explicit PR selection is not a request to update the default branch. Confirm both
+// advertised refs and materialize just that commit, without moving any local branch.
+export const pullBase = serialized(async (cwd, { index, branch }, timeoutSec = 12) => {
+  const ref = 'refs/heads/' + branch;
+  const pull = 'refs/pull/' + index + '/head';
+  if (!Number.isSafeInteger(index) || index < 1 || typeof branch !== 'string' || !branch ||
+      branch.startsWith('-') || branch.startsWith('refs/') || branch === 'HEAD' ||
+      (await git(cwd, ['check-ref-format', ref], { ok: [0, 1, 128] })).code) fail(400, 'Неверный номер PR или имя исходной ветки');
+  const { stdout } = await git(cwd, ['ls-remote', '--refs', 'origin', ref, pull], { timeoutSec });
+  const heads = new Map(stdout.trim().split(/\r?\n/).map(line => line.split('\t').reverse()));
+  const head = heads.get(pull);
+  if (!isCommitId(head) || heads.get(ref) !== head) fail(409, 'Не удалось подтвердить совпадение исходной ветки и головы PR #' + index);
+  if (await resolveCommit(cwd, head) !== head) {
+    await git(cwd, ['fetch', '--no-tags', '--no-prune', '--no-recurse-submodules', '--no-write-fetch-head',
+      '--no-auto-maintenance', '--refmap=', 'origin', head], { timeoutSec });
+    if (await resolveCommit(cwd, head) !== head) fail(409, 'Не удалось получить подтверждённый коммит PR #' + index);
+  }
+  return { state: 'pinned', ref: pull, head };
+});
+
 async function currentTracking(cwd, branch) {
   const [upstream] = (await out(cwd, ['for-each-ref', '--format=%(upstream)', 'refs/heads/' + branch])).split('\n');
   return upstream ? (upstream.startsWith('refs/remotes/origin/') ? upstream.slice(20) : null) : branch;

@@ -83,6 +83,7 @@ const AUTONOMY_SOURCE = 'Меняй самостоятельность чере�
 export const TEAM_PLAN = 'Распределение уже выбрано. Сверь plan_status. Продолжи принятый план. ' +
   'Если плана нет, сверь workspace_list и поручи независимые части разным исполнителям в одном submit_plan. ' +
   'Сначала установи набор целей из первоисточника. Изучение файлов каждого проекта и правки выполняют исполнители. Проверь запуск по plan_status. ' +
+  'Для работы в открытом PR укажи в пишущем узле sourcePull:{index,branch} с номером и именем исходной ветки из сервиса кода. Без sourcePull основой будет обычная база проекта. ' +
   'Укажи workspaceId, acceptance и зависимости. Для briefSources добавь sourceRefs. ' +
   'Используй scopeFromNodes:true или явный workScope с criteria из acceptance. Для записи укажи writePaths. Для проверки добавь зависимый шаг чтения. ' +
   'В requiredMcp задай server и tool. Только для аудита текущего состояния добавь purpose:"report". ' +
