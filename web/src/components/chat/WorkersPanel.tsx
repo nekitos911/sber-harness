@@ -3,13 +3,13 @@ import { BackgroundOutput } from './BackgroundOutput'
 import { commandOutput } from '../../lib/backgroundProgress'
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, ChevronUp, Clipboard, Clock, Folder, MessageCircle, MessageSquare, FolderGit2, SquareTerminal, TriangleAlert, Users, X } from 'lucide-react'
-import { openSession, openWorktree, useStore } from '../../store'
+import { openSession, openWorktree, showPanel, useStore } from '../../store'
 import { PlanProgress } from '../PlanProgress'
 import { workerName, workerPlan } from '../../lib/workerName'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, ROLE } from '../../lib/format'
 import { useCurrentTool, useElapsed } from '../../lib/live'
-import { answerWaitLabel, changeReviewLabel, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
+import { activeWorkerIssue, answerWaitLabel, changeReviewLabel, sessionVisualState, STATE_LABEL } from '../../lib/sessionState'
 import { BACKGROUND_CONFIRM_MS, backgroundActivity, backgroundActivityRunning, clock, dockRows, gotoMessage, shellActivityDetail, workerActivityState, type BackgroundActivity } from '../../lib/overview'
 import { harnessActionLabel, harnessMethod, mcpParts, safeToolText, toolKind } from '../../lib/toolRun'
 import { sidebarModel, standaloneRegistryAgents } from '../../lib/sidebarAgents'
@@ -26,17 +26,17 @@ interface Owner extends BackgroundActivity {
 }
 
 type Panel = 'workers' | 'commands'
-type Team = { workers: { id: string; indent: number; state: ReturnType<typeof workerActivityState>; starting: boolean; queued: boolean }[]; family: Pick<Session, 'id' | 'externalSessionId'>[]; sources: string[] }
+type Team = { workers: { id: string; indent: number; state: ReturnType<typeof workerActivityState>; starting: boolean; queued: boolean }[]; family: Pick<Session, 'id' | 'externalSessionId'>[]; sources: string[]; failures: Session[] }
 
 const hasCurrentTurn = (s: Session) => s.status === 'running' && !s.turnClosing
 
 /** The right inspector keeps the history. These controls show current activity even when it is open. */
-export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionId: string }) {
+export const WorkersPanel = memo(function WorkersPanel({ sessionId, chatRoot }: { sessionId: string; chatRoot: RefObject<HTMLDivElement | null> }) {
   const sessions = useStore(s => s.sessions)
-  const { workers, family, sources } = useMemo<Team>(() => {
+  const { workers, family, sources, failures } = useMemo<Team>(() => {
     const { live, done } = dockRows(sessions, sessionId)
     const own = sessions.find((s) => s.id === sessionId)
-    const workers = [...live, ...done.filter((s) => s.executionQueued || workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
+    const workers = [...live, ...done.filter((s) => s.executionQueued || s.startWait || workerActivityState(s) === 'lost').map((s) => ({ s, indent: 0 }))]
       .filter(({ s }) => !s.archived)
       .map(({ s, indent }) => ({ id: s.id, indent, state: workerActivityState(s), starting: s.phase === 'starting', queued: !!(s.executionQueued || s.startWait) }))
       .filter(({ state, queued }) => queued || state !== 'inactive')
@@ -44,7 +44,9 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
     const sources = [...(own && !own.archived ? [own] : []), ...family]
       .filter((s) => hasCurrentTurn(s) || s.bgShells?.length)
       .map((s) => s.id)
-    return { workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources }
+    const failures = done.filter(s => !s.archived && !s.executionQueued && !s.startWait &&
+      s.workerLiveness?.state !== 'lost' && activeWorkerIssue(s, own?.orchestrationPlan))
+    return { workers, family: family.map(({ id, externalSessionId }) => ({ id, externalSessionId })), sources, failures }
   }, [sessions, sessionId])
   const connected = useStore((s) => s.conn === 'open')
   const owner = useStore(s => s.sessions.find(session => session.id === sessionId))
@@ -69,6 +71,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const baseId = useId()
   const workersButton = useRef<HTMLButtonElement>(null)
   const workersList = useRef<HTMLUListElement>(null)
+  const focusedWorker = useRef<{ target: HTMLElement; index: number } | null>(null)
   const commandsButton = useRef<HTMLButtonElement>(null)
   const backButton = useRef<HTMLButtonElement>(null)
   const returnTo = useRef<string | null>(null)
@@ -101,6 +104,17 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
     : unknownCommands ? `В фоне ${runningCommands} из ${commandCount}` : `В фоне ${commandCount}`
   const rowId = (row: Owner) => `${baseId}-${row.owner}-${row.id}`
 
+  useLayoutEffect(() => {
+    const saved = focusedWorker.current
+    if (!saved || saved.target.isConnected) return
+    focusedWorker.current = null
+    if (panel !== 'workers' || document.activeElement !== document.body) return
+    const entries = workersList.current?.querySelectorAll<HTMLButtonElement>('button.chat-activity-entry')
+    const next = entries?.[Math.min(saved.index, entries.length - 1)] ?? workersList.current
+      ?? chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')
+    next?.focus()
+  }, [workers, internal, panel, chatRoot])
+
   useEffect(() => {
     if ((panel === 'workers' && !workerCount) || (panel === 'commands' && !commandCount)) setPanel(null)
     if (selected && !commands.some(c => c.owner === selected.owner && c.id === selected.id)) setSelected(null)
@@ -126,7 +140,7 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
   const review = owner && !hasPlan && owner.changeReview?.state !== 'reported' ? changeReviewLabel(owner) : null
   const reviewer = review && family.find(m => m.id === owner?.changeReview?.reviewerId)
   const showReview = review && (!reviewer || !workers.some(w => w.id === reviewer.id))
-  if (!hasPlan && !commandCount && !workerCount && !showReview) return null
+  if (!hasPlan && !commandCount && !workerCount && !showReview && !failures.length) return null
   return (
     <div className="chat-activity" role="group" aria-label="Активность чата" data-plan={hasPlan || undefined}>
       {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={owner} live />}
@@ -134,6 +148,13 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
         ? <Button size="sm" variant="ghost" className="chat-activity-toggle" icon={<Clipboard aria-hidden />}
             onClick={() => openSession(reviewer.id)} tip="Открыть последнее ревью этой рабочей копии">{review}</Button>
         : <span className="muted">{review}</span>)}
+      {failures.length > 0 && (
+        <Button size="sm" variant="ghost" className="chat-activity-toggle" data-alert="error" icon={<TriangleAlert aria-hidden />}
+          tip={failures.length === 1 ? `Открыть чат «${failures[0].title}»` : 'Открыть обзор команды'}
+          onClick={() => failures.length === 1 ? openSession(failures[0].id) : showPanel('overview')}>
+          {failures.length === 1 ? 'Сбой исполнителя' : `Сбои исполнителей · ${failures.length}`}
+        </Button>
+      )}
       {workerCount > 0 && (
         <Button ref={workersButton} size="sm" variant="ghost" className="chat-activity-toggle"
           icon={<WorkerIcon aria-hidden />} data-alert={workerAlert} aria-description={workerStatus}
@@ -159,7 +180,12 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId }: { sessionI
       <Popover anchor={workersButton} open={panel === 'workers' && workerCount > 0} onClose={close}
         placement="top-center" preferAbove label="Исполнители" className="chat-activity-pop" initialFocus={workers.length ? undefined : workersList}>
         <p className="activity-summary">{workerStatus}</p>
-        <ul className="chat-activity-list" ref={workersList} tabIndex={-1} id={`${baseId}-workers`}>
+        <ul className="chat-activity-list" ref={workersList} tabIndex={-1} id={`${baseId}-workers`}
+          onFocusCapture={e => {
+            const row = e.target.closest('li')
+            if (row) focusedWorker.current = { target: e.target, index: Array.from(e.currentTarget.children).indexOf(row) }
+          }}
+          onBlurCapture={e => { if (e.relatedTarget) focusedWorker.current = null }}>
           {workers.map(({ id, indent }) => <AgentRow key={id} id={id} indent={indent} connected={connected} />)}
           {internal.map((agent) => <InternalRow key={agent.id} agent={agent} />)}
         </ul>

@@ -766,7 +766,8 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     }
     if ('blockBuiltinAgent' in o) {
       if (typeof o.blockBuiltinAgent !== 'boolean') fail(400, 'orchestration.blockBuiltinAgent: нужно true или false');
-      p.blockBuiltinAgent = o.blockBuiltinAgent;
+      // Older clients send only the flag. New forms may echo its previous value alongside the selected mode.
+      if (!('subagents' in o)) p.subagents = o.blockBuiltinAgent ? 'harness' : 'builtin';
     }
     if ('planCheck' in o) {
       if (typeof o.planCheck !== 'boolean') fail(400, 'orchestration.planCheck: нужно true или false');

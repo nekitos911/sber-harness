@@ -2168,7 +2168,7 @@ async function verifyDeliveryRecovery(server, evaluate) {
   assert.match(incompleteSend.error, /при проверке сервер не нашёл сообщение/i);
   const invalid = await run('invalid-status');
   assert.equal(invalid.posts, 1, 'an unrecognized receipt cannot authorize a repeat');
-  assert.match(invalid.error, /не удалось проверить квитанцию/i);
+  assert.match(invalid.error, /не удалось проверить доставку/i);
   assert.equal(invalid.state, undefined);
   const lost = await run('missing');
   assert.equal(lost.posts, 2, 'one recovery with the same id only after a confirmed missing receipt ' + JSON.stringify(lost));

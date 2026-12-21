@@ -163,6 +163,8 @@ export function createAgentMail({
         const target = sessions.find(id);
         const entry = teamMembership(target);
         if (entry?.plan !== plan || !teamMayMessage(target, entry) || !integrationParty(entry.node, integration)) continue;
+        // The repair assignment already carries the conflict. A self-notice at attach would start a turn before the assignment.
+        if (entry.node === integration && !evidence.accepted) continue;
         const receipt = mailId('integration_result', plan.id, plan.revision, fact, id);
         if (sessions.readDelivery(id, receipt)) continue;
         try { sessions.deliver(id, { from: 'harness', text, deliveryMode: 'queue', internalDeliveryId: receipt }); }

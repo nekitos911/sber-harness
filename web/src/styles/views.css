@@ -860,6 +860,15 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .scope-diff pre { margin: 0; padding: var(--sp-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .scope-error { display: grid; justify-items: start; color: var(--lamp-fail); }
 .scm-compare { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; padding: 3px 0 4px; font-size: 12.5px; }
+.scm-base, .scm-local { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+.scm-pair, .scm-diff-row { display: flex; align-items: center; gap: 7px; min-height: 28px; min-width: 0; font-size: 13px; color: var(--ink-2); }
+.scm-pair svg, .scm-diff-row svg { width: 14px; height: 14px; flex: none; color: var(--ink-3); }
+.scm-pair .mono { color: var(--ink); margin-right: auto; }
+.scm-pair .num { flex: none; font-size: 12px; }
+.scm-diff-row { padding: 0 4px; margin-inline: -4px; border: 0; border-radius: var(--r-1); background: transparent; cursor: pointer; }
+.scm-diff-row:hover { background: var(--deck-2); color: var(--ink); }
+.scm-diff-row svg:last-child { margin-left: auto; }
+.scm-local > span { color: var(--ink-2); font-size: 12.5px; }
 .scm-compare p { margin: 0; overflow-wrap: anywhere; }
 .scm-compare [role="alert"] { color: var(--lamp-fail); overflow-wrap: anywhere; }
 .scm-upstream strong { color: var(--ink); margin-right: auto; font-size: 14px; font-weight: 600; }

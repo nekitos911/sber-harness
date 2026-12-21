@@ -11,7 +11,7 @@ import { answerWaitLabel, dur, teamProgress, sessionVisualState, workflowStage }
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
-import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, workerGroup, workSnapshot, type ChatEvent, type TreeNode } from '../../lib/overview'
+import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, workerGroup, workerResult, workSnapshot, type ChatEvent, type TreeNode } from '../../lib/overview'
 import type { GitStatus, Message, Session, SubAgent, Task } from '../../types'
 import { Branch, Skeleton, StatusIcon, SubStateIcon, subStateLabel } from '../bits'
 import { Disclosure } from '../ui'
@@ -364,18 +364,13 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
   const [open, setOpen] = useState(false)
   const summary = s.report?.summary?.trim()
   // its transcript is fetched only when the row is unfolded and it has no report
-  const last = useStore((st) => {
-    if (!open || summary) return undefined
-    const l = st.messages[s.id]
-    for (let i = (l?.length ?? 0) - 1; i >= 0; i--) if (l![i].kind === 'assistant' && l![i].text.trim()) return l![i].text
-    return undefined
-  })
+  const messages = useStore(st => open && !summary ? st.messages[s.id] : undefined)
   const fold = () => { if (!open && !summary) ensureMessages(s.id); setOpen(!open) }
   const place = s.worktreePath || s.cwd
   const end = s.status === 'running' ? now : s.finishedAt ?? s.report?.at ?? s.lastActivityAt
   const status = answerWaitLabel(s) || (compact && workerGroup(s, sessionVisualState(s)) !== 'run' ? '' : line)
   const model = s.cliModel ?? s.model
-  const result = summary || last || s.preview.trim()
+  const result = summary || (messages && workerResult(s, messages))
   const role = s.virtual ? 'GigaCode' : s.ephemeral ? 'субагент' : s.role !== 'solo' ? ROLE[s.role] : null
   return (
     // archived (a settled one-off helper leaves the sidebar): still here, muted, its chat opens read-only
@@ -398,7 +393,7 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
             <span className="grow" />
             {!compact && <button type="button" className="link-file" onClick={() => openSession(s.id)}>Открыть чат</button>}
           </div>
-          {result ? <div className="ov-report"><Markdown text={result} /></div> : <p className="muted">Отчёта пока нет.</p>}
+          {result ? <div className="ov-report"><Markdown text={result} /></div> : <p className="muted">{messages ? 'Отчёта пока нет.' : 'Загружаем историю…'}</p>}
         </div>
       )}
     </div>

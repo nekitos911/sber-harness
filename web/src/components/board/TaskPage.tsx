@@ -193,7 +193,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
             {project && <span className="task-project-name ellipsis" data-tip={project.path}>{project.name}</span>}
             {task.hidden && <span className="chip">скрыта с доски</span>}
             <span className="muted" data-tip={`обновлено ${fullTime(task.updatedAt)}`}>
-              {task.takenAt ? `в работе с ${relTime(task.takenAt, now)}` : `обновлено ${relTime(task.updatedAt, now)}`}
+              {task.status === 'in_progress' && task.takenAt ? `в работе · ${relTime(task.takenAt, now)}` : `обновлено ${relTime(task.updatedAt, now)}`}
             </span>
             <Button className="task-details-jump" size="sm" variant="ghost" onClick={() => {
               details.current?.focus({ preventScroll: true })

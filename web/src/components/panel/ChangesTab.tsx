@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Layers, ChevronDown, ChevronRight, ClipboardCopy, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff, FileJson, FileText, Folder, FolderOpen, GitBranch, GitCompare, GitPullRequest, List, ListTree, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react'
 import { api, qs } from '../../api'
 import { getState, openDialog, openTab, showPanel, openTask, setState, toast, useFeature, useStore, wtKey } from '../../store'
-import { normPath, relTime, shortHash } from '../../lib/format'
+import { normPath, plural, relTime, shortHash } from '../../lib/format'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { gsLetter, refreshGit, splitPath, useGit, useGitPushes, useGitWatch } from '../../lib/git'
 import { parseDiff, type DiffFile } from '../../lib/diff'
@@ -320,13 +320,21 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           <LineCounts added={totals.added} removed={totals.removed} />
         )}
       </div>}
-      <CompareOrigin key={reviewKey} cwd={cwd} status={status} blocked={gitBlocked} enabled={compareOn}
+      <CompareOrigin key={reviewKey} cwd={cwd} status={status} blocked={gitBlocked} enabled={compareOn} base={confirmedBase}
         afterPush={() => {
           const previous = lastPush.current
           lastPush.current = { cwd, pushes }
           return autoFetch && previous.cwd === cwd && previous.pushes !== pushes
         }}
         onAlign={available => setCollapsedAt(available ? reviewKey : '')} />
+
+      {!!status.files.length && <div className="scm-local">
+        <button type="button" className="scm-diff-row" onClick={() => {
+          openTab({ kind: 'diff', cwd, path: null })
+          setState({ panelOverlay: false })
+        }}><FileDiff aria-hidden />Дифф правок<ChevronRight aria-hidden /></button>
+        {!!staged.length && <span>К коммиту подготовлено {staged.length} {plural(staged.length, 'файл', 'файла', 'файлов')}</span>}
+      </div>}
 
       {foldCommit && hasChanges && <button type="button" className="scm-show-commit" onClick={() => setCollapsedAt('')}>
         <ChevronRight aria-hidden />Создать коммит
@@ -365,7 +373,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       <div className="scm-list-view" role="group" aria-label="Действия со списком файлов">
         {files.length ? <span className="scm-summary">Файлы</span> : <span className="scm-summary">
           {!service.length && log?.length !== 0 && <Check aria-hidden />}
-          {service.length ? 'Только исключённые файлы' : log?.length === 0 && !logError ? 'Новый репозиторий' : 'Нет изменений'}
+          {service.length ? 'Только исключённые файлы' : log?.length === 0 && !logError ? 'Новый репозиторий' : 'Локальных изменений нет'}
         </span>}
         <span className="grow" />
         {files.length > 0 && <Segmented size="sm" label="Вид изменённых файлов" value={grouping} options={[

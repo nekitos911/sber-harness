@@ -99,6 +99,11 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     const realFile = path.resolve(fs.realpathSync(dir), path.relative(dir, abs));
     return { cwd, path: path.relative(cwd, realFile).split(path.sep).join('/') };
   });
+  route('GET', '/api/git/base-summary', async ({ query }) => {
+    const cwd = cwdOf(query);
+    const { base } = await orch.gitSuggest(cwd, undefined, 'base');
+    return git.branchSummary(cwd, base, query.origin === base ? 'active' : config.git.autoFetch);
+  });
   // ?rev=<hash>: that commit's changes (the commits list of the changes panel); only a hash, never an option for git
   route('GET', '/api/git/diff', async ({ query }) => {
     if (query.rev === undefined) {
@@ -106,7 +111,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined);
       if (query.scope === 'base') {
         const { base } = await orch.gitSuggest(cwd, undefined, 'base');
-        return git.branchDiff(cwd, base, query.path || undefined, config.git.autoFetch);
+        return git.branchDiff(cwd, base, query.path || undefined, query.origin === base ? 'active' : config.git.autoFetch);
       }
       if (query.scope !== undefined) fail(400, 'scope: staged или base');
       return git.diff(cwd, query.path || undefined);
@@ -134,7 +139,8 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     const { cwd, branch, automatic } = check(body, { cwd: 'string', branch: 'string', automatic: 'boolean?' });
     if (automatic && config.git.autoFetch !== 'active') fail(409, 'Фоновое обновление выключено');
     await checkCheckout(cwd);
-    const comparison = await git.compareCheckout(cwd, { branch, timeout: config.git.networkTimeoutSec });
+    const { base } = await orch.gitSuggest(cwd, undefined, 'base');
+    const comparison = await git.compareCheckout(cwd, { branch, base, timeout: config.git.networkTimeoutSec });
     return { ...comparison, runningHere: insidePath(cwd, config.root) };
   });
   route('POST', '/api/git/fast-forward', async ({ body }) => {

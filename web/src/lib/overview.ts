@@ -121,6 +121,15 @@ export function workerGroup(s: Session, state: VisualState): Bucket {
   return bucket(state, s.report)
 }
 
+export function workerResult(s: Session, messages: Message[]) {
+  const turn = s.turnCount ?? messages.at(-1)?.turn
+  if (workerGroup(s, sessionVisualState(s)) === 'fail') {
+    const error = messages.findLast(m => m.turn === turn && m.kind === 'error' && m.text.trim())
+    return error ? firstLine(safeToolText(error.text)) : 'Причина сбоя неизвестна.'
+  }
+  return messages.findLast(m => m.turn === turn && m.kind === 'assistant' && m.text.trim())?.text || s.preview?.trim()
+}
+
 export interface Place { path: string; branch: string | null; sessions: number }
 
 /** The folders (worktrees) the chats worked in, the chat's own first. */

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from 'react'
 import { api, errorText, isSystemFailure, qs, tryApi } from '../api'
 import { activeTabOfView, containingWorktree, getState, openTab, setState, useStore, wtKey, type GitInfo, type RecordedEditRef } from '../store'
 import type { GitStatus } from '../types'
+import type { BranchCheck } from './branchFreshness'
 import { parseDiff, type DiffFile } from './diff'
 import { loadWorktreesOf } from '../ws'
 import { useTranscriptContext } from './transcriptContext'
@@ -122,7 +123,15 @@ export function refreshGit(cwd: string, manual = false) {
       const info = await load(cwd, getState().git[k]?.status ? undefined : partial => {
         if (!again.has(k)) setState(s => ({ git: { ...s.git, [k]: partial } }))
       })
-      setState((s) => ({ git: { ...s.git, [k]: info } }))
+      setState((s) => {
+        const check = s.gitChecks[k]
+        let gitChecks = s.gitChecks
+        if (check && (check.branch !== info.status?.branch || s.git[k]?.status && s.git[k].status?.originId !== info.status?.originId)) {
+          gitChecks = { ...gitChecks }
+          delete gitChecks[k]
+        }
+        return { git: { ...s.git, [k]: info }, gitChecks }
+      })
       if (info.accessBlocked) { again.delete(k); break }
     } while (again.has(k))
   })().finally(() => inflight.delete(k))
@@ -132,6 +141,42 @@ export function refreshGit(cwd: string, manual = false) {
 
 export const useGit = (cwd: string | null) => useStore((s) => (cwd ? s.git[wtKey(cwd)] : undefined))
 export const useGitPushes = (cwd: string | null) => useStore(s => cwd ? s.gitPushes[wtKey(cwd)] ?? 0 : 0)
+
+export const branchCheckPeriod = 5 * 60_000
+export function useBranchCheck(cwd: string, branch?: string | null) {
+  const check = useStore(s => s.gitChecks[wtKey(cwd)])
+  const pushes = useGitPushes(cwd)
+  return check?.branch === branch && check?.pushes === pushes ? check : undefined
+}
+
+// Chat owns the timer. The panel shares the last check, never the working tree report.
+export async function checkBranches<T extends BranchCheck>(cwd: string, branch: string, automatic: boolean, base?: string | null, compare = false) {
+  const key = wtKey(cwd)
+  const state = getState()
+  const pushes = state.gitPushes[key] ?? 0
+  const last = state.gitChecks[key]
+  if (last?.branch === branch && last.pushes === pushes) {
+    if (last.busy || automatic && last.data && (!base || last.data.base?.branch === base) && Date.now() - last.started < branchCheckPeriod) return
+  }
+  const request = { branch, pushes, busy: true, started: Date.now() }
+  setState(s => ({ gitChecks: { ...s.gitChecks, [key]: request } }))
+  try {
+    const report = await api<T>('POST', compare ? '/git/compare' : '/git/freshness', { cwd, branch, automatic })
+    if (getState().gitChecks[key] !== request) return
+    if (report.branch !== branch) throw new Error('Ветка изменилась. Обновите Git.')
+    const { head, current, base } = report
+    const local = getState().git[key]?.status
+    if (compare || current?.state === 'verified' && local?.upstream === 'origin/' + current.branch &&
+        (local.ahead !== current.ahead || local.behind !== current.behind)) await refreshGit(cwd)
+    if (getState().gitChecks[key] !== request) return
+    const data = { branch, head, current, base }
+    setState(s => ({ gitChecks: { ...s.gitChecks, [key]: { ...request, busy: false, data } } }))
+    return report
+  } catch (e) {
+    if (getState().gitChecks[key] === request)
+      setState(s => ({ gitChecks: { ...s.gitChecks, [key]: { ...request, busy: false, error: errorText(e) } } }))
+  }
+}
 
 /** Keep a worktree's git state fresh: on first look and whenever a session there changes status (a turn ends). */
 export function useGitWatch(cwd: string | null) {

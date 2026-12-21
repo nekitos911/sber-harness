@@ -368,7 +368,9 @@ function describeTab(t: Tab, s: Session | undefined, plan: SessionPlan | undefin
       const badge = status?.files.find((f) => f.path.replace(/\\/g, '/') === p)?.status
       return { icon: <FileText />, title: attachmentName(t.path), hint: t.path, badge, file: true }
     }
-    case 'diff': return t.rev
+    case 'diff': return t.scope === 'base'
+      ? { icon: <GitCompare />, title: 'Дифф с базой', hint: 'Коммиты текущей ветки от общей истории с базой' }
+      : t.rev
       ? { icon: <GitCompare />, title: `${t.rev.slice(0, 7)} ${t.path ? basename(t.path) : 'коммит'}`, hint: `Коммит ${t.rev.slice(0, 7)}: ${t.path ?? 'все файлы'}` }
       : { icon: <GitCompare />, title: t.path ? basename(t.path) : 'Все изменения', hint: `Изменения: ${t.path ?? 'все файлы'}` }
     case 'recorded-diff': return { icon: <History />, title: `Правка: ${basename(t.path)}`, hint: `Дифф на момент правки\n${t.path}` }

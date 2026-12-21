@@ -355,7 +355,10 @@ test('named pages retain role filters, exact manual hints and mixed context', as
       assert.deepEqual((await inspect(actor, { skill_query })).matchingSkills, []);
     }
     const browse = await inspect(actor, { skill_query: '*' });
-    assert.deepEqual(Object.keys(browse).sort(), ['matchingSkills', 'nextSkillOffset']);
+    assert.deepEqual(Object.keys(browse).sort(), ['catalogId', 'matchingSkills', 'nextSkillOffset']);
+    const same = await inspect(actor, { skill_query: '*', known_catalog: browse.catalogId });
+    assert.equal(same.unchanged, true);
+    assert.ok(!('matchingSkills' in same));
     assert.ok(browse.matchingSkills.every(row => !row.source && !row.manualOnly));
     assert.deepEqual((await inspect(actor, { skill_query: '*', full_context: true })).matchingSkills, browse.matchingSkills);
   }

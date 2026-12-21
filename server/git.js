@@ -352,13 +352,29 @@ export async function stagedDiff(cwd, file) {
   return { diff: (await git(cwd, ['diff', '--cached', ...spec])).stdout };
 }
 
-export async function branchDiff(cwd, base, file, autoFetch) {
-  const spec = file ? ['--', ':(literal)' + file] : ['--'];
+async function branchRange(cwd, base, autoFetch) {
   const baseRef = await startPoint(cwd, base, true, autoFetch);
   if (!baseRef) fail(404, 'Не удалось определить базовую ветку ' + base);
-  const mergeBase = await git(cwd, ['merge-base', 'HEAD', baseRef], { ok: [0, 1, 128] });
+  const [head, baseHead] = await Promise.all([resolveCommit(cwd, 'HEAD'), resolveCommit(cwd, baseRef)]);
+  if (!head || !baseHead) fail(409, 'Не удалось определить коммиты для сравнения с ' + base);
+  const branch = localWorktree(cwd)?.branch ?? await currentBranch(cwd);
+  return { branch, head, base, baseHead, baseRef };
+}
+
+export async function branchSummary(cwd, base, autoFetch) {
+  const range = await branchRange(cwd, base, autoFetch);
+  if (range.head === range.baseHead) return { ...range, ahead: 0, behind: 0 };
+  const counts = await out(cwd, ['rev-list', '--left-right', '--count', range.head + '...' + range.baseHead]);
+  const [ahead, behind] = counts.split(/\s+/).map(Number);
+  return { ...range, ahead, behind };
+}
+
+export async function branchDiff(cwd, base, file, autoFetch) {
+  const spec = file ? ['--', ':(literal)' + file] : ['--'];
+  const range = await branchRange(cwd, base, autoFetch);
+  const mergeBase = await git(cwd, ['merge-base', range.head, range.baseHead], { ok: [0, 1, 128] });
   if (mergeBase.code) fail(404, 'Не удалось определить общую историю с базовой веткой ' + base);
-  return { base, diff: (await git(cwd, ['diff', mergeBase.stdout.trim(), 'HEAD', ...spec])).stdout };
+  return { ...range, diff: (await git(cwd, ['diff', mergeBase.stdout.trim(), range.head, ...spec])).stdout };
 }
 
 export async function diff(cwd, file) {
@@ -692,7 +708,10 @@ export const pullBase = serialized(async (cwd, { index, branch }, timeoutSec = 1
   const { stdout } = await git(cwd, ['ls-remote', '--refs', 'origin', ref, pull], { timeoutSec });
   const heads = new Map(stdout.trim().split(/\r?\n/).map(line => line.split('\t').reverse()));
   const head = heads.get(pull);
-  if (!isCommitId(head) || heads.get(ref) !== head) fail(409, 'Не удалось подтвердить совпадение исходной ветки и головы PR #' + index);
+  if (!isCommitId(head) || heads.get(ref) !== head) {
+    throw Object.assign(new Error('Не удалось подтвердить совпадение исходной ветки и головы PR #' + index),
+      { status: 409, code: 'PULL_HEAD_MISMATCH' });
+  }
   if (await resolveCommit(cwd, head) !== head) {
     await git(cwd, ['fetch', '--no-tags', '--no-prune', '--no-recurse-submodules', '--no-write-fetch-head',
       '--no-auto-maintenance', '--refmap=', 'origin', head], { timeoutSec });
@@ -833,10 +852,38 @@ export async function uniqueBranch(cwd, base, own = null) {
   return b;
 }
 
+// A listed linked checkout must have its own marker. Never walk up to a parent repository.
+async function matchesLinkedTree(wt, owner) {
+  const { realpath, stat, open } = fs.promises;
+  async function gitText(file) {
+    if (!(await stat(file)).isFile()) return '';
+    const handle = await open(file, 'r');
+    try {
+      const { buffer, bytesRead } = await handle.read(Buffer.alloc(4097));
+      return bytesRead <= 4096 ? buffer.toString('utf8', 0, bytesRead).trim() : '';
+    } finally { await handle.close(); }
+  }
+  try {
+    const root = await realpath(wt.path);
+    if (!samePath(root, wt.path)) return false;
+    const marker = path.join(root, '.git');
+    const pointer = /^gitdir: (.+)$/u.exec(await gitText(marker));
+    if (!pointer) return false;
+    const dir = await realpath(path.resolve(root, pointer[1]));
+    const common = await gitText(path.join(dir, 'commondir'));
+    const backlink = await gitText(path.join(dir, 'gitdir'));
+    if (!common || !backlink || !samePath(await realpath(path.resolve(dir, common)), owner.commonDir) ||
+        !samePath(await realpath(path.resolve(dir, backlink)), await realpath(marker))) return false;
+    const head = await gitText(path.join(dir, 'HEAD'));
+    return (head.startsWith('ref: refs/') || isCommitId(head)) &&
+      (/^ref: refs\/heads\/(.+)$/u.exec(head)?.[1] ?? null) === wt.branch;
+  } catch { return false; }
+}
+
 export async function worktrees(cwd) {
   const { stdout } = await git(cwd, ['worktree', 'list', '--porcelain']);
   const owner = localWorktree(cwd);
-  return stdout.split(/\r?\n\r?\n/).filter((b) => b.trim()).map((block, i) => {
+  return Promise.all(stdout.split(/\r?\n\r?\n/).filter((b) => b.trim()).map(async (block, i) => {
     const wt = { path: '', branch: null, head: '', main: i === 0 };
     for (const line of block.split(/\r?\n/)) {
       if (line.startsWith('worktree ')) wt.path = path.resolve(line.slice(9));
@@ -850,14 +897,12 @@ export async function worktrees(cwd) {
     if (!wt.head && !wt.branch) wt.available = false;
     // A replaced .git file can still be listed without "prunable". Never probe that checkout with Git.
     if (!wt.main && wt.available !== false) {
-      const tree = localWorktree(wt.path);
-      if (!owner || !tree?.linked || !samePath(tree.root, wt.path) ||
-          !samePath(tree.commonDir, owner.commonDir) || tree.branch !== wt.branch) wt.available = false;
+      if (!owner || !await readSlot(() => matchesLinkedTree(wt, owner))) wt.available = false;
     }
     if (wt.available === false) wt.head = '';
     wt.detached = !!wt.head && !wt.branch;
     return wt;
-  });
+  }));
 }
 
 // Read worktree identity without paying for a Git executable or a worktree list.

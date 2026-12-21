@@ -140,6 +140,8 @@ async function setup(t, mode, { allowCommits = false, commit = false, scoped = f
     const node = (await view()).nodes[2];
     assert.deepEqual(node.integrationOutcome.conflicts, ['old.txt']);
     await waitFor(async () => (await state()).sessions.some((session) => session.id === worker.id && session.pid));
+    const history = (await h.api('GET', '/api/sessions/' + worker.id + '/messages')).body;
+    assert.match(history.find(m => m.kind === 'user')?.text, /Объедини и проверь/);
     const reply = await h.api('POST', '/api/agent/worker_done', {
       attemptId: node.attemptId, criteria: ['tested'], status: 'done', summary: 'Preserve the modified file',
       integrationChoice: { head: node.integrationOutcome.head, paths: ['old.txt'] },

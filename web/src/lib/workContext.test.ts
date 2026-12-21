@@ -1,7 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chatLocation, externalWorktree, worktreeAbbreviations, worktreeDetails, worktreeHead, worktreeGroups } from './workContext.ts'
+import { chatLocation, containingWorktree, externalWorktree, worktreeAbbreviations, worktreeDetails, worktreeHead, worktreeGroups } from './workContext.ts'
 import { DEFAULT_PREFS, worktreeFilterReason } from './sidebarPrefs.ts'
+
+test('worktree lookup keeps the nearest root and sees edits to the same list', () => {
+  const roots = ['D:/Repo/', 'd:/repo', 'D:/Repo/app', '/', '/Case']
+  assert.equal(containingWorktree('d:\\REPO\\App\\src', roots), roots[2])
+  assert.equal(containingWorktree('D:/repo/apple', roots), roots[0])
+  assert.equal(containingWorktree('D:/repo2', roots), null)
+  assert.equal(containingWorktree('/case/sub', roots), '/')
+  roots[2] = 'D:/other'
+  assert.equal(containingWorktree('D:/repo/app', roots), roots[0])
+  roots.push('D:/repo/app')
+  assert.equal(containingWorktree('D:/repo/app', roots), roots.at(-1))
+  roots.length = 0
+  assert.equal(containingWorktree('D:/repo/app', roots), null)
+})
 
 test('деревья группируются по записанному источнику, а база сравнения не выдаётся за происхождение', () => {
   const sha = 'a1234567' + '1'.repeat(32)

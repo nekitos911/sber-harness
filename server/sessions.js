@@ -22,7 +22,7 @@ import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry, recordedPushRetry } from './turn-mutations.js';
 import { contradictsReadRefusal, pullRequestKeys, pullReviewScope, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
-import { conflictingMcpIdentity, GIGA_LONG_CHECK, gigaAcpBridge, gigaBackgroundFlag, gigaShellInput, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
+import { conflictingMcpIdentity, GIGA_CHECK_DETAILS, GIGA_LONG_CHECK, gigaAcpBridge, gigaBackgroundFlag, gigaShellInput, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills, startupSkillPrompt } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
@@ -170,7 +170,8 @@ export const contextSize = (v) => {
 export const UNFINISHED_TOOL = 'Ход закончился без результата этого вызова.';
 
 export function pendingShell(s) {
-  return !!s.bgShells?.length || !!s.plan?.attemptId && !!s.shellWakes?.some(w => w.attemptId === s.plan.attemptId);
+  return !!s.bgShells?.length || !!s.shellWakes?.some(w =>
+    w.attemptId && w.attemptId === s.plan?.attemptId || w.reviewAttempt && s.role === 'reviewer');
 }
 
 function conflictingHarnessLabel(name, event, turn) {
@@ -386,6 +387,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       // the ACP process is gone (unloaded, restarted, crashed): the background sub-agents inside it went with it
       if (s && !warm) {
+        if (rt.has(sid)) rt.get(sid).sharedHints = null;
         for (const v of liveBackgrounds(sid)) pollBackground(s, v.id);
         endBackgrounds(s, 'Оборвался: процесс CLI, внутри которого работал этот фоновый субагент, завершился, а его ответа в файле нет.', 'failed');
       }
@@ -3092,7 +3094,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const input = m.tool.input;
     const launch = nativeLaunch ? nativeShell.input : input;
     const cmd = launch && typeof launch === 'object' ? launch.command ?? launch.cmd : null;
+    const reviewAttempt = currentReview(s)?.attempt;
     const shell = { ...sh, command: typeof cmd === 'string' ? cmd : null, state: 'running', startedAt: Date.now(), tail: '',
+      ...(reviewAttempt && { reviewAttempt }),
       ...(s.plan?.attemptId && { attemptId: s.plan.attemptId }),
       canStop: false, checkingStop: true, stopReason: 'Проверяем принадлежность процесса чату.' };
     m.tool = { ...m.tool, bgShell: shell };
@@ -3348,8 +3352,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const text = `[harness] Фоновая команда${sh.command ? ` \`${safeToolText(sh.command).slice(0, 200)}\`` : sh.id ? ` ${sh.id}` : ''} ${how}${sh.exitCode != null ? `, код выхода ${sh.exitCode}` : ''}.${notice ? ' ' + notice.text : ''}${sh.tail ? `\nПоследние строки вывода${sh.outputFile ? ` (весь вывод — ${sh.outputFile})` : ''}:\n\n\`\`\`\n${safeToolText(sh.tail)}\n\`\`\`` : ''}\n\n${next}`;
     const during = !userStop && !laterRequest && !!(r.running && !r.closedEarly);
     const at = Date.now();
-    const deferUntil = !userStop && !during && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
-    (s.shellWakes ||= []).push({ text, during, at, deferUntil, ...(sh.attemptId && { attemptId: sh.attemptId }) });
+    const deferUntil = !userStop && !during && !sh.reviewAttempt && sessionTransport(s) === 'acp' && acp.warm(s.id) ? at + 30000 : null;
+    (s.shellWakes ||= []).push({ text, during, at, deferUntil, ...(sh.attemptId && { attemptId: sh.attemptId }),
+      ...(sh.reviewAttempt && { reviewAttempt: sh.reviewAttempt }) });
     store.save();
     flushShellWakes(s);
   }
@@ -3366,6 +3371,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const now = Date.now();
     const send = [];
     for (const w of pending) {
+      if (w.reviewAttempt) {
+        if (currentReview(p)?.attempt === w.reviewAttempt && !p.stopping && !p.interrupted && !p.acpRecovery) {
+          send.push({ ...w, text: w.text + '\n\n' + reviewReportPrompt(w.reviewAttempt) });
+        }
+        continue;
+      }
       if (w.attemptId && (p.plan?.attemptId !== w.attemptId || p.report || p.stopping ||
           !hooks.delegationOwner?.(p))) continue;
       if (w.deferUntil && r.lastSelfAt >= w.at) continue;
@@ -3802,6 +3813,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   // same race — the second process cannot write there, so waiting and starting again is the whole fix.
   // the agent's own plan: ACP `plan` updates and the CLI's todo tool (Qwen/GigaCode todo_write { todos: [{ content, status }] })
   const TODO_TOOL = /(^|__|\.)todo_?write$/i;
+  function currentReview(s) {
+    if (s.role !== 'reviewer' || !s.taskId || !s.parentId) return null;
+    const task = db.tasks.find(t => t.id === s.taskId);
+    const rv = task?.review;
+    const worker = find(s.parentId);
+    if (!rv?.attempt || rv.state !== 'reviewing' || rv.reviewerSessionId !== s.id || !worker ||
+        rv.workerSessionId !== worker.id || task.assigneeSessionId !== worker.id ||
+        worker.stopping || worker.archived || worker.status === 'stopped' || worker.interrupted || worker.acpRecovery ||
+        s.report?.reviewAttempt === rv.attempt || worker.plan && !hooks.delegationOwner?.(worker)) return null;
+    return rv;
+  }
+
+  function reviewReportPrompt(attempt) {
+    return `[harness] Заверши текущее ревью через worker_done с reviewAttempt: "${attempt}". Передай вердикт, замечания и проверенные критерии. Не повторяй команды. Если доказательств недостаточно, передай status: "failed" и причину.`;
+  }
+
   // Only a completed turn can receive a reminder. Another one requires
   // confirmed, strictly decreasing work in the same revision.
   function planCheck(s, { res, status, stopped, reviving, tools, r, cleanWorkflowResult }) {
@@ -3810,10 +3837,22 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly) || isPeerQuestion(r.lastItems?.[0])) return false;
     if (stopped || reviving || s.incompleteTurn === s.turnCount || status !== 'idle' || !res.sawResult || s.waitingFor || s.queue.length || r.flags.reported ||
         s.virtual || s.kind !== 'chat' || s.archived || s.continuedTo || s.startBlocked || s.interrupted || s.acpRecovery ||
-        s.workflowVerifier || s.sddParticipant || s.targetRepair || s.role === 'reviewer' || s.investigationOnly ||
+        s.workflowVerifier || s.sddParticipant || s.targetRepair || s.investigationOnly ||
         s.openQuestionCount || s.deferredQuestionCount || pendingShell(s) ||
         s.orchestrationPlan && !s.orchestrationPlan.settledAt || ['queued', 'running'].includes(s.workspaceCheck?.state)) return false;
     const actions = tools ?? [...(r.cur?.tools?.values() ?? [])].map(m => m.tool);
+    if (s.role === 'reviewer') {
+      const rv = currentReview(s);
+      // Only the original review turn gets a second chance to report. No new round or inferred verdict.
+      if (!rv || rv.reviewerTurn !== s.turnCount ||
+          !cleanWorkflowResult || actions.some(unfinishedEffect) || r.cur?.unsettledStep || r.stopRequested ||
+          s.stopping || res.untrackedSideEffect || res.error || res.permissionRejected || res.workspaceDenied ||
+          db.runtimePaused || planning() || !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false) return false;
+      s.queue.push({ id: newId('q'), from: 'harness', at: Date.now(), followThrough: { reviewReport: true },
+        text: reviewReportPrompt(rv.attempt) });
+      s.queued = s.queue.length;
+      return true;
+    }
     if (s.ephemeral || s.parentId && !s.plan) {
       // Only a released, still-current reviewer can finish its missing report. Never repeat the assignment.
       if (!s.ephemeral || !s.independentReview || !s.readOnly || !s.askedParent || s.awaitedBy || s.report ||
@@ -5071,11 +5110,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         r.cur.writerTools = { attemptId: s.plan.attemptId,
           names: [...(ctx.rootShell ? ['run_shell_command'] : []), ...(ctx.rootEditors ?? [])] };
       }
-      // Only a warm follow-up of the same assigned step can reuse setup.
+      // Only a warm follow-up in the same context can reuse setup.
       // Keep user instructions, review gates, changed permissions and retry
       // guidance on every turn, even when the optional examples are identical.
       const peerLookup = peers?.length > 512 && ctx.workspaceToolAllowed('worktree_peers');
-      const step = (s.plan || peerLookup) && isAcp ? JSON.stringify([s.id, s.parentId, s.plan?.planId, s.plan?.nodeId, s.plan?.attemptId,
+      const step = (s.plan || peerLookup || launcher.id === 'gigacode') && isAcp ? JSON.stringify([s.id, s.parentId, s.plan?.planId, s.plan?.nodeId, s.plan?.attemptId,
         s.agent, s.role, turnSession.approvalMode, turnSession.readOnly, s.model, turnSession.allowedTools,
         turnSession.grantsOnce, ctx.rootShell, ctx.rootEditors, ctx.workspaceToolAllowed('workspace_ops'),
         s.lastCompression?.turn, s.lastRecovery?.turn]) : null;
@@ -5086,15 +5125,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           (item.followThrough || item.afterRefusal || item.report || item.agentMessage));
       const hints = {};
       const skipped = [];
-      const stableHint = (key, text) => {
+      const restoreHints = () => [prompt, ...skipped.splice(0)].join('\n\n');
+      const stableHint = (key, text, reuse = continuation) => {
         if (!text || !step) return text;
         hints[key] = createHash('sha256').update(text).digest('hex');
-        if (!(key === 'peers' ? warmStep : continuation) || hints[key] !== r.sharedHints[key]) return text;
+        if (!reuse || hints[key] !== r.sharedHints[key]) return text;
         skipped.push(text);
         return '';
       };
       if (peers) {
-        const brief = peerLookup ? stableHint('peers', peers) : peers;
+        const brief = peerLookup ? stableHint('peers', peers, warmStep) : peers;
         ctx.prompt = prompt += '\n\n' + (brief || '[harness] Соседи и занятые пути прежние. Перед правкой сверь их через worktree_peers.');
       }
       if (peerQuestion) ctx.noBuiltinAgent = true;
@@ -5120,8 +5160,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           !peerQuestion && !s.workflowVerifier && !s.sddParticipant && ctx.workspaceToolAllowed('check_in')) {
         const longCheck = launcher.id === 'gigacode' && isAcp && (ctx.rootShell || !s.readOnly && !workspaceFenced(s)) &&
           !skipTests(s) && (turnSession.approvalMode || agentCfg.approvalMode) !== 'plan';
-        prompt = '[harness] После команды, перед следующей серией действий и перед итоговым отчётом вызови check_in({}), если с последнего действия не было ответа инструмента Harness. Учти уточнения в пределах поручения. Не опрашивай в цикле.' +
-          (longCheck ? ' ' + GIGA_LONG_CHECK : '') + '\n\n' + prompt;
+        const reuse = warmStep && !!request && !retry && !s.startRetryCount && !request.modelRetryBatch &&
+          s.lastAcpTurn?.turn === deliveryTurn - 1 && s.lastAcpTurn.stopReason === 'end_turn';
+        prompt = '[harness] После команды, перед серией действий и перед итоговым отчётом вызови check_in({}), если после действия не было ответа Harness. Учти уточнения в рамках поручения. Без опроса в цикле.' +
+          (longCheck ? ' ' + GIGA_LONG_CHECK + stableHint('check', ' ' + GIGA_CHECK_DETAILS, reuse) : '') + '\n\n' + prompt;
         ctx.prompt = prompt;
       }
       if (ctx.rootShell) r.cur.rootShellAllowed = ctx.rootShellAllowed;
@@ -5228,9 +5270,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         preparingRunSettings = !!launcher.settingsChanged;
         const reload = s.warm && (hooksChanged || r.mcpRevision !== acpRevision || launcher.settingsChanged?.(ctx));
         preparingRunSettings = false;
-        if (skipped.length && (reload || !s.warm || !acp.warm(s.id))) {
-          ctx.prompt = prompt = [prompt, ...skipped.splice(0)].join('\n\n');
-        }
+        if (skipped.length && (reload || !s.warm || !acp.warm(s.id))) ctx.prompt = prompt = restoreHints();
         if (reload) {
           r.acpReload = r.lastRootShell !== !!ctx.rootShell || !isDeepStrictEqual(r.lastRootEditors, ctx.rootEditors) ? 'access'
             : !isDeepStrictEqual(r.lastLaunchDirs, turnSession.includeDirs) ? 'directories'
@@ -5394,7 +5434,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           idleMs: (agentCfg.acpIdleMin ?? agentCfg.acpIdleTimeoutMin ?? 30) * 60000, fullAccess: fullAccess(turnSession), clientFs: !!agentCfg.acpClientFs,
           expectedReload: s.acpEvicted?.sessionId === s.externalSessionId ? s.acpEvicted : undefined,
           providerKey: r.connection.key,
-          externalSessionId: s.externalSessionId, prompt, initTimeoutMs: firstEventTimeoutMs, readOnly: planning() || recoveryReadOnly || !!r.recoveringAcp,
+          externalSessionId: s.externalSessionId, prompt, restoreHints: skipped.length ? restoreHints : undefined,
+          initTimeoutMs: firstEventTimeoutMs, readOnly: planning() || recoveryReadOnly || !!r.recoveringAcp,
           inspectOnDisconnect: config.recovery?.autoResume && !r.recoveringAcp,
           recoveryReference: r.recoveringAcp || referenceTurn != null
             ? recoveryReference(store.messages(s.id), s.acpRecovery?.turn ?? referenceTurn, s,

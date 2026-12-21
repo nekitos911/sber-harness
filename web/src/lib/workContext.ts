@@ -136,14 +136,31 @@ export function wtKey(cwd: string): string {
   return key.replace(/\/+$/, '') || '/'
 }
 
+const rootsByList = new WeakMap<string[], { paths: string[]; roots: Map<string, string> }>()
+
 export function containingWorktree(cwd: string, paths: string[]): string | null {
-  const here = wtKey(cwd)
-  let best: string | null = null
-  for (const path of paths) {
-    const key = wtKey(path)
-    if ((here === key || here.startsWith(key === '/' ? key : key + '/')) && (!best || key.length > wtKey(best).length)) best = path
+  if (!paths.length) return null
+  let index = rootsByList.get(paths)
+  // Callers can append or replace roots in place before the next lookup.
+  const previous = index?.paths
+  if (!index || !previous || previous.length !== paths.length || !paths.every((p, i) => previous[i] === p)) {
+    const roots = new Map<string, string>()
+    for (const path of paths) {
+      const key = wtKey(path)
+      if (!roots.has(key)) roots.set(key, path)
+    }
+    index = { paths: paths.slice(), roots }
+    rootsByList.set(paths, index)
   }
-  return best
+  let key = wtKey(cwd)
+  for (;;) {
+    const match = index.roots.get(key)
+    if (match !== undefined) return match
+    const slash = key.lastIndexOf('/')
+    if (slash < 0) return null
+    if (slash === 0) return index.roots.get('/') ?? null
+    key = key.slice(0, slash)
+  }
 }
 
 /** Git placement and team membership have different lifetimes; this lookup only identifies the physical copy. */

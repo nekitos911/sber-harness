@@ -159,6 +159,22 @@ test('an idle chat with a collapsed past plan does not pass a red team warning t
   assert.equal(sessionIndicatorState({ ...owner, openQuestionCount: 1 }), 'waiting_answer')
 })
 
+test('settled plans retain cancellations and failures without a chat, without reviving visible old failures', () => {
+  const plan = { id: 'p', revision: 1, settledAt: 10, nodes: [
+    { id: 'a', state: 'cancelled' as const, sessionId: 'hidden', goal: 'a' },
+    { id: 'b', state: 'failed' as const, goal: 'b' },
+    { id: 'c', state: 'failed' as const, sessionId: 'visible', goal: 'c' },
+  ] }
+  const row = teamProgress([{ id: 'visible', status: 'failed', finishedAt: 9 }], plan, { activeIssuesOnly: true })
+  assert.equal(row.issue, 'Ошибки узлов: 1 · Отменено узлов: 1')
+  assert.match(row.summary, /Ошибки узлов: 1/)
+  assert.match(row.summary, /Отменено узлов: 1/)
+  assert.equal(teamProgress([], { ...plan, nodes: [plan.nodes[0]] }, { activeIssuesOnly: true }).issue, 'Отменено узлов: 1')
+  const visible = teamProgress([{ id: 'hidden', status: 'stopped' }], { ...plan, nodes: [plan.nodes[0]] }, { activeIssuesOnly: true })
+  assert.equal(visible.issue, '')
+  assert.equal(visible.summary, 'Принято 0 из 1 · Остановлено 1')
+})
+
 test('the owner keeps the result of a settled plan when its failed worker row is hidden', () => {
   const plan = { id: 'p', revision: 1, settledAt: 10, nodes: [
     { id: 'n', state: 'failed' as const, sessionId: 'w', goal: 'write' },

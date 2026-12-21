@@ -1,26 +1,11 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowDownToLine, CircleAlert, GitBranch, RefreshCw } from 'lucide-react'
 import { api, errorText } from '../../api'
-import { getState, useStore, wtKey } from '../../store'
+import { useStore } from '../../store'
 import { TabVisible } from '../../lib/live'
-import { refreshGit } from '../../lib/git'
-import { branchSummary, fastForwardTarget, tipStatus, type BranchCheck, type BranchTip } from '../../lib/branchFreshness'
+import { branchCheckPeriod, checkBranches, refreshGit, useBranchCheck } from '../../lib/git'
+import { branchSummary, fastForwardTarget, tipStatus, type BranchTip } from '../../lib/branchFreshness'
 import { Button, IconButton, Popover } from '../ui'
-
-const period = 5 * 60_000
-const recent = new Map<string, { at: number; data: Promise<BranchCheck> }>()
-
-function check(cwd: string, branch: string, base: string, automatic: boolean, pushes: number) {
-  const key = JSON.stringify([cwd, branch, base, pushes])
-  const now = Date.now()
-  for (const [k, item] of recent) if (now - item.at >= period) recent.delete(k)
-  const previous = recent.get(key)
-  if (automatic && previous) return previous.data
-  const data = api<BranchCheck>('POST', '/git/freshness', { cwd, branch, automatic })
-  recent.set(key, { at: now, data })
-  data.catch(() => { if (recent.get(key)?.data === data) recent.delete(key) })
-  return data
-}
 
 function RefRow({ name, hash, tip }: { name: string; hash?: string | null; tip?: BranchTip }) {
   const head = hash ?? (tip?.state === 'verified' && tip.head)
@@ -38,39 +23,31 @@ export function BranchStatus({ cwd, branch, base, pushes }: { cwd: string; branc
   const active = useContext(TabVisible)
   const mode = useStore(st => st.settings?.git.autoFetch)
   const [open, setOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [failure, setFailure] = useState('')
-  const [data, setData] = useState<BranchCheck>()
-  const inFlight = useRef(false)
+  const check = useBranchCheck(cwd, branch)
+  const [updating, setUpdating] = useState(false)
+  const [updateError, setUpdateError] = useState('')
+  const busy = updating || !!check?.busy
+  const failure = updateError || check?.error
+  const data = !busy && !failure && check?.data?.base?.branch === base ? check.data : undefined
   const update = useCallback(async (automatic: boolean, target?: string, head?: string) => {
-    if (inFlight.current) return
-    inFlight.current = true
-    setBusy(true)
-    setFailure('')
-    try {
-      if (target && head) {
+    setUpdateError('')
+    if (target && head) {
+      setUpdating(true)
+      try {
         await api('POST', '/git/fast-forward', { cwd, branch, head, target })
         refreshGit(cwd, true)
-      }
-      const result = await check(cwd, branch, base, automatic, pushes)
-      setData(result)
-      const local = getState().git[wtKey(cwd)]?.status
-      const tip = result.current
-      if (tip?.state === 'verified' && local?.upstream === 'origin/' + tip.branch &&
-          (local.ahead !== tip.ahead || local.behind !== tip.behind)) refreshGit(cwd)
-    } catch (error) {
-      setFailure(errorText(error))
-      setData(undefined)
-    } finally {
-      inFlight.current = false
-      setBusy(false)
+      } catch (error) {
+        setUpdateError(errorText(error))
+        return
+      } finally { setUpdating(false) }
     }
+    await checkBranches(cwd, branch, automatic, base)
   }, [cwd, branch, base, pushes])
   useEffect(() => {
     if (mode !== 'active' || !active) return
     const poll = () => { if (!document.hidden) void update(true) }
     const first = setTimeout(poll, 350)
-    const timer = setInterval(poll, period)
+    const timer = setInterval(poll, branchCheckPeriod)
     document.addEventListener('visibilitychange', poll)
     return () => {
       clearTimeout(first)

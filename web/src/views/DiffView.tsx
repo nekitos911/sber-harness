@@ -11,7 +11,7 @@ import type { Message } from '../types'
 import { Skeleton } from '../components/bits'
 import { DiffLines } from '../components/DiffLines'
 import { Disclosure, IconButton, RefreshButton, Segmented, Select } from '../components/ui'
-import { openChatFile, splitPath, useGit } from '../lib/git'
+import { openChatFile, splitPath, useBranchCheck, useGit } from '../lib/git'
 import './DiffView.css'
 
 const FILE_LINES = 1500 // render cap per file until the user asks for the rest
@@ -29,9 +29,10 @@ export function DiffMode({ split, onSplit }: { split: boolean; onSplit: (split: 
 }
 
 /** The working tree's changes, or with `rev` one commit's (opened from the commits list). */
-export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null; rev?: string }) {
-  const [result, setResult] = useState<{ diff: string; base?: string; scope: string } | null>(null)
-  const [scope, setScope] = useState<'tree' | 'staged' | 'base'>('tree')
+export function DiffView({ cwd, path, rev, scope: fixed }: { cwd: string; path: string | null; rev?: string; scope?: 'base' }) {
+  type Result = { diff: string; base?: string; branch?: string; baseRef?: string }
+  const [result, setResult] = useState<Result & { scope: string } | null>(null)
+  const [scope, setScope] = useState<'tree' | 'staged' | 'base'>(fixed ?? 'tree')
   const [split, setSplit] = useState(false)
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState('')
@@ -40,14 +41,19 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
   const [tick, setTick] = useState(0)
   const [loading, setLoading] = useState(true)
   const prEnabled = useStore((s) => s.integrations.pr)
-  const key = tabKey({ kind: 'diff', cwd, path, rev })
+  const key = tabKey({ kind: 'diff', cwd, path, rev, scope: fixed })
   const active = useStore((s) => s.view.kind === 'wt' && wtKey(s.view.cwd) === wtKey(cwd) && activeTabOfView(s) === key)
   const git = useGit(active && !rev ? cwd : null)
   // The paths and their line counts can arrive separately for one Git scan.
   const gitRead = git?.scanId ?? git
+  const check = useBranchCheck(cwd, git?.status?.branch)
+  const tip = scope === 'base' ? check?.data?.base : null
+  const origin = tip?.state === 'verified' ? tip.branch : undefined
+  const checking = scope === 'base' && check?.busy
+  const policy = useStore(s => scope === 'base' ? s.settings?.git : null)
 
   useEffect(() => {
-    if (!active) return
+    if (!active || checking) return
     const request = new AbortController()
     // Let the cleanup of a superseded mount run before issuing a large request.
     queueMicrotask(async () => {
@@ -55,9 +61,10 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
       setLoading(true)
       setError(null)
       try {
-        const query = qs({ cwd, path, rev, scope: rev || scope === 'tree' ? undefined : scope })
-        const r = await api<{ diff: string; base?: string }>('GET', `/git/diff${query}`, undefined, { signal: request.signal })
-        if (!request.signal.aborted) setResult((old) => old?.scope === scope && old.diff === r.diff && old.base === r.base ? old : { ...r, scope })
+        const query = qs({ cwd, path, rev, scope: rev || scope === 'tree' ? undefined : scope, origin })
+        const r = await api<Result>('GET', `/git/diff${query}`, undefined, { signal: request.signal })
+        if (scope === 'base' && !r.base) throw new Error('Сравнение с базой недоступно')
+        if (!request.signal.aborted) setResult({ ...r, scope })
       } catch (e) {
         if (!request.signal.aborted) setError(errorText(e))
       } finally {
@@ -65,9 +72,13 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
       }
     })
     return () => request.abort()
-  }, [active, cwd, path, rev, scope, tick, gitRead])
+  }, [active, cwd, path, rev, scope, tick, gitRead, origin, tip?.head, policy, checking])
 
-  const diff = result?.scope === scope ? result.diff : null
+  const diff = result?.scope === scope && !(scope === 'base' && (loading || checking || error)) ? result.diff : null
+  const base = result?.baseRef?.startsWith('refs/remotes/origin/') ? 'origin/' + result.base : result?.base
+  const title = rev ? `Коммит ${rev.slice(0, 7)}` : scope === 'base'
+    ? diff === null ? 'Дифф с базой' : `${result?.branch || 'HEAD'} → ${base}`
+    : path ?? 'Изменения Git'
   const { files, keys } = useMemo(() => {
     const files = diff === null ? [] : parseDiff(diff)
     const occurrences = new Map<string, number>()
@@ -80,7 +91,7 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
   }, [diff])
   const added = files.reduce((n, f) => n + f.added, 0)
   const removed = files.reduce((n, f) => n + f.removed, 0)
-  const prCwd = active && prEnabled && !rev && diff !== null && files.length === 0 && !error ? cwd : null
+  const prCwd = active && prEnabled && !rev && scope !== 'base' && diff !== null && files.length === 0 && !error ? cwd : null
   const pr = usePr(prCwd)
   const search = query.trim().toLowerCase()
   const matches = files.filter((f) => !search || f.path.toLowerCase().includes(search) || f.oldPath?.toLowerCase().includes(search))
@@ -94,15 +105,16 @@ export function DiffView({ cwd, path, rev }: { cwd: string; path: string | null;
   return (
     <div className="diff-view git-diff-view">
       <div className="file-bar git-diff-bar">
-        <span className="mono ellipsis" data-tip={cwd}>{rev ? `Коммит ${rev.slice(0, 7)}` : path ?? 'Изменения Git'}{rev && path ? ` · ${path}` : ''}</span>
+        <span className="mono ellipsis" data-tip={title + '\n' + cwd}>{title}{(rev || scope === 'base') && path ? ` · ${path}` : ''}</span>
         {diff !== null && (
           <span className="diff-stat num">
             {!path && `${files.length} ${plural(files.length, 'файл', 'файла', 'файлов')} `}<span className="add">+{added}</span> <span className="del">−{removed}</span>
           </span>
         )}
         <span className="grow" />
-        {path && <button type="button" className="btn btn-ghost btn-sm" onClick={() => openTab({ kind: 'diff', cwd, path: null, rev })}>Все файлы</button>}
-        {!rev && <Select<typeof scope> size="sm" label="Источник изменений" value={scope} onChange={(next) => {
+        {path && <button type="button" className="btn btn-ghost btn-sm" onClick={() => openTab({ kind: 'diff', cwd, path: null, rev, scope: scope === 'base' ? scope : undefined })}>Все файлы</button>}
+        {!rev && !fixed && <Select<typeof scope> size="sm" label="Источник изменений" value={scope} onChange={(next) => {
+          if (next === 'base' && !path) return openTab({ kind: 'diff', cwd, path: null, scope: next })
           setScope(next)
           selectFile(selected)
         }} options={[

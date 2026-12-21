@@ -36,11 +36,16 @@ test('the agent can browse allowed skills in pages without naming a tool, a stac
     return result.body;
   };
   const page = await list({ skill_query: '*' });
-  assert.deepEqual(Object.keys(page).sort(), ['matchingSkills', 'nextSkillOffset']);
+  assert.deepEqual(Object.keys(page).sort(), ['catalogId', 'matchingSkills', 'nextSkillOffset']);
+  assert.match(page.catalogId, /^[0-9a-f]{24}$/);
+  const known = await list({ skill_query: '*', known_catalog: page.catalogId });
+  assert.deepEqual(known, { catalogId: page.catalogId, unchanged: true, nextSkillOffset: 12 });
   assert.equal(page.matchingSkills.length, 12);
   assert.equal(page.nextSkillOffset, 12);
   const tail = await list({ skill_query: '*', skill_offset: page.nextSkillOffset });
-  assert.deepEqual(Object.keys(tail), ['matchingSkills']);
+  assert.deepEqual(Object.keys(tail).sort(), ['catalogId', 'matchingSkills']);
+  assert.notEqual(tail.catalogId, page.catalogId);
+  assert.deepEqual(await list({ skill_query: '*', skill_offset: 12, known_catalog: page.catalogId }), tail);
   assert.equal(tail.nextSkillOffset, undefined);
   const all = page.matchingSkills.concat(tail.matchingSkills);
   assert.equal(new Set(all.map(({ name }) => name)).size, 16);
@@ -49,6 +54,10 @@ test('the agent can browse allowed skills in pages without naming a tool, a stac
   assert.doesNotMatch(JSON.stringify(all), /PRIVATE-METHOD-BODY|role-only|never load|manual only|native only/);
   const match = await list({ skill_query: 'specialty-7' });
   assert.deepEqual(match.matchingSkills.map(row => row.name), ['synthetic-suite:unit-7']);
+  install(skillsDir, 'unit-0', 'Changed instructions');
+  const changed = await list({ skill_query: '*', known_catalog: page.catalogId });
+  assert.notEqual(changed.catalogId, page.catalogId);
+  assert.ok(changed.matchingSkills.some(row => row.description === 'Changed instructions'));
 });
 
 test('new and warm turns offer the same route to the catalogue without choosing by wording', async t => {

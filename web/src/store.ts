@@ -9,6 +9,7 @@ import type { TranscriptMeta } from './lib/transcriptPages'
 import type { DiffFile } from './lib/diff'
 import type { PrState } from './lib/pr'
 import type { PanelTab } from './lib/panelTabs'
+import type { BranchCheck } from './lib/branchFreshness'
 
 export type Screen = 'home' | 'board' | 'agents' | 'prs' | 'inbox' | 'settings' | 'setup'
 
@@ -21,7 +22,7 @@ export type RecordedEditRef = { sessionId: string; messageId: string; file?: str
 export type Tab =
   | { kind: 'session'; id: string }
   | { kind: 'file'; cwd: string; path: string }
-  | { kind: 'diff'; cwd: string; path: string | null; rev?: string } // rev: a commit's changes (the commits list)
+  | { kind: 'diff'; cwd: string; path: string | null; rev?: string; scope?: 'base' }
   | { kind: 'recorded-diff'; cwd: string; path: string; refs: RecordedEditRef[] }
   | { kind: 'history'; cwd: string; agent: string; id: string; title: string } // a CLI-recorded chat, read-only
 
@@ -106,6 +107,7 @@ export interface State extends Prefs {
   worktrees: Record<string, Worktree[]>
   git: Record<string, GitInfo> // key = normPath(cwd)
   gitPushes: Record<string, number>
+  gitChecks: Record<string, { branch: string; pushes: number; started: number; busy: boolean; data?: BranchCheck; error?: string }>
   agentMeta: Record<string, AgentMeta | null> // null = this server has no /agents/:id/info
   settingsCategory: typeof settingsCategories[number]
   settingsProject?: { id: string; tool?: 'mcp' | 'hooks' }
@@ -166,7 +168,7 @@ export const tabKey = (t: Tab): string => {
   switch (t.kind) {
     case 'session': return `s:${t.id}`
     case 'file': return `f:${t.path}`
-    case 'diff': return `d:${t.rev ? `${t.rev}:` : ''}${t.path ?? ''}`
+    case 'diff': return t.scope === 'base' ? 'base-diff' : `d:${t.rev ? `${t.rev}:` : ''}${t.path ?? ''}`
     case 'recorded-diff': {
       const first = t.refs[0]
       const last = t.refs.at(-1)
@@ -208,6 +210,7 @@ function validTab(value: unknown): value is Tab {
   if (t.kind === 'history') return typeof t.id === 'string' && typeof t.agent === 'string' && typeof t.title === 'string'
   if (t.kind === 'file') return typeof t.path === 'string'
   return t.kind === 'diff' && (typeof t.path === 'string' || t.path === null) && (t.rev === undefined || typeof t.rev === 'string')
+    && (t.scope === undefined || t.scope === 'base' && t.path === null && !t.rev)
 }
 
 function mergeTabs(wt: Record<string, WtTabs>, cwd: string, tabs: Tab[], selected: string | null) {
@@ -285,6 +288,7 @@ let state: State = {
   closedEscalations: loadDraft<Record<string, number>>('closed-escalations') ?? {},
   integrations: { tasks: false, pr: false },
   gitPushes: {},
+  gitChecks: {},
   messages: {}, transcripts: {}, subagents: {}, worktrees: {}, git: {}, agentMeta: {}, settings: null, prs: {}, prsMine: {}, prsLoading: {}, prsExact: {}, sdd: {}, recentFolders: [], slowStarts: {}, agentGit: {}, sbOverlay: false, panelOverlay: false, history: {}, historyErrors: {}, recovery: null, demo: false, features: [], version: null, dirty: {}, toasts: [], jobs: [], dialog: null, ...readHistory(),
   desktop: (window as unknown as { harnessDesktop?: DesktopBridge }).harnessDesktop ?? null, // the shell's preload, if this page runs in its window
 }

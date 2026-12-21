@@ -208,7 +208,7 @@ function MessageDelivery({ message: m, text, paths = [], attachments = false, re
     <PlanDeliveryStatus state={state} planDelivery={m.planDelivery ?? result.planDelivery}
       coordinatorAccepted={coordinatorAccepted} coordinatorSessionId={m.coordinatorSessionId ?? result.coordinatorSessionId} />
     {(stopped || deliveryNote || state === 'unknown_delivery' || state === 'cancelled') && <div className="msg-delivery muted" role="status">
-      {stopped ? 'Сообщение принято · ход остановлен пользователем' : busy ? 'Проверяем квитанцию…' : deliveryNote ?? (state && labels[state])}
+      {stopped ? 'Сообщение принято · ход остановлен пользователем' : busy ? 'Проверяем доставку…' : deliveryNote ?? (state && labels[state])}
     </div>}
     <MessageActions at={m.at} status={state && labels[state]}>
       {canCancel && <span className="delivery-pending" role="status" tabIndex={0}
@@ -220,7 +220,7 @@ function MessageDelivery({ message: m, text, paths = [], attachments = false, re
         label={namesOnly ? 'Скопировать имена файлов' : attachments ? 'Скопировать текст без вложений' : undefined} />}
       {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={busy} onClick={() => void act(true)} />}
       <ReplyButton m={m} reply={reply} />
-      {canCheck && <IconButton size="sm" label="Проверить квитанцию" icon={<RotateCcw />} disabled={busy} onClick={() => void act(false)} />}
+      {canCheck && <IconButton size="sm" label="Проверить доставку" icon={<RotateCcw />} disabled={busy} onClick={() => void act(false)} />}
     </MessageActions>
   </>
 }

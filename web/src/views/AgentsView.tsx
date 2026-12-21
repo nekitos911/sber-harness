@@ -266,7 +266,7 @@ export function AgentsView() {
         {loaded && !archive && !query.trim() && (active.length > 0 || hidden > 0) && (
           <aside className="ag-insights" aria-label="Обзор работы">
             <section>
-              <h2>Сейчас</h2>
+              <h2>Работы по статусу</h2>
               <div className="ag-distribution" aria-hidden="true">
                 {DECISIONS.map(cat => counts[cat] > 0 && <span key={cat} data-cat={cat} style={{ flex: counts[cat] }} />)}
               </div>
@@ -410,9 +410,9 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   const context = problem || (!s.archived && step !== stateLabel && step) || (checkWork && report) ||
     (s.role && s.role !== 'solo' ? ROLE[s.role] : null)
   const branch = who.branch || (who === s && task?.assigneeSessionId === s.id ? task.branch : null)
-  const { busy, attention } = r
+  const { busy, queued, attention } = r
   const progress = teamProgress(r.kids, s.orchestrationPlan)
-  const teamLabel = [progress.summary, busy > 0 && `В работе ${busy}`, attention > 0 && `Требуют внимания ${attention}`].filter(Boolean).join(' · ')
+  const teamLabel = [progress.summary, busy > 0 && `В работе ${busy}`, queued > 0 && `В очереди ${queued}`, attention > 0 && `Требуют внимания ${attention}`].filter(Boolean).join(' · ')
   const resume = (interrupted: boolean) => {
     const id = encodeURIComponent(who.id)
     openDialog({

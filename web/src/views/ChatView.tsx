@@ -1019,7 +1019,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           {session.chatManagement?.state === 'pending' && !session.archived &&
             <ChatManagement key={session.chatManagement.id} sessionId={id} proposal={session.chatManagement} />}
           {session.outputProposal && !session.archived && <OutputRequest key={session.outputProposal.id} session={session} />}
-          {active && <WorkersPanel sessionId={id} />}
+          {active && <WorkersPanel sessionId={id} chatRoot={chatRoot} />}
           {session.continuedTo ? null : session.archived ? (
             <div className="virtual-bar">
               <span>Чат в архиве: только чтение.</span>
@@ -1155,7 +1155,7 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
         {elsewhere && <IconButton size="sm" label="Открыть чат назначения" icon={<ExternalLink />} onClick={() => openSession(target.id)} />}
         {!cancelled && !behind && (o.localOnly || needsCheck) && !o.legacyAccepted && !o.checking && !o.cancelling && (
           <button type="button" className="btn btn-sm msg-check" aria-label={checkLabel} onClick={() => void retryOutgoing(o.id)}
-            data-tip={o.localOnly ? 'Отправить сохранённое сообщение' : canRepeat ? 'Повтор с тем же ID только при подтверждённом отсутствии сообщения на сервере' : 'Проверить квитанцию без повторной отправки'}>
+            data-tip={o.localOnly ? 'Отправить сохранённое сообщение' : canRepeat ? 'Повтор с тем же ID только при подтверждённом отсутствии сообщения на сервере' : 'Проверить доставку без повторной отправки'}>
             <RotateCcw aria-hidden />{checkLabel}
           </button>
         )}
@@ -1164,7 +1164,7 @@ function OutgoingItem({ o, compacting, cwd }: { o: Outgoing; compacting: boolean
         )}
         {(stopped || cancelled || o.legacyAccepted || notReceived || o.receipt?.state === 'completed' ||
           o.routingStatus === 'routed' && !o.receipt && !o.checking) && (
-          <IconButton size="sm" label="Скрыть квитанцию" icon={<X />} onClick={() => dismissOutgoing(o.id)} />
+          <IconButton size="sm" label="Скрыть статус доставки" icon={<X />} onClick={() => dismissOutgoing(o.id)} />
         )}
         {canCancel && <IconButton size="sm" label="Отменить до передачи" icon={<X />} disabled={o.cancelling} onClick={() => void cancelOutgoing(o.id)} />}
       </MessageActions>

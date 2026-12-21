@@ -111,7 +111,7 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
     if (plan.revision !== args.revision) fail(409, 'План изменился. Обновите plan_status.');
     const definitions = JSON.parse(plan.signature);
     checkPlanTasks(owner, definitions, plan.targets);
-    await routeBaselines(owner, definitions, plan.baselines);
+    const baselines = await routeBaselines(owner, definitions, plan.baselines, args.node_ids);
     if (scheduler.ownerPlan(owner.id) !== plan || !valid() || !toolAllowed('retry_plan_nodes', owner) ||
         owner.stopping || sessions.find(owner.id) !== owner) fail(409, 'Состояние изменилось. Обновите план.');
     assertWorkUnblocked(owner);
@@ -120,7 +120,7 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
     let next;
     try {
       next = scheduler.retry(owner.id, args.revision, args.node_ids,
-        node => repeatableNode(node, plan) && node.retrySource !== sourceId, sourceId);
+        node => repeatableNode(node, plan) && node.retrySource !== sourceId, sourceId, baselines);
     } catch (error) { owner.status = status; throw error; }
     routing?.reflectPlan(owner, next);
     return planAdmissionView(next);

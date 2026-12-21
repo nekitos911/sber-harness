@@ -1368,6 +1368,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
   }
 
   function turn(o) {
+    const previous = conns.get(o.sid);
     const res = { code: null, signal: null, sawResult: false, timedOut: false, stopped: false, detached: false, error: null, stderrTail: '', eventCount: 0, priorOutput: false };
     let c = null;
     let stop = false;
@@ -1505,7 +1506,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         }
         if (stop) throw Object.assign(new Error('stopped'), { stopped: true });
         // a new session in place of one that would not load: the recap goes with this prompt (a slash command stays first)
-        let text = o.prompt;
+        // ensure() can replace a warm process even when session/load returns the same ID.
+        const reused = c === previous && c.sessionId === o.externalSessionId && !c.lostContext;
+        let text = !reused && o.restoreHints ? o.restoreHints() : o.prompt;
         const recap = c.lostContext && o.recap ? o.recap() : '';
         c.lostContext = false;
         if (recap) text = text.startsWith('/') ? `${text}\n\n${recap}` : `${recap}\n\n${text}`;

@@ -315,7 +315,7 @@ const receiptStates = new Set<State>(['queued', 'dispatching', 'cli_activity', '
 // A 2xx with a missing or incomplete body does not establish admission. This
 // is deliberately not a network error that would allow automatic resending.
 class ReceiptMismatchError extends ApiError {
-  constructor() { super('Квитанция относится к другому сообщению', 502) }
+  constructor() { super('Подтверждение относится к другому сообщению', 502) }
 }
 
 function requireReceiptId(id: string, result: DeliveryResponse | null) {
@@ -328,7 +328,7 @@ function requireConfirmation(result: DeliveryResponse | null) {
   const confirmed = result?.receipt ? receiptStates.has(result.receipt.state)
     : result?.routingStatus || result?.routing?.state === 'selection_required'
   if (!confirmed) {
-    throw new ApiError('Сервер не вернул квитанцию. Сообщение сохранено.', 502)
+    throw new ApiError('Сервер не подтвердил доставку. Сообщение сохранено.', 502)
   }
 }
 
@@ -479,7 +479,7 @@ async function reconcile(o: Outgoing, retry: boolean, immediate: boolean, fresh 
       const found = await lookup(o, true, Math.min(remaining, receiptReadMs), !!recover).catch((e) => {
         if (e instanceof ApiError && e.status > 0 && e.status < 500 && e.status !== 404) throw e
         responseLost = e instanceof ApiError && e.responseLost
-        detail = responseLost ? 'Нет ответа на проверку.' : 'Не удалось проверить квитанцию.'
+        detail = responseLost ? 'Нет ответа на проверку.' : 'Не удалось проверить доставку.'
         return undefined
       })
       if (invalidated.has(o.id) || getState().authExpired) return
@@ -634,7 +634,7 @@ function unfinishedReceipt(state?: State) {
     case 'dispatching': case 'cli_activity': return 'Обработка сообщения ещё не завершена.'
     case 'unknown_delivery': return 'Исход передачи сообщения неизвестен.'
     case 'not_received': return 'Получатель не принял сообщение.'
-    case 'cancelled': return 'Отправка отменена. Проверьте квитанцию в чате.'
+    case 'cancelled': return 'Отправка отменена. Проверьте сообщение в чате.'
     default: return 'Нет подтверждения завершения отправки.'
   }
 }
@@ -658,19 +658,19 @@ export async function verifyReloadReceipts(): Promise<ReloadReceipts> {
     if (o.error || o.legacyAccepted || typeof o.id !== 'string' || typeof o.sessionId !== 'string' ||
         typeof o.receipt.id !== 'string' || !o.receipt.id || o.receipt.clientMessageId !== o.id ||
         o.receipt.planDelivery === 'not_received' || o.routingStatus === 'routed' && !o.targetId) {
-      return block('Локальная квитанция не подтверждает доставку.')
+      return block('Не удалось подтвердить доставку сообщения.')
     }
     let result: DeliveryResponse | null
     try { result = await readDelivery(o.sessionId, o.id) }
     catch (e) {
-      return block(e instanceof ReceiptMismatchError ? 'Квитанция относится к другому сообщению.' : 'Не удалось проверить квитанцию на сервере.')
+      return block(e instanceof ReceiptMismatchError ? 'Подтверждение относится к другому сообщению.' : 'Не удалось проверить доставку на сервере.')
     }
-    if (!result?.receipt) return block('Сервер не подтвердил квитанцию сообщения.')
+    if (!result?.receipt) return block('Сервер не подтвердил доставку сообщения.')
     if (result.receipt.state !== 'completed') return block(unfinishedReceipt(result.receipt.state))
     const sameTarget = o.targetId ? result.sessionId === o.targetId : result.sessionId == null || result.sessionId === o.sessionId
     if (result.receipt.id !== o.receipt.id || result.queued || result.receipt.planDelivery === 'not_received' ||
         (result.routingStatus ?? null) !== (o.routingStatus ?? null) || result.routing?.state === 'selection_required' || !sameTarget) {
-      return block('Квитанция или чат назначения не совпадают.')
+      return block('Данные доставки или чат назначения изменились.')
     }
   }
   return proof
@@ -700,7 +700,7 @@ export async function requestCancelDelivery(sessionId: string, id: string) {
     return { response, error: 'Агент уже получил сообщение.' }
   }
   return { response, error: failure instanceof ApiError && failure.status === 409
-    ? errorText(failure) : 'Отмена не подтверждена. Проверьте квитанцию перед повтором.' }
+    ? errorText(failure) : 'Отмена не подтверждена. Проверьте доставку перед повтором.' }
 }
 
 export async function cancelOutgoing(id: string) {

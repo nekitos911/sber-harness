@@ -10,7 +10,9 @@ import { relTime } from '../../lib/format'
 import { workspaceFor } from '../../lib/actions'
 import { loadWorktrees } from '../../ws'
 import type { GitBranches, WorktreeMeta } from '../../types'
-import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
+import { Popover, type ComboItem, type Placement } from '../ui'
+import { BranchList } from './BranchList'
+import type { BranchItem } from './branchWindow'
 import { Skeleton } from '../bits'
 
 type Load = GitBranches | 'loading' | { error: string }
@@ -72,7 +74,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
     }, { inline: true, confirmOutcome: true, onError: (message) => setErr((shown) => shown ?? message) })
   }
 
-  const items = useMemo<ComboItem[]>(() => {
+  const items = useMemo<BranchItem[]>(() => {
     if (typeof data !== 'object' || !('branches' in data)) return []
     const locals = new Set(data.branches.filter(b => !b.remote).map(b => b.name))
     const list = data.branches.filter(b => !b.remote || !b.name.startsWith('origin/') || !locals.has(b.name.slice(7))).sort((a, b) =>
@@ -91,7 +93,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
         group: b.current ? 'Текущая' : b.remote ? 'Удалённые' : 'Локальные',
         disabled: elsewhere || readOnly || !!job && !b.current,
         onSelect: () => (b.current ? setOpen(false) : void checkout(name)),
-        node: (
+        render: () => (
           <>
             <GitBranch aria-hidden />
             <span className="option-main">
@@ -115,9 +117,9 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
 
   const unborn = typeof data === 'object' && 'branches' in data && data.current &&
     !data.branches.some(b => !b.remote && b.name === data.current) ? data.current : null
-  const extra = (q: string, matched: ComboItem[]): ComboItem[] => {
+  const extra = (q: string): ComboItem[] => {
     const name = q.trim().replace(/\s+/g, '-')
-    if (unborn || !name || matched.some(m => m.text === name || m.key === 'r:origin/' + name) || typeof data !== 'object' || !('branches' in data)) return []
+    if (unborn || !name || items.some(m => m.text === name || m.key === 'r:origin/' + name) || typeof data !== 'object' || !('branches' in data)) return []
     return [{
       key: `new:${name}`,
       text: name,
@@ -153,7 +155,7 @@ export function BranchPicker({ cwd, branch, placement = 'top-start', children, c
         ) : unborn && !items.length ? (
           <p className="option-empty" role="status">Ветка «{unborn}» появится в списке после первого коммита.</p>
         ) : (
-          <ComboList
+          <BranchList
             items={items}
             extra={extra}
             placeholder={unborn ? 'Найти ветку…' : 'Найти или создать ветку…'}

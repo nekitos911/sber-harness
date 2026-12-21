@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ASSESS, buildAgentInstructions, capabilityHint, nativeStageInstructions, SKILLS } from '../server/agent-instructions.js';
+import { ASSESS, buildAgentInstructions, capabilityHint, nativeStageInstructions, PROCEDURES, SKILLS, teamPlanGuide } from '../server/agent-instructions.js';
+
+test('short discovery hints retain skill paging, explicit OpenSpec actions and the exact PR branch', () => {
+  assert.match(SKILLS, /skill_offset=nextSkillOffset.*workflow_skill\(name,phase,reason\).*phase=skillPhase/);
+  assert.match(PROCEDURES, /apply.*verify.*validate.*sync и archive только по просьбе.*sync без архива/);
+  assert.match(teamPlanGuide({}, false), /sourcePull:\{index,branch\}.*исходной ветки из сервиса кода/);
+});
 
 test('assessment examples include real IDs and checking for relevant skills precedes a read-only audit', () => {
   const prompt = ASSESS('m_real_42');

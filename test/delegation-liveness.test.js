@@ -139,6 +139,42 @@ test('delegation distinguishes namespaces, explicit native provenance and mere b
   assert.equal(delegatedSessionId(JSON.stringify({ content: [{ type: 'text', text: '{"sessionId":"s_real"}' }] })), 's_real');
 });
 
+test('builtin keeps managed dispatches unique and reserves the current Git tree for one writer', async t => {
+  const h = await startTestServer({ orchestration: { subagents: 'builtin' } });
+  t.after(h.close);
+  const cwd = makeRepo(path.join(h.dataDir, 'repo'));
+  const parent = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd })).body;
+  const call = (name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': parent.id });
+  const run = spec => call('worker_run', { spec: spec + ' #silent 90000', background: true });
+  const first = await run('First');
+  assert.equal(first.status, 200);
+  assert.equal((await run('First')).body.sessionId, first.body.sessionId);
+  assert.equal((await run('Second')).status, 409);
+  assert.equal((await call('worker_start', { spec: 'Other', worktree: 'current' })).status, 409);
+  const reader = await call('worker_run', { spec: 'Inspect #silent 90000', approvalMode: 'plan', background: true });
+  assert.equal(reader.status, 200);
+  const start = () => call('worker_start', { spec: 'Separate #silent 90000', worktree: 'new-child' });
+  const [a, b] = await Promise.all([start(), start()]);
+  assert.equal(a.status, 200, JSON.stringify(a.body));
+  assert.ok(a.body.id);
+  assert.equal(b.body.id, a.body.id);
+  assert.equal((await start()).body.id, a.body.id);
+});
+
+test('legacy blockBuiltinAgent updates the mode unless the client supplied subagents', async t => {
+  const h = await startTestServer();
+  t.after(h.close);
+  const check = async (orchestration, mode) => {
+    assert.equal((await h.api('PUT', '/api/settings', { orchestration })).status, 200);
+    const saved = (await h.api('GET', '/api/settings')).body.orchestration;
+    assert.equal(saved.subagents, mode);
+    assert.equal(saved.blockBuiltinAgent, mode === 'harness');
+  };
+  await check({ blockBuiltinAgent: false }, 'builtin');
+  await check({ blockBuiltinAgent: true }, 'harness');
+  await check({ blockBuiltinAgent: true, subagents: 'builtin' }, 'builtin');
+});
+
 test('the agent alias shares the Git worktree writer reservation with worker_start', async () => {
   const h = await startTestServer({ agents: { mock: { firstEventTimeoutMs: 120000 } } });
   try {

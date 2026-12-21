@@ -16,6 +16,7 @@ const fixture = `
   import { createRoot } from 'react-dom/client'
   import { flushSync } from 'react-dom'
   import { StatusBar } from './web/src/components/StatusBar'
+  import { getOutbox } from './web/src/lib/outbox'
   import { setState } from './web/src/store'
   import { connect } from './web/src/ws'
 
@@ -43,7 +44,7 @@ const fixture = `
   })
   const notice = () => document.querySelector('.sb-ui-versions')
 
-  function exercise() {
+  async function exercise() {
     connect()
     const root = createRoot(document.querySelector('.app'))
     update({ loaded: true, conn: 'open', version: server('0.1.59') })
@@ -76,18 +77,27 @@ const fixture = `
     update({ dirty: {} })
     flushSync(() => button('Проверить снова').click())
     check(!!button('Обновить это окно'), 'recheck restores reload')
-    flushSync(() => button('Оставить текущее окно').click())
+    flushSync(() => button('Позже').click())
+    getOutbox().push({ id: 'local', sessionId: 'draft', localOnly: true })
+    flushSync(() => offer.click())
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const pop = document.querySelector('.sb-ui-update:popover-open')
+    check(pop && pop.textContent.includes('только в этом окне') && !pop.textContent.includes('квитанц'), 'automatic delivery check')
+    check(!button('Обновить это окно') && getOutbox().length === 1, 'check keeps outbox and blocks reload')
+    check(pop.scrollWidth <= pop.clientWidth + 1, 'update fits')
+    flushSync(() => button('Позже').click())
+    getOutbox().pop()
     update({ dirty: {} })
     document.querySelector('textarea').value = 'Черновик'
     flushSync(() => offer.click())
     check(!button('Обновить это окно') && document.body.textContent.includes('проверьте черновики'), 'visible draft')
-    flushSync(() => button('Оставить текущее окно').click())
+    flushSync(() => button('Позже').click())
     document.querySelector('textarea').value = ''
 
     document.querySelector('textarea').setAttribute('data-unsent-input', 'true')
     flushSync(() => offer.click())
     check(!button('Обновить это окно'), 'upload or unsaved reply prevents a reload')
-    flushSync(() => button('Оставить текущее окно').click())
+    flushSync(() => button('Позже').click())
     document.querySelector('textarea').removeAttribute('data-unsent-input')
 
     const name = document.createElement('input')
@@ -96,11 +106,11 @@ const fixture = `
     document.body.append(name)
     flushSync(() => offer.click())
     check(!!button('Обновить это окно'), 'saved chat name is not a draft')
-    flushSync(() => button('Оставить текущее окно').click())
+    flushSync(() => button('Позже').click())
     name.value = ''
     flushSync(() => offer.click())
     check(!button('Обновить это окно'), 'a cleared chat name still being edited prevents a reload')
-    flushSync(() => button('Оставить текущее окно').click())
+    flushSync(() => button('Позже').click())
     name.remove()
 
     update({ conn: 'closed', connectionAttempt: 1 })
@@ -120,7 +130,7 @@ const fixture = `
   try {
     check(innerWidth === width, 'viewport ' + innerWidth)
     if (frameElement.dataset.confirmed === 'yes') report('passed')
-    else exercise()
+    else exercise().catch(error => report(error.message))
   } catch (error) {
     report(error.message)
   }

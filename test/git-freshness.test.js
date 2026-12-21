@@ -261,6 +261,97 @@ test('a shared-folder PR writer starts at the verified source tip, never the def
   assert.equal(fs.readFileSync(path.join(worker.cwd, 'api.yaml'), 'utf8').trim(), 'openapi: 3.0.3');
 });
 
+for (const missingRef of [false, true]) test('one project with two PRs isolates the same path per writer, retry=' + missingRef, async t => {
+  const { repo, origin, latest, initial } = staleRepo(t);
+  gitIn(origin, 'branch', 'transition', initial);
+  gitIn(origin, 'update-ref', 'refs/pull/42/head', latest);
+  if (!missingRef) gitIn(origin, 'update-ref', 'refs/pull/43/head', initial);
+  const root = path.dirname(repo);
+  const h = await startTestServer({ workspaces: { root, repos: [repo] } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const workspaceId = (await state()).workspaces.find(ws => ws.path === repo).id;
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    approvalMode: 'auto', prompt: 'Check the two PRs #hang 60000' });
+  const call = (name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': lead.id });
+  const nodes = ['develop', 'transition'].map((branch, i) => ({ id: 'dev' + i, access: 'write', writePaths: ['GUIDE.md'],
+    workspaceId, sourcePull: { index: 42 + i, branch }, goal: 'Write #fail', acceptance: ['Done'] }));
+  const submit = second => call('submit_plan', { scopeFromNodes: true, nodes: [nodes[0], second] });
+  const missing = await submit({ ...nodes[1], sourcePull: undefined, dependencies: ['dev0'] });
+  assert.equal(missing.status, 409);
+  assert.match(missing.body.error, /sourcePull/);
+  assert.equal((await submit({ ...nodes[1], dependencies: ['dev0'] })).status, 409);
+  const response = await submit(nodes[1]);
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.deepEqual(response.body.nodes.map(n => n.sourcePull), nodes.map(n => n.sourcePull));
+  assert.deepEqual(response.body.nodes.map(n => n.baseRevision), [latest, missingRef ? undefined : initial]);
+  if (missingRef) {
+    assert.equal(response.body.nodes[1].state, 'blocked');
+    gitIn(origin, 'update-ref', 'refs/pull/43/head', initial);
+    const retry = await call('retry_plan_nodes', { revision: 1, node_ids: ['dev1'] });
+    assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  }
+  const workers = await waitFor(async () => {
+    const list = (await state()).sessions.filter(s => s.parentId === lead.id && s.plan);
+    return list.length === 2 && list.sort((a, b) => a.plan.nodeId.localeCompare(b.plan.nodeId));
+  }, { timeout: 20000 });
+  assert.notEqual(workers[0].cwd, workers[1].cwd);
+  assert.deepEqual(workers.map(s => gitIn(s.cwd, 'rev-parse', 'HEAD')), [latest, initial]);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
+  const status = (await call('plan_status', {})).body;
+  assert.deepEqual(status.nodes.map(n => n.sourcePull), nodes.map(n => n.sourcePull));
+  assert.deepEqual(status.nodes.map(n => n.baseRevision), [latest, initial]);
+  assert.ok(status.nodes.every(n => n.isolated));
+});
+
+test('one unverified PR blocks its dependents but not a verified sibling, and can be retried alone', async t => {
+  const root = tmpDir();
+  t.after(() => rmrf(root));
+  const repos = [1, 2].map(n => makeRepo(path.join(root, 'project' + n)));
+  const origins = repos.map((repo, i) => {
+    const origin = path.join(root, 'remote' + i + '.git');
+    gitIn(root, 'clone', '-q', '--bare', repo, origin);
+    gitIn(repo, 'remote', 'add', 'origin', origin);
+    return origin;
+  });
+  gitIn(origins[0], 'update-ref', 'refs/pull/1/head', 'HEAD');
+  const h = await startTestServer({ workspaces: { root, repos } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { workspaces } = await state();
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    approvalMode: 'auto', prompt: 'Check the two projects #hang 60000' });
+  const call = (name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': lead.id });
+  const nodes = repos.map((repo, i) => ({ id: 'dev' + i, access: 'write', writePaths: ['GUIDE.md'],
+    workspaceId: workspaces.find(ws => ws.path === repo).id, sourcePull: { index: i + 1, branch: 'develop' },
+    goal: 'Write #fail', acceptance: ['Done'] }));
+  nodes.push({ id: 'review', workspaceId: nodes[1].workspaceId, access: 'read', goal: 'Review', acceptance: ['Reviewed'], dependencies: ['dev1'] });
+  const before = gitIn(repos[1], 'worktree', 'list', '--porcelain');
+  const resp = await call('submit_plan', { scopeFromNodes: true, nodes });
+  assert.equal(resp.status, 200, JSON.stringify(resp.body));
+  const plan = async () => (await call('plan_status', {})).body;
+  const first = await waitFor(async () => {
+    const p = await plan();
+    return p.nodes?.[0].sessionId && p.nodes[2].state === 'blocked' && p;
+  }, { timeout: 15000 });
+  assert.equal(first.nodes[1].state, 'blocked');
+  assert.match(first.nodes[1].reason, /PR #2/);
+  assert.ok(!first.nodes[1].sessionId && !first.nodes[1].baseRevision);
+  assert.equal(gitIn(repos[1], 'worktree', 'list', '--porcelain'), before);
+  const stillMissing = await call('retry_plan_nodes', { revision: first.revision, node_ids: ['dev1'] });
+  assert.equal(stillMissing.status, 409);
+  assert.equal((await plan()).revision, first.revision);
+  gitIn(origins[1], 'update-ref', 'refs/pull/2/head', 'HEAD');
+  const retry = await call('retry_plan_nodes', { revision: first.revision, node_ids: ['dev1'] });
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  const second = await waitFor(async () => {
+    const p = await plan();
+    return p.nodes?.[1].sessionId && p;
+  }, { timeout: 15000 });
+  assert.equal(second.nodes[0].sessionId, first.nodes[0].sessionId);
+  assert.equal(second.nodes[1].baseRevision, gitIn(origins[1], 'rev-parse', 'HEAD'));
+});
+
 test('a plan can use a separate user-selected implementation commit without refreshing it to the newer remote', async t => {
   const { repo, initial } = staleRepo(t);
   const root = path.dirname(repo);

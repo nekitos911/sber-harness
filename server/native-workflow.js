@@ -16,6 +16,7 @@ import { TESTS_REQUIRED } from './check-policy.js';
 import { locate } from './runner.js';
 import { assertGoalResults, coverPlan, explicitGoalConditions, prepareCoverage, workerBrief } from './work-brief.js';
 import { gitIdentity } from './work-routing.js';
+import { limiter } from './execution-admission.js';
 import { assertPlainPaths, isPlainProject, plainChangedPaths, plainFolderEvidence, plainFolderIdentity, verifyPlainResult } from './plain-folder-evidence.js';
 import { samePath } from './workspace-paths.js';
 import { assertTransferablePaths } from './work-integration.js';
@@ -194,6 +195,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     return v(s) ?? blank();
   };
   const gitSnapshot = (cwd) => candidateEvidence(cwd, config.git?.excludeFromCommit).catch(() => null);
+  const snapshotSlot = limiter(3);
   function plainWorkspace(s) {
     const ws = workspaces().find(item => item.id === s.workspaceId);
     if (isPlainProject(ws)) {
@@ -1549,9 +1551,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           if (!groups.has(node.workspaceId)) groups.set(node.workspaceId, []);
           groups.get(node.workspaceId).push(node);
         }
-        trees = [];
         const repositories = new Set();
-        for (const [workspaceId, nodes] of groups) {
+        const verifyGroup = async ([workspaceId, nodes]) => {
           const workspace = projects().find((item) => item.id === workspaceId);
           if (isPlainProject(workspace)) {
             const command = checkFor(workspaceId);
@@ -1567,8 +1568,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
                 fail(409, 'Нет доказательств проверки узла ' + node.id);
               }
             }
-            trees.push({ ...result, workspaceId });
-            continue;
+            return [{ ...result, workspaceId }];
           }
           if (plan.baselines?.[workspaceId]?.kind === 'plain' || v(s)?.plainRoots?.[workspaceId]) fail(409, 'Изменилась регистрация проекта без Git');
           const repo = workspace && await gitIdentity(workspace.path).catch(() => null);
@@ -1591,8 +1591,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           if (writers.length <= 1) {
             const results = (writers.length ? writers : nodes).flatMap((node) => (node.evidence?.candidates ?? []).map((tree) => ({ ...tree, workspaceId })));
             if (!results.length) fail(409, 'Нет подтверждённого снимка для ' + workspaceId);
-            trees.push(...results);
-            continue;
+            return results;
           }
           const byId = new Map(writers.map((node) => [node.id, node]));
           const checkedIntegration = (node) => {
@@ -1619,8 +1618,14 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             return proof.integrated && proof.ids.length === writers.length;
           });
           if (final.length !== 1) fail(409, 'Нужен один принятый снимок после проверенной интеграции для ' + workspaceId);
-          trees.push({ ...final[0].evidence.candidates[0], workspaceId });
-        }
+          return [{ ...final[0].evidence.candidates[0], workspaceId }];
+        };
+        // Keep each repository sequential. Drain started reads before returning a failed snapshot.
+        const checked = await Promise.allSettled([...groups].map(group => snapshotSlot(() => verifyGroup(group))));
+        trees = checked.flatMap(result => {
+          if (result.status === 'rejected') throw result.reason;
+          return result.value;
+        });
       } else {
         trees = children.length === 1 && children[0].nativeWorkflow?.phase === 'done' ? [v(children[0])?.verification?.candidate].filter(Boolean) : [];
         const liveCriteria = liveCriteriaFor(s, v(s)).flatMap(item => item.criteria);

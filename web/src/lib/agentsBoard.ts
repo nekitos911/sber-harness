@@ -68,6 +68,7 @@ export interface Row {
   cat: Cat
   who: Session
   busy: number
+  queued: number
   attention: number
   blocked?: boolean
 }
@@ -177,9 +178,8 @@ export function agentRows(sessions: Session[], state: State, archive: boolean, o
     for (const root of [s, ...related]) walk(root.id, 0)
     const kids = team.map((n) => n.s)
     const old = [...related, ...[...seen].flatMap((id) => sources.get(id) ?? [])]
-    const effectiveCat = (x: Session) => {
+    const effectiveCat = (x: Session, visual = state(x)) => {
       if (options.missingReports?.has(x.id)) return 'you'
-      const visual = state(x)
       const cat = catOf(visual)
       if ((visual === 'waiting_answer' && (x.waitingForCoordinator || x.pendingPlanQuestions?.length)) ||
           (visual === 'waiting_permission' && x.delegatedPermissionId)) return 'run'
@@ -190,11 +190,16 @@ export function agentRows(sessions: Session[], state: State, archive: boolean, o
     let who = s
     let activity = effectiveCat(s)
     let busy = 0
+    let queued = 0
     let attention = 0
     for (const child of kids) {
       if (child.archived) continue
-      const cat = effectiveCat(child)
-      if (cat === 'run') busy++
+      const visual = state(child)
+      const cat = effectiveCat(child, visual)
+      if (cat === 'run') {
+        if (visual === 'queued') queued++
+        else busy++
+      }
       if (cat === 'you' || cat === 'fail') attention++
       if (RANK[cat] < RANK[activity]) { who = child; activity = cat }
     }
@@ -206,7 +211,7 @@ export function agentRows(sessions: Session[], state: State, archive: boolean, o
     const cat: Cat = !archive && activity === 'done' && review ? 'review' : activity
     const blocked = [s, ...kids, ...related].some(x => !x.archived &&
       (x.nativeWorkflow?.phase === 'blocked' || x.orchestrationPlan?.nodes.some(n => n.state === 'blocked') || ['stalled', 'interrupted'].includes(state(x))))
-    return { s, taskId, kids, team, related: old, cat, who, busy, attention, blocked }
+    return { s, taskId, kids, team, related: old, cat, who, busy, queued, attention, blocked }
   })
 }
 

@@ -43,7 +43,7 @@ import { resumeTerms } from './work-resume.js';
 import { assertWorkspaceBinding, gitIdentity, isWorkProject, projectIdentity } from './work-routing.js';
 import { assertGoalResults, bindBrief, explicitGoalConditions, goalCriteria, guardGoalRevision, inspectBrief, workerBrief } from './work-brief.js';
 import { applyIntegration, assertTransferablePaths, collectIntegration, completedRepair, integrationManifest, reconcileIntegration, recoverPreparedIntegration, sealIntegration, verifyIntegrationSources } from './work-integration.js';
-import { createScheduler, prepareWorkScope, rejectPlan, scopeFromNodes, TEAM_ROLES, teamRole, validatePlan, withReviewCriteria } from './orchestration-plan.js';
+import { createScheduler, nodeBaseline, prepareWorkScope, rejectPlan, scopeFromNodes, TEAM_ROLES, teamRole, validatePlan, withReviewCriteria } from './orchestration-plan.js';
 import { smartEnabled } from './smart-features.js';
 import { evidenceDigest, mcpResultReceipt, planMcp, requiredMcpFacts, requiredMcpSchema, satisfiesMcp } from './required-mcp.js';
 import { createValidationEvidence, mcpAttemptOf, mcpRequirementsOf } from './validation-evidence.js';
@@ -553,7 +553,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   function dispatchOnce(name, args, caller, launch) {
-    if (!caller || args.task_id || config.orchestration?.subagents === 'builtin') return launch(null);
+    if (!caller || args.task_id) return launch(null);
     const target = args.task_id || String(args.spec ?? args.prompt ?? '').trim();
     const workspace = args.workspace ? workspaceRef(args.workspace, false)?.id ?? args.workspace : caller.workspaceId;
     const placement = args.worktree === 'new' ? 'new-child' : args.worktree ?? null;
@@ -961,11 +961,17 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const owner = sessions.find(node.sessionId);
       if (!owner) return false;
       if (writeClaims[owner.id] || claimMayStillWrite(owner)) return true;
-      if (!node.plainBaseline && node.state === 'blocked' && owner.status === 'idle' && !owner.archived &&
-          node.writePaths?.length && pending.writePaths?.length && repeatableNode(node, scheduler.ownerPlan(owner.parentId)) &&
-          !node.writePaths.some(a => pending.writePaths.some(b => overlaps(portableKey(a), portableKey(b))))) {
-        // An idle chat can outlive its attempt without owning another writer's files.
-        return false;
+      if (!node.plainBaseline && owner.status === 'idle' && !owner.archived &&
+          node.writePaths?.length && pending.writePaths?.length) {
+        const previous = scheduler.ownerPlan(owner.parentId);
+        if (repeatableNode(node, previous)) {
+          // A finished plan's idle chat does not own the same relative path in a new isolated checkout.
+          if (previous?.settledAt && owner.inWorktree && !owner.turnClosing && !owner.pendingQuestion &&
+              !owner.executionQueued && !owner.shellWakes?.length && !owner.startRetryAt &&
+              !pending.kind && !pending.taskId && findWs(pending.workspaceId)?.isGit) return false;
+          if (node.state === 'blocked' &&
+              !node.writePaths.some(a => pending.writePaths.some(b => overlaps(portableKey(a), portableKey(b))))) return false;
+        }
       }
       return !!(node.plainBaseline || node.writePaths || pending.writePaths) && writerHeld(owner);
     },
@@ -1408,7 +1414,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const run = db.workRuns?.[owner.routingId];
     if (run?.workspaceBindings?.[ws.id]) assertWorkspaceBinding(run, ws.id, await projectIdentity(ws));
     const dependencies = node.dependencies.map((id) => plan.nodes.find((other) => other.id === id));
-    const binding = plan.baselines?.[ws.id];
+    const binding = nodeBaseline(plan.baselines, node);
     if (binding?.kind === 'git') {
       const current = await projectIdentity(ws);
       if (binding.repo !== current.repo || binding.tree !== current.tree) fail(409, 'Репозиторий плана изменился');
@@ -1612,7 +1618,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const exclude = gitCfg().excludeFromCommit;
     const plan = scheduler.get(worker.plan.planId, node.id)?.plan;
     const task = tasks.find(node.taskId);
-    const baseRef = planAnchor(plan?.baselines?.[ws.id]) ?? (!integration && plan?.baselines?.[ws.id] !== node.writerBase && !task?.targetsAuto &&
+    const baseRef = planAnchor(nodeBaseline(plan?.baselines, node)) ?? (!integration && plan?.baselines?.[ws.id] !== node.writerBase && !task?.targetsAuto &&
       !plan?.nodes.some((n) => n.kind === 'integration' && n.dependencies.includes(node.id)) ? task?.targets?.[0] : undefined);
     const captured = await collectIntegration({ repo: ws.path, base: node.writerBase, baseRef, exclude,
       allowCommits: !!integration?.outcome || config.orchestration?.workerMayCommit === true, sources: [
@@ -2227,6 +2233,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         integration, checkpoint, writePaths, requirementIds, profileIssue, attemptRevision } = node;
       const waitReason = node.clarification ? 'clarification' : state === 'pending' ? node.waitReason : null;
       const resourceWait = waits && waits[sessionId ?? `plan:${plan.id}:${id}`];
+      const binding = nodeBaseline(plan.baselines, node);
       const summary = forChat && !node.clarification && typeof node.evidence?.summary === 'string'
         ? truncateBytes(redactHistory(node.evidence.summary), 480) : null;
       const worker = !forChat && sessionId && sessions.find(sessionId);
@@ -2245,8 +2252,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           ...(worker?.archived && { previousChat: 'archived' }) }),
         ...teamRole(node),
         dependencies, taskId, workspaceId, workspace: findWs(workspaceId)?.name, ...(node.agent && { agent: node.agent }),
-        ...(node.access === 'write' && plan.baselines?.[workspaceId]?.sourcePull && {
-          sourcePull: plan.baselines[workspaceId].sourcePull, baseRevision: planHead(plan.baselines[workspaceId]),
+        ...(node.access === 'write' && binding?.sourcePull && {
+          sourcePull: binding.sourcePull,
+          ...(binding.kind === 'git' && { baseRevision: planHead(binding), isolated: true }),
         }),
         ...(waitReason && { waitReason }), ...(resourceWait && { resourceWait }), ...(attemptRevision && { attemptRevision }),
         ...(summary && { evidence: { summary } }), ...(profileIssue && { profileIssue }),
@@ -2558,7 +2566,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     let s = null;
     let writerRoot;
     try {
-      if (!readOnly && config.orchestration?.subagents !== 'builtin') writerRoot = await reserveWriter(cwd, null, caller);
+      if (!readOnly) writerRoot = await reserveWriter(cwd, null, caller);
+      const changeReviewSnapshot = a.review_changes && await candidateEvidence(cwd, gitCfg().excludeFromCommit)
+        .catch(() => fail(409, 'Не удалось зафиксировать HEAD и содержимое рабочей копии для ревью.'));
       if (scheduler.ownerPlan(caller.id)) fail(409, 'запусками управляет принятый план');
       s = await sessions.create({
         kind: 'chat', agent, cwd, role: 'worker', parentId: caller.id, profile: a.profile || null, model,
@@ -2575,6 +2585,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       checkWait();
       const mcp = Array.isArray(a.mcp) ? a.mcp.filter((x) => typeof x === 'string' && (!caller.readOnly || caller.mcpInclude?.includes(x))) : [];
       sessions.update(s.id, { ...(independent && { independentReview: true }),
+        ...(changeReviewSnapshot && { changeReviewSnapshot }),
         ...(dispatchKey ? { dispatchKey } : {}), ...(writerRoot ? { writerRoot } : {}), ...(background ? { awaitedBy: null, askedParent: true } : { awaitedBy: caller.id }), ...(readOnly ? { readOnly: true } : {}), ...(mcp.length ? { mcpInclude: mcp } : {}) });
       const readOnlyNote = readOnly ? 'Работай только на чтение: ничего не создавай и не меняй (кроме отчёта через worker_done).' : null;
       sessions.deliver(s.id, { from: caller.id, text: [profile?.body, readOnlyNote, `## Задание\n${a.spec}`].filter(Boolean).join('\n\n') });
@@ -3537,6 +3548,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const since = rv.startedAt || 0;
       if (rv.attempt && reviewer.report?.reviewAttempt === rv.attempt && reviewer.report.at >= since) {
         void trackBackgroundUpdate(() => reviewerDone(reviewer.report, reviewer)).catch(() => {});
+      } else if (rv.attempt && reviewer.status === 'idle' && pendingShell(reviewer) &&
+          sessions.messages(reviewer.id).some(m => reviewer.bgShells?.includes(m.id) && m.tool?.bgShell?.reviewAttempt === rv.attempt)) {
+        continue;
       } else {
         endReviewRound(task, rv, 'нет отчёта, подтверждённого для текущего раунда', reviewer);
       }
@@ -3991,8 +4005,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (managed && !stopped && (s.interrupted || s.startBlocked === 'reconciliation') && !reported) return;
     if (reviving) return; // the harness continues it by itself in a moment (sessions: revive)
     // Completing a prompt does not finish a plan step while its own command or result is outstanding.
-    if (s.plan && !stopped && !reported && !s.report && s.status === 'idle' &&
-        pendingShell(s) && sessions.hooks.delegationOwner(s)) return;
+    if (!stopped && !reported && s.status === 'idle' && pendingShell(s) &&
+        (s.plan && !s.report && sessions.hooks.delegationOwner(s) ||
+          reviewWorker && review.state === 'reviewing' && sessions.hooks.delegationOwner(reviewWorker))) return;
     if (s.ephemeral && !reported && s.status === 'error') {
       const why = sessions.messages(s.id).filter((m) => m.kind === 'error').at(-1)?.text.split('\n')[0] || 'ошибка';
       settleRun(s, { status: 'failed', summary: `Субагент не смог работать: ${why}` });
@@ -4550,7 +4565,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   const inspectRepo = limiter(3); // plan validation also has a bounded Git fan-out
-  async function routeBaselines(caller, nodes, previous = {}) {
+  async function routeBaselines(caller, nodes, previous = {}, retryIds) {
     const routed = routedCoordinator(caller);
     if (!routed && caller.role === 'coordinator' && caller.workRoute?.executionMode === 'team' &&
         caller.workRoute.workspaceIds?.length && nodes.some(node => !caller.workRoute.workspaceIds.includes(node.workspaceId))) fail(403, 'Узел вне репозитория координатора');
@@ -4589,8 +4604,42 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const writers = ids.filter((id) => clean.some((node) => node.workspaceId === id && node.access === 'write'));
     const baselines = {};
     for (const [i, id] of ids.entries()) if (repos[i].kind === 'plain') baselines[id] = repos[i];
+    const pullBinding = async (id, pull, targets, allowPartial) => {
+      try {
+        const tip = await inspectRepo(() => git.pullBase(findWs(id).path, pull, gitCfg().networkTimeoutSec));
+        return { ...repos[ids.indexOf(id)], kind: 'git', sourcePull: pull, tips: [...targets].map(branch => ({ ...tip, branch })) };
+      } catch (error) {
+        if (error.code !== 'PULL_HEAD_MISMATCH' || !allowPartial || nativeLead(caller)) throw error;
+        return { kind: 'unverifiedPull', sourcePull: pull, reason: error.message };
+      }
+    };
     await Promise.all(writers.filter(id => !baselines[id]).map(async id => {
       const selected = clean.filter(n => n.workspaceId === id && n.access === 'write');
+      const pulls = selected.filter(n => n.sourcePull);
+      if (pulls.length && selected.some(n => !n.sourcePull && !n.kind && !n.checkpointPaths)) {
+        fail(409, 'Укажите sourcePull каждого пишущего узла проекта. Разные PR одного проекта задайте независимыми узлами без dependencies между ними.');
+      }
+      if (previous[id]?.kind === 'pulls' || new Set(pulls.map(n => n.sourcePull.index)).size > 1) {
+        if (selected.some(n => !n.sourcePull || n.kind || n.taskId || !n.writePaths || n.checkpointPaths ||
+            n.dependencies.some(dep => byId.get(dep)?.workspaceId === id && byId.get(dep).access === 'write')) ||
+            new Set(pulls.map(n => n.sourcePull.index)).size !== selected.length ||
+            new Set(pulls.map(n => n.sourcePull.branch)).size !== selected.length) {
+          fail(409, 'Для разных PR проекта укажите по одному независимому узлу с собственными sourcePull и writePaths без зависимости записи между ними.');
+        }
+        if (previous[id] && previous[id].kind !== 'pulls') fail(409, 'Нельзя заменить исходный PR принятого плана');
+        const entries = [];
+        for (const n of selected) {
+          const prior = previous[id]?.entries.find(row => row.nodeId === n.id);
+          if (prior && prior.kind !== 'unverifiedPull' &&
+              (prior.sourcePull.index !== n.sourcePull.index || prior.sourcePull.branch !== n.sourcePull.branch)) {
+            fail(409, 'Нельзя заменить исходный PR принятого узла');
+          }
+          if (prior && (prior.kind === 'git' || retryIds && !retryIds.includes(n.id))) entries.push(prior);
+          else entries.push({ nodeId: n.id, ...await pullBinding(id, n.sourcePull, [defaultTarget(id)], !prior) });
+        }
+        baselines[id] = { kind: 'pulls', entries };
+        return;
+      }
       const pins = [...new Set(selected.map(n => n.baseRevision).filter(Boolean))];
       if (pins.length > 1) fail(409, 'Для исполнителей одного проекта нужна одна исходная ревизия');
       const pin = pins[0];
@@ -4600,24 +4649,28 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         fail(409, 'Для исполнителей одного проекта нужен один исходный PR без baseRevision');
       }
       const priorPull = previous[id]?.sourcePull;
-      if (previous[id] && (pull || pin && priorPull) &&
-          (priorPull?.index !== pull?.index || priorPull?.branch !== pull?.branch)) {
+      const unresolved = previous[id]?.kind === 'unverifiedPull';
+      const changedPull = priorPull?.index !== pull?.index || priorPull?.branch !== pull?.branch;
+      if (unresolved && !pull) fail(409, 'Для заблокированного проекта укажите исправленную ссылку sourcePull');
+      if (!unresolved && previous[id] && (pull || pin && priorPull) && changedPull) {
         fail(409, 'Нельзя заменить исходный PR принятого плана');
       }
       if (pin && previous[id] && !previous[id].tips?.every(t => t.state === 'pinned' && t.head.startsWith(pin))) {
         fail(409, 'План уже принят с другой исходной ревизией');
       }
-      if (!previous[id] && (pull || pin || autoFetch())) {
+      const recheck = unresolved && (changedPull || selected.some(n => retryIds?.includes(n.id)));
+      if ((!previous[id] || recheck) && (pull || pin || autoFetch())) {
         const ws = findWs(id);
         const targets = new Set(selected.map(n => {
           const task = n.taskId && tasks.find(n.taskId);
           return task && !task.targetsAuto ? task.targets[0] : defaultTarget(id);
         }));
-        const tips = [];
         if (pull) {
-          const tip = await inspectRepo(() => git.pullBase(ws.path, pull, gitCfg().networkTimeoutSec));
-          for (const branch of targets) tips.push({ ...tip, branch });
-        } else if (pin) {
+          baselines[id] = await pullBinding(id, pull, targets, !recheck && writers.length >= 2);
+          return;
+        }
+        const tips = [];
+        if (pin) {
           const request = sessions.messages(caller.id).findLast(m => m.kind === 'user' && m.from === 'user' && !m.imported && !m.agentMessage && !m.answerTo);
           const declared = (request?.requestText ?? request?.text ?? '').toLowerCase().match(/\b[a-f0-9]{7,64}\b/g) ?? [];
           const sha = await git.resolveCommit(ws.path, pin);
@@ -4628,7 +4681,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         } else {
           for (const name of targets) tips.push(await inspectRepo(() => freshBase(ws.path, name)));
         }
-        baselines[id] = { ...repos[ids.indexOf(id)], kind: 'git', tips, ...(pull && { sourcePull: pull }) };
+        baselines[id] = { ...repos[ids.indexOf(id)], kind: 'git', tips };
         return;
       }
       try {
@@ -4638,6 +4691,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         baselines[id] = null;
       }
     }));
+    const unresolved = clean.find(n => !previous[n.workspaceId] && nodeBaseline(baselines, n)?.kind === 'unverifiedPull');
+    if (unresolved && !clean.some(n => n.access === 'write' && !n.dependencies.length &&
+        nodeBaseline(baselines, n)?.kind === 'git' && n.sourcePull)) fail(409, nodeBaseline(baselines, unresolved).reason);
     const dirty = writers.filter(id => baselines[id] === null);
     if (dirty.length) {
       const next = sessions.fullTeamAccess(caller) && caller.atRoot
@@ -5034,6 +5090,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         mcp_query: str('Filter by server, CLI-advertised tool name or authorized operation ID. A search miss does not establish that a server is unavailable.'),
         skill_query: str('Search skill metadata by name, purpose or description. Use * to browse. Matches do not load a skill. Use skillPhase when provided for workflow_skill.', { maxLength: 160 }),
         skill_offset: { type: 'integer', minimum: 0, description: 'Continue the same skill_query from nextSkillOffset.' },
+        known_catalog: str('For skill_query=* only, pass the previous catalogId of this page if its entries are still in context. Omit to reload.', { pattern: '^[0-9a-f]{24}$' }),
         full_context: { type: 'boolean', description: 'Set true with skill_query to also return the full task, plan and work context allowed for this chat.' } }),
       run: async (a, c, scoped, stillAuthorized) => {
         const { full_context: fullContext, ...contextArgs } = a;
@@ -5174,7 +5231,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
         // A facilities fact says nothing about changes to the task, plan or reports.
         const cataloguePage = !fullContext && a.skill_query?.trim() === '*' && config.agents[c?.agent]?.launcher === 'gigacode' &&
-          Object.keys(a).every(key => key === 'skill_query' || key === 'skill_offset');
+          Object.keys(a).every(key => key === 'skill_query' || key === 'skill_offset' || key === 'known_catalog');
         const context = work ?? (cataloguePage ? {} : await inspectContext(c, a.task_id, a.team_offset, { skillSearch }));
         if (stillAuthorized && !stillAuthorized()) fail(403, 'Попытка MCP уже завершилась');
         if (context.team?.nextOffset != null && (context.plan || context.workRun?.plan) && !a.mcp_query && toolAllowed('worktree_peers', c)) {
@@ -5236,6 +5293,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           return context;
         }
         withSkills(context);
+        if (cataloguePage) {
+          // Recompute visibility and pagination before accepting a saved page ID.
+          const catalogId = createHash('sha256').update(JSON.stringify([c.id, c.role, c.workspaceId, c.plan?.attemptId,
+            a.skill_offset ?? 0, context])).digest('hex').slice(0, 24);
+          if (a.known_catalog === catalogId) {
+            delete context.matchingSkills;
+            context.unchanged = true;
+          }
+          context.catalogId = catalogId;
+        }
         if (skillSearch) return { ...context, fullContext: { tool: 'inspect_context', arguments: { ...a, full_context: true } } };
         if (cataloguePage || work) return context;
         const sources = c && inspectBrief(c, sessions.messages(c.id));
@@ -6016,6 +6083,18 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             ownedPlan.nodes.flatMap(goalCriteria), ownedPlan.goalConditions, ownedPlan), undefined, true);
         }
         if (c.ephemeral && !c.plan) {
+          if (a.status === 'done' && c.changeReviewSnapshot && c.report?.turn !== c.turnCount) {
+            const turn = c.turnCount;
+            const current = await candidateEvidence(c.cwd, gitCfg().excludeFromCommit).catch(() => null);
+            if (stillAuthorized && !stillAuthorized() || sessions.find(c.id) !== c || c.turnCount !== turn ||
+                c.stopping || c.status === 'stopped' || c.interrupted?.reason === 'unknown_result' || c.startBlocked === 'reconciliation') {
+              fail(409, 'Попытка ревью закрыта или требует сверки');
+            }
+            if (!current || !isDeepStrictEqual(current, c.changeReviewSnapshot)) {
+              const reason = current ? 'Изменился HEAD или содержимое рабочей копии.' : 'Не удалось сверить рабочую копию.';
+              a = { ...a, status: 'failed', summary: 'Отчёт ревью устарел. ' + reason + ' Требуется повторное ревью.\n\n' + a.summary };
+            }
+          }
           const earlier = c.report;
           if (earlier?.turn != null && earlier.turn === c.turnCount) {
             reportToAsker(c);

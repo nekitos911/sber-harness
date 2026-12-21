@@ -59,10 +59,21 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .sb-ui-versions .sb-mcp { gap: 4px; color: var(--ink); }
 .sb-ui-versions .sb-mcp > svg { color: var(--signal); }
 .sb-ui-versions small, .sb-ui-versions .sb-update-detail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.popover.sb-ui-update { width: min(355px, calc(100vw - 24px)); padding: 10px; }
-.sb-ui-update:popover-open { display: grid; gap: 4px; }
-.sb-ui-update p { overflow-wrap: anywhere; }
-.sb-ui-update p { margin: 0 0 8px; }
+.popover.sb-ui-update { width: min(364px, calc(100vw - 24px)); padding: 15px; border-radius: 12px; white-space: normal; }
+.sb-ui-update:popover-open { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.sb-ui-update header, .sb-ui-update header span, .sb-ui-update footer { display: flex; align-items: center; gap: 7px; }
+.sb-ui-update header { color: var(--ink); flex-wrap: wrap; }
+.sb-ui-update header > svg { color: var(--signal); }
+.sb-ui-update header strong { font-size: 14px; }
+.sb-ui-update header span { margin-left: auto; color: var(--ink-3); font-size: var(--fs-sm); }
+.sb-ui-update header b { color: var(--ink); }
+.sb-ui-update p { margin: 0; color: var(--ink-2); line-height: 1.5; overflow-wrap: anywhere; }
+.sb-ui-update p > svg { flex: none; vertical-align: middle; }
+.sb-ui-update .sb-update-block { display: flex; gap: 8px; align-items: flex-start; color: var(--ink); }
+.sb-update-block svg { margin-top: 2px; color: var(--lamp-run); }
+.sb-ui-update footer { flex-wrap: wrap; justify-content: flex-end; border-top: 1px solid var(--rule); padding-top: 11px; }
+.sb-ui-update footer > :first-child { margin-right: auto; }
+.sb-ui-update .sb-update-chat, .sb-ui-update footer:has(> :nth-child(3)) .btn-primary { width: 100%; }
 .statusbar .end { margin-inline-start: auto; }
 .statusbar .sleep-trigger + .resource-trigger { margin-inline-start: 0; }
 .statusbar .sleep-trigger:not([data-bad]):is([data-active], :hover, [aria-expanded="true"]) > span { color: var(--ink); }

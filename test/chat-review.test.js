@@ -120,6 +120,19 @@ async function backgroundReview(t, spec) {
   return { h, id, owner, call, messages, state, lookup, release: release.body };
 }
 
+for (const change of ['untracked', 'tracked', 'HEAD']) test('устаревшее ревью сохраняет текст без подтверждения: ' + change, async t => {
+  const { owner, id, state, lookup, messages } = await backgroundReview(t, 'Проверь предел\n#hang 2000\n#done Проверил предел 45');
+  if (change === 'HEAD') gitIn(owner.cwd, 'commit', '--allow-empty', '-qm', 'next');
+  else fs.appendFileSync(path.join(owner.cwd, change === 'tracked' ? 'README.md' : 'server.js'), 'changed\n');
+  const report = await waitFor(async () => (await lookup()).report);
+  assert.equal(report.status, 'failed');
+  assert.match(report.summary, /устарел/);
+  assert.match(report.summary, /Проверил предел 45/);
+  const parent = (await state()).find(s => s.id === owner.id);
+  assertChangeReview(parent, 0, 'failed', id);
+  await waitFor(async () => (await messages(owner.id)).some(m => m.from === id && m.text.includes(report.summary)));
+});
+
 test('фоновое ревью получает уточнение и вердикт без остановки или повторного запуска', async t => {
   const { id, owner, call, release, state, lookup, messages } = await backgroundReview(t, 'Проверь предел\n#hang 2400');
   const queued = await call('send_message', { to: id, body: 'Сверь границу. #done Проверил предел 45', client_op_id: 'review-boundary' });

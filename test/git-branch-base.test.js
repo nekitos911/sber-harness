@@ -62,7 +62,10 @@ test('branch and project changes are reflected in main, linked and detached chec
   gitIn(repo, 'update-ref', 'refs/remotes/origin/develop', 'HEAD');
   gitIn(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop');
   await verify('develop');
-  assert.deepEqual(await diff({ query: { cwd: linked, scope: 'base' } }), { base: 'develop', diff: '' });
+  const head = gitIn(linked, 'rev-parse', 'HEAD');
+  assert.deepEqual(await diff({ query: { cwd: linked, scope: 'base' } }), {
+    branch: 'feature/APP-71', head, base: 'develop', baseHead: head, baseRef: 'refs/heads/develop', diff: '',
+  });
   db.prefs.baseByWorkspace.w = 'release/local';
   await verify('release/local', { cwd: repo });
   await verify('release/local');

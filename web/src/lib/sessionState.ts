@@ -137,10 +137,10 @@ const failedStatus = (w: TeamMember) => w.status === 'failed' || w.status === 'e
 const failedReport = (w: TeamMember) => w.report?.status === 'failed' || w.report?.status === 'timeout'
 
 function planSettlement(plan?: SessionPlan) {
-  return plan && isSettledTeamPlan(plan) ? plan.settledAt ?? undefined : undefined
+  return plan && isSettledTeamPlan(plan) ? plan.settledAt : null
 }
 
-function activeWorkerIssue(worker: TeamMember, plan: SessionPlan | undefined, settledAt: number | undefined) {
+export function activeWorkerIssue(worker: TeamMember, plan: SessionPlan | undefined, settledAt = planSettlement(plan)) {
   const assignment = worker.plan
   const node = worker.id == null ? undefined : plan?.nodes.find(n => n.sessionId === worker.id &&
     (!assignment || n.id === assignment.nodeId))
@@ -176,26 +176,32 @@ export function teamProgress(members: TeamMember[], plan?: SessionPlan, { active
   const accepted = nodes.filter(n => n.state === 'accepted' && !n.unknown && n.waitReason !== 'clarification').length
   const verifying = nodes.filter(n => n.state === 'verifying').length
   const blocked = nodes.filter(n => n.state === 'blocked').length
-  const failedNodes = nodes.filter(n => n.state === 'failed').length
-  const settledAt = activeIssuesOnly ? planSettlement(plan) : undefined
+  const settledAt = planSettlement(plan)
   let issueWorkers = failed
   if (activeIssuesOnly) {
     const parents = new Map(members.map(w => [w.id, w.orchestrationPlan]))
     issueWorkers = workers.filter(w => {
       const nested = w.parentId ? parents.get(w.parentId) : undefined
       return nested && w.plan?.planId === nested.id
-        ? activeWorkerIssue(w, nested, planSettlement(nested))
+        ? activeWorkerIssue(w, nested)
         : activeWorkerIssue(w, plan, settledAt)
     }).length
   }
-  // When the last row of a failed step disappears, keep its outcome on the owner.
-  const showOutcome = settledAt == null || nodes.some(n => (n.state === 'failed' || n.state === 'blocked') &&
-    n.sessionId && !workers.some(w => w.id === n.sessionId))
-  const issue = [showOutcome && blocked && `Заблокировано узлов: ${blocked}`,
-    showOutcome && failedNodes && `Ошибки узлов: ${failedNodes}`,
+  // Only surface settled outcomes whose worker row cannot explain them.
+  const visible = settledAt == null ? null : new Set(workers.map(w => w.id))
+  const hidden = visible ? nodes.filter(n => !n.sessionId || !visible.has(n.sessionId)) : []
+  const outcomes = activeIssuesOnly && visible ? hidden : nodes
+  const blockedNodes = outcomes.filter(n => n.state === 'blocked').length
+  const failedNodes = outcomes.filter(n => n.state === 'failed').length
+  const hiddenFailures = hidden.filter(n => n.state === 'failed').length
+  const cancelled = hidden.filter(n => n.state === 'cancelled').length
+  const issue = [blockedNodes && `Заблокировано узлов: ${blockedNodes}`,
+    failedNodes && `Ошибки узлов: ${failedNodes}`,
+    cancelled && `Отменено узлов: ${cancelled}`,
     issueWorkers && `Исполнителей с ошибкой: ${issueWorkers}`].filter(Boolean).join(' · ')
   const summary = [
-    plan && `Принято ${accepted} из ${nodes.length}`, stopped && `Остановлено ${stopped}`,
+    plan && `Принято ${accepted} из ${nodes.length}`, hiddenFailures && `Ошибки узлов: ${hiddenFailures}`,
+    cancelled && `Отменено узлов: ${cancelled}`, stopped && `Остановлено ${stopped}`,
     failed && `С ошибкой ${failed}`, verifying && `На проверке ${verifying}`,
     blocked && `Заблокировано ${blocked}`, reported && `Сдали отчёт ${reported}`,
   ].filter(Boolean).join(' · ')

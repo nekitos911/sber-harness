@@ -84,6 +84,33 @@ test('a quiet writer without worker_done releases its slot for an independent si
   assert.equal((await view()).nodes[0].state, 'blocked');
 });
 
+test('a settled idle attempt cannot indefinitely hold a separate plan in a fresh Git worktree', async t => {
+  const x = await setup(t);
+  const workspaceId = (await x.state()).workspaces.find(w => w.isGit).id;
+  const nodes = [{ id: 'doc', workspaceId, access: 'write', writePaths: ['GUIDE.md'], goal: 'Inspect the file', acceptance: ['Document it'] }];
+  const submit = id => x.tool(id, 'submit_plan', { nodes, scopeFromNodes: true });
+  assert.equal((await submit(x.owner)).status, 200);
+  const old = await waitFor(async () => {
+    const plan = (await x.session(x.owner)).orchestrationPlan;
+    return plan?.settledAt && plan.nodes[0];
+  }, { what: 'the first plan settles' });
+  const first = await x.session(old.sessionId);
+  assert.equal(old.state, 'blocked');
+  assert.equal(first.status, 'idle');
+  assert.ok(first.inWorktree);
+  const second = (await x.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: x.root,
+    approvalMode: 'auto', prompt: 'Prepare independent documentation #hang 60000' })).body;
+  await waitFor(async () => (await x.session(second.id)).pid);
+  assert.equal((await submit(second.id)).status, 200);
+  const node = await waitFor(async () => {
+    const n = (await x.session(second.id)).orchestrationPlan.nodes[0];
+    return (n.sessionId || n.waitReason === 'writer') && n;
+  });
+  assert.ok(node.sessionId, JSON.stringify(node));
+  assert.notEqual((await x.session(node.sessionId)).cwd, first.cwd);
+  assert.equal((await x.session(x.owner)).orchestrationPlan.nodes[0].state, 'blocked');
+});
+
 test('a warm coordinator sees the retry tool before its plan exists but cannot run a premature retry', async t => {
   const x = await setup(t);
   const names = async id => (await x.api('GET', '/api/agent/tools', undefined, { 'x-harness-session': id })).body.map(t => t.name);

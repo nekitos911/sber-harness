@@ -1248,6 +1248,9 @@ test('own history is paged without truncating requirements and rejects a foreign
 });
 
 test('Stop during an automatic recovery takes priority across restart without losing the chat', async () => {
+  // This case also runs alone, without a previous test enabling automatic recovery.
+  await h.srv.close();
+  h = await harness(true);
   const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'acpmock', cwd, prompt: '#slow Исходная задача' })).body;
   await idle(id);
   const old = await messages(id);

@@ -9,6 +9,13 @@ const s = (id: string, extra: Partial<Session> = {}) =>
   ({ id, parentId: null, kind: 'chat', title: id, cwd: 'C:\\p', branch: null, model: null, createdAt: 1, lastActivityAt: 1, status: 'idle', queued: 0, ...extra }) as Session
 const rows = (all: Session[], archive = false) => agentRows(all, sessionVisualState, archive)
 
+test('queued workers do not inflate the running count on a failed team', () => {
+  const [team] = rows([s('a'), s('failed', { parentId: 'a', status: 'failed' }),
+    s('active', { parentId: 'a', status: 'running' }), s('pending', { parentId: 'a', executionQueued: true }),
+    s('waiting', { parentId: 'a', startWait: 2 })])
+  assert.deepEqual([team.cat, team.busy, team.queued], ['fail', 1, 2])
+})
+
 test('a path cannot supply a missing word of a title, but remains searchable', () => {
   const list = rows([48, 49, 50].map(n => s('филиал ' + n, { cwd: '/temp/arch49' })))
   const fields = (item: Session) => [item.title]

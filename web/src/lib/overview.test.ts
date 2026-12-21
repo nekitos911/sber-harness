@@ -1,13 +1,22 @@
 // Run: node --test web/src/lib/overview.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { backgroundActivity, backgroundActivityRunning, workerActivityState, shellActivityDetail, branchHasTask, chatDisplayTitle, commandTaskKey, bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells, inspectorRows, workerGroup } from './overview.ts'
+import { backgroundActivity, backgroundActivityRunning, workerActivityState, shellActivityDetail, branchHasTask, chatDisplayTitle, commandTaskKey, bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells, inspectorRows, workerGroup, workerResult } from './overview.ts'
 import type { Message, Session } from '../types'
 
 const s = (id: string, parentId: string | null, extra: Partial<Session> = {}) =>
   ({ id, parentId, kind: 'chat', title: id, cwd: 'C:\\p', branch: null, createdAt: 1, status: 'idle', ...extra }) as Session
 const m = (id: string, kind: Message['kind'], text: string, extra: Partial<Message> = {}) =>
   ({ id, sessionId: 'a', at: Number(id.slice(1)), kind, text, from: null, tool: null, turn: 1, ...extra }) as Message
+
+test('worker details show only the current failure, not a previous answer or error', () => {
+  const worker = s('a', null, { status: 'error', turnCount: 2 })
+  const history = [m('m1', 'error', 'old'), m('m2', 'assistant', 'partial', { turn: 2 })]
+  assert.equal(workerResult(worker, history), 'Причина сбоя неизвестна.')
+  history.push(m('m3', 'error', 'Нет вывода за 15 с\nподробности', { turn: 2 }))
+  assert.equal(workerResult(worker, history), 'Нет вывода за 15 с')
+  assert.equal(workerResult({ ...worker, status: 'done' }, history), 'partial')
+})
 
 test('task text drops the harness paragraphs and a record\'s folder line', () => {
   assert.equal(taskText('[harness] Ты — субагент\n\nПочини тесты'), 'Почини тесты')

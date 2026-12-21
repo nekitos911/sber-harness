@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ConnectionState } from './ConnectionState'
-import { ArrowUpCircle, Coffee, ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X } from 'lucide-react'
+import { ArrowRight, ArrowUpCircle, Coffee, ListChecks, GitPullRequest, Unplug, SlidersHorizontal, RefreshCw, Settings2, TriangleAlert, X, AppWindow } from 'lucide-react'
 import { api } from '../api'
 import { getState, openScreen, openSession, setState, useFeature, useStore, type AppVersion, type KeepAwakeState } from '../store'
 import { runAction } from '../lib/jobs'
@@ -101,17 +101,18 @@ function VersionNotice({ loaded, offered, server }: { loaded: string | null; off
     const count = getOutbox().length
     const pending = proof && !proof.current() ? 'Соединение или список сообщений изменились. Проверьте снова.'
       : proof?.reason ? proof.reason
-      : count && !proof ? 'Нужно проверить квитанции сообщений (' + count + ').'
+      : count && !proof ? 'Проверьте доставку сообщений перед обновлением.'
       : settings.saving ? 'Сохраняются настройки.' : settings.edits.length ? 'Сохраните изменения в настройках.' : false
     return reloadBlock(getState(), navigator.onLine, pending, composing.current || hasUiInput(document))
   }
   const recheck = async () => {
+    const id = ++request.current
     if (!getOutbox().length || !navigator.onLine || getState().conn !== 'open') {
+      setChecking(false)
       setReceipts(undefined)
       setReason(check())
       return
     }
-    const id = ++request.current
     setChecking(true)
     const proof = await verifyReloadReceipts()
     if (id !== request.current) return
@@ -143,37 +144,42 @@ function VersionNotice({ loaded, offered, server }: { loaded: string | null; off
     {!offered && <span className="mono" data-tip={detail} tabIndex={0}>v{loaded}</span>}
     {offered && <button ref={anchor} type="button" className="sb-mcp mono" aria-haspopup="dialog" aria-expanded={open}
       aria-label={'Обновить до ' + offered} data-tip={'Обновить до ' + offered}
-      onClick={() => { if (open) close(); else { setReason(check()); setDialogVersion(offered) } }}>
+      onClick={() => { if (open) close(); else { setReason(check()); setDialogVersion(offered); void recheck() } }}>
       v{loaded}<ArrowUpCircle size={14} aria-hidden />
     </button>}
     <Popover anchor={anchor} open={open} onClose={close} initialFocus={cancel}
       placement="top-end" label="Обновление окна" className="sb-ui-update">
-      <strong>Доступна версия {offered}</strong>
-      {mismatch && <small className="muted">{detail}</small>}
-      {reason ? <><p role="status">{checking ? 'Проверяем квитанции без повторной отправки…' : reason}</p>
-        {chat && <Button size="sm" variant="ghost" onClick={() => {
+      <header>
+        <ArrowUpCircle size={21} aria-hidden />
+        <strong>Обновление Harness</strong>
+        <span className="num">{loaded}<ArrowRight size={13} aria-label="до" /><b>{offered}</b></span>
+      </header>
+      {checking ? <p role="status"><RefreshCw size={14} className="spinner" aria-hidden /> Проверяем доставку сообщений…</p>
+        : reason ? <>
+        <p role="status" className="sb-update-block"><TriangleAlert size={16} aria-hidden />{reason}</p>
+        {chat && <Button size="sm" className="sb-update-chat" onClick={() => {
           if (!receipts.current() || !reloadReceiptChat(chat.id)) { setReason(check()); return }
           close()
           openSession(chat.id)
         }}><span className="ellipsis">Открыть чат «{chat.title || chat.id}»</span></Button>}
-        <Button size="sm" disabled={checking} onClick={() => void recheck()}>
-          {getOutbox().length ? 'Проверить квитанции' : 'Проверить снова'}
-        </Button>
-        <small className="muted">Можно открыть новое окно и продолжить работу в текущем.</small>
-        <Button size="sm" onClick={() => void openNew()}>Открыть обновлённое окно</Button>
+        <p>Можно открыть новое окно с версией {offered} и продолжить работу здесь.</p>
       </>
-        : <p role="status">{receipts?.count ? `Сервер подтвердил завершение отправки (${receipts.count}). ` : ''}Окно загрузит интерфейс {offered}. {server && server !== offered
-          ? 'Сервер переключится после завершения активных задач.'
-          : 'Активные задачи продолжаются.'}</p>}
-      {!reason && <Button size="sm" onClick={() => {
-        if (nextUiVersion(loaded, availableUiVersion()) !== offered) { close(); return }
-        const blocked = check(receipts)
-        if (blocked) setReason(blocked)
-        else window.location.reload()
-      }}>Обновить это окно</Button>}
-      <Button ref={cancel} size="sm" variant="ghost" onClick={() => { close(); anchor.current?.focus() }}>
-        Оставить текущее окно
-      </Button>
+        : <p role="status">{receipts?.count ? 'Доставка сообщений подтверждена. ' : ''}Окно перезагрузится без остановки задач.{server && server !== offered
+          ? ' Сервер обновится после их завершения.' : ''}</p>}
+      <footer>
+        <Button ref={cancel} size="sm" variant="ghost" onClick={() => { close(); anchor.current?.focus() }}>Позже</Button>
+        {!checking && (reason ? <>
+          <Button size="sm" variant="ghost" onClick={() => void recheck()}>
+            {getOutbox().length ? 'Проверить доставку' : 'Проверить снова'}
+          </Button>
+          <Button size="sm" variant="primary" icon={<AppWindow />} onClick={() => void openNew()}>Открыть обновлённое окно</Button>
+        </> : <Button size="sm" variant="primary" icon={<RefreshCw />} onClick={() => {
+          if (nextUiVersion(loaded, availableUiVersion()) !== offered) { close(); return }
+          const blocked = check(receipts)
+          if (blocked) setReason(blocked)
+          else window.location.reload()
+        }}>Обновить это окно</Button>)}
+      </footer>
     </Popover>
   </div>
 }

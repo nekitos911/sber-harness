@@ -159,7 +159,22 @@ export function checkWorkScope(scope, nodes) {
   }
 }
 
+export function nodeBaseline(baselines, node) {
+  const base = baselines?.[node.workspaceId];
+  if (base?.kind !== 'pulls') return base;
+  const binding = base.entries.find(row => row.nodeId === node.id);
+  if (node.access === 'write' && (!binding || !node.sourcePull ||
+      binding.sourcePull.index !== node.sourcePull.index || binding.sourcePull.branch !== node.sourcePull.branch)) {
+    fail(409, 'Не подтверждена привязка узла к исходному PR');
+  }
+  return binding;
+}
+
 function canShare(plan, node, other) {
+  if (plan.baselines?.[node.workspaceId]?.kind === 'pulls') {
+    return !other.unknown && !other.recovery && node.sourcePull?.index !== other.sourcePull?.index &&
+      node.sourcePull?.branch !== other.sourcePull?.branch;
+  }
   return !!(!other.unknown && other.recovery?.kind !== 'unknown' &&
     plan.baselines?.[node.workspaceId] && node.writePaths && other.writePaths && !node.checkpointPaths && !other.checkpointPaths &&
     plan.nodes.some((n) => n.kind === 'integration' && n.dependencies.includes(node.id) && n.dependencies.includes(other.id)));
@@ -299,7 +314,11 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   const ownerPlan = (owner) => plans().find((plan) => plan.owner === owner);
   const pending = (node) => node.state === 'pending' && !node.clarification;
   const canSettle = (plan) => plan.nodes.every((node) => terminal.has(node.state) && !node.unknown);
-  const pendingNode = (owner, node) => {
+  const pendingNode = (owner, node, baselines) => {
+    const base = nodeBaseline(baselines, node);
+    if (node.access === 'write' && base?.kind === 'unverifiedPull') {
+      return { ...node, state: 'blocked', reason: base.reason };
+    }
     const profileIssue = checkProfile(owner, node);
     return profileIssue ? { ...node, state: 'blocked', reason: profileIssue.reason, profileIssue } : {
       ...node, goalAdmittedAt: Date.now(), ...(node.kind === 'integration' && { integrationVersion: 2 }), state: 'pending' };
@@ -445,7 +464,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       checkWorkScope(existing?.workScope ?? workScope, nodes);
       if (existing?.signature === signature) { tick(); return existing; }
       if (existing) fail(409, 'В этом чате уже принят план. Изменение требует отдельной ревизии. Сверьте plan_status и передайте обновлённые nodes в revise_plan с revision=' + existing.revision);
-      const plan = { id: randomUUID(), owner, revision: 1, signature, ...(goalConditions.length && { goalConditions }), ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node)) };
+      const plan = { id: randomUUID(), owner, revision: 1, signature, ...(goalConditions.length && { goalConditions }), ...(targets ? { targets } : {}), ...(baselines ? { baselines } : {}), nodes: nodes.map((node) => pendingNode(owner, node, baselines)) };
       if (workScope) plan.workScope = workScope;
       records[plan.id] = plan;
       try {
@@ -459,7 +478,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       tick();
       return plan;
     },
-    retry(owner, expectedRevision, ids, canRepeat = () => true, sourceId) {
+    retry(owner, expectedRevision, ids, canRepeat = () => true, sourceId, checked) {
       const plan = ownerPlan(owner);
       if (!plan || plan.revision !== expectedRevision) fail(409, 'План изменился. Обновите plan_status.');
       if (!Array.isArray(ids) || !ids.length || ids.length > 50 || new Set(ids).size !== ids.length ||
@@ -488,7 +507,14 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       } while (added);
       const definitions = validatePlan(JSON.parse(plan.signature), allowedWorkspace, plan.baselines);
       checkWorkScope(plan.workScope, definitions);
-      return this.replaceAttempts(plan, definitions, selected, { retry: true, sourceId });
+      // A retry can acquire a missing PR tip, never rebase previously admitted work.
+      let baselines = plan.baselines;
+      for (const node of definitions) {
+        if (!selected.has(node.id) || nodeBaseline(baselines, node)?.kind !== 'unverifiedPull') continue;
+        const fresh = nodeBaseline(checked, node);
+        if (fresh?.kind === 'git' && fresh.sourcePull) baselines = { ...baselines, [node.workspaceId]: checked[node.workspaceId] };
+      }
+      return this.replaceAttempts(plan, definitions, selected, { retry: true, sourceId, baselines });
     },
     revise(owner, expectedRevision, input, baselines, retryMcp, goalConditions, outstanding, workScope) {
       const plan = ownerPlan(owner);
@@ -532,7 +558,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         const old = dependency(plan, node.id);
         if (!affected.has(node.id)) return old;
         const sameCard = old?.taskId && old.workspaceId === node.workspaceId && node.access === 'write' && !node.kind;
-        const pending = pendingNode(owner, sameCard && !node.taskId ? { ...node, taskId: old.taskId } : node);
+        const pending = pendingNode(owner, sameCard && !node.taskId ? { ...node, taskId: old.taskId } : node, baselines ?? plan.baselines);
         if (retry && old?.priorFailureCriteria) pending.priorFailureCriteria = old.priorFailureCriteria;
         if (retry && old?.attemptId) pending.retryOfAttempt = old.attemptId;
         if (retry && sourceId) pending.retrySource = sourceId;

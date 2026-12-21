@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CODE_ROOT } from '../server/config.js';
+import { startServer } from '../server/index.js';
 import { createMcpManager } from '../server/mcp-client.js';
 import { createStore } from '../server/store.js';
 import { createBus } from '../server/bus.js';
@@ -100,6 +101,59 @@ async function reviewRun(approveAt) {
   const worker = (await h.api('POST', `/api/tasks/${t.id}/start`, { agent: 'mock' })).body;
   return { h, t, worker };
 }
+
+test('a task reviewer receives its background result before the round can close without a verdict', async () => {
+  const configOverrides = { defaultAgent: 'mock', mcpServersFrom: null, worktreeRoot: null,
+    history: { adopt: false }, agents: { mock: { modelsDiscovery: null } },
+    orchestration: { reviewMode: 'harness', review: { promptTemplate: 'Inspect this change. #bgshell' } } };
+  const h = await startTestServer(configOverrides);
+  let restarted;
+  try {
+    const ws = (await h.api('POST', '/api/workspaces', { path: repo })).body;
+    const task = (await h.api('POST', '/api/tasks', { title: 'Review background #done', workspaceId: ws.id })).body;
+    await h.api('POST', '/api/tasks/' + task.id + '/start', { agent: 'mock' });
+    const state = async () => (await h.api('GET', '/api/state')).body;
+    const { review, reviewer } = await waitFor(async () => {
+      const { tasks, sessions } = await state();
+      const review = tasks.find(t => t.id === task.id)?.review;
+      const reviewer = sessions.find(s => s.id === review?.reviewerSessionId);
+      return reviewer?.status === 'idle' && reviewer.turnCount && { review, reviewer };
+    }, { timeout: 20000, what: 'reviewer waiting for its command' });
+    assert.equal(review.state, 'reviewing');
+    await h.srv.close();
+    restarted = await startServer({ dataDir: h.dataDir, configFile: h.configFile, port: 0, configOverrides });
+    const read = async url => (await fetch(restarted.url + url, { headers: { 'x-harness-token': restarted.token } })).json();
+    const resumed = async () => (await read('/api/state')).tasks.find(t => t.id === task.id).review;
+    assert.equal((await resumed()).state, 'reviewing');
+    fs.writeFileSync(path.join(reviewer.cwd, 'shell-mock.status'), 'status: completed\nexit_code: 0\n');
+    await waitFor(async () => (await resumed()).state === 'review_stopped',
+      { timeout: 20000, what: 'missing verdict after the command result' });
+    const history = await read('/api/sessions/' + reviewer.id + '/messages');
+    const turns = history.filter(m => m.kind === 'user' && m.from === 'harness');
+    assert.equal(turns.length, 2);
+    assert.match(turns[1].text, /Tests run: 42/);
+    assert.ok(turns[1].text.includes(review.attempt));
+  } finally { await restarted?.close(); await h.close(); }
+});
+
+test('a silent task reviewer gets one request for the current verdict, never approval from prose', async () => {
+  const h = await startTestServer({ orchestration: { reviewMode: 'harness', review: { promptTemplate: 'Inspect this change.' } } });
+  try {
+    const ws = (await h.api('POST', '/api/workspaces', { path: repo })).body;
+    const task = (await h.api('POST', '/api/tasks', { title: 'Review #done', workspaceId: ws.id })).body;
+    await h.api('POST', '/api/tasks/' + task.id + '/start', { agent: 'mock' });
+    const review = await waitFor(async () => {
+      const current = (await h.api('GET', '/api/state')).body.tasks.find(t => t.id === task.id)?.review;
+      return current?.state === 'review_stopped' && current;
+    }, { timeout: 20000, what: 'stop after a single missing report reminder' });
+    const history = (await h.api('GET', '/api/sessions/' + review.reviewerSessionId + '/messages')).body;
+    const turns = history.filter(m => m.kind === 'user' && m.from === 'harness');
+    assert.equal(turns.length, 2);
+    assert.ok(turns[1].text.includes(review.attempt));
+    assert.match(turns[1].text, /worker_done/);
+    assert.equal(review.round, 1);
+  } finally { await h.close(); }
+});
 
 test('harness review: round 1 changes requested -> the worker fixes -> round 2 approved', async () => {
   const { h, t, worker } = await reviewRun(2);
