@@ -85,8 +85,9 @@ const AUTONOMY_SOURCE = 'Меняй самостоятельность чере�
 export const TEAM_PLAN = 'Распределение уже выбрано. Сверь plan_status. Продолжи принятый план. ' +
   'Если плана нет, сверь workspace_list и поручи независимые части разным исполнителям в одном submit_plan. ' +
   'Сначала установи набор целей из первоисточника. Изучение файлов каждого проекта и правки выполняют исполнители. Проверь запуск по plan_status. ' +
-  'Для работы в открытом PR укажи в пишущем узле sourcePull:{index,branch} с номером и именем исходной ветки из сервиса кода. Без sourcePull основой будет обычная база проекта. ' +
-  'Разные PR одного проекта задавай независимыми узлами с собственными sourcePull и writePaths. Проверяй sourcePull и baseRevision каждого узла в plan_status. isolated=true означает отдельную копию. ' +
+  'Сверь все целевые репозитории и страницы списка PR до submit_plan. Для исключений по запросу укажи pullExclusions с причиной. ' +
+  'На каждый целевой PR создай отдельный узел с writePaths и sourcePull:{index,branch} с номером и именем исходной ветки из сервиса кода. Без sourcePull основой будет обычная база проекта. ' +
+  'Разные PR одного проекта независимы. В plan_status проверь sourcePull и baseRevision. isolated=true означает отдельную копию. ' +
   'Укажи workspaceId, acceptance и зависимости. Для briefSources добавь sourceRefs. ' +
   'Используй scopeFromNodes:true или явный workScope с criteria из acceptance. Для записи укажи writePaths. Для проверки добавь зависимый шаг чтения. ' +
   'В requiredMcp задай server и tool. Только для аудита текущего состояния добавь purpose:"report". ' +
@@ -117,7 +118,8 @@ export function teamPlanGuide(s, native) {
 
 function routedWork(s, ctx) {
   if (s.investigationOnly) return 'Исследуй только на чтение.';
-  if (s.orchestrationPlan || ctx.route.planId) return 'Сверь plan_status. Устрани причину сбоя. В полном доступе сам повтори нужные шаги через retry_plan_nodes с revision и node_ids из retry. Не повторяй внешние действия с неизвестным исходом. Меняй план через revise_plan, сохрани принятые узлы.';
+  if (s.orchestrationPlan || ctx.route.planId) return 'Сверь plan_status. Устрани причину сбоя. В полном доступе сам повтори нужные шаги через retry_plan_nodes с revision и node_ids из retry. Не повторяй внешние действия с неизвестным исходом. Меняй план через revise_plan, сохрани принятые узлы.' +
+    (s.orchestrationPlan?.settledAt && !ctx.native ? ' Для доработки по новому поручению пользователя передай принятые узлы одним retry_plan_nodes с rework:{attempts:[{nodeId,attemptId}],instructions}.' : '');
   const local = ctx.rootEditors?.length ? 'Простую локальную правку выполни сам доступным редактором.'
     : ctx.rootShell ? 'Простые команды выполни сам. Не обходи запреты на правку.'
       : 'Поручи правки назначенным исполнителям.';

@@ -36,6 +36,18 @@ function setup(cwd = process.cwd()) {
   return { orchestration, caller, reviewer, task, sessions, records, db };
 }
 
+test('Stop team closes a failed reviewer still assigned to the round, without closing a replacement', () => {
+  for (const replaced of [true, false]) {
+    const { orchestration, caller, reviewer, task, sessions } = setup();
+    Object.assign(reviewer, { status: 'error', parentId: caller.id });
+    task.review = { state: 'reviewing', reviewerSessionId: replaced ? 'new' : reviewer.id, workerSessionId: caller.id, round: 1 };
+    sessions.stop = id => { sessions.find(id).status = 'stopped'; };
+    orchestration.stopTeam(caller.id, { planId: '', revision: 0 });
+    assert.equal(task.review.state, replaced ? 'reviewing' : 'review_stopped');
+    assert.equal(reviewer.archived, undefined);
+  }
+});
+
 test('simultaneous worker_start claims the task before awaiting workspace lookup', async t => {
   const dir = tmpDir();
   t.after(() => rmrf(dir));

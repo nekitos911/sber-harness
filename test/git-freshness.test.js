@@ -262,6 +262,57 @@ test('a shared-folder PR writer starts at the verified source tip, never the def
   assert.equal(fs.readFileSync(path.join(worker.cwd, 'api.yaml'), 'utf8').trim(), 'openapi: 3.0.3');
 });
 
+test('PR coverage stops a partial shared plan before dispatch and allows reasoned exclusions', async t => {
+  const root = tmpDir();
+  t.after(() => rmrf(root));
+  const origins = path.join(root, 'team');
+  fs.mkdirSync(origins);
+  const repos = ['first', 'second', 'empty', 'missed', 'partial'].map(name => {
+    const source = makeRepo(path.join(origins, name));
+    gitIn(source, 'update-ref', 'refs/pull/42/head', 'HEAD');
+    const repo = path.join(root, name);
+    gitIn(root, 'clone', '-q', source, repo);
+    return repo;
+  });
+  const events = ['first', 'second', 'empty', 'partial'].flatMap(repository => [
+    { type: 'tool_use', tool_name: 'mcp__sourcecontrol__git_list_pull_requests', tool_id: repository,
+      parameters: { project: 'Team', repository } },
+    { type: 'tool_result', tool_id: repository, status: 'success', output: JSON.stringify({
+      pulls: repository === 'empty' ? [] : [{ index: 42, state: 'open', head: { name: 'develop' } }],
+      pagination: { current_page: 1, total_pages: repository === 'partial' ? 2 : 1 },
+    }) },
+  ]);
+  const command = [process.execPath, '--input-type=module', '-e',
+    `for (const e of ${JSON.stringify(events)}) console.log(JSON.stringify(e));
+     await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)})`, '--', 'mock-agent'];
+  const h = await startTestServer({ agents: { mock: { command } }, workspaces: { root, repos } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { workspaces } = await state();
+  const [first, second, empty, missed, partial] = repos.map(repo => workspaces.find(ws => ws.path === repo).id);
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    approvalMode: 'auto', prompt: 'Prepare documentation #hang 60000' });
+  await waitFor(async () => (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body
+    .filter(m => m.tool?.name?.endsWith('git_list_pull_requests') && m.tool.status === 'ok').length === 4);
+  const writer = workspaceId => ({ id: workspaceId, workspaceId, sourcePull: { index: 42, branch: 'develop' },
+    goal: 'Write #fail', access: 'write', writePaths: ['GUIDE.md'], acceptance: ['Done'] });
+  const submit = (nodes, pullExclusions) => h.api('POST', '/api/agent/submit_plan', { nodes, scopeFromNodes: true,
+    pullExclusions }, { 'x-harness-session': lead.id });
+  const rejected = await submit([writer(first)]);
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.execution, 'not_executed');
+  const { unchecked, omitted } = rejected.body.planAdmission;
+  assert.deepEqual(new Set(unchecked.map(r => r.workspaceId)), new Set([missed, partial]));
+  assert.ok(!unchecked.some(r => r.workspaceId === empty));
+  assert.deepEqual(omitted, [{ workspaceId: second, index: 42, branch: 'develop' }]);
+  assert.equal((await state()).sessions.filter(s => s.parentId === lead.id).length, 0);
+  const skip = [missed, partial].map(workspaceId => ({ workspaceId, reason: 'Unrelated projects' }));
+  assert.equal((await submit([writer(first)], skip)).status, 409);
+  const ok = await submit([writer(first), writer(second)], skip);
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.deepEqual(ok.body.nodes.map(n => n.workspaceId), [first, second]);
+});
+
 test('PR choices keep repositories separate and ignore incomplete, conflicting or failed observations', () => {
   const tool = { name: 'mcp__sourcecontrol__git_list_pull_requests', input: { project: 'Team', repository: 'one' },
     status: 'ok', output: { pulls: [{ index: 42, state: 'open', head: { name: 'feature/a' } }] } };

@@ -70,6 +70,17 @@ export function sourceReadKind(tool, cfg) {
   return name === 'git_get_file_content' ? 'file' : name === 'git_get_pull_request' ? 'pull' : null;
 }
 
+// Only these provider-bound reads may be corrected. Names from display titles are insufficient.
+export function pullReadField(tool, cfg, displayOnly = false) {
+  const call = tool?.mcpCall ?? (displayOnly && tool?.name);
+  if (!call || tool.mcpIdentityConflict || tool.mcpArtifact || cfg?.enabled === false) return;
+  const prefix = 'mcp__' + (cfg?.server ?? 'sourcecontrol') + '__';
+  const name = call.slice(prefix.length);
+  if (!call.startsWith(prefix) || name === cfg?.tool || tool.name !== call && tool.name !== name) return;
+  if (name === 'git_get_pull_request') return 'pullRequestIndex';
+  if (name === 'git_list_pull_requests' && (!cfg?.listTool || cfg.listTool === name)) return 'repository';
+}
+
 export function contradictsReadRefusal(result) {
   // ACP may put a structured outcome in a text block instead of rawOutput.
   if (typeof result === 'string') {
@@ -433,14 +444,18 @@ export async function turnPulls({ config, session, messages }) {
 }
 
 // Suggestions for a plan, never authority to check out a branch. Git verifies both refs separately.
-export function listedPlanPulls(messages, cfg) {
+export function listedPlanPulls(messages, cfg, pages = new Map()) {
   const toolName = 'mcp__' + (cfg?.server ?? 'sourcecontrol') + '__' + (cfg?.listTool || 'git_list_pull_requests');
   const byRepo = new Map();
   for (const { tool } of messages) {
-    if (tool?.name !== toolName || tool.status !== 'ok' || tool.mcpIdentityConflict || tool.unconfirmed ||
-        tool.mcpArtifact || tool.mcpCall && tool.mcpCall !== toolName || tool.exitCode != null && tool.exitCode !== 0) continue;
+    if (tool?.name !== toolName || tool.mcpIdentityConflict || tool.mcpArtifact ||
+        tool.mcpCall && tool.mcpCall !== toolName) continue;
     const { project, repository } = tool.input ?? {};
     if (!validRef(project) || !validRef(repository) || /[:\\/]/.test(project + repository)) continue;
+    const key = repoKey({ project, repository });
+    const seen = pages.get(key) ?? { total: 1, found: new Set() };
+    pages.set(key, seen);
+    if (tool.status !== 'ok' || tool.unconfirmed || tool.exitCode != null && tool.exitCode !== 0) continue;
     try {
       const raw = typeof tool.output === 'string' ? JSON.parse(tool.output) : tool.output;
       if (!raw || raw.isError || raw.error) continue;
@@ -448,7 +463,13 @@ export function listedPlanPulls(messages, cfg) {
       if (!result || result.isError || result.error) continue;
       const pulls = getPath(result, cfg?.listItemsPath ?? 'pulls');
       if (!Array.isArray(pulls)) continue;
-      const key = repoKey({ project, repository });
+      // An empty page is evidence too. Missing pages must not count as a complete search.
+      const { current_page: page = tool.input.page ?? 1, total_pages: total = 1 } = result.pagination ?? {};
+      if (Number.isSafeInteger(page) && page >= 1 && Number.isSafeInteger(total) && total >= 0 &&
+          page <= Math.max(1, total) && (tool.input.page == null || page === tool.input.page)) {
+        seen.total = Math.max(seen.total, total);
+        seen.found.add(page);
+      }
       for (const pr of pulls) {
         const index = pr?.index, branch = pr?.head?.name;
         if (pullState(pr) !== 'open' || !identifies(pr, { project, repository, index }) ||

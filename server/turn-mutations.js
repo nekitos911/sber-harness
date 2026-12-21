@@ -187,6 +187,18 @@ export function recordedOptionRetry(messages) {
 export function recordGitResult(turn, message, confirmed, prConfig, observation) {
   const tool = message.tool;
   if (!confirmed || tool.unconfirmed || tool.bgShell || tool.stillRunning) return;
+  // Evidence for a later read-only check, never authority to repeat a command.
+  if (tool.id && tool.execution && tool.name === 'run_shell_command' && !tool.mcpCall && !tool.mcpIdentityConflict &&
+      tool.status === 'ok' && tool.exitCode === 0 && !tool.inputDeferred && !tool.outputTruncated && !tool.timedOut &&
+      typeof tool.input?.command === 'string' && !tool.input.argv && !tool.input.is_background && !tool.input.run_in_background && !tool.input.background) {
+    const frame = observation ?? gigaShellFrame(tool.output, tool.input.command);
+    if ((!observation || frame.type === 'shell_result' && frame.version === 1) && frame?.exitCode === 0 &&
+        !frame.error && !frame.signal && !frame.truncated && !frame.timeout && !frame.timedOut &&
+        (frame.outcome == null || frame.outcome === 'completed') && (frame.execution == null || frame.execution === 'completed') &&
+        frame.code !== 'UNKNOWN_OUTCOME' && frame.ok !== false && frame.success !== false && !frame.isError) {
+      (turn.completedShell ??= new WeakMap()).set(tool, gitAttempt(tool)?.operation ?? 'command');
+    }
+  }
   if (confirmedCommitLookup(tool, prConfig, observation) || rejectedPushOption(tool, observation)) {
     // Keep the original error in history. Evidence belongs only to this turn and immutable call instance.
     (turn.effectFree ??= new WeakSet()).add(tool);

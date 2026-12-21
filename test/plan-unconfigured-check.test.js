@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { planCommandEvidence } from '../server/plan-command-evidence.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
 import { execFileSync } from 'node:child_process';
@@ -97,6 +97,153 @@ test('one verified plan reaches two accepted steps after the writer and the inde
   assert.deepEqual(updated.needsReview, ['dev']);
   assert.equal(updated.nodes[0].state, 'accepted', 'historical acceptance stays attached to the original snapshot');
   assert.equal(updated.revision, 1);
+});
+
+test('a fresh user request reopens one accepted writer in its verified tree and requires fresh review', async t => {
+  const { h, owner, child, report, sessions, status } = await setup(t);
+  const file = path.join(child.cwd, 'ledger.cjs');
+  fs.writeFileSync(file, 'exports.net = () => 1\n');
+  assert.equal((await report()).body.review, 'started');
+  const first = await waitFor(async () => {
+    const plan = await status();
+    return plan.settledAt && plan.nodes.every(n => n.state === 'accepted') && plan;
+  }, { timeout: 25000 });
+  const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const rework = { attempts: [{ nodeId: 'dev', attemptId: child.plan.attemptId }], instructions: 'Correct the rounding rule\n#hang 3000' };
+  const retry = (extra = {}) => tool(owner.id, 'retry_plan_nodes', { revision: first.revision, node_ids: ['dev'], rework, ...extra });
+  assert.ok((await retry()).status >= 400);
+  const message = await h.api('POST', '/api/sessions/' + owner.id + '/messages', {
+    text: 'Correct the rounding rule\n#hang 30000', clientMessageId: 'follow-up', manualSend: true,
+  });
+  assert.equal(message.status, 200);
+  await waitFor(async () => (await sessions()).find(s => s.id === owner.id && s.pid && !s.queued));
+  assert.equal((await retry({ revision: 2 })).status, 409);
+  assert.equal((await retry({ rework: undefined })).status, 409);
+  assert.equal((await retry({ rework: { ...rework, attempts: [{ nodeId: 'dev', attemptId: 'old' }] } })).status, 409);
+  gitIn(child.cwd, 'switch', '-qc', 'other');
+  assert.equal((await retry()).status, 409);
+  gitIn(child.cwd, 'switch', '-q', child.branch);
+  fs.appendFileSync(file, '// external edit\n');
+  assert.equal((await retry()).status, 409);
+  assert.equal((await status()).revision, first.revision);
+  fs.writeFileSync(file, 'exports.net = () => 1\n');
+  const next = await retry();
+  assert.equal(next.status, 200, JSON.stringify(next.body));
+  assert.equal(next.body.revision, first.revision + 1);
+  assert.ok(next.body.nodes.every(n => n.state !== 'accepted'));
+  assert.equal((await retry()).status, 409);
+  const writer = await waitFor(async () => (await sessions()).find(s => s.plan?.nodeId === 'dev' && s.id !== child.id && s.pid));
+  assert.equal(writer.cwd, child.cwd);
+  assert.equal(writer.branch, child.branch);
+  assert.equal(writer.assignmentId, child.assignmentId);
+  assert.ok(writer.assignmentId);
+  assert.ok(!writer.assignmentReview);
+  assert.notEqual(writer.plan.attemptId, child.plan.attemptId);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'exports.net = () => 1\n');
+  const messages = (await h.api('GET', '/api/sessions/' + writer.id + '/messages')).body;
+  assert.ok(messages.some(m => m.text?.includes(rework.instructions)));
+  assert.equal((await tool(writer.id, 'worker_done', { status: 'done', attemptId: child.plan.attemptId,
+    criteria: ['payments', 'immutable'], summary: 'old' })).status, 409);
+  fs.appendFileSync(file, '// rounding corrected\n');
+  const done = await tool(writer.id, 'worker_done', { status: 'done', attemptId: writer.plan.attemptId,
+    criteria: ['payments', 'immutable'], summary: 'corrected' });
+  assert.equal(done.body.review, 'started', JSON.stringify(done.body));
+  const final = await waitFor(async () => {
+    const plan = await status();
+    return plan.settledAt && plan.nodes.every(n => n.state === 'accepted') && plan;
+  }, { timeout: 25000 });
+  assert.notEqual(final.nodes[1].sessionId, first.nodes[1].sessionId);
+});
+
+test('shared PR rework atomically reopens two selected documents and retains the third acceptance', async t => {
+  const tmp = tmpDir();
+  const root = path.join(tmp, 'projects');
+  fs.mkdirSync(root);
+  const origins = [1, 2, 3].map(i => makeRepo(path.join(tmp, 'origin' + i)));
+  const repos = origins.map((origin, i) => {
+    const repo = path.join(root, 'project' + i);
+    gitIn(root, 'clone', '-q', origin, repo);
+    gitIn(origin, 'switch', '-qc', 'feature');
+    gitIn(origin, 'commit', '--allow-empty', '-qm', 'change');
+    gitIn(origin, 'update-ref', 'refs/pull/42/head', 'HEAD');
+    return repo;
+  });
+  const h = await startTestServer({ worktreeRoot: path.join(tmp, 'trees'), workspaces: { root, repos },
+    agents: { mock: { spawnGapMs: 0 } }, orchestration: { maxActiveWorkers: 6, maxWorkersPerTask: 4,
+      review: { promptTemplate: '#reviewer round={round} approve-at=1' } } });
+  t.after(async () => { await h.close(); rmrf(tmp); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { workspaces } = await state();
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    approvalMode: 'auto', prompt: 'Document three pull requests\n#hang 1500' });
+  const tool = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const nodes = repos.map((repo, i) => ({ id: 'dev' + i, access: 'write', writePaths: ['GUIDE.md'],
+    workspaceId: workspaces.find(ws => ws.path === repo).id, sourcePull: { index: 42, branch: 'feature' },
+    goal: 'Write a guide\n#hang 5500', acceptance: ['Guide written'] }));
+  nodes.push({ id: 'audit', access: 'read', teamRole: 'auditor', workspaceId: nodes[0].workspaceId,
+    goal: 'Check documents\n#done checked', acceptance: ['Reviewed'], dependencies: ['dev0', 'dev1', 'dev2'] });
+  const submitted = await tool(lead.id, 'submit_plan', { nodes, scopeFromNodes: true });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const writers = await Promise.all(nodes.slice(0, 3).map(async node => {
+    const worker = await waitFor(async () => (await state()).sessions.find(s => s.plan?.nodeId === node.id && s.pid));
+    fs.writeFileSync(path.join(worker.cwd, 'GUIDE.md'), node.id);
+    const result = await tool(worker.id, 'worker_done', { status: 'done', attemptId: worker.plan.attemptId,
+      criteria: node.acceptance, summary: 'Written' });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return worker;
+  }));
+  const status = async () => (await tool(lead.id, 'plan_status', {})).body;
+  const first = await waitFor(async () => {
+    const plan = await status();
+    assert.ok(!plan.nodes.some(n => ['failed', 'blocked'].includes(n.state)), JSON.stringify(plan.nodes));
+    return plan.settledAt && plan;
+  }, { timeout: 30000 });
+  await waitFor(async () => (await state()).sessions.find(s => s.id === lead.id && !s.pid && !s.queued && s.status === 'idle'));
+  const sent = await h.api('POST', '/api/sessions/' + lead.id + '/messages', {
+    text: 'Correct the first two guides\n#hang 45000', clientMessageId: 'amend-guides', manualSend: true,
+  });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  await waitFor(async () => (await state()).sessions.find(s => s.id === lead.id && s.pid && !s.queued &&
+    s.turnCount > 1 && s.status === 'running'));
+  const attempts = writers.slice(0, 2).map(s => ({ nodeId: s.plan.nodeId, attemptId: s.plan.attemptId }));
+  const run = (selected = attempts) => tool(lead.id, 'retry_plan_nodes', { revision: first.revision,
+    node_ids: ['dev0', 'dev1'], rework: { attempts: selected, instructions: 'Correct the two guides\n#hang 5000' } });
+  assert.equal((await run([attempts[0], attempts[0]])).status, 400);
+  const tip = gitIn(origins[1], 'rev-parse', 'HEAD');
+  gitIn(origins[1], 'commit', '--allow-empty', '-qm', 'updated source');
+  gitIn(origins[1], 'update-ref', 'refs/pull/42/head', 'HEAD');
+  const stale = await run();
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.equal((await status()).revision, first.revision);
+  gitIn(origins[1], 'update-ref', 'refs/pull/42/head', tip);
+  gitIn(origins[1], 'update-ref', 'refs/heads/feature', tip);
+  const updated = await run();
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.equal(updated.body.revision, first.revision + 1);
+  assert.deepEqual(updated.body.nodes.filter(n => n.state === 'accepted').map(n => n.id), ['dev2']);
+  assert.equal(updated.body.nodes[2].attemptId, writers[2].plan.attemptId);
+  await Promise.all(writers.slice(0, 2).map(async prior => {
+    const current = await waitFor(async () => {
+      const n = (await status()).nodes.find(n => n.id === prior.plan.nodeId);
+      assert.notEqual(n.state, 'blocked', n.reason);
+      return n.sessionId && (await state()).sessions.find(s => s.id === n.sessionId && s.pid);
+    });
+    assert.equal(current.cwd, prior.cwd);
+    assert.equal(current.branch, prior.branch);
+    assert.equal(fs.readFileSync(path.join(current.cwd, 'GUIDE.md'), 'utf8'), prior.plan.nodeId);
+    fs.appendFileSync(path.join(current.cwd, 'GUIDE.md'), ' corrected');
+    const result = await tool(current.id, 'worker_done', { status: 'done', attemptId: current.plan.attemptId,
+      criteria: ['Guide written'], summary: 'Revised' });
+    assert.equal(result.body.review, 'started', JSON.stringify(result.body));
+  }));
+  const final = await waitFor(async () => {
+    const plan = await status();
+    assert.ok(!plan.nodes.some(n => ['failed', 'blocked'].includes(n.state)), JSON.stringify(plan.nodes));
+    return plan.settledAt && plan;
+  }, { timeout: 30000 });
+  assert.equal(final.nodes[2].sessionId, writers[2].id);
+  assert.notEqual(final.nodes[3].attemptId, first.nodes[3].attemptId);
+  assert.ok(final.nodes.every(n => n.state === 'accepted'));
 });
 
 test('without a configured command a concrete Git change goes to review on the same attempt, without trusting the report as a test', async t => {

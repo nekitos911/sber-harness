@@ -6,7 +6,7 @@ const finished = new Set(['failed', 'blocked', 'cancelled', 'accepted']);
 // The public MCP surface can ask for specific retries. Archiving the plan
 // and unassigning its tracking card remain explicit desktop decisions.
 export function createPlanActions({ store, sessions, routing, tasks, scheduler, bus, config, repeatableNode,
-  toolAllowed, claimMayStillWrite, checkPlanTasks, routeBaselines, assertWorkUnblocked, planAdmissionView }) {
+  toolAllowed, claimMayStillWrite, checkPlanTasks, routeBaselines, assertWorkUnblocked, planAdmissionView, verifyRework }) {
   const { db } = store;
   function busy(s) {
     return s && (s.status === 'running' || s.stopping || s.turnClosing || s.waitingFor || s.openQuestionCount ||
@@ -111,6 +111,39 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
     if (plan.revision !== args.revision) fail(409, 'План изменился. Обновите plan_status.');
     const definitions = JSON.parse(plan.signature);
     checkPlanTasks(owner, definitions, plan.targets);
+    if (args.rework) {
+      const { attempts, instructions } = args.rework;
+      const selected = new Map(attempts.map(a => [a.nodeId, a.attemptId]));
+      if (manual || !instructions.trim() || !selected.size || selected.size !== attempts.length ||
+          selected.size !== args.node_ids.length || new Set(args.node_ids).size !== selected.size ||
+          args.node_ids.some(id => !selected.has(id))) fail(400, 'Для каждого выбранного узла укажите одну попытку и поручение для доработки.');
+      const nodes = plan.nodes.filter(n => selected.has(n.id));
+      const guard = () => {
+        const source = sessions.activeUserRequest(owner.id);
+        if (!valid() || !source || source.id !== sourceId || !plan.settledAt || !(source.at > plan.settledAt) ||
+            scheduler.ownerPlan(owner.id) !== plan || plan.revision !== args.revision || nodes.length !== selected.size ||
+            nodes.some(n => !plan.nodes.includes(n) || n.state !== 'accepted' || n.attemptId !== selected.get(n.id)) ||
+            !canClose(owner, plan)) {
+          fail(409, 'Нужны завершённый план, актуальная принятая попытка и новое сообщение пользователя после приёмки.');
+        }
+        assertWorkUnblocked(owner);
+      };
+      guard();
+      const assignments = await Promise.all(nodes.map(n => verifyRework(owner, plan, n)));
+      guard();
+      for (const assignment of assignments) assignment.validate();
+      // The assignment and the new revision share the scheduler checkpoint.
+      const prior = assignments.map(({ task }) => ({ task, review: task.review, checks: task.checks, agentState: task.agentState }));
+      for (const { task } of prior) Object.assign(task, { review: null, checks: null, agentState: null });
+      try {
+        scheduler.rework(owner.id, args.revision, selected, instructions.trim(), sourceId);
+      } catch (error) {
+        if (plan.revision === args.revision) for (const { task, ...fields } of prior) Object.assign(task, fields);
+        throw error;
+      }
+      routing?.reflectPlan(owner, plan);
+      return planAdmissionView(plan);
+    }
     const baselines = await routeBaselines(owner, definitions, plan.baselines, args.node_ids);
     if (scheduler.ownerPlan(owner.id) !== plan || !valid() || !toolAllowed('retry_plan_nodes', owner) ||
         owner.stopping || sessions.find(owner.id) !== owner) fail(409, 'Состояние изменилось. Обновите план.');

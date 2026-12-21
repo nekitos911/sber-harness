@@ -1462,10 +1462,18 @@ export function gigaWorkspaceArgsRejected(tool, output) {
 }
 
 // Exact CLI diagnostics only. A matching string in a successful response is data.
+export function gigaRequiredFieldRejected(output, field, observation) {
+  const reason = "params must have required property '" + field + "'";
+  if (typeof output !== 'string') return false;
+  if (observation == null) return output.trim() === reason;
+  if (observation.code != null && observation.code !== -32602) return false;
+  return (observation.error === reason || observation.error === 'missing ' + field) &&
+    (output.trim() === reason || output === JSON.stringify(observation));
+}
+
 export function gigaFileArgumentsRejected(output) {
   if (typeof output !== 'string') return false;
-  const text = output.trim();
-  return text === "params must have required property 'path'" || text === 'params must NOT have additional properties';
+  return gigaRequiredFieldRejected(output, 'path') || output.trim() === 'params must NOT have additional properties';
 }
 
 // Never parse a tool invocation from assistant prose.

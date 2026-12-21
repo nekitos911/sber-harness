@@ -521,6 +521,28 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       }
       return this.replaceAttempts(plan, definitions, selected, { retry: true, sourceId, baselines });
     },
+    rework(owner, expectedRevision, attempts, instructions, sourceId) {
+      const plan = ownerPlan(owner);
+      if (!plan?.settledAt || plan.revision !== expectedRevision || !attempts.size) fail(409, 'План изменился. Обновите plan_status.');
+      for (const [id, attempt] of attempts) {
+        const prior = dependency(plan, id);
+        if (prior?.state !== 'accepted' || prior.access !== 'write' || prior.kind || !prior.attemptId ||
+            prior.attemptId !== attempt || prior.retrySource === sourceId) fail(409, 'Выберите принятую попытку исполнителя.');
+      }
+      const definitions = validatePlan(JSON.parse(plan.signature), allowedWorkspace, plan.baselines);
+      checkWorkScope(plan.workScope, definitions);
+      const affected = new Set(attempts.keys());
+      for (let size = 0; size !== affected.size;) {
+        size = affected.size;
+        for (const n of plan.nodes) if (n.dependencies.some(dep => affected.has(dep))) affected.add(n.id);
+      }
+      for (const n of plan.nodes) if (affected.has(n.id) && (!terminal.has(n.state) || n.unknown ||
+          n.recovery || n.clarification || n.kind || !attempts.has(n.id) && n.access !== 'read' ||
+          attempts.has(n.id) && n.dependencies.some(dep => affected.has(dep)))) {
+        fail(409, 'Доработка требует сверки зависимой записи, интеграции или неизвестной попытки.');
+      }
+      return this.replaceAttempts(plan, definitions, affected, { rework: attempts, instructions, sourceId });
+    },
     revise(owner, expectedRevision, input, baselines, retryMcp, goalConditions, outstanding, workScope) {
       const plan = ownerPlan(owner);
       if (!plan || plan.revision !== expectedRevision) fail(409, 'План уже изменился');
@@ -556,7 +578,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
       }
       return this.replaceAttempts(plan, nodes, affected, { signature, goalConditions, baselines, outstanding, workScope });
     },
-    replaceAttempts(plan, nodes, affected, { signature = plan.signature, goalConditions, baselines, outstanding, workScope, retry, sourceId }) {
+    replaceAttempts(plan, nodes, affected, { signature = plan.signature, goalConditions, baselines, outstanding, workScope, retry, sourceId, rework, instructions }) {
       const owner = plan.owner;
       const history = [...(plan.history ?? []), { revision: plan.revision, nodes: plan.nodes.filter((node) => affected.has(node.id)) }].slice(-8);
       const fresh = nodes.map(node => {
@@ -564,6 +586,16 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
         if (!affected.has(node.id)) return old;
         const sameCard = old?.taskId && old.workspaceId === node.workspaceId && node.access === 'write' && !node.kind;
         const pending = pendingNode(owner, sameCard && !node.taskId ? { ...node, taskId: old.taskId } : node, baselines ?? plan.baselines);
+        if (rework?.has(node.id)) {
+          pending.rework = { attemptId: old.attemptId, base: old.writerBase, tree: old.writerTree, instructions };
+          pending.retrySource = sourceId;
+          pending.dispatchSource = old.dispatchSource;
+        } else if (rework && (old.state !== 'accepted' || !['reviewer', 'auditor'].includes(node.teamRole) ||
+            node.requiredMcp?.length || node.optionalMcp?.length)) {
+          pending.state = 'blocked';
+          pending.retrySource = sourceId;
+          pending.reason = 'После доработки нужен отдельный запуск зависимого шага. Сверьте результат предыдущей попытки.';
+        }
         if (retry && old?.priorFailureCriteria) pending.priorFailureCriteria = old.priorFailureCriteria;
         if (retry && old?.attemptId) pending.retryOfAttempt = old.attemptId;
         if (retry && sourceId) pending.retrySource = sourceId;

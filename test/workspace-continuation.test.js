@@ -15,7 +15,8 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   const gate = path.join(root, 'continue');
   const userSettingsPath = path.join(root, 'profile.json');
   fs.writeFileSync(userSettingsPath, JSON.stringify({
-    mcpServers: enabled ? { fixture: { command: process.execPath, args: ['--version'] } } : {},
+    mcpServers: env.MOCK_PR_ARGUMENTS ? { sourcecontrol: { command: process.execPath, args: ['--version'] } }
+      : enabled ? { fixture: { command: process.execPath, args: ['--version'] } } : {},
     ...(directive === '#local-permission' && { tools: { exclude: ['run_shell_command'] } }),
   }));
   fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
@@ -23,6 +24,7 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
     orchestration: { smartFeatures: { followThrough } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath, cliEntry, isolatedHome: true,
       modelsDiscovery: null, transport: 'acp', approvalMode: 'auto', approvalModes: ['auto', 'default', 'plan'],
+      ...(env.MOCK_PR_ARGUMENTS === 'disabled' && { mcpExclude: ['sourcecontrol'] }),
       userSettingsPath, env: { ...env, MOCK_PERMISSION_LOG: log, ...(queue && { MOCK_PERMISSION_GATE: gate }) } } } });
   t.after(async () => { await h.close(); rmrf(root); });
   const { body: chat } = await h.api('POST', '/api/sessions', {
@@ -67,12 +69,49 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   assert.equal(users[prior].deliveryState, 'completed');
   assert.ok(!messages.some(m => /Остановлено пользователем/.test(m.text)));
   assert.ok(!messages.some(m => /canceled by the user/i.test(m.tool?.output)));
+  if (env.MOCK_PR_ARGUMENTS === 'unknown') {
+    assert.ok(state.interrupted || state.startBlocked || state.acpRecovery);
+    return { prompts, messages, state };
+  }
   assert.ok(!state.interrupted && !state.acpRecovery && !state.startBlocked);
   assert.equal(state.status, 'idle');
   return { prompts, messages, state };
 }
 
 const fileTurn = (t, mode, opts) => exercise(t, '#read-required', { MOCK_FILE_ARGUMENTS: mode }, { project: true, ...opts });
+
+for (const mode of ['get', 'list', 'structured', 'mixed', 'opaque', 'repeat', 'unknown', 'foreign', 'conflict', 'present', 'title', 'disabled']) {
+  test('silent PR schema refusal: ' + mode, async t => {
+    const { prompts, messages, state } = await exercise(t, '#read-required', { MOCK_PR_ARGUMENTS: mode }, { project: true });
+    const list = ['list', 'structured', 'title'].includes(mode);
+    const retry = ['get', 'list', 'structured', 'mixed', 'repeat'].includes(mode);
+    assert.equal(prompts.length, retry ? 2 : 1);
+    assert.equal(messages.filter(m => m.tool?.input?.command === 'git push origin topic').length, list ? 0 : 1);
+    if (['opaque', 'title', 'repeat', 'unknown', 'disabled'].includes(mode)) {
+      const notice = messages.find(m => m.systemInfo === 'tool-stop');
+      assert.match(notice?.text, mode === 'title' ? /repository.*не подтвержден/ : /pullRequestIndex/);
+      assert.ok(notice.stoppedToolMessageId);
+    }
+    if (retry) {
+      assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+      assert.match(prompts[1].text, list ? /git_list_pull_requests.*repository/ : /git_get_pull_request.*pullRequestIndex/);
+      assert.match(prompts[1].text, /только чтение/i);
+      assert.doesNotMatch(prompts[1].text, /#read-required|work\.zip|Собери контракты|git push origin|sample/);
+      if (mode === 'mixed') {
+        assert.equal(messages.findLast(m => m.kind === 'assistant')?.text, '[true,false,false]');
+        assert.deepEqual(messages.filter(m => m.turn === 2 && m.tool?.status === 'ok').map(m => m.tool.input.pullRequestIndex), [7]);
+      }
+    }
+    if (mode !== 'unknown') assert.equal(state.incompleteTurn, retry && mode !== 'repeat' ? undefined : state.turnCount);
+  });
+}
+
+test('a queued user request supersedes the PR check', async t => {
+  const { prompts } = await exercise(t, '#read-required', { MOCK_PR_ARGUMENTS: 'queue' }, { project: true, queue: true });
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1].text, /Уточни отчёт/);
+  assert.doesNotMatch(prompts[1].text, /pullRequestIndex/);
+});
 
 test('silent MCP failures: one schema hint in the same project chat without replaying the human request', async t => {
   const { prompts, messages, state } = await fileTurn(t, 'recover');

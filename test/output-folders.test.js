@@ -111,6 +111,29 @@ test('a settled idle attempt cannot indefinitely hold a separate plan in a fresh
   assert.equal((await x.session(x.owner)).orchestrationPlan.nodes[0].state, 'blocked');
 });
 
+test('archiving a settled legacy writer wakes an independent plan without another user message', async t => {
+  const x = await setup(t);
+  const workspaceId = (await x.state()).workspaces.find(w => w.isGit).id;
+  const node = { id: 'legacy', workspaceId, access: 'write', goal: 'Inspect the file', acceptance: ['Document it'] };
+  const admitted = await x.tool(x.owner, 'submit_plan', { nodes: [node] });
+  assert.equal(admitted.status, 200, JSON.stringify(admitted.body));
+  const old = await waitFor(async () => {
+    const plan = (await x.session(x.owner)).orchestrationPlan;
+    return plan?.settledAt && plan.nodes[0];
+  });
+  assert.equal(old.state, 'blocked');
+  const second = (await x.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: x.root,
+    approvalMode: 'auto', prompt: 'Prepare independent documentation #hang 60000' })).body;
+  await waitFor(async () => (await x.session(second.id)).pid);
+  const submitted = await x.tool(second.id, 'submit_plan', { nodes: [{ ...node, id: 'new', writePaths: ['GUIDE.md'] }], scopeFromNodes: true });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const next = async () => (await x.session(second.id)).orchestrationPlan.nodes[0];
+  await waitFor(async () => (await next()).waitReason === 'writer', { what: 'legacy writer lease' });
+  assert.equal((await x.api('PATCH', '/api/sessions/' + old.sessionId, { archived: true })).status, 200);
+  await waitFor(async () => (await next()).sessionId, { what: 'archive wakes queued writer', timeout: 8000 });
+  assert.equal((await x.session(x.owner)).orchestrationPlan.nodes[0].state, 'blocked');
+});
+
 test('a warm coordinator sees the retry tool before its plan exists but cannot run a premature retry', async t => {
   const x = await setup(t);
   const names = async id => (await x.api('GET', '/api/agent/tools', undefined, { 'x-harness-session': id })).body.map(t => t.name);

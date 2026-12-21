@@ -43,7 +43,8 @@ if (tree && process.env.HARNESS_TEST_NO_REAL_CLI === '1' && process.env.MOCK_FIN
   if (!/pass 5/.test(result)) throw new Error('test suite did not complete');
   emit({ type: 'tool_result', tool_id: 'check', status: 'success',
     output: 'Command: ' + command + '\nDirectory: ' + current + '\nOutput: ' + result + '\nError: (none)\nExit Code: 0\nSignal: (none)\nProcess Group PGID: (none)' });
-  const args = reviewer ? { status: 'done', reviewAttempt: prompt.match(/reviewAttempt: "([^"]+)"/)[1], verdict: 'APPROVED', findings: [], summary: 'VERDICT: APPROVED' }
+  const args = reviewer ? { status: 'done', reviewAttempt: prompt.match(/reviewAttempt: "([^"]+)"/)[1], verdict: 'APPROVED', findings: [],
+    summary: 'ledger.cjs: все пять тестов ledger.test.cjs прошли. Проверены пустой список, возврат, пропуск неоплаченных записей, проверка суммы и неизменность входных данных.\nVERDICT: APPROVED' }
     : { status: 'done', attemptId: prompt.match(/attemptId: "([^"]+)"/)[1], criteria: ['payments', 'immutable'], summary: 'implementation ready' };
   if (writer && process.env.MOCK_RECOVER_CRITERIA === '1') {
     const refusal = await api('POST', '/api/agent/worker_done', { ...args, criteria: ['payments'] })

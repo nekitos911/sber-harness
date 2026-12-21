@@ -168,6 +168,41 @@ test('retry by node id reuses only the verified original scope and reopens block
   assert.deepEqual(starts, ['a', 'b', 'a']);
 });
 
+test('accepted rework invalidates transitive evidence without replaying an external operation', async () => {
+  const starts = [];
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    launch(_, node) { starts.push(node.id); return node.id + starts.length; } });
+  const plan = scheduler.submit('owner', [
+    { ...makeNode('writer'), access: 'write', writePaths: ['guide.md'] },
+    { ...makeNode('review', ['writer']), teamRole: 'reviewer' },
+    { ...makeNode('external', ['review']), teamRole: 'auditor', optionalMcp: [{ server: 'tracker' }] },
+  ]);
+  const accept = n => scheduler.settle({ planId: plan.id, nodeId: n.id, attemptId: n.attemptId,
+    sessionId: n.sessionId, outcome: 'accepted', evidence: { summary: n.id } });
+  for (const n of plan.nodes) {
+    await scheduler.drain();
+    accept(n);
+  }
+  await scheduler.drain();
+  const [writer, review, external] = plan.nodes;
+  const reopen = () => scheduler.rework('owner', 1, new Map([['writer', writer.attemptId]]), 'Fix docs', 'request');
+  external.unknown = true;
+  assert.throws(reopen, { status: 409 });
+  assert.equal(plan.revision, 1);
+  external.unknown = false;
+  reopen();
+  assert.throws(() => accept(review), { status: 409 });
+  assert.ok(plan.nodes.every(n => !n.evidence));
+  assert.equal(plan.history[0].nodes[2].evidence.summary, 'external');
+  for (const n of plan.nodes.slice(0, 2)) {
+    await scheduler.drain();
+    accept(n);
+  }
+  await scheduler.drain();
+  assert.equal(plan.nodes[2].state, 'blocked');
+  assert.deepEqual(starts, ['writer', 'review', 'external', 'writer', 'review']);
+});
+
 test('one dispatch per attempt; dependencies wait for both accepted results', async () => {
   const starts = [];
   const scheduler = createScheduler({

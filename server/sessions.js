@@ -20,7 +20,7 @@ import path from 'node:path';
 import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
 import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat-inputs.js';
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry, recordedPushRetry } from './turn-mutations.js';
-import { contradictsReadRefusal, pullRequestKeys, pullReviewScope, sourceReadKind } from './integrations/pr.js';
+import { contradictsReadRefusal, pullReadField, pullRequestKeys, pullReviewScope, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
 import { conflictingMcpIdentity, GIGA_CHECK_DETAILS, GIGA_LONG_CHECK, gigaAcpBridge, gigaBackgroundFlag, gigaShellInput, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
@@ -34,7 +34,7 @@ import { smartEnabled } from './smart-features.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
-import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaContextTooLarge, gigaNativeRefusal, gigaToolMarkup, gigaMissingToolName, gigaWorkspaceArgsRejected, gigaMessageArgsRejected, gigaFileArgumentsRejected, gigaShellExitCode, hookPolicyOverride, editorTargets, ROOT_EDITORS, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
+import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaContextTooLarge, gigaNativeRefusal, gigaToolMarkup, gigaMissingToolName, gigaWorkspaceArgsRejected, gigaMessageArgsRejected, gigaFileArgumentsRejected, gigaRequiredFieldRejected, gigaShellExitCode, hookPolicyOverride, editorTargets, ROOT_EDITORS, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
@@ -1190,11 +1190,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return rootNativeTools(rootToolSession(s), profile);
   }
 
-  function turnCtx(s, agentCfg, prompt, selection = modelSelection(s, agentCfg), accessPolicy) {
+  function turnCtx(s, agentCfg, prompt, selection = modelSelection(s, agentCfg), accessPolicy, pullCheck) {
     const baseConfig = sandboxed(s, agentCfg, accessPolicy);
-    const cfg = documentationOnly(s) || s.readOnly ? { ...baseConfig, approvalModeMap: {} } : baseConfig;
+    const cfg = documentationOnly(s) || s.readOnly || pullCheck ? { ...baseConfig, approvalModeMap: {} } : baseConfig;
     const { model, required, candidates, choices } = selection ?? modelSelection(s, cfg);
-    const fence = workspaceFenced(s);
+    const fence = !!pullCheck || workspaceFenced(s);
     const { plainRootId, workspaceId, cwd } = s;
     const parent = s.parentId && find(s.parentId);
     const ownerApproval = parent && (parent.delegatedApprovalMode ?? parent.approvalMode) || s.approvalMode;
@@ -1205,7 +1205,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const access = resolveMcpAccess(config, { cliReadsFile: cliReadsMcpFile(config, cfg), agentCfg: cfg, cwd: s.cwd, session: s });
     const r = runtime(s.id);
     const turn = r.turn;
-    const rootTools = fence && !r.recoveringAcp && !r.compressing ? rootToolsFor(s, cfg) : [];
+    const rootTools = fence && !pullCheck && !r.recoveringAcp && !r.compressing ? rootToolsFor(s, cfg) : [];
     const rootEditors = rootTools.filter(name => name !== 'run_shell_command');
     const grantEpoch = r.rootGrantEpoch;
     const scratchAttempt = rootEditors.length && workspaceAttempt(s);
@@ -1255,9 +1255,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           current.parentId !== s.parentId || current.workspaceId !== s.workspaceId || planning() ||
           !!current.plan !== !!assignment || current.acpRecovery || current.reconciliation || current.investigationOnly ||
           current.workflowVerifier || current.sddParticipant || documentationOnly(current) ||
-          !(routedCoordinator(current) && current.atRoot || projectTeam(current) || reviewAccess(current) ||
+          !(pullCheck || routedCoordinator(current) && current.atRoot || projectTeam(current) || reviewAccess(current) ||
             current.role === 'worker' && (!current.readOnly || assignment?.sharedMcp?.length)) ||
           !access.permission(server).available) return null;
+      if (pullCheck && (name !== pullCheck.tool || !currentPullCheck(current, pullCheck, turn - 1))) return null;
       const profile = config.agents[current.agent];
       if (!profile || profile.enabled === false || profile.launcher !== cfg.launcher) return null;
       const live = resolveMcpAccess(config, { session: current, agentCfg: profile, cliReadsFile: cliReadsMcpFile(config, profile) });
@@ -2550,6 +2551,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
               conflictingMcpIdentity(m.tool.mcpCall, ev) || contradictsReadRefusal(ev.observation) ||
               contradictsReadRefusal(ev.output) || ev.resultBlocks?.some(block =>
                 contradictsReadRefusal((block?.type === 'content' ? block.content : block)?.text)))) c.effectFree.delete(m.tool);
+          if (m && m.tool.status !== 'running') {
+            c.pullRefusals?.delete(m.tool);
+            c.completedShell?.delete(m.tool);
+          }
           if (c.acpConflicts?.has(ev.id) || c.acpOrphans?.get(ev.id)?.message ||
               m && m.tool.status !== 'running') break;
         }
@@ -2688,6 +2693,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           if (sh) trackShell(s, m, sh, wasRunning && status === 'ok' && !protectedCall, c.shellInputs?.get(m), ev.nativeShell);
           c.shellInputs?.delete(m);
           if (wasRunning) recordMutationResult(c, m, !ev.unconfirmed && !sh && !denied && !protectedCall && !unverifiedPull, ev.observation);
+          if (wasRunning && acpCall && ev.isError && !denied && !deniedByHarness && !ev.unconfirmed && !protectedCall && ev.id) {
+            const field = pullReadField(m.tool, config.integrations?.pr);
+            const input = m.tool.input;
+            if (field && !m.tool.execution && m.tool.displayInput == null && !m.tool.inputDeferred && !m.tool.outputTruncated &&
+                (input == null || typeof input === 'object' && !Array.isArray(input) && !Object.hasOwn(input, field)) &&
+                !ev.resultBlocks && !contradictsReadRefusal(ev.observation) &&
+                gigaRequiredFieldRejected(ev.output, field, ev.observation)) {
+              (c.pullRefusals ??= new WeakMap()).set(m.tool, field);
+            }
+          }
           if (wasRunning) {
             // A failed command with a final result is still a delivery boundary.
             // Unresolved writes and background activity retain their own lifecycle.
@@ -3834,7 +3849,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function planCheck(s, { res, status, stopped, reviving, tools, r, cleanWorkflowResult }) {
     // A read-only recovery has its own completion receipt. It cannot
     // continue a previous plan or request a worker report on its behalf.
-    if (r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly) || isPeerQuestion(r.lastItems?.[0])) return false;
+    if (r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly || item.afterRefusal?.pull) || isPeerQuestion(r.lastItems?.[0])) return false;
     if (stopped || reviving || s.incompleteTurn === s.turnCount || status !== 'idle' || !res.sawResult || s.waitingFor || s.queue.length || r.flags.reported ||
         s.virtual || s.kind !== 'chat' || s.archived || s.continuedTo || s.startBlocked || s.interrupted || s.acpRecovery ||
         s.workflowVerifier || s.sddParticipant || s.targetRepair || s.investigationOnly ||
@@ -4554,7 +4569,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return;
     }
     const continuation = r.retryItems?.[0]?.afterRefusal;
-    if (continuation && (s.queue.length || s.archived || s.status === 'stopped' || s.startBlocked ||
+    if (continuation && (continuation.pull && !currentPullCheck(s, continuation.pull, r.turn) ||
+        s.queue.length || s.archived || s.status === 'stopped' || s.startBlocked ||
         continuation.sessionId !== s.externalSessionId || s.investigationOnly || admission.isPaused())) r.retryItems = null;
     if (s.plan && hooks.frozenPlanAttempt?.(s)) {
       api.closePlanReplies(s);
@@ -5105,7 +5121,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (isAcp && agentCfg.launcher === 'gigacode') turnSession.includeDirs = launchDirectories(turnSession);
       checkWriter();
-      const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access);
+      const pullCheck = retry?.[0]?.afterRefusal?.pull;
+      const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access, pullCheck);
       if (s.plan?.access === 'write' && isAcp && (ctx.rootShell || ctx.rootEditors?.length)) {
         r.cur.writerTools = { attemptId: s.plan.attemptId,
           names: [...(ctx.rootShell ? ['run_shell_command'] : []), ...(ctx.rootEditors ?? [])] };
@@ -5461,6 +5478,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             if (nativeContinuation && providerId !== nativeContinuation.afterNativeStep) {
               delete nativeContinuation.afterNativeStep;
               throw new Error('Исходная сессия ACP недоступна. Уточнение сохранено в очереди.');
+            }
+            if (pullCheck && !currentPullCheck(s, pullCheck, deliveryTurn - 1)) {
+              throw Object.assign(new Error('Проверка PR устарела'), { stopped: true });
             }
             if (retry?.[0]?.afterRefusal && providerId !== retry[0].afterRefusal.sessionId) {
               throw new Error('Сессия агента сменилась. Автоматическое продолжение не отправлено.');
@@ -6448,16 +6468,31 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !calls.some(m => m.tool.subSessionId || m.tool.status === 'running');
   }
 
-  function fileReadCorrection(s, r, res) {
+  function currentPullCheck(s, check, turn) {
+    const profile = config.agents[s.agent];
+    return profile?.launcher === 'gigacode' && profile.enabled !== false && sessionTransport(s) === 'acp' &&
+      check.turn === turn && check.scope === followupScope(s) && check.role === s.role && !s.plan && !s.parentId &&
+      !s.archived && !s.continuedTo && !s.waitingFor && !s.pendingQuestion && !s.openQuestionCount && !s.startBlocked &&
+      !s.reconciliation && !s.acpRecovery && !s.interrupted && !s.stopping && !s.queue.length && !admission.isPaused() &&
+      chatAccess(s).trusted && smartEnabled(config, 'followThrough') && config.orchestration?.planCheck !== false &&
+      !!pullReadField({ name: check.tool, mcpCall: check.tool }, config.integrations?.pr) &&
+      resolveMcpAccess(config, { session: s, agentCfg: profile, cliReadsFile: cliReadsMcpFile(config, profile) })
+        .permission(check.tool.split('__')[1]).available;
+  }
+
+  function readCorrection(s, r, res, pullField) {
     if (s.launcherId !== 'gigacode' || res.stopReason !== 'end_turn' || r.cur.unsettledStep || res.untrackedSideEffect ||
         !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false || admission.isPaused() ||
         r.lastItems?.length !== 1 || r.lastItems[0].from !== 'user' || r.lastItems[0].answerTo ||
         r.cur.acpConflicts?.size || r.cur.acpOrphans?.size || r.cur.receivedCorrection || !missingToolReply(s, r)) return false;
     const calls = [...r.cur.tools.values()];
     const tracker = config.integrations?.tasks;
-    if (sourceReadKind(r.cur.lastCompletedTool?.tool, config.integrations?.pr) !== 'file') return false;
+    if (!pullField && sourceReadKind(r.cur.lastCompletedTool?.tool, config.integrations?.pr) !== 'file') return false;
+    const published = pullField && calls.some(({ tool }) => r.cur.completedShell?.get(tool) === 'push');
     return calls.every(({ tool }) => {
-      if (tool.unconfirmed || tool.stillRunning || tool.bgShell || tool.mcpIdentityConflict || tool.mcpArtifact || mutationTool(tool)) return false;
+      if (tool.unconfirmed || tool.stillRunning || tool.bgShell || tool.mcpIdentityConflict || tool.mcpArtifact) return false;
+      if (published && r.cur.completedShell?.has(tool)) return true;
+      if (mutationTool(tool)) return false;
       if (!tool.mcpCall) {
         // A locally rejected assessment can precede the lookup. No shell, editor or opaque MCP call.
         if (tool.name === 'mcp__harness__assess_work') return tool.status === 'ok' || tool.status === 'error';
@@ -6465,6 +6500,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (taskLookup(tool, tracker, calls)) return tool.status === 'ok' || tool.status === 'error';
       const read = sourceReadKind(tool, config.integrations?.pr);
+      if (pullField && pullReadField(tool, config.integrations?.pr)) {
+        return tool.status === 'ok' || r.cur.pullRefusals?.get(tool) === pullField;
+      }
       if (tool.status === 'error') return read === 'file' && gigaFileArgumentsRejected(tool.output);
       return tool.status === 'ok' && (read === 'file' || read === 'pull');
     });
@@ -6481,7 +6519,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!res.promptSent || !res.sawResult || res.error || res.permissionRejected ||
         !(res.workspaceDenied || res.testSkipped || ['end_turn', 'max_turn_requests'].includes(res.stopReason)) ||
         !s.externalSessionId || res.sessionId !== s.externalSessionId) return;
-    if (r.cur.refusal === 'missing_reply' && !fileReadCorrection(s, r, res)) return;
+    const last = r.cur.lastCompletedTool?.tool;
+    const pullField = r.cur.refusal === 'missing_reply' && r.cur.pullRefusals?.get(last);
+    if (r.lastItems?.[0]?.afterRefusal?.pull || r.cur.refusal === 'missing_reply' && !readCorrection(s, r, res, pullField)) return;
     if (r.cur.refusal === 'tool_markup' && (res.untrackedSideEffect || res.stopReason !== 'end_turn' ||
         r.cur.acpConflicts?.size || r.cur.acpOrphans?.size || !smartEnabled(config, 'followThrough') ||
         config.orchestration?.planCheck === false || r.flags.communicated || s.deferredQuestionCount || s.orchestrationPlan)) return;
@@ -6512,7 +6552,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return;
     }
     const workspaceRefusal = ['editor', 'workspace'].includes(r.cur.refusal);
-    const hint = workspaceRefusal && needsSharedPlan(s) ? dispatchHint
+    const hint = pullField
+      ? `Только чтение PR. Сверь схему ${last.mcpCall} и укажи обязательное поле ${pullField} по подтверждённым данным. Не угадывай значения. Не выполняй push, команды или записи. Если проверка недоступна, сообщи причину и что осталось непроверенным.`
+      : workspaceRefusal && needsSharedPlan(s) ? dispatchHint
       : workspaceRefusal && !hooks.workspaceToolAllowed?.(s, 'workspace_ops')
       ? 'Не повторяй отклонённое действие. Сверь доступные инструменты и сообщи, что осталось недоступным.'
       : workspaceRefusal && s.atRoot
@@ -6546,10 +6588,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       && source.deliveryState === 'completed' ? source.id : null;
     const assess = sourceMessageId && smartEnabled(config, 'context') && s.workRoute?.assessmentPending &&
       hooks.workspaceToolAllowed?.(s, 'assess_work') ? '\n\n' + ASSESS(sourceMessageId) + '\n\n' : ' ';
+    const pull = pullField && { tool: last.mcpCall, turn: r.turn, scope: followupScope(s), role: s.role };
+    if (pull && (source?.turn !== r.turn || source.queueId !== r.lastItems[0].id ||
+        source.deliveryState && !sourceMessageId || !currentPullCheck(s, pull, r.turn))) return;
     r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(),
       afterRefusal: { sessionId: s.externalSessionId, count: count + 1, sourceMessageId,
-        ...(r.cur.refusal === 'missing_reply' && { fileRead: true }) },
-      text: '[harness] ' + hint + assess + 'Продолжай доступную часть текущего задания, сохраняя исходные требования. Не повторяй выполненные или неподтверждённые операции. Сообщи, что осталось непроверенным.' }];
+        ...(r.cur.refusal === 'missing_reply' && { fileRead: true }),
+        ...(pull && { pull }) },
+      text: '[harness] ' + hint + (pullField ? '' : assess + 'Продолжай доступную часть текущего задания, сохраняя исходные требования. Не повторяй выполненные или неподтверждённые операции. Сообщи, что осталось непроверенным.') }];
   }
 
   function assessmentPrompt(s, request, userMsgs, pinnedTask) {
@@ -6807,14 +6853,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (status !== 'error' && !stopped) captureNativeContext(s, r, res);
     if (!r.compressing && !steered && !paused && !reconnecting) planCheck(s, { res, status, stopped, reviving, tools: turnTools, r,
       cleanWorkflowResult: sessionTransport(s) !== 'acp' || res.stopReason === 'end_turn' });
-    if (r.cur?.refusal === 'missing_reply' && !reviving && !stopped && !steered && !paused && !reconnecting &&
+    const last = r.cur?.lastCompletedTool?.tool;
+    const field = r.cur?.refusal === 'missing_reply' && s.launcherId === 'gigacode' && last?.status === 'error' &&
+      pullReadField(last, config.integrations?.pr, true);
+    const pullNotice = field && (r.cur.pullRefusals?.has(last) || gigaRequiredFieldRejected(last.output, field));
+    if (unknownResult && pullNotice) {
+      addMessage(s, { kind: 'system', systemInfo: 'tool-stop', stoppedToolMessageId: r.cur.lastCompletedTool.id,
+        text: `Проверка PR остановлена. Сначала сверьте исход предыдущих операций без повторной записи. Для чтения проверьте поле ${field}.` });
+    } else if (r.cur?.refusal === 'missing_reply' && !reviving && !stopped && !steered && !paused && !reconnecting &&
         status === 'idle' && s.incompleteTurn !== s.turnCount && missingToolReply(s, r)) {
       s.incompleteTurn = s.turnCount;
-      const last = r.cur.lastCompletedTool?.tool;
       const args = s.launcherId === 'gigacode' && last?.status === 'error' &&
         sourceReadKind(last, config.integrations?.pr) === 'file' && gigaFileArgumentsRejected(last.output);
       s.incompleteReason = args ? 'file_arguments' : 'tool_error';
-      const text = args
+      const text = pullNotice
+        ? `Нет итогового ответа. Проверьте схему чтения PR и обязательное поле ${field}. ` +
+          (!last.mcpCall ? 'Источник вызова не подтвержден. ' : '') +
+          'Продолжайте только проверку. Не повторяйте push и другие операции записи.'
+        : args
         ? 'Нет итогового ответа. Инструмент чтения файла отклонил параметры.'
         : 'Агент остановился после ошибки инструмента. Нет итогового ответа.';
       // Parallel calls appear in start order. Link the actual failure to its turn in history.
@@ -7515,7 +7571,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     chatTrusted: s => chatAccess(s).trusted,
     peerTurn(sid) {
       const r = rt.get(sid);
-      return !!(r?.running && isPeerQuestion(r.lastItems?.[0]));
+      // The PR correction gets the same restricted Harness tools as a peer read.
+      return !!(r?.running && (isPeerQuestion(r.lastItems?.[0]) || r.lastItems?.[0]?.afterRefusal?.pull));
     },
     activeUserRequest(sid, { planContinuation = false } = {}) {
       const r = rt.get(sid);

@@ -235,6 +235,64 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const attempt = 1 + (attempts.get(sessionId) ?? 0);
   attempts.set(sessionId, attempt);
+  const pullMode = process.env.MOCK_PR_ARGUMENTS;
+  if (pullMode && (text.includes('#read-required') || pullMode === 'repeat')) {
+    const list = ['list', 'title', 'structured'].includes(pullMode);
+    const name = list ? 'git_list_pull_requests' : 'git_get_pull_request';
+    const field = list ? 'repository' : 'pullRequestIndex';
+    const serverId = pullMode === 'foreign' ? 'other' : 'sourcecontrol';
+    if (!list && text.includes('#read-required')) {
+      const commands = ['mixed', 'opaque'].includes(pullMode)
+        ? ['git status', 'npm test', 'git add file', 'git commit -m fixture', 'git push origin topic'] : ['git push origin topic'];
+      for (const [i, command] of commands.entries()) {
+        const toolCallId = 'command-' + i;
+        update({ sessionUpdate: 'tool_call', toolCallId, kind: 'execute', status: 'in_progress',
+          rawInput: { command }, _meta: { toolName: 'run_shell_command', provenance: 'builtin' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed',
+          rawOutput: pullMode === 'unknown' || pullMode === 'opaque' && i === 1 ? { execution: 'unknown' }
+            : { type: 'shell_result', version: 1, exitCode: 0, output: 'fixture' } });
+      }
+    }
+    for (let i = 0; i < 3; i++) {
+      const toolCallId = 'pull-' + i;
+      update({ sessionUpdate: 'tool_call', toolCallId, status: 'pending', title: 'mcp__' + serverId + '__' + name,
+        rawInput: { project: 'fixture', ...(!list && { repository: 'sample' }), ...(pullMode === 'present' && { pullRequestIndex: 7 }) },
+        ...(pullMode !== 'title' && { _meta: { toolName: 'mcp__' + serverId + '__' + name, provenance: 'mcp', serverId } }) });
+      if (pullMode === 'structured') update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed',
+        rawOutput: { error: 'missing repository', code: -32602 } });
+      else update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed',
+        ...(pullMode === 'conflict' && { rawOutput: { success: true } }),
+        content: [{ type: 'content', content: { type: 'text', text: "params must have required property '" + field + "'" } }] });
+    }
+    if (pullMode === 'queue') {
+      fs.writeFileSync(process.env.MOCK_PERMISSION_GATE + '.ready', '');
+      for (let i = 0; i < 400 && !fs.existsSync(process.env.MOCK_PERMISSION_GATE); i++) await pause(25);
+    }
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (pullMode === 'mixed') {
+    // Permission probes only. Never invoke a command or a remote service.
+    const decisions = [];
+    for (const name of ['git_get_pull_request', 'git_create_pull_request', 'run_shell_command']) {
+      const meta = name === 'run_shell_command' ? { toolName: name, provenance: 'builtin' } :
+        { toolName: 'mcp__sourcecontrol__' + name, provenance: 'mcp', serverId: 'sourcecontrol' };
+      const serial = ++next;
+      const rawInput = { project: 'fixture', repository: 'sample', pullRequestIndex: 7 };
+      if (name === 'git_get_pull_request') update({ sessionUpdate: 'tool_call', toolCallId: name, status: 'pending', _meta: meta, rawInput });
+      const outcome = await new Promise(resolve => {
+        pending.set(serial, resolve);
+        send({ id: serial, method: 'session/request_permission', params: { sessionId,
+          toolCall: { toolCallId: name, _meta: meta, rawInput },
+          options: [{ optionId: 'once', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }] } });
+      });
+      pending.delete(serial);
+      decisions.push(outcome?.outcome?.optionId === 'once');
+      if (name === 'git_get_pull_request' && decisions.at(-1)) update({ sessionUpdate: 'tool_call_update',
+        toolCallId: name, status: 'completed', rawOutput: { index: 7, state: 'OPEN' } });
+    }
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(decisions) } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   const fileMode = process.env.MOCK_FILE_ARGUMENTS;
   if (fileMode && (attempt === (fileMode === 'followup' ? 2 : 1) || fileMode === 'repeat')) {
     const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
