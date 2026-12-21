@@ -2,7 +2,7 @@ import { externalWorktree, worktreeAbbreviations, worktreeCaption, worktreeDetai
 import { useGitOnReturn } from '../lib/git'
 import { hiddenProjectIds } from '../lib/sidebarPrefs'
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { ArrowUp, Bot, Check, CircleHelp, ChevronDown, ClipboardCopy, ChevronsDownUp, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCompareArrows, GitPullRequest, Pencil, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, Layers, LocateFixed, MessageCircle, MessageSquarePlus, Moon, Play, Plus, Search, Settings, SquareKanban, SquareTerminal, Sun, X } from 'lucide-react'
+import { ArrowUp, Bot, Check, CircleHelp, ChevronDown, ClipboardCopy, ChevronsDownUp, Ellipsis, Folder, FolderTree, GripVertical, TriangleAlert, GitCommitHorizontal, GitCompareArrows, GitPullRequest, Pencil, Pin, ChevronRight, FolderGit2, FolderPlus, GitBranch, House, Inbox, Layers, LocateFixed, MessageCircle, MessageSquarePlus, Moon, Play, Plus, Search, Settings, SquareKanban, SquareTerminal, Sun, X } from 'lucide-react'
 import { activeTabOfView, containingWorktree, getState, useFeature, openDialog, openScreen, openSession, openWorktree, openWorktreeOverview, setState, useActiveCwd, useStore, useThrottledStore, wtKey, type Screen } from '../store'
 import { archiveSession, renameSession, sessionMenu, unseenDone, unseenReply } from '../lib/sessionActions'
 import { loadWorktrees, loadWorktreesOf, worktreeLoader } from '../ws'
@@ -1288,7 +1288,8 @@ function WorktreeRow({ ws, wt, path, main, sessions, terminals, dup, kids, activ
         {unread && <span className="wt-unread" aria-label="непрочитано" />}
         <span className="wt-badges">
           {changed > 0 && <SidebarCount icon={<GitCompareArrows aria-hidden />} count={changed} label={`Изменённые файлы: ${changed}`} />}
-          {ahead > 0 && <SidebarCount icon={<ArrowUp aria-hidden />} count={ahead} label={`Коммиты вне базовой ветки: ${ahead}`} />}
+          {ahead > 0 && <SidebarCount icon={<GitCommitHorizontal aria-hidden />} count={ahead}
+            label={`Коммиты вне ${wt?.comparisonBase || 'базовой ветки'}: ${ahead}. Включая уже отправленные на сервер.`} />}
           {terminals.length > 0 && <TerminalCount terminals={terminals} />}
         </span>
         {wt && <span className="actions">

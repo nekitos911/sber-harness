@@ -51,6 +51,7 @@ export function createAgentGit({ config, sessions, tasks, gitSuggest, notify, sa
       let out;
       try {
         out = stopped ? { ok: false, error: 'ход агента остановлен' } : await verifyGit(op, o.candidate?.checkout || cwd, { before, result, branch, prLookup: o.prLookup });
+        if (out.ok && op === 'push') await o.pushed?.(cwd);
         if (out.ok && o.candidate) {
           const dir = o.candidate.checkout;
           const parents = await git.commitParents(dir, out.hash);

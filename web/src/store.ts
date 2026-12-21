@@ -105,6 +105,7 @@ export interface State extends Prefs {
   subagents: Record<string, { items: SubAgent[]; problems: string[] }>
   worktrees: Record<string, Worktree[]>
   git: Record<string, GitInfo> // key = normPath(cwd)
+  gitPushes: Record<string, number>
   agentMeta: Record<string, AgentMeta | null> // null = this server has no /agents/:id/info
   settingsCategory: typeof settingsCategories[number]
   settingsProject?: { id: string; tool?: 'mcp' | 'hooks' }
@@ -283,6 +284,7 @@ let state: State = {
   tasks: [], sessions: [], workspaces: [], notifications: [], agents: [], defaultAgent: null, shell: '', shellProfiles: [],
   closedEscalations: loadDraft<Record<string, number>>('closed-escalations') ?? {},
   integrations: { tasks: false, pr: false },
+  gitPushes: {},
   messages: {}, transcripts: {}, subagents: {}, worktrees: {}, git: {}, agentMeta: {}, settings: null, prs: {}, prsMine: {}, prsLoading: {}, prsExact: {}, sdd: {}, recentFolders: [], slowStarts: {}, agentGit: {}, sbOverlay: false, panelOverlay: false, history: {}, historyErrors: {}, recovery: null, demo: false, features: [], version: null, dirty: {}, toasts: [], jobs: [], dialog: null, ...readHistory(),
   desktop: (window as unknown as { harnessDesktop?: DesktopBridge }).harnessDesktop ?? null, // the shell's preload, if this page runs in its window
 }

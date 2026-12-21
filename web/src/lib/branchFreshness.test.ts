@@ -1,6 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { branchSummary, fastForwardTarget, type BranchCheck } from './branchFreshness.ts'
+import { branchSummary, fastForwardTarget, publishedCopies, type BranchCheck } from './branchFreshness.ts'
+
+test('a push invalidates the source and other copies of its origin, including repeated pushes with unchanged file names', () => {
+  const git = { source: { status: null }, clone: { status: { originId: 'repo' } }, other: { status: { originId: 'other' } } }
+  const first = publishedCopies({}, git, 'source', 'repo')
+  assert.deepEqual(first, { source: 1, clone: 1 })
+  assert.deepEqual(publishedCopies(first, git, 'source', 'repo'), { source: 2, clone: 2 })
+  assert.deepEqual(publishedCopies({}, git, 'source', null), { source: 1 })
+})
 
 const current = { state: 'verified', branch: 'topic', ahead: 0, behind: 4, head: 'updated', checkedAt: 123 } as const
 const data: BranchCheck = { branch: 'topic', head: 'old', current, base: { ...current, branch: 'develop', behind: 7 } }

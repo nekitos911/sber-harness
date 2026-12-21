@@ -7,6 +7,7 @@ import { createWorktreeLoader } from './lib/worktreeLoading'
 import { stateAgents } from './lib/apiShapes'
 import { beforeTranscriptTail, isHistoryAsk, legacyPage, PAGE_SIZE, pendingMessage, type MessagePage, type PageTarget, type TranscriptMeta, type TranscriptSearch } from './lib/transcriptPages'
 import { applyJobEvent } from './lib/jobs'
+import { publishedCopies } from './lib/branchFreshness'
 import { applyAgentCatalog, mergeAgentSnapshot, updateCatalogMeta } from './lib/agents'
 import { loadRecovery } from './lib/recovery'
 import { normalizePlans, sddKey } from './lib/sdd'
@@ -406,6 +407,9 @@ function apply(ev: Frame | UiAvailable) {
       break
     case 'tracker.sync':
       setState((s) => ({ integrations: { ...s.integrations, ...ev.status } }))
+      break
+    case 'git.pushed':
+      setState(s => ({ gitPushes: publishedCopies(s.gitPushes, s.git, wtKey(ev.cwd), ev.originId) }))
       break
     case 'job':
       applyJobEvent(ev)

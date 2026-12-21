@@ -4,7 +4,7 @@ import { api, qs } from '../../api'
 import { getState, openDialog, openTab, showPanel, openTask, setState, toast, useFeature, useStore, wtKey } from '../../store'
 import { normPath, relTime, shortHash } from '../../lib/format'
 import { loadDraft, saveDraft } from '../../lib/draft'
-import { gsLetter, refreshGit, splitPath, useGit, useGitWatch } from '../../lib/git'
+import { gsLetter, refreshGit, splitPath, useGit, useGitPushes, useGitWatch } from '../../lib/git'
 import { parseDiff, type DiffFile } from '../../lib/diff'
 import { useNow } from '../../lib/useNow'
 import type { GitCommit, GitFile, GitSuggest, Settings } from '../../types'
@@ -47,6 +47,9 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const stageOn = useFeature('git-stage')
   const compareOn = useFeature('git-compare')
   const git = useGit(cwd)
+  const pushes = useGitPushes(cwd)
+  const autoFetch = useStore(st => st.settings?.git.autoFetch === 'active')
+  const lastPush = useRef({ cwd, pushes })
   const [choice, setChoice] = useState<{ cwd: string; preview: CommitPreview; andPush: boolean; message: string; staged: boolean } | null>(null)
   useEffect(() => { setChoice(null) }, [cwd])
   const preparing = useRef(false)
@@ -106,7 +109,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       api<GitCommit[]>('GET', `/git/log${qs({ cwd, n: 12 })}`, undefined, opts).then((l) => { if (!request.signal.aborted) setLog(l) }, () => { if (!request.signal.aborted) setLogError(true) })
     }, 50)
     return () => { window.clearTimeout(timer); request.abort() }
-  }, [cwd, filesSig, branch, ready, logRetry])
+  }, [cwd, filesSig, branch, ready, logRetry, pushes])
 
   // The change set: sorted paths with their status and the diff stat. The ✨ message belongs to one change set.
   const { files, service, staged, unstaged, stagedStats, unstagedStats, statSig } = useMemo(() => {
@@ -296,7 +299,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const totals = status.totals
   const visibleService = service.filter(match)
   const taskKey = suggest?.taskId ? suggest.key ?? suggest.taskId : null
-  const reviewKey = JSON.stringify([cwd, branch, status.upstream, indexSig, filesSig])
+  const reviewKey = JSON.stringify([cwd, branch, status.upstream, indexSig, filesSig, pushes])
   const foldCommit = collapsedAt === reviewKey && !msg && !gen.running && !busy && !choice && !gitJob?.error
 
   return (
@@ -318,6 +321,11 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
         )}
       </div>}
       <CompareOrigin key={reviewKey} cwd={cwd} status={status} blocked={gitBlocked} enabled={compareOn}
+        afterPush={() => {
+          const previous = lastPush.current
+          lastPush.current = { cwd, pushes }
+          return autoFetch && previous.cwd === cwd && previous.pushes !== pushes
+        }}
         onAlign={available => setCollapsedAt(available ? reviewKey : '')} />
 
       {foldCommit && hasChanges && <button type="button" className="scm-show-commit" onClick={() => setCollapsedAt('')}>

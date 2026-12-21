@@ -903,6 +903,7 @@ export interface GitFile {
   added?: number; removed?: number // its lines (status with line counts)
 }
 export interface GitStatus {
+  originId?: string | null
   branch: string | null; upstream: string | null; ahead: number; behind: number; files: GitFile[]
   totals?: { added: number; removed: number } // the whole change set's +/−
   webUrl?: string | null // the branch in the code host, when known
@@ -921,6 +922,7 @@ export interface FsEntry { name: string; path: string; dir: boolean; size: numbe
 export interface FsFile { path: string; content: string; size: number; binary: boolean; version?: string; readOnly?: boolean }
 
 export type ServerEvent =
+  | { t: 'git.pushed'; cwd: string; originId: string | null }
   | { t: 'setup.changed'; done: boolean; defaultAgent: string }
   | ({ t: 'agent.models'; agent: string } & ModelCatalogUpdate)
   | { t: 'tracker.sync'; status: Pick<Integrations, 'tasksCheckedAt' | 'tasksSyncing' | 'tasksProblem'> }

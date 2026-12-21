@@ -27,7 +27,7 @@ before(async () => {
   gitIn(repo, 'switch', '-q', '-c', 'feature/агент');
   h = await startTestServer({ agents: { mock: { env: { MOCK_GIT_TEST_ROOT: root } } } });
   sock = new WebSocket(`${h.srv.url.replace('http', 'ws')}/ws?token=${h.srv.token}`);
-  sock.on('message', (raw) => { const f = JSON.parse(raw); if (f.t === 'job') frames.push(f); });
+  sock.on('message', (raw) => { const f = JSON.parse(raw); if (f.t === 'job' || f.t === 'git.pushed') frames.push(f); });
   await new Promise((r) => sock.once('open', r));
 });
 after(async () => {
@@ -119,11 +119,34 @@ test('commit through the agent: a «Коммит · <branch>» chat runs git wit
 });
 
 test('push through the agent sets the upstream; the job ends with the branch', async () => {
+  assert.equal(frames.some(f => f.t === 'git.pushed'), false, 'local commits do not publish');
   fs.writeFileSync(path.join(root, 'allow-mock-push'), '');
   const { end } = await viaAgent('/api/git/push', { cwd: repo });
   const done = await end;
   assert.deepEqual([done.result.ok, done.result.branch], [true, 'origin/feature/агент']);
   assert.equal(gitIn(repo, 'rev-parse', '--abbrev-ref', '@{u}'), 'origin/feature/агент');
+  const events = frames.filter(f => f.t === 'git.pushed');
+  assert.equal(events.length, 1);
+  const { originId } = (await h.api('GET', '/api/git/status?cwd=' + encodeURIComponent(repo))).body;
+  assert.match(originId, /^[0-9a-f]{64}$/);
+  assert.deepEqual([events[0].cwd, events[0].originId], [repo, originId]);
+  assert.ok(!JSON.stringify(events).includes('origin.git'));
+});
+
+test('direct push notifies matching clones once and a failed push never publishes', async () => {
+  const count = () => frames.filter(f => f.t === 'git.pushed').length;
+  const initial = count();
+  const clone = path.join(root, 'second');
+  gitIn(root, 'clone', '-q', '-b', 'feature/агент', path.join(root, 'origin.git'), clone);
+  const status = async () => (await h.api('GET', '/api/git/status?cwd=' + encodeURIComponent(clone))).body;
+  assert.equal((await status()).originId, frames.find(f => f.t === 'git.pushed').originId);
+  const push = () => h.api('POST', '/api/git/push', { cwd: clone, via: 'harness' });
+  assert.equal((await push()).status, 200);
+  await waitFor(() => count() === initial + 1);
+  gitIn(clone, 'remote', 'remove', 'origin');
+  assert.equal((await status()).originId, null);
+  assert.notEqual((await push()).status, 200);
+  assert.equal(count(), initial + 1);
 });
 
 test('a failure ends the job with the error and notifies; via harness is unchanged', async () => {
@@ -152,6 +175,7 @@ test("a commit requested with a task worker uses a separate checkout", async () 
 });
 
 test('staged-only commit + push through the agent: one instruction, the job ends with hash and branch', async () => {
+  const count = frames.filter(f => f.t === 'git.pushed').length;
   fs.writeFileSync(path.join(repo, 'e.txt'), 'пять\n');
   fs.writeFileSync(path.join(repo, 'f.txt'), 'шесть\n');
   assert.equal((await h.api('POST', '/api/git/stage', { cwd: repo, paths: ['e.txt'] })).status, 200);
@@ -161,6 +185,7 @@ test('staged-only commit + push through the agent: one instruction, the job ends
   assert.deepEqual([done.result.hash, done.result.branch], [head(), 'origin/feature/агент']);
   assert.equal(gitIn(repo, 'show', '--name-only', '--format=', 'HEAD'), 'e.txt');
   assert.equal(gitIn(repo, 'rev-parse', '@{u}'), head());
+  assert.equal(frames.filter(f => f.t === 'git.pushed').length, count + 1);
   const asked = (await h.api('GET', `/api/sessions/${body.sessionId}/messages`)).body.filter((m) => m.kind === 'user').at(-1);
   assert.match(asked.text, /закоммить только проиндексированные файлы \(git commit без git add\)/);
   assert.doesNotMatch(asked.text, /git push/);

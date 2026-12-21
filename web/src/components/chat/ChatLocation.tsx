@@ -3,6 +3,7 @@ import { ClipboardCopy, Copy, Files, Folder, FolderOpen, GitBranch, GitCompare, 
 import type { GitSuggest, Session, Task } from '../../types'
 import { api, qs } from '../../api'
 import { TabVisible } from '../../lib/live'
+import { useGitPushes } from '../../lib/git'
 import { getState, openSession, openTask, openWorktreeOverview, showPanel, useFeature, useStore, wtKey } from '../../store'
 import { basename, ROLE } from '../../lib/format'
 import { newTerminal } from '../../lib/actions'
@@ -22,6 +23,7 @@ function BranchBase({ cwd, branch, workspaceId, children }: { cwd: string; branc
   const active = useContext(TabVisible)
   const override = useStore(st => workspaceId && st.settings?.git.baseByWorkspace?.[workspaceId])
   const fallback = useStore(st => st.settings?.git.defaultBase)
+  const pushes = useGitPushes(cwd)
   const [base, setBase] = useState('')
   useEffect(() => {
     if (!active || !branch) return
@@ -48,7 +50,7 @@ function BranchBase({ cwd, branch, workspaceId, children }: { cwd: string; branc
   }, [active, cwd, branch, workspaceId, override, fallback])
   return <>
     <span className="chat-branch-pair">
-      {base ? <BranchStatus key={base} cwd={cwd} branch={branch} base={base} /> : <GitBranch aria-hidden />}
+      {base ? <BranchStatus key={[base, pushes].join(':')} cwd={cwd} branch={branch} base={base} pushes={pushes} /> : <GitBranch aria-hidden />}
       {children}
     </span>
     {base && base !== branch && <span className="chat-base" data-tip={`Базовая ветка: ${base}`} data-tip-trunc tabIndex={0}>База · {base}</span>}

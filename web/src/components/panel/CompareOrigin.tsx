@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ArrowDown, ArrowUp, ChevronRight, ExternalLink, GitCompare, RefreshCw } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { openDialog, toast } from '../../store'
@@ -26,8 +26,9 @@ function PathList({ label, files, tone }: { label: string; files?: string[]; ton
   </details>
 }
 
-export function CompareOrigin({ cwd, status, blocked, enabled, onAlign }: {
+export function CompareOrigin({ cwd, status, blocked, enabled, onAlign, afterPush }: {
   cwd: string; status: GitStatus; blocked: boolean; enabled: boolean
+  afterPush: () => boolean
   onAlign: (available: boolean) => void
 }) {
   const [data, setData] = useState<Comparison>()
@@ -41,11 +42,11 @@ export function CompareOrigin({ cwd, status, blocked, enabled, onAlign }: {
   const target = data && fastForwardTarget(data)
   const canUpdate = target && (files.length ? data?.canAlign : !data?.runningHere)
 
-  async function compare() {
+  async function compare(automatic = false) {
     setBusy(true)
     setFailure('')
     try {
-      const report = await api<Comparison>('POST', '/git/compare', { cwd, branch })
+      const report = await api<Comparison>('POST', '/git/compare', { cwd, branch, automatic })
       setData(report)
       onAlign(!!report.canAlign && !!fastForwardTarget(report))
       refreshGit(cwd, true)
@@ -84,6 +85,9 @@ export function CompareOrigin({ cwd, status, blocked, enabled, onAlign }: {
 
   const local = files.length
   const compareOn = enabled && branch && (!upstream || upstream.startsWith('origin/'))
+  useEffect(() => {
+    if (afterPush() && compareOn) void compare(true)
+  }, []) // The parent remounts this view for each push and file selection.
   const groups = [
     { label: 'Уже на сервере', tone: 'match', files: data?.same },
     { label: 'Отличаются', tone: 'mismatch', files: data?.different },
@@ -95,7 +99,7 @@ export function CompareOrigin({ cwd, status, blocked, enabled, onAlign }: {
       {verified && <span className="muted num" data-tip="Последняя сверка с сервером">
         {new Date(tip.checkedAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}
       </span>}
-      {verified && <button className="icon-btn icon-btn-sm" type="button" disabled={busy} onClick={compare}
+      {verified && <button className="icon-btn icon-btn-sm" type="button" disabled={busy} onClick={() => compare()}
         data-tip="Сравнить снова" aria-label="Сравнить снова"><RefreshCw className={busy ? 'spinner' : undefined} /></button>}
     </div>
     {verified && data && local > 0 && <div className="scm-breakdown">
@@ -113,7 +117,8 @@ export function CompareOrigin({ cwd, status, blocked, enabled, onAlign }: {
       </div>
       {!verified && <p className="muted">Коммиты по локальным данным</p>}
     </>}
-    {compareOn && !verified && <Button size="sm" icon={<GitCompare />} busy={busy} onClick={compare}>Сравнить с сервером</Button>}
+    {compareOn && !verified && !!behind && !!local && <p className="muted">Ветка отстаёт. Часть файлов уже может совпадать с сервером.</p>}
+    {compareOn && !verified && <Button size="sm" icon={<GitCompare />} busy={busy} onClick={() => compare()}>Сравнить с сервером</Button>}
     {failure && <div role="alert">{failure}</div>}
     {data && !verified && <p role="status">{tip ? tipStatus(tip) : 'Ветка отслеживает другой сервер'}. Сравнение недоступно.</p>}
     {verified && data && <>

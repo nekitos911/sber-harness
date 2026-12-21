@@ -695,8 +695,9 @@ GET    /api/state                         -> { tasks, workspaces, sessions, noti
 POST   /api/workspaces          {path, name?}            -> Workspace
 DELETE /api/workspaces/:id
   Снятие регистрации сохраняет путь в db.hiddenProjectPaths. Автопоиск под корнем пропускает эти пути, связанные рабочие деревья, локальные клоны соседних папок и повторные origin. Явное добавление снимает исключение. Файлы не удаляются.
-POST   /api/git/compare {cwd,branch}                         -> BranchCheck + {runningHere,same?,different?,localOnly?,incoming?,canAlign?}
-  Флаг git-compare. Явный запрос выполняет проверку origin и обновляет только отслеживаемую ссылку. Списки путей вычисляются только для verified через временный индекс. Время проверки — current.checkedAt.
+POST   /api/git/compare {cwd,branch,automatic?}              -> BranchCheck + {runningHere,same?,different?,localOnly?,incoming?,canAlign?}
+  Флаг git-compare. Запрос проверяет origin и обновляет только отслеживаемую ссылку. Для automatic=true нужен git.autoFetch=active. Списки путей вычисляются только для verified через временный индекс. Время проверки — current.checkedAt.
+  После успешной отправки через /git/push или /git/commit с push=true сервер рассылает git.pushed {cwd,originId}. Клиент перечитывает локальный статус открытых копий с тем же идентификатором origin и сбрасывает предыдущую сверку. URL в событие не входит. В режиме active панель сравнивает ветку заново. Для продвижения локальной ветки требуется отдельное подтверждение.
 POST   /api/git/fast-forward {cwd,branch,head,target,alignOnly?}
   Только подтверждённое обновление одноимённой ветки без расхождений истории. Сервер повторно сверяет SHA, индекс и активность. При alignOnly все входящие изменения должны уже совпадать с рабочими файлами. Обновляются только локальная ветка и индекс, без перезаписи файлов. Ветка управляемой задачи обновляется в её процессе.
 GET    /api/workspaces/:id/worktrees                     -> Worktree[]
@@ -746,7 +747,7 @@ GET    /api/sessions/:id/log                              -> { text }   (stderr/
 GET    /api/sessions/:id/subagents                        -> { items, problems }   (registry, read-only)
 GET    /api/work-runs/:id                                 -> WorkRun
 
-GET    /api/git/status?cwd=     -> { branch, upstream, ahead, behind, files: [{ path, x, y, status: 'M'|'A'|'D'|'R'|'?'|'U',
+GET    /api/git/status?cwd=     -> { branch, upstream, originId, ahead, behind, files: [{ path, x, y, status: 'M'|'A'|'D'|'R'|'?'|'U',
                                      staged: boolean (index side changed), added, removed (lines; null = binary/too big),
                                      service? }], totals: { added, removed } (non-service files), webUrl: string|null }
                                  (one `git diff HEAD --numstat`; an untracked file's lines count as added — ≤ 200 files of

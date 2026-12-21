@@ -88,6 +88,7 @@ async function load(cwd: string, preview?: (info: GitInfo) => void): Promise<Git
     let files: DiffFile[] | null = []
     status.totals = raw?.totals
     status.webUrl = raw?.webUrl
+    status.originId = raw?.originId
     if (!status.totals && status.files.length) {
       // Older servers return no line counts. Count only files eligible for commit.
       try { files = parseDiff(String((await api<{ diff: string }>('GET', `/git/diff${qs({ cwd })}`))?.diff ?? '')) } catch { files = null }
@@ -130,10 +131,12 @@ export function refreshGit(cwd: string, manual = false) {
 }
 
 export const useGit = (cwd: string | null) => useStore((s) => (cwd ? s.git[wtKey(cwd)] : undefined))
+export const useGitPushes = (cwd: string | null) => useStore(s => cwd ? s.gitPushes[wtKey(cwd)] ?? 0 : 0)
 
 /** Keep a worktree's git state fresh: on first look and whenever a session there changes status (a turn ends). */
 export function useGitWatch(cwd: string | null) {
-  const sig = useStore((s) => (cwd ? s.sessions.filter((x) => wtKey(x.worktreePath || x.cwd) === wtKey(cwd)).map((x) => x.id + x.status).join() : ''))
+  const pushes = useGitPushes(cwd)
+  const sig = pushes + ':' + useStore((s) => (cwd ? s.sessions.filter((x) => wtKey(x.worktreePath || x.cwd) === wtKey(cwd)).map((x) => x.id + x.status).join() : ''))
   const loaded = useStore((s) => s.loaded)
   // back from a terminal tab (a change made by hand) or from another window: the panel must not stay stale
   const tab = useStore(activeTabOfView)

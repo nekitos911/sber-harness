@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowDownToLine, CircleAlert, GitBranch, RefreshCw } from 'lucide-react'
 import { api, errorText } from '../../api'
-import { useStore } from '../../store'
+import { getState, useStore, wtKey } from '../../store'
 import { TabVisible } from '../../lib/live'
 import { refreshGit } from '../../lib/git'
 import { branchSummary, fastForwardTarget, tipStatus, type BranchCheck, type BranchTip } from '../../lib/branchFreshness'
@@ -10,8 +10,8 @@ import { Button, IconButton, Popover } from '../ui'
 const period = 5 * 60_000
 const recent = new Map<string, { at: number; data: Promise<BranchCheck> }>()
 
-function check(cwd: string, branch: string, base: string, automatic: boolean) {
-  const key = JSON.stringify([cwd, branch, base])
+function check(cwd: string, branch: string, base: string, automatic: boolean, pushes: number) {
+  const key = JSON.stringify([cwd, branch, base, pushes])
   const now = Date.now()
   for (const [k, item] of recent) if (now - item.at >= period) recent.delete(k)
   const previous = recent.get(key)
@@ -33,7 +33,7 @@ function RefRow({ name, hash, tip }: { name: string; hash?: string | null; tip?:
 const commits = (n: number) => n % 100 >= 11 && n % 100 <= 14 ? 'коммитов'
   : n % 10 === 1 ? 'коммит' : n % 10 >= 2 && n % 10 <= 4 ? 'коммита' : 'коммитов'
 
-export function BranchStatus({ cwd, branch, base }: { cwd: string; branch: string; base: string }) {
+export function BranchStatus({ cwd, branch, base, pushes }: { cwd: string; branch: string; base: string; pushes: number }) {
   const anchor = useRef<HTMLButtonElement>(null)
   const active = useContext(TabVisible)
   const mode = useStore(st => st.settings?.git.autoFetch)
@@ -52,8 +52,12 @@ export function BranchStatus({ cwd, branch, base }: { cwd: string; branch: strin
         await api('POST', '/git/fast-forward', { cwd, branch, head, target })
         refreshGit(cwd, true)
       }
-      const result = await check(cwd, branch, base, automatic)
+      const result = await check(cwd, branch, base, automatic, pushes)
       setData(result)
+      const local = getState().git[wtKey(cwd)]?.status
+      const tip = result.current
+      if (tip?.state === 'verified' && local?.upstream === 'origin/' + tip.branch &&
+          (local.ahead !== tip.ahead || local.behind !== tip.behind)) refreshGit(cwd)
     } catch (error) {
       setFailure(errorText(error))
       setData(undefined)
@@ -61,7 +65,7 @@ export function BranchStatus({ cwd, branch, base }: { cwd: string; branch: strin
       inFlight.current = false
       setBusy(false)
     }
-  }, [cwd, branch, base])
+  }, [cwd, branch, base, pushes])
   useEffect(() => {
     if (mode !== 'active' || !active) return
     const poll = () => { if (!document.hidden) void update(true) }

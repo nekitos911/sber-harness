@@ -71,12 +71,16 @@ test('the setting is opt-in. A fast-forward needs the same clean idle checkout a
   t.after(close);
   const ws = (await api('POST', '/api/workspaces', { path: repo })).body;
   assert.equal((await api('GET', '/api/settings')).body.git.autoFetch, 'off');
+  const automatic = () => api('POST', '/api/git/compare', { cwd: repo, branch: 'develop', automatic: true });
+  assert.equal((await automatic()).status, 409);
   const local = (await api('POST', '/api/workspaces/' + ws.id + '/worktrees', { name: 'local' })).body;
   assert.equal(local.head, initial);
   assert.equal(gitIn(repo, 'rev-parse', 'origin/develop'), initial);
   assert.equal((await api('PUT', '/api/settings', { git: { autoFetch: true } })).status, 400);
   const enabled = await api('PUT', '/api/settings', { git: { autoFetch: 'active' } });
   assert.equal(enabled.body.git.autoFetch, 'active');
+  assert.equal((await automatic()).body.current.head, latest);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), initial);
   const sync = () => api('POST', '/api/git/freshness', { cwd: repo, branch: 'develop' });
   const result = await sync();
   assert.equal(result.status, 200, JSON.stringify(result.body));

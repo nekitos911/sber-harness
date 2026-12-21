@@ -1,5 +1,13 @@
 import type { Settings } from '../types'
 
+export function publishedCopies(previous: Record<string, number>, git: Record<string, { status: { originId?: string | null } | null }>, source: string, originId: string | null) {
+  const next = { ...previous, [source]: (previous[source] ?? 0) + 1 }
+  if (originId) for (const [key, info] of Object.entries(git)) {
+    if (key !== source && info.status?.originId === originId) next[key] = (previous[key] ?? 0) + 1
+  }
+  return next
+}
+
 export type FetchMode = NonNullable<Settings['git']['autoFetch']>
 
 export const fetchModes = [

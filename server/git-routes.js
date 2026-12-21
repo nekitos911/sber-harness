@@ -1,6 +1,7 @@
 import { samePath, insidePath } from './workspace-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import * as git from './git.js';
 import { createAgentCandidate } from './commit-scope.js';
 import * as wfs from './fs.js';
@@ -9,8 +10,28 @@ import { jobStep, holdJob } from './jobs.js';
 import { assertPrBranches, fillTemplate, createPullRequest, findOpenPr, prEnabled } from './integrations/pr.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
-export function registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, commitScope, sessionsIn, registeredFolder, openableRoot, getUrl }) {
+async function originUrl(cwd) {
+  const result = await git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] }).catch(() => null);
+  return result?.code === 0 ? result.stdout.trim() : '';
+}
+
+// Match clones without sending credentials or a local remote path to the client.
+function originId(cwd, url) {
+  if (!url) return null;
+  const key = git.hostedRemote(url) || url.startsWith('file:')
+    ? url.replace(/^(\w+:\/\/)[^/]*@/, '$1').replace(/[?#].*$/, '')
+    : path.resolve(cwd, url);
+  return createHash('sha256').update(key).digest('hex');
+}
+
+export function registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, bus, commitScope, sessionsIn, registeredFolder, openableRoot, getUrl }) {
   const { db } = store;
+
+  async function pushed(cwd, result) {
+    const url = await originUrl(cwd);
+    bus.send({ t: 'git.pushed', cwd, originId: originId(cwd, url) });
+    return result;
+  }
 
   function refreshBranch(cwd, branch) {
     for (const s of db.sessions) if (samePath(s.cwd, cwd) && s.branch !== branch) sessions.update(s.id, { branch });
@@ -22,15 +43,14 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
   route('GET', '/api/git/status', async ({ query }) => {
     const cwd = cwdOf(query);
     const tpl = config.integrations?.pr?.webUrlTemplate;
-    const [st, remoteUrl] = await Promise.all([
+    const [st, origin] = await Promise.all([
       git.workingChanges(cwd, config.git.excludeFromCommit, { progressive: query.progressive === '1', statsId: query.statsId }),
-      tpl && git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] }),
+      originUrl(cwd),
     ]);
     refreshBranch(cwd, st.branch);
-    const origin = remoteUrl ? remoteUrl.stdout.trim() : '';
     const remote = git.hostedRemote(origin);
     const webUrl = tpl && remote?.repository ? fillTemplate(tpl, { project: remote.project ?? '', repository: remote.repository, branch: st.branch ?? '' }) : null;
-    return { ...st, webUrl };
+    return { ...st, webUrl, originId: originId(cwd, origin) };
   });
   /** paths relative to cwd, each inside it (no option-like or escaping paths reach git) */
   const gitPaths = (cwd, paths) => {
@@ -111,7 +131,8 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     return git.branchFreshness(cwd, { branch, base, timeout: config.git.networkTimeoutSec });
   });
   route('POST', '/api/git/compare', async ({ body }) => {
-    const { cwd, branch } = check(body, { cwd: 'string', branch: 'string' });
+    const { cwd, branch, automatic } = check(body, { cwd: 'string', branch: 'string', automatic: 'boolean?' });
+    if (automatic && config.git.autoFetch !== 'active') fail(409, 'Фоновое обновление выключено');
     await checkCheckout(cwd);
     const comparison = await git.compareCheckout(cwd, { branch, timeout: config.git.networkTimeoutSec });
     return { ...comparison, runningHere: insidePath(cwd, config.root) };
@@ -170,7 +191,8 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       jobStep('git push');
       try {
         if (gate) await gate.verify(result.hash);
-        return { ...result, push: await git.pushReviewed(scope.cwd, result.hash, scope.approved.branch, config.git.networkTimeoutSec) };
+        const push = await git.pushReviewed(scope.cwd, result.hash, scope.approved.branch, config.git.networkTimeoutSec);
+        return pushed(scope.cwd, { ...result, push });
       } catch (error) {
         throw Object.assign(new Error('Коммит ' + result.hash + ' создан. Ошибка отправки: ' + error.message, { cause: error }),
           { status: error.status ?? 400, details: { hash: result.hash, commitCreated: true } });
@@ -187,11 +209,11 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     const gate = await commitScope.publication('push', body, viaOf(body), orch.delivery);
     if (gate) {
       jobStep('git push');
-      return git.pushReviewed(gate.root, gate.head, 'refs/heads/' + gate.branch, config.git.networkTimeoutSec);
+      return pushed(gate.root, await git.pushReviewed(gate.root, gate.head, 'refs/heads/' + gate.branch, config.git.networkTimeoutSec));
     }
-    if (viaOf(body) === 'agent') return orch.gitViaAgent('push', { cwd: body.cwd }, holdJob());
+    if (viaOf(body) === 'agent') return orch.gitViaAgent('push', { cwd: body.cwd, pushed }, holdJob());
     jobStep('git push');
-    return git.push(body.cwd, { timeoutSec: config.git.networkTimeoutSec });
+    return pushed(body.cwd, await git.push(body.cwd, { timeoutSec: config.git.networkTimeoutSec }));
   });
   route('POST', '/api/git/pr', async ({ body }) => {
     check(body, { cwd: 'string', title: 'string', body: 'string?', base: 'string?', via: 'string?', expectedHead: 'string?' });
