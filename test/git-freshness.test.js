@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as git from '../server/git.js';
+import { listedPlanPulls } from '../server/integrations/pr.js';
 import { gitIn, makeRepo, rmrf, tmpDir, startTestServer, waitFor } from './helpers.js';
 
 function staleRepo(t) {
@@ -259,6 +260,60 @@ test('a shared-folder PR writer starts at the verified source tip, never the def
   assert.equal(gitIn(repo, 'rev-parse', 'origin/develop'), initial);
   assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'other work');
   assert.equal(fs.readFileSync(path.join(worker.cwd, 'api.yaml'), 'utf8').trim(), 'openapi: 3.0.3');
+});
+
+test('PR choices keep repositories separate and ignore incomplete, conflicting or failed observations', () => {
+  const tool = { name: 'mcp__sourcecontrol__git_list_pull_requests', input: { project: 'Team', repository: 'one' },
+    status: 'ok', output: { pulls: [{ index: 42, state: 'open', head: { name: 'feature/a' } }] } };
+  const listed = listedPlanPulls([{}, { tool }, { tool }, ...[
+    { status: 'error' }, { mcpIdentityConflict: true }, { unconfirmed: true }, { output: '{' },
+    { output: { pulls: [{ ...tool.output.pulls[0], repository: 'one' }] } },
+  ].map(change => ({ tool: { ...tool, input: { project: 'Team', repository: 'two' }, ...change } }))]);
+  assert.deepEqual([...listed.keys()], ['team/one']);
+  assert.deepEqual([...listed.get('team/one').values()], [{ index: 42, branch: 'feature/a' }]);
+});
+
+for (const projectBase of [true, false]) test('a shared plan cannot silently choose the project base after listing open PRs, projectBase=' + projectBase, async t => {
+  const { repo, origin, latest, initial } = staleRepo(t);
+  const root = path.dirname(repo);
+  gitIn(origin, 'update-ref', 'refs/pull/42/head', latest);
+  const input = { project: path.basename(root), repository: path.basename(origin) };
+  const output = JSON.stringify({ pulls: [
+    { index: 42, state: 'open', head: { name: 'develop', commit: { hash: latest } } },
+    { index: 43, state: 'closed', head: { name: 'stale' } },
+  ] });
+  const events = [
+    { type: 'tool_use', tool_name: 'mcp__sourcecontrol__git_list_pull_requests', tool_id: 'listed', parameters: input },
+    { type: 'tool_result', tool_id: 'listed', status: 'success', output },
+  ];
+  const command = [process.execPath, '--input-type=module', '-e',
+    `for (const e of ${JSON.stringify(events)}) console.log(JSON.stringify(e));
+     await import(${JSON.stringify(new URL('../scripts/mock-agent.js', import.meta.url).href)})`, '--', 'mock-agent'];
+  const h = await startTestServer({ agents: { mock: { command } }, workspaces: { root, repos: [repo] } });
+  t.after(h.close);
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const workspaceId = (await state()).workspaces.find(ws => ws.path === repo).id;
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    approvalMode: 'auto', prompt: 'Document these changes #hang 60000' });
+  await waitFor(async () => (await h.api('GET', '/api/sessions/' + lead.id + '/messages')).body
+    .some(m => m.tool?.name?.endsWith('git_list_pull_requests') && m.tool.status === 'ok'));
+  const submit = extra => h.api('POST', '/api/agent/submit_plan', { scopeFromNodes: true,
+    nodes: [{ id: 'dev', workspaceId, goal: 'Document this change #fail', access: 'write',
+      writePaths: ['GUIDE.md'], acceptance: ['Done'], ...extra }] }, { 'x-harness-session': lead.id });
+  const missing = await submit({});
+  assert.equal(missing.status, 409);
+  assert.equal(missing.body.code, 'ADMISSION_REJECTED');
+  assert.equal(missing.body.execution, 'not_executed');
+  const sourcePull = { index: 42, branch: 'develop' };
+  assert.deepEqual(missing.body.planAdmission.sources, [{ workspaceId, nodeIds: ['dev'], pulls: [sourcePull] }]);
+  assert.ok(!(await state()).sessions.some(s => s.parentId === lead.id));
+  assert.equal((await submit({ sourcePull, useProjectBase: true })).status, 400);
+  const accepted = await submit(projectBase ? { useProjectBase: true } : { sourcePull });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  if (projectBase) assert.equal(accepted.body.nodes[0].sourcePull, undefined);
+  else assert.equal(accepted.body.nodes[0].baseRevision, latest);
+  const worker = await waitFor(async () => (await state()).sessions.find(s => s.parentId === lead.id && s.plan));
+  assert.equal(gitIn(worker.cwd, 'rev-parse', 'HEAD'), projectBase ? initial : latest);
 });
 
 for (const missingRef of [false, true]) test('one project with two PRs isolates the same path per writer, retry=' + missingRef, async t => {

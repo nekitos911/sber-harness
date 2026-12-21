@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { claimPath, overlaps, pathRelation, portableKey, sameTarget, uniqueClaimPaths } from './write-scope.js';
 import * as git from './git.js';
+import { listedPlanPulls } from './integrations/pr.js';
 import { createAgentGit } from './agent-git.js';
 import { jobStep } from './jobs.js';
 import { newId, pendingShell, subagentTitle } from './sessions.js';
@@ -90,6 +91,7 @@ const planNodes = { type: 'array', minItems: 1, items: obj({
   read_only: { type: 'boolean', description: 'Set true when the user explicitly requires a read-only agent without command execution. Omit for routine review and testing.' },
   baseRevision: str('Set on a writer only when the user explicitly named the starting commit for the implementation (not the SDD revision). All writers in that project use this same base.', { pattern: '^[a-fA-F0-9]{7,64}$' }),
   sourcePull: obj({ index: { type: 'integer', minimum: 1 }, branch: str('Exact PR source branch name without origin/ or refs/heads/. Use sourcePull for work on an existing PR. Harness verifies both origin refs and starts an isolated copy at their shared commit.') }, ['index', 'branch']),
+  useProjectBase: { type: 'boolean', description: 'Only for ordinary project work unrelated to the PRs just listed. For PR edits supply sourcePull on each writer instead.' },
   suggestedSkills: strArr('Optional skill names for this worker to consider. Respect explicit user choices. Recommendations do not restrict other methods or trigger a load.'),
   teamRole: str('Responsibility for this step. Repeat a role for independent assignments. Reviewer and auditor require read access. Omit for integration.', { enum: Object.keys(TEAM_ROLES) }),
   agent: str('allowed provider profile from the capability preview'),
@@ -4565,6 +4567,28 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   }
 
   const inspectRepo = limiter(3); // plan validation also has a bounded Git fan-out
+  async function checkListedPulls(caller, nodes) {
+    if (!caller.atRoot || nativeLead(caller) || scheduler.ownerPlan(caller.id)) return;
+    const writers = nodes.filter(n => n.access === 'write' && !n.kind && !n.taskId && !n.sourcePull &&
+      !n.baseRevision && !n.checkpointPaths && !n.useProjectBase && findWs(n.workspaceId)?.isGit);
+    if (!writers.length) return;
+    const history = sessions.messages(caller.id);
+    const start = history.findLastIndex(m => m.kind === 'user' && m.from === 'user' && !m.answerTo && !m.agentMessage);
+    if (start < 0) return;
+    const listed = listedPlanPulls(history.slice(start + 1), config.integrations?.pr);
+    if (!listed.size) return;
+    const sources = (await Promise.all([...new Set(writers.map(n => n.workspaceId))].map(async workspaceId => {
+      const remote = await inspectRepo(() => git.remoteInfo(findWs(workspaceId).path));
+      const pulls = listed.get(remote?.repo?.toLowerCase());
+      if (!pulls) return null;
+      const nodeIds = writers.filter(n => n.workspaceId === workspaceId).map(n => n.id);
+      return { workspaceId, nodeIds, pulls: [...pulls.values()].slice(0, 50) };
+    }))).filter(Boolean);
+    if (sources.length) rejectPlan(409, 'После получения списка PR не указана исходная ветка узлов записи',
+      'Для каждого PR добавь в соответствующий узел sourcePull: {index, branch} из sources. Разные PR одного проекта независимы. ' +
+      'Передай workScope или scopeFromNodes:true с точными writePaths. Только для работы вне PR укажи useProjectBase:true.', { sources });
+  }
+
   async function routeBaselines(caller, nodes, previous = {}, retryIds) {
     const routed = routedCoordinator(caller);
     if (!routed && caller.role === 'coordinator' && caller.workRoute?.executionMode === 'team' &&
@@ -5346,6 +5370,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
         }
         const input = routedPlanInput(c, a);
         const nodes = validatePlan(input, planProject);
+        await checkListedPulls(c, nodes);
         const targets = scheduler.ownerPlan(c.id)?.targets ?? db.workRuns?.[c.routingId]?.targets ?? c.workRoute?.targets;
         const baselines = await routeBaselines(c, input, scheduler.ownerPlan(c.id)?.baselines);
         checkPlanTasks(c, nodes, targets);

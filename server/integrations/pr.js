@@ -432,6 +432,35 @@ export async function turnPulls({ config, session, messages }) {
   });
 }
 
+// Suggestions for a plan, never authority to check out a branch. Git verifies both refs separately.
+export function listedPlanPulls(messages, cfg) {
+  const toolName = 'mcp__' + (cfg?.server ?? 'sourcecontrol') + '__' + (cfg?.listTool || 'git_list_pull_requests');
+  const byRepo = new Map();
+  for (const { tool } of messages) {
+    if (tool?.name !== toolName || tool.status !== 'ok' || tool.mcpIdentityConflict || tool.unconfirmed ||
+        tool.mcpArtifact || tool.mcpCall && tool.mcpCall !== toolName || tool.exitCode != null && tool.exitCode !== 0) continue;
+    const { project, repository } = tool.input ?? {};
+    if (!validRef(project) || !validRef(repository) || /[:\\/]/.test(project + repository)) continue;
+    try {
+      const raw = typeof tool.output === 'string' ? JSON.parse(tool.output) : tool.output;
+      if (!raw || raw.isError || raw.error) continue;
+      const result = toolResultValue(raw);
+      if (!result || result.isError || result.error) continue;
+      const pulls = getPath(result, cfg?.listItemsPath ?? 'pulls');
+      if (!Array.isArray(pulls)) continue;
+      const key = repoKey({ project, repository });
+      for (const pr of pulls) {
+        const index = pr?.index, branch = pr?.head?.name;
+        if (pullState(pr) !== 'open' || !identifies(pr, { project, repository, index }) ||
+            !validRef(branch) || branch.length > 1024 || /[\s\p{Cc}]/u.test(branch)) continue;
+        if (!byRepo.has(key)) byRepo.set(key, new Map());
+        byRepo.get(key).set(index, { index, branch });
+      }
+    } catch { /* a partial tool result cannot identify a PR */ }
+  }
+  return byRepo;
+}
+
 // Match only observed results. A model's summary or a successful push cannot
 // establish that the PR exists. This check never sends a request.
 export function pullRequestKeys(tool, cfg) {
