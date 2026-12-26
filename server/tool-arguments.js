@@ -6,7 +6,7 @@ function correction(tool, missing, invalid) {
   if (tool === 'send_message' && invalid.some(i => i.field === 'recipient')) {
     return 'Уберите «recipient». Адресат — to, текст — body.';
   }
-  if (tool === 'send_message' && missing.includes('to')) return 'Укажите адресата в to (parent для координатора) и текст в body.';
+  if (tool === 'send_message' && missing.length) return 'Укажите адресата в to (parent для координатора) и текст в body. Для ответа на вопрос скопируйте reply из него, сохраните reply_to и заполните body.';
   if (missing.length) return 'Заполните ' + missing.join(', ') + ' в arguments.';
   const issue = invalid[0];
   if (issue.requiredAlternatives) return 'Укажите ' + issue.requiredAlternatives.map(keys => keys.join(' + ')).join(' или ') + '.';

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createOrchestration } from '../server/orchestration.js';
 import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
+import { steerInput, steerReply } from '../server/steer.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
 import { plainFolderEvidence, plainFolderIdentity } from '../server/plain-folder-evidence.js';
 import { makeRepo, rmrf, tmpDir, waitFor } from './helpers.js';
@@ -213,6 +214,26 @@ test('peer question survives the end of the turn and matches only the addressed 
   assert.equal((await h.report('reply still queued')).state, 'input_pending');
 });
 
+test('a plan question provides an executable Harness reply shape on both delivery paths', async t => {
+  const h = await reportFixture(t);
+  const peer = h.member('peer', { launcherId: 'gigacode' });
+  const sent = await h.call('worker', 'send_message', { to: peer.id, body: 'Which field?', expect_reply: true });
+  const item = peer.queue[0];
+  const prompt = steerInput(item);
+  const inTurn = JSON.parse(steerReply('receipt', [item]).split('\n').at(-1)).messages[0];
+  assert.deepEqual(inTurn, prompt);
+  assert.equal(prompt.replyTool, 'mcp__harness__send_message');
+  assert.deepEqual(prompt.reply, { to: 'worker', reply_to: sent.requestId, body: '' });
+  await assert.rejects(h.call('peer', 'send_message', { ...prompt.reply, message: 'items' }),
+    e => e.status === 400 && e.details.execution === 'not_executed' && /body.*reply_to/.test(e.details.hint));
+  assert.equal(h.worker.queue.length, 0);
+  const answer = { ...prompt.reply, body: 'items' };
+  assert.equal((await h.call('peer', 'send_message', answer)).accepted, true);
+  assert.equal(h.worker.queue.length, 1);
+  assert.equal(steerInput(h.worker.queue[0]).reply, undefined);
+  assert.equal(h.worker.peerWait, undefined);
+});
+
 test('a concurrent note cannot answer a question and a stopped worker cannot be woken by a late reply', async t => {
   const h = await reportFixture(t);
   h.member('peer');
@@ -228,11 +249,29 @@ test('a concurrent note cannot answer a question and a stopped worker cannot be 
   await assert.rejects(h.call('peer', 'send_message', { to: 'worker', body: 'items', reply_to: requestId }), { status: 409 });
 });
 
+test('ending the recipient attempt ends a parked wait without restarting the sender', async t => {
+  const h = await reportFixture(t);
+  const peer = h.member('peer');
+  await h.call('worker', 'send_message', { to: peer.id, body: 'Which field?', expect_reply: true });
+  h.sessions.hooks.turnEnded(h.worker, { turn: 1, queueEmpty: true });
+  h.sessions.stop(peer.id, { byUser: true });
+  await waitFor(() => h.node.state === 'blocked');
+  assert.match(h.node.reason, /без ответа/);
+  assert.equal(h.worker.peerWait, undefined);
+  assert.equal(h.worker.turnCount, 1);
+  await h.restart();
+  assert.equal(h.get('worker').peerWait, undefined);
+  assert.equal(h.get('worker').queue.length, 0);
+});
+
 test('an unanswered peer request expires without restarting either worker', async t => {
   const h = await reportFixture(t);
   const peer = h.member('peer');
   await h.call('worker', 'send_message', { to: peer.id, body: 'What version?', expect_reply: true });
   h.worker.peerWait.deadlineAt = Date.now() - 1;
+  const reply_to = h.worker.peerWait.requestId;
+  await assert.rejects(h.call('peer', 'send_message', { to: 'worker', reply_to, body: 'too late' }), { status: 409 });
+  assert.equal(h.worker.queue.length, 0);
   const live = t.mock.method(h.sessions, 'isRunning', () => true);
   h.sessions.hooks.turnEnded(h.worker, { turn: 1, queueEmpty: true });
   await new Promise(resolve => setTimeout(resolve, 5));

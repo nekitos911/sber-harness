@@ -74,6 +74,11 @@ const artifactMcpCall = (s, call) => call && (s.plan?.requiredMcp ?? s.requiredM
 // Windows caps a whole command line at 32767 UTF-16 units (Linux one argument at 128 KiB): a longer prompt goes in a file
 const ARGV_PROMPT_MAX = 24000;
 export const newId = (prefix, bytes = 4) => `${prefix}_${randomBytes(bytes).toString('hex')}`;
+
+export function peerReplyFields(recipient, senderId, requestId) {
+  return { replyTool: launchers[recipient.launcherId]?.defaults?.peerReplyTool ?? 'send_message',
+    reply: { to: senderId, reply_to: requestId, body: '' } };
+}
 function isDir(p, launch) {
   try { return fs.statSync(p).isDirectory(); }
   catch (error) {
@@ -3984,11 +3989,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const record = db.nativeWorkflows?.[s.id];
     const mandatoryVerify = flow?.phase === 'implementing' && record?.automaticVerify && !s.parentId && !s.plan;
     // A matched reply resumes the assignment. Ordinary notes still suppress report reminders.
-    const resumedByReply = s.plan && cleanWorkflowResult && !s.peerWait && !r.cur?.unsettledStep &&
+    const directMail = s.plan && cleanWorkflowResult && !s.peerWait && !r.cur?.unsettledStep &&
       !res.untrackedSideEffect && !res.error && !res.permissionRejected && !res.workspaceDenied && !res.cancelUnsettled &&
-      !actions.some(unfinishedEffect) && r.lastItems?.some(({ agentMessage: mail }) => mail?.direct && mail.replyTo);
+      !actions.some(unfinishedEffect) && r.lastItems?.some(({ agentMessage: mail }) => mail?.direct);
+    const replyDue = directMail && hooks.pendingPeerReply?.(s);
+    const resumedByReply = directMail && r.lastItems.some(({ agentMessage: mail }) => mail?.direct && mail.replyTo);
     const report = !s.planConversation && (!r.flags.communicated || r.cur?.reportCorrection) && !s.workerMcpRequest &&
-      (resumedByReply || !r.lastItems?.some(item => item.agentMessage?.subtype === 'info')) &&
+      (replyDue || resumedByReply || !r.lastItems?.some(item => item.agentMessage?.subtype === 'info')) &&
       (s.plan && s.autoReport || nativeWork(s) && flow?.required > 0 &&
       ['implementing', 'verified'].includes(flow.phase) && !mandatoryVerify && !s.workRoute?.assessmentPending);
     // Continue only the accepted human request, once per stage. The agent
@@ -4115,6 +4122,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         `Достигнут лимит запросов модели. В этой попытке зарегистрировано файлов — ${checkpoint.files}. Сверь уже сохранённое через workspace_ops, используй list_results для прежних ответов. Продолжи со следующей незакрытой части.`,
       review, open.length && `В твоём плане не закрыты пункты: ${list}.`,
       checks.length && 'Осталась неуспешная проверка. Сначала сверь исход команды и фоновые процессы. При таймауте не дублируй работу, не делай push или PR.',
+      report && replyDue && replyDue.next,
       report && (r.cur?.reportCorrection || (resumedByReply
         ? 'Ответ коллеги доставлен. Учти его в результате текущей попытки. Не задавай тот же вопрос повторно. Сверь plan_status и сдай отчёт через worker_done с точными attemptId и criteria.'
         : 'Нет принятого отчёта. Сверь критерии и фактический этап. После проверки заверши через worker_done.')),
@@ -4193,6 +4201,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   const STEER_REPLY_BYTES = 8000;
+  const steerBytes = item => Buffer.byteLength(JSON.stringify(steerInput(item)));
   const priorityMessage = item => item.deliveryMode === 'steer' || item.agentMessage?.priority === 'important';
   const acceptsChatFiles = s => !s.system && !s.parentId && !s.virtual && !s.plan && !s.acpRecovery &&
     !s.workflowVerifier && !s.sddParticipant && !documentationOnly(s) &&
@@ -4213,7 +4222,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         item.steerText = sent;
       } catch { return; }
     }
-    if (Buffer.byteLength(JSON.stringify(item.steerText ?? text)) <= STEER_REPLY_BYTES) item.inBandTurn = r.turn;
+    if (steerBytes(item) <= STEER_REPLY_BYTES) item.inBandTurn = r.turn;
     else if (item.from === 'user' && item.deliveryMode === 'steer' && !item.answerTo && !item.planUserInput &&
         !text.trimStart().startsWith('/')) item.promptSteerTurn = r.turn;
   }
@@ -4311,7 +4320,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // Blocking asks have their own answer channel. An optional ask may
       // return an earlier addressed decision along with its own question ID.
       if (tool === 'ask' && (input?.blocking !== false || !item.liveAnswer)) continue;
-      const bytes = Buffer.byteLength(JSON.stringify(item.reply || item.liveAnswer ? steerInput(item) : item.steerText ?? item.text));
+      const bytes = steerBytes(item) + (items.length ? 1 : 0);
       if (bytes > remaining) break;
       if (item.steerText) {
         try {
@@ -8341,6 +8350,9 @@ ${note.trim()}` : text });
       const planHash = planUserInput && deliveryHash(text, cut, deliveryMode, undefined, reply);
       if (from === 'user' && userInputRestriction(s)) fail(409, userInputRestriction(s));
       agentMessage = trustedAgentMessage(from, agentMessage);
+      if (agentMessage?.direct && agentMessage.requestId) {
+        Object.assign(agentMessage, peerReplyFields(s, from, agentMessage.requestId));
+      }
       const important = agentMessage?.priority === 'important';
       if (agentMessage) internalDeliveryId ??= newId('agent', 9);
       if (s.sddParticipant && from !== 'harness') fail(409, 'Независимая попытка SDD выполняет только назначенный этап');

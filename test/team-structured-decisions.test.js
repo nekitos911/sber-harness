@@ -33,8 +33,13 @@ test('a late addressed reply gives the same reader one report reminder without r
     return pair.some(s => s.id === code.id && s.pid && s.turnCount === 2) &&
       pair.some(s => s.id === spec.id && !s.pid && !s.turnClosing);
   });
-  const reply = await post('agent/send_message', { to: spec.id, reply_to: q.requestId, body: 'items' }, code.id);
-  await post('agent/worker_done', { status: 'done', attemptId: code.plan.attemptId, criteria: ['checked'], summary: 'inspected' }, code.id);
+  const report = () => post('agent/worker_done', { status: 'done', attemptId: code.plan.attemptId, criteria: ['checked'], summary: 'inspected' }, code.id);
+  const early = await report();
+  assert.equal(early.state, 'reply_required');
+  assert.equal(early.ok, false);
+  assert.deepEqual(early.reply, { to: spec.id, reply_to: q.requestId, body: '' });
+  const reply = await post('agent/send_message', { ...early.reply, body: 'items' }, code.id);
+  assert.equal((await report()).state, 'accepted');
   // The fake CLI deliberately ends both the reply turn and the reminder without reporting.
   await waitFor(async () => (await plan()).nodes.some(n => n.id === 'spec' && n.state === 'blocked'));
   const reader = (await rows()).find(s => s.id === spec.id);

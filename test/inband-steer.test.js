@@ -696,6 +696,21 @@ for (const transport of ['headless', 'acp']) test(`${transport} confirms importa
   f.gate('child.finish');
 });
 
+test('the in-turn byte limit includes agent metadata and preserves the entire note for the next turn', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-flow', 'agent-budget');
+  await f.tool('first');
+  const send = await mailSender(f);
+  const text = 'я'.repeat(3990);
+  const { receipt } = await send(text, 'critical_error', 'long-note');
+  for (const file of ['first.open', 'first.publish', 'second.open', 'second.publish']) f.gate(file);
+  await waitFor(async () => (await f.receipt(receipt.clientMessageId))?.state === 'completed');
+  assert.equal(f.records('prompts').length, 2);
+  assert.ok(f.records('prompts')[1].includes(text));
+  assert.ok(!JSON.stringify(f.records('mcp')).includes(text));
+  f.gate('child.finish');
+});
+
 test('ACP carries queued corrections on the first MCP reply after a permission is resolved', async t => {
   const f = await fixture(t, 'acp');
   await f.send('#steer-permission', 'before-permission');

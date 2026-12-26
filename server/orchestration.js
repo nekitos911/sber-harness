@@ -17,7 +17,7 @@ import * as git from './git.js';
 import { listedPlanPulls } from './integrations/pr.js';
 import { createAgentGit } from './agent-git.js';
 import { jobStep } from './jobs.js';
-import { newId, pendingShell, subagentTitle } from './sessions.js';
+import { newId, peerReplyFields, pendingShell, subagentTitle } from './sessions.js';
 import { canRequestMcp, FULL_ACCESS_MODES, launchers, mcpSessionRole, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -1021,7 +1021,15 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       return !sameRepo.length || independentWriters(node, sameRepo);
     },
     onSettled: deliverPlanOutcome,
-    onTerminal: wakeTechnicalQuestions,
+    onTerminal(plan, source) {
+      wakeTechnicalQuestions(plan, source);
+      if (!source.sessionId) return;
+      for (const node of plan.nodes) {
+        if (node.state !== 'running' || !node.sessionId) continue;
+        const sender = sessions.find(node.sessionId);
+        if (sender?.peerWait?.peerId === source.sessionId && sender.peerWait.peerAttemptId === source.attemptId) parkForReply(sender);
+      }
+    },
   });
 
   function freshMcpAttempt(worker) {
@@ -2121,7 +2129,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       key: authority.key, sources: evidence.sources };
   };
 
-  const { peerWait, parkForReply, clearPeerWait, closePeerWaits,
+  const { peerWait, parkForReply, replyBlocker, clearPeerWait, closePeerWaits,
     teamMembership, teamMayMessage, canReceiveMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
     mailMetadata, countMail, queueAgentMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops } = createAgentMail({
@@ -4579,7 +4587,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   // the turn is over: a call it no longer waits in (a poll with release) is off every wait from now on
   sessions.hooks.turnReleased = (s) => {
     // The deadline may have elapsed while a process was still closing after its result.
-    if (s.peerWait && s.peerWait.deadlineAt <= Date.now()) parkForReply(s);
+    if (s.peerWait && replyBlocker(s.peerWait)) parkForReply(s);
     if (s.plan || isPlainProject(findWs(s.workspaceId))) scheduler.wake();
   };
   sessions.hooks.claimBackgroundSettled = (s) => {
@@ -6734,6 +6742,21 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
   }
 
+  sessions.hooks.pendingPeerReply = (worker) => {
+    const member = teamMembership(worker);
+    if (member?.node?.state !== 'running') return;
+    for (const node of member.plan.nodes) {
+      if (!node.sessionId || node.state !== 'running' || node === member.node) continue;
+      const sender = sessions.find(node.sessionId);
+      const wait = peerWait(sender);
+      if (!wait?.required || wait.peerId !== worker.id || wait.peerAttemptId !== member.node.attemptId ||
+          wait.deadlineAt <= Date.now() || sender.interrupted || sender.acpRecovery || sender.startBlocked) continue;
+      const fields = peerReplyFields(worker, sender.id, wait.requestId);
+      return { ok: false, state: 'reply_required', ...fields,
+        next: `Перед отчётом ответь коллеге через ${fields.replyTool}. Скопируй reply из вопроса и заполни body. Если данных нет, укажи это в ответе. Затем сдай отчёт без повтора работы.` };
+    }
+  };
+
   function pendingPlanInput(worker, status) {
     if (!worker.plan) return;
     const pending = item => item.agentMessage?.direct || item.from === 'user' &&
@@ -6742,7 +6765,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (worker.queue?.some(pending) || flight?.turn === worker.turnCount && !flight.outcome && flight.items.some(pending)) {
       return { ok: false, state: 'input_pending', next: 'Учти входящее сообщение. Если его нет, один раз вызови check_in({}). Если оно осталось в очереди, закончи ход без отчёта. Ответь автору вопроса и обнови отчёт без повтора команд.' };
     }
-    if (status === 'done' && peerWait(worker)?.required) {
+    if (status !== 'done') return;
+    const due = sessions.hooks.pendingPeerReply(worker);
+    if (due) return due;
+    const wait = peerWait(worker);
+    if (wait?.required) {
+      const reason = replyBlocker(wait);
+      if (reason) return { ok: false, state: 'reply_unavailable', next: reason + ' Укажи препятствие в worker_done со статусом failed.' };
       return { ok: false, state: 'waiting_reply', next: 'Закончи ход без отчёта. Ответ коллеги придёт в этот чат.' };
     }
   }

@@ -1849,6 +1849,7 @@ const gigacodeLauncher = () => {
     // own choice has to win over that leftover
     // its MCP tools are deferred: a call by a guessed name («harness_worker_done») is refused until tool_search registers them
     toolsHint: 'Инструменты harness здесь отложенные: перед первым вызовом найди их через tool_search по слову «harness»; точные имена — mcp__harness__worker_done, mcp__harness__ask, mcp__harness__agent, mcp__harness__send_message.', commandHint,
+    peerReplyTool: 'mcp__harness__send_message',
     commandsHome: '.gigacode',
   }, (cfg) => resolveGigacode(cfg));
   // a family launcher already has env/envKeys of its own: these replace them

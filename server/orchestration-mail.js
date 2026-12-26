@@ -72,6 +72,14 @@ export function createAgentMail({
     replyTimers.delete(id);
   }
 
+  function replyBlocker(wait) {
+    if (Date.now() >= wait.deadlineAt) return 'За пять минут не получен ответ коллеги. Сверьте переписку команды.';
+    const peer = db.orchestrationPlans[wait.planId]?.nodes.find(n => n.sessionId === wait.peerId);
+    if (!peer || peer.attemptId !== wait.peerAttemptId || ['blocked', 'failed', 'cancelled', 'accepted'].includes(peer.state)) {
+      return 'Коллега завершил работу без ответа. Сверьте переписку команды.';
+    }
+  }
+
   // Keep the assignment addressable between turns without keeping a process alive.
   function parkForReply(s) {
     const wait = peerWait(s);
@@ -82,8 +90,10 @@ export function createAgentMail({
       replyTimers.delete(s.id);
       if (sessions.find(s.id) !== s || !idleRecipient(s) || s.status !== 'idle' || s.inFlight ||
           sessions.isRunning(s.id) || s.peerWait !== wait || !peerWait(s)) return;
-      settlePlan(s, 'blocked', null, 'За пять минут не получен ответ коллеги. Сверьте переписку команды.');
-    }, Math.max(0, wait.deadlineAt - Date.now()));
+      const reason = replyBlocker(wait);
+      if (reason) settlePlan(s, 'blocked', null, reason);
+      else parkForReply(s);
+    }, replyBlocker(wait) ? 0 : Math.max(0, wait.deadlineAt - Date.now()));
     timer.unref();
     replyTimers.set(s.id, timer);
     return true;
@@ -683,7 +693,7 @@ export function createAgentMail({
 
   const sendMessageTool = {
     name: 'send_message',
-    description: 'Always pass both to and body, for example {"to":"parent","body":"Report ready"}. For a peer use worker_list(scope="contacts") and the exact session ID. Ask a plan peer with expect_reply:true. Reply directly to senderSessionId with reply_to=requestId. To correct a worker use requirements_clarification. Do not exchange acknowledgements. Use answer_question for addressed decisions.',
+    description: 'Always pass both to and body, for example {"to":"parent","body":"Report ready"}. For a peer use worker_list(scope="contacts") and the exact session ID. Ask a plan peer with expect_reply:true. For an incoming peer question copy reply and fill body, preserving to and reply_to. To correct a worker use requirements_clarification. Do not exchange acknowledgements. Use answer_question for addressed decisions.',
     inputSchema: obj({ to: str('session id | "parent" | "user" | "affected" (confirmation) | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
       subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries'),
       expect_reply: { type: 'boolean', description: 'Wait up to five minutes for an active plan peer. End the turn without worker_done if waiting.' },
@@ -801,7 +811,7 @@ export function createAgentMail({
         const peers = direct && member.node?.state === 'running';
         const question = peers && (a.expect_reply || subtype === 'read_request');
         const pending = peers && peerWait(target);
-        const answering = pending && pending.peerId === sender && pending.peerAttemptId === member.node.attemptId &&
+        const answering = pending && !replyBlocker(pending) && pending.peerId === sender && pending.peerAttemptId === member.node.attemptId &&
           !question && ['info', 'dependency_result'].includes(subtype) &&
           (!pending.required || a.reply_to === pending.requestId);
         if (a.reply_to != null && (!answering || a.reply_to !== pending.requestId)) fail(409, 'Запрос коллеги уже закрыт или принадлежит другой попытке');
@@ -874,7 +884,7 @@ export function createAgentMail({
     }
   };
 
-  return { peerWait, parkForReply, clearPeerWait, closePeerWaits() { for (const id of replyTimers.keys()) clearReplyTimer(id); },
+  return { peerWait, parkForReply, replyBlocker, clearPeerWait, closePeerWaits() { for (const id of replyTimers.keys()) clearReplyTimer(id); },
     teamMembership, teamMayMessage, canReceiveMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
     mailMetadata, countMail, queueAgentMail, relatedMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops };

@@ -94,6 +94,8 @@ test('routed coordinators and planned workers see their actual orchestration ent
   const worker = buildAgentInstructions({ plan: { access: 'read' }, readOnly: true }, { managed: true });
   assert.match(worker, /inspect_context\.team/);
   assert.match(worker, /send_message/);
+  assert.match(worker, /expect_reply.*replyTool.*reply.*body.*reply_to/);
+  assert.doesNotMatch(owner, /expect_reply/);
   assert.doesNotMatch(worker, /submit_plan|worker_start|worktree_claim|mcp__harness__agent/);
 });
 
