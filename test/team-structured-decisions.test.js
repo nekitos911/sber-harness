@@ -4,6 +4,47 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
+test('a late addressed reply gives the same reader one report reminder without repeating the request', async t => {
+  const root = tmpDir();
+  const cwd = path.join(root, 'plain');
+  fs.mkdirSync(cwd);
+  const h = await startTestServer({ workspaces: { root, repos: [] }, agents: { mock: { userHooks: false, spawnGapMs: 0 } },
+    orchestration: { maxActiveWorkers: 2, maxWorkersPerTask: 2, subagentRetention: 'keep' } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const post = async (route, body, actor) => {
+    const r = await h.api('POST', '/api/' + route, body, actor && { 'x-harness-session': actor });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    return r.body;
+  };
+  const workspaceId = (await post('workspaces', { path: cwd })).id;
+  const owner = await post('sessions', { kind: 'chat', agent: 'mock', cwd, role: 'coordinator' });
+  const plan = () => post('agent/plan_status', {}, owner.id);
+  await post('agent/submit_plan', { nodes: ['spec', 'code'].map(id => ({
+    id, workspaceId, access: 'read', goal: id + '\n#hang 2400', acceptance: ['checked'],
+  })) }, owner.id);
+  const rows = () => h.api('GET', '/api/state').then(r => r.body.sessions.filter(s => s.parentId === owner.id));
+  const [code, spec] = await waitFor(async () => {
+    const pair = await rows();
+    return pair.length === 2 && pair.every(s => s.pid) && pair.sort((a, b) => a.plan.nodeId.localeCompare(b.plan.nodeId));
+  });
+  const q = await post('agent/send_message', { to: code.id, expect_reply: true, body: 'Which field?\n#hang 2400' }, spec.id);
+  await waitFor(async () => {
+    const pair = await rows();
+    return pair.some(s => s.id === code.id && s.pid && s.turnCount === 2) &&
+      pair.some(s => s.id === spec.id && !s.pid && !s.turnClosing);
+  });
+  const reply = await post('agent/send_message', { to: spec.id, reply_to: q.requestId, body: 'items' }, code.id);
+  await post('agent/worker_done', { status: 'done', attemptId: code.plan.attemptId, criteria: ['checked'], summary: 'inspected' }, code.id);
+  // The fake CLI deliberately ends both the reply turn and the reminder without reporting.
+  await waitFor(async () => (await plan()).nodes.some(n => n.id === 'spec' && n.state === 'blocked'));
+  const reader = (await rows()).find(s => s.id === spec.id);
+  assert.equal(reader.plan.attemptId, spec.plan.attemptId);
+  assert.equal(reader.turnCount, 3);
+  const messages = (await h.api('GET', '/api/sessions/' + spec.id + '/messages')).body;
+  assert.equal(messages.filter(m => m.queueId === reply.receipt.id && m.deliveryState === 'completed').length, 1);
+  assert.equal(messages.filter(m => m.from === 'harness' && m.text.includes('worker_done')).length, 1);
+});
+
 test('a team keeps explicit revisions, receipts and results when peer text resembles commands', async t => {
   const root = tmpDir();
   const cwd = path.join(root, 'plain');

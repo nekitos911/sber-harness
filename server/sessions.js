@@ -3983,7 +3983,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const missingDispatch = dispatch || waitingForPlan && prior?.dispatch;
     const record = db.nativeWorkflows?.[s.id];
     const mandatoryVerify = flow?.phase === 'implementing' && record?.automaticVerify && !s.parentId && !s.plan;
-    const report = !s.planConversation && (!r.flags.communicated || r.cur?.reportCorrection) && !s.workerMcpRequest && !r.lastItems?.some(item => item.agentMessage?.subtype === 'info') &&
+    // A matched reply resumes the assignment. Ordinary notes still suppress report reminders.
+    const resumedByReply = s.plan && cleanWorkflowResult && !s.peerWait && !r.cur?.unsettledStep &&
+      !res.untrackedSideEffect && !res.error && !res.permissionRejected && !res.workspaceDenied && !res.cancelUnsettled &&
+      !actions.some(unfinishedEffect) && r.lastItems?.some(({ agentMessage: mail }) => mail?.direct && mail.replyTo);
+    const report = !s.planConversation && (!r.flags.communicated || r.cur?.reportCorrection) && !s.workerMcpRequest &&
+      (resumedByReply || !r.lastItems?.some(item => item.agentMessage?.subtype === 'info')) &&
       (s.plan && s.autoReport || nativeWork(s) && flow?.required > 0 &&
       ['implementing', 'verified'].includes(flow.phase) && !mandatoryVerify && !s.workRoute?.assessmentPending);
     // Continue only the accepted human request, once per stage. The agent
@@ -4110,7 +4115,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         `Достигнут лимит запросов модели. В этой попытке зарегистрировано файлов — ${checkpoint.files}. Сверь уже сохранённое через workspace_ops, используй list_results для прежних ответов. Продолжи со следующей незакрытой части.`,
       review, open.length && `В твоём плане не закрыты пункты: ${list}.`,
       checks.length && 'Осталась неуспешная проверка. Сначала сверь исход команды и фоновые процессы. При таймауте не дублируй работу, не делай push или PR.',
-      report && (r.cur?.reportCorrection || 'Нет принятого отчёта. Сверь критерии и фактический этап. После проверки заверши через worker_done.'),
+      report && (r.cur?.reportCorrection || (resumedByReply
+        ? 'Ответ коллеги доставлен. Учти его в результате текущей попытки. Не задавай тот же вопрос повторно. Сверь plan_status и сдай отчёт через worker_done с точными attemptId и criteria.'
+        : 'Нет принятого отчёта. Сверь критерии и фактический этап. После проверки заверши через worker_done.')),
       'Служебное напоминание не даёт согласия на предложенные действия. Если ожидаешь выбора пользователя, задай вопрос через ask. Продолжи только разрешённые шаги. Не повторяй внешние действия. Если заблокирован, укажи причину и остаток.'].filter(Boolean).join(' ');
     const source = (workflowStep || dispatch || s.workRoute?.assessmentPending) && s.externalSessionId &&
       store.messages(s.id).findLast(m => m.kind === 'user' && m.from === 'user' && !m.answerTo);
