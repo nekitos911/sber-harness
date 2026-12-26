@@ -207,3 +207,50 @@ test('Home explicit Markdown URL and task key resolve to the already assigned ch
     assert.equal(started.body.session.jumped, true);
   }
 });
+
+test('привязка в общей папке отклоняет неоднозначный ввод до обращения в трекер', async () => {
+  const chat = (await h.api('POST', '/api/sessions', { kind: 'chat', cwd: projects })).body;
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const log = () => fs.existsSync(trackerLog) ? fs.readFileSync(trackerLog, 'utf8') : '';
+  const bind = ref => h.api('POST', `/api/sessions/${chat.id}/task`, { ref });
+  for (const title of ['Первая', 'Вторая']) {
+    const card = (await h.api('POST', '/api/tasks', { title })).body;
+    assert.equal((await h.api('PATCH', '/api/tasks/' + card.id, { externalId: 'PROJ-80003' })).status, 200);
+  }
+  const before = await state();
+  const calls = log();
+  const link = 'https://tracker.example/swtr/units/all/unit/PROJ-80001';
+  for (const ref of ['PROJ-80001 или PROJ-80002', link + ' PROJ-80002', link.replace('tracker.', 'other.'),
+    link.replace('tracker.', 'user@tracker.'), 'https://tracker.example/search?q=PROJ-80001']) {
+    assert.equal((await bind(ref)).status, 400, ref);
+  }
+  assert.equal((await bind('PROJ-80003')).status, 409);
+  const after = await state();
+  assert.deepEqual(after.tasks, before.tasks);
+  assert.ok(!after.sessions.find(s => s.id === chat.id).taskId);
+  assert.equal(log(), calls);
+});
+
+test('передача и привязка в новом чате используют ключ из шаблона, даже если в пути есть другой номер', async t => {
+  const urlTemplate = 'https://tracker.example/TEAM-17/issue?key={key}';
+  const ref = urlTemplate.replace('{key}', 'PROJ-14904');
+  const app = await startTestServer({
+    workspaces: { root: projects, repos: [] }, mcpServers: { onework: stub('onework') },
+    integrations: { tasks: { enabled: true, space: 'PROJ', urlTemplate } },
+  });
+  t.after(() => app.close());
+  const conflict = await app.api('POST', '/api/sessions', { kind: 'chat', cwd: projects,
+    prompt: `Сделай задачу ${ref} или ${ref.replace('14904', '14905')}` });
+  assert.equal(conflict.status, 409);
+  assert.equal((await app.api('GET', '/api/state')).body.tasks.length, 0);
+  const preview = await app.api('POST', '/api/handoff', { input: 'Сделай задачу ' + ref, dryRun: true });
+  assert.equal(preview.body.taskKey, 'PROJ-14904');
+  const chat = (await app.api('POST', '/api/sessions', { kind: 'chat', cwd: projects })).body;
+  const bound = await app.api('POST', `/api/sessions/${chat.id}/task`, { ref });
+  assert.equal(bound.status, 200, JSON.stringify(bound.body));
+  const { task, session } = bound.body;
+  assert.equal(task.externalId, 'PROJ-14904');
+  assert.equal(task.externalUrl, ref);
+  assert.equal(session.taskId, task.id);
+  assert.match(task.description, /кешировать справочник/);
+});

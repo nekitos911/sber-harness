@@ -62,6 +62,27 @@ test('existing multi-worker plans may omit quoted lines on any node', async () =
   assert.deepEqual(plan[1], b);
 });
 
+test('worker brief quotes each source range once and still validates every reference', async () => {
+  const { bindBrief, workerBrief } = await import('../server/work-brief.js');
+  const owner = { routingId: 'r', launcherId: 'gigacode' };
+  const messages = [
+    { id: 'm_a', kind: 'user', text: 'Не меняй TTL.\nНе меняй TTL.' },
+    { id: 'm_b', kind: 'user', text: 'Не меняй TTL.' },
+  ];
+  const sourceRefs = [ref('m_a', 1), ref('m_b', 1), ref('m_a', 1), ref('m_a', 2)];
+  const [node] = bindBrief(owner, messages, [{ goal: 'Проверь кэш', acceptance: [], sourceRefs }]);
+  const brief = () => workerBrief(messages, node);
+  assert.deepEqual(brief().match(/Сообщение .*\nНе меняй TTL\./g), [
+    'Сообщение m_a, строки 1–1:\nНе меняй TTL.',
+    'Сообщение m_b, строки 1–1:\nНе меняй TTL.',
+    'Сообщение m_a, строки 2–2:\nНе меняй TTL.',
+  ]);
+  const duplicate = node.sourceRefs[2];
+  assert.throws(() => workerBrief(messages, { ...node, sourceRefs: [node.sourceRefs[0], { ...duplicate, digest: '0'.repeat(64) }] }), { status: 409 });
+  messages[0].text = 'Новая инструкция.\nНе меняй TTL.';
+  assert.throws(brief, { status: 409 });
+});
+
 test('paired runtime: precise/direct and slash messages keep the same text and spawn count', async (t) => {
   const { open, idle, messages, records, prompt } = await setup(t);
   const exact = 'Что возвращает `redisCacheV2.get("key")`?';

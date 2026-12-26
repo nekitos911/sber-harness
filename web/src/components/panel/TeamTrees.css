@@ -1,0 +1,15 @@
+.wpanel-section.panel-tree-list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.panel-tree-list .team-environment { min-width: 0; padding-block-end: 4px; border-bottom: 1px solid var(--rule-soft); }
+.panel-tree-list .team-environment > .linked-wt { width: calc(100% - 32px); min-height: 40px; padding-inline-end: 4px; border: 0; }
+.team-environment .linked-wt:disabled { cursor: default; background: none; color: var(--ink-3); }
+.team-tree-state { display: flex; min-width: 0; align-items: baseline; gap: 8px; font-size: var(--fs-sm); }
+.team-tree-state > .num { flex: none; }
+.panel-tree-list .team-environment .team-environment-details > summary {
+  opacity: 1; width: 32px; height: 32px; top: 8px;
+}
+.team-environment-details[open] > summary, .team-environment-details > summary:hover { background: var(--deck-2); }
+.panel-tree-list .team-tree-chat { width: 100%; gap: 8px; min-height: 32px; }
+.team-tree-chat .ellipsis { flex: 1; text-align: left; }
+.team-chat-action { display: inline-flex; align-items: center; gap: 4px; color: var(--signal); }
+.team-tree-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.team-tree-actions a, .team-tree-check { padding: 4px 8px; font-size: var(--fs-sm); overflow-wrap: anywhere; }

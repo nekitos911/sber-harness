@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createServer } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
@@ -59,6 +60,28 @@ test('CLI and desktop share one runtime in a Cyrillic path with spaces, then rel
   assert.throws(() => process.kill(runtime.pid, 0), { code: 'ESRCH' });
   assert.match(cli('status'), /Не запущен/);
   assert.equal(fs.existsSync(config.dataDir), false);
+});
+
+test('parallel desktop launches skip an occupied default port and reuse the chosen runtime', async t => {
+  const dir = tmpDir();
+  const dataDir = path.join(dir, 'data');
+  const other = createServer(socket => socket.destroy());
+  await new Promise((resolve, reject) => other.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const port = other.address().port;
+  const env = { ...process.env, HARNESS_CONFIG: path.join(dir, 'demo.json') };
+  fs.writeFileSync(env.HARNESS_CONFIG, JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(CODE_ROOT, 'harness.config.json'))), port, dataDir }));
+  t.after(async () => {
+    other.close();
+    if (await inspectRuntime(dataDir)) execFileSync(process.execPath, ['scripts/background.js', 'stop', '--demo'],
+      { cwd: CODE_ROOT, env, windowsHide: true, timeout: 30000 });
+    rmrf(dir);
+  });
+  const launch = () => prepareDesktopRuntime(CODE_ROOT, ['--demo'], env);
+  const [a, b] = await Promise.all([launch(), launch()]);
+  assert.notEqual(Number(new URL(a.url).port), port);
+  assert.equal(other.listening, true);
+  assert.equal(b.instanceId, a.instanceId);
+  assert.equal((await launch()).pid, a.pid);
 });
 
 test('Darwin ps parses elapsed CPU and UTC birth, excluding zombies and the collector', () => {

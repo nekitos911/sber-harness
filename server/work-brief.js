@@ -129,16 +129,26 @@ export function inspectBrief(session, messages) {
   return sources.length ? sources.slice(-12).map((m) => ({ messageId: m.id, turn: m.turn, lines: m.text.split('\n').length, ...(m.kind === 'question' ? { answer: true } : {}) })) : null;
 }
 
-function readQuote(ref, sources) {
-  const source = sources.get(ref.messageId);
-  if (!source) fail(400, 'Источник должен быть сообщением пользователя в этом WorkRun');
-  const lines = source.text.split('\n');
-  if (ref.toLine > lines.length) fail(400, 'Диапазон строк выходит за пределы сообщения');
-  const text = lines.slice(ref.fromLine - 1, ref.toLine).join('\n');
-  if (!text.trim() || keyBlock.test(source.text) || redactHistory(text) !== text || token.test(text)) {
-    fail(409, 'Фрагмент пуст или содержит чувствительные данные. Укажите безопасные строки');
+function quoteReader(messages) {
+  const sources = new Map(messages.map((message) => [message.id, message]));
+  // Keep parsed lines only for this call: dispatch must recheck the current messages.
+  const parsed = new Map();
+  function parse(source) {
+    if (!parsed.has(source)) parsed.set(source, { lines: source.text.split('\n'), hasKey: keyBlock.test(source.text) });
+    return parsed.get(source);
   }
-  return text;
+  function readQuote(ref) {
+    const source = sources.get(ref.messageId);
+    if (!source) fail(400, 'Источник должен быть сообщением пользователя в этом WorkRun');
+    const { lines, hasKey } = parse(source);
+    if (ref.toLine > lines.length) fail(400, 'Диапазон строк выходит за пределы сообщения');
+    const text = lines.slice(ref.fromLine - 1, ref.toLine).join('\n');
+    if (!text.trim() || hasKey || redactHistory(text) !== text || token.test(text)) {
+      fail(409, 'Фрагмент пуст или содержит чувствительные данные. Укажите безопасные строки');
+    }
+    return text;
+  }
+  return { sources, parse, readQuote };
 }
 
 export function bindBrief(session, messages, nodes) {
@@ -147,12 +157,12 @@ export function bindBrief(session, messages, nodes) {
   if (!originals.length) return nodes.map(strip);
   if (messages.some((m) => m.kind === 'question' && m.question?.source === 'harness' && !m.question.originSessionId &&
     !m.question.optional && !m.question.answered && !m.question.answer)) fail(409, 'Сначала нужно получить ответ на уточнение');
-  const sources = new Map(originals.map((message) => [message.id, message]));
+  const { readQuote } = quoteReader(originals);
   return nodes.map((node) => {
     if (node.kind === 'integration' || !node.sourceRefs?.length) return strip(node);
     let bytes = 0;
     const sourceRefs = node.sourceRefs.map((ref) => {
-      const text = readQuote(ref, sources);
+      const text = readQuote(ref);
       bytes += Buffer.byteLength(text);
       if (bytes > 8000) fail(409, `Выберите относящиеся к узлу ${node.id} строки, до 8000 байт`);
       const digest = sha(text);
@@ -168,17 +178,18 @@ export function bindBrief(session, messages, nodes) {
 
 export function workerBrief(messages, node) {
   if (!node.sourceRefs?.length) return '';
-  const sources = new Map(own(messages).map((message) => [message.id, message]));
+  const { readQuote } = quoteReader(own(messages));
   let bytes = 0;
-  const quotes = node.sourceRefs.map((ref) => {
-    const text = readQuote(ref, sources);
+  const quotes = new Set();
+  for (const ref of node.sourceRefs) {
+    const text = readQuote(ref);
     bytes += Buffer.byteLength(text);
     if (bytes > 8000) fail(409, 'Выберите относящиеся к узлу строки, до 8000 байт');
     if (!ref.digest || sha(text) !== ref.digest) fail(409, 'Источник изменился после допуска плана');
-    return `Сообщение ${ref.messageId}, строки ${ref.fromLine}–${ref.toLine}:\n${text}`;
-  });
+    quotes.add(`Сообщение ${ref.messageId}, строки ${ref.fromLine}–${ref.toLine}:\n${text}`);
+  }
   return [
-    `Фрагменты сообщений пользователя для этого узла, ревизия ${node.attemptRevision}. Формулировка узла дополняет их. Соблюдай исходные ограничения; при несовместимых уточнениях остановись и сообщи координатору.\n${quotes.join('\n\n')}`,
+    `Фрагменты сообщений пользователя для этого узла, ревизия ${node.attemptRevision}. Формулировка узла дополняет их. Соблюдай исходные ограничения; при несовместимых уточнениях остановись и сообщи координатору.\n${[...quotes].join('\n\n')}`,
     node.hypotheses?.length && `Гипотезы для проверки (не требования):\n${node.hypotheses.map((item) => '- ' + item).join('\n')}`,
   ].filter(Boolean).join('\n\n');
 }
@@ -352,9 +363,9 @@ function retirementDigest(source) {
 
 export function prepareCoverage(messages, user, previous, input, workspaces = []) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail(400, 'Нужен объект покрытия требований');
-  const sources = new Map(own(messages).filter((message) => message.kind === 'user'
+  const { sources, parse, readQuote } = quoteReader(own(messages).filter((message) => message.kind === 'user'
     ? !message.queueId || user?.includes(message.queueId)
-    : message.question.answeredBy === 'user').map((message) => [message.id, message]));
+    : message.question.answeredBy === 'user'));
   const requiredSources = [...sources.values()].filter((message) => message.kind === 'user');
   const requirements = new Map((previous?.requirements ?? []).map((item) => [item.id, item]));
   const retired = [...(previous?.retired ?? [])];
@@ -371,7 +382,7 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
   function bind(ref, quote = false) {
     const source = sources.get(ref?.messageId);
     if (!source) fail(400, 'В coverage нужен messageId исходного сообщения пользователя. Сверь briefSources в inspect_context и read_chat_history(scope="requirements").');
-    const lines = source.text.split('\n').length;
+    const lines = parse(source).lines.length;
     if (!Number.isSafeInteger(ref.fromLine) || !Number.isSafeInteger(ref.toLine) ||
       ref.fromLine < 1 || ref.fromLine > ref.toLine || ref.toLine > lines) {
       fail(400, `В coverage для ${source.id} укажи целые числа 1 ≤ fromLine ≤ toLine ≤ ${lines}. Обе границы включены.`);
@@ -380,7 +391,7 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
     if (!bound.has(messageId)) bound.set(messageId, new Set());
     for (let line = fromLine; line <= toLine; line++) bound.get(messageId).add(line);
     if (!quote) return { messageId, fromLine, toLine };
-    const digest = sha(readQuote(ref, sources));
+    const digest = sha(readQuote(ref));
     if (ref.digest && ref.digest !== digest) fail(409, 'Источник требования изменился');
     return { messageId, fromLine, toLine, digest };
   }
@@ -394,7 +405,7 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
     }
     const target = source && (change?.before ?? retirementTarget(source));
     const matches = target ? [...requirements.values(), ...retired].filter((prior) =>
-      [prior.criterion, ...prior.sourceRefs.map((ref) => readQuote(ref, sources))].some((text) => conditionKey(text) === conditionKey(target))) : [];
+      [prior.criterion, ...prior.sourceRefs.map(readQuote)].some((text) => conditionKey(text) === conditionKey(target))) : [];
     const legacy = target && source.kind === 'user' && source.text.trim() === 'Отменить требование ' + item?.id;
     if (!item || !source || previous?.seen.includes(source.id) || !legacy && (matches.length !== 1 || matches[0].id !== item.id)) {
       fail(409, 'Нужно новое однозначное решение владельца об отмене конкретного требования');
@@ -424,12 +435,12 @@ export function prepareCoverage(messages, user, previous, input, workspaces = []
       const decision = sources.get(item.messageId);
       if (!decision || (item.decisionDigest ? retirementDigest(decision) !== item.decisionDigest :
         decision.text.trim() !== 'Отменить требование ' + item.id)) fail(409, 'Подтверждение отмены изменилось');
-      bind({ messageId: decision.id, fromLine: 1, toLine: decision.text.split('\n').length });
+      bind({ messageId: decision.id, fromLine: 1, toLine: parse(decision).lines.length });
     }
   }
   context.forEach(({ ref }) => bind(ref));
   for (const source of requiredSources) {
-    const missing = source.text.split('\n').findIndex((line, index) => line.trim() && !bound.get(source.id)?.has(index + 1));
+    const missing = parse(source).lines.findIndex((line, index) => line.trim() && !bound.get(source.id)?.has(index + 1));
     if (missing !== -1) fail(409, 'Не учтено сообщение ' + source.id + ', строка ' + (missing + 1));
   }
   for (const { criterion, messageId, line } of explicitGoalConditions([...sources.values()])) {

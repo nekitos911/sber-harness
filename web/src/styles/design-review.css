@@ -254,75 +254,26 @@
 }
 .handoff-options .textarea { min-height: 44px; padding: 6px 9px; font-size: var(--fs-md); }
 /* Шаблоны и поле образуют одну панель. При вводе остаётся обычная рамка редактора. */
-.handoff { --prompt-gap: 14px; row-gap: var(--prompt-gap); }
-.chat-bottom .chat-col { --prompt-gap: 6px; row-gap: var(--prompt-gap); }
-.handoff:has(> .handoff-examples), .chat-col:has(> .chat-starters + .composer) {
-  --prompt-edge: var(--rule-strong);
-}
-.handoff:has(> .handoff-box:focus-within), .chat-col:has(> .composer:focus-within) {
-  --prompt-edge: color-mix(in srgb, var(--focus) 70%, var(--rule));
-}
-.handoff .handoff-box:has(+ .handoff-examples) {
-  border-radius: var(--r-3) var(--r-3) 0 0;
-  border-color: var(--prompt-edge);
-  border-block-end: 0;
-}
-.handoff > .handoff-examples {
-  margin-block-start: calc(-1 * var(--prompt-gap));
-  border-radius: 0 0 var(--r-3) var(--r-3);
-  border-top-color: var(--rule);
-}
-.chat-bottom .chat-starters:has(+ .composer) {
-  display: block;
-  margin-block-end: calc(-1 * var(--prompt-gap));
-}
-.chat-starters:has(+ .composer) > .handoff-examples {
-  border-radius: var(--r-3) var(--r-3) 0 0;
-  border-bottom-color: var(--rule);
-}
-.chat-starters + .composer {
-  border-color: var(--prompt-edge);
-  border-radius: 0 0 var(--r-3) var(--r-3);
-  border-block-start: 0;
-}
-.handoff-examples {
-  container: starters / inline-size;
-  display: block;
-  min-width: 0;
-  padding: 4px 7px;
-  border: 1px solid var(--prompt-edge, var(--rule-strong));
-  background: color-mix(in srgb, var(--deck) 52%, var(--canvas));
-  text-align: center;
-  text-wrap: balance;
-  transition: border-color var(--t-fast) ease;
-}
+.handoff-examples { container: starters / inline-size; min-width: 0; }
 .handoff-examples .handoff-example {
-  vertical-align: middle;
-  margin: 0 1px;
-  justify-content: center;
-  max-width: calc(100% - 4px);
-  min-height: 27px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: var(--r-1);
-  gap: 5px;
-  color: var(--ink-2);
+  width: auto;
+  height: auto;
+  min-height: 34px;
+  max-width: 100%;
+  gap: 6px;
+  padding: 6px 9px;
   font-size: var(--fs-sm);
-  text-wrap: balance;
+  white-space: normal;
 }
-.handoff-examples .handoff-example svg { width: 14px; height: 14px; }
-.handoff-examples .handoff-example:is(:hover, :focus-visible) {
-  color: var(--ink);
-  background: var(--deck-3);
+.handoff-examples .handoff-example[aria-expanded="true"] { background: var(--deck-3); color: var(--ink); }
+@container starters (max-width: 680px) {
+  .handoff-examples .handoff-example { flex: 1 1 155px; justify-content: center; }
+  .handoff-examples .handoff-example[aria-haspopup] { flex: 0 0 auto; }
 }
-@container starters (max-width: 720px) {
-  .handoff-examples .handoff-example { padding-inline: 4px; gap: 4px; }
-}
-@container starters (max-width: 652px) {
-  .handoff-examples .handoff-example svg { display: none; }
-}
-@media (max-height: 480px) {
-  .chat-starters .handoff-examples { white-space: nowrap; overflow-x: auto; text-align: start; }
+@media (max-height: 570px) {
+  .chat-bottom .chat-starters { display: block; }
+  .chat-starters .handoff-examples { flex-wrap: nowrap; overflow-x: auto; }
+  .chat-starters .handoff-example { flex: none; }
 }
 .select-trigger[data-tone="access"] > svg:not(.select-chev),
 .listbox .option[data-tone="access"]:not([aria-disabled="true"]) > svg:not(.option-check) {

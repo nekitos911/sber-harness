@@ -1066,7 +1066,8 @@ test('an independent OpenSpec verifier routes a semantic failure to the concrete
     const task = await waitFor(async () => (await s.state()).tasks.find((task) => task.review?.state === 'reviewing' && task.review.reviewerSessionId));
     const { reviewerSessionId, attempt, reviewerTurn } = task.review;
     await s.prompt(reviewerSessionId);
-    await waitFor(async () => (await s.session(reviewerSessionId)).turnCount >= reviewerTurn);
+    await waitFor(async () => (await s.session(reviewerSessionId)).cliModelTurn === reviewerTurn,
+      { what: 'provider model confirmation for this review attempt' });
     const approved = await s.tool(reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED', findings: [], summary: 'Reviewed', criteria: ids, reviewAttempt: attempt });
     assert.equal(approved.body.verificationPending, true, JSON.stringify(approved.body));
     const prepared = (await tool('workflow_begin_verify', {})).body;

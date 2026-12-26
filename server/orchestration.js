@@ -22,7 +22,7 @@ import { canRequestMcp, FULL_ACCESS_MODES, launchers, mcpSessionRole, resolveMcp
 import { nextMcpAssignment } from './mcp-assignment.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createToolGuidance } from './tool-guidance.js';
-import { GRADES, catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
+import { GRADES, baseId, catalogueHit, constrainedModels, gradeChoices, isModelGrade } from './models.js';
 import { runCheck, suggestCheck } from './checks.js';
 import { TESTS_REQUIRED, TESTS_SKIPPED, testCommand } from './check-policy.js';
 import { reviewForChanges, taskMethod } from './task-method.js';
@@ -36,7 +36,7 @@ import { candidateEvidence, incompatibleIntegrationAssertions, parentBaseline, r
 import { reviewDiff } from './review-diff.js';
 import { isPlainProject, plainFolderIdentity, plainFolderEvidence, plainChangedPaths, verifyPlainCheck, verifyPlainResult, assertPlainPaths } from './plain-folder-evidence.js';
 import { configuredTaskKey } from './task-intent.js';
-import { createNativeWorkflow, nativeLead, nativeWork } from './native-workflow.js';
+import { createNativeWorkflow, nativeLead, nativeWork, needsDifferentModel } from './native-workflow.js';
 import { documentationOnly, workflowContext, writeSddDocument } from './workflow-intent.js';
 import { createSddCycle, documentCycle } from './sdd-cycle.js';
 import { createSddProcedures } from './sdd-procedures.js';
@@ -3392,6 +3392,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     const workflow = nativeWork(worker) && native.state(worker);
     const completed = workflow?.review?.completed ?? [];
     const cross = workflow?.independentModel === true;
+    const differentModel = needsDifferentModel(workflow);
     const blind = cross || !!externalSdd;
     const strict = workflow?.method?.guidance?.risks?.includes('requested-cross-review') === true;
     const writer = worker.cliModel ?? null;
@@ -3400,6 +3401,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (cross && !model) fail(409, strict
       ? 'Кросс-ревью требует две подтверждённые семьи моделей, отличные от наблюдавшейся модели исполнителя'
       : 'Для кросс-ревью нужны две разные подтверждённые семьи моделей ревьюеров');
+    if (differentModel && (!writer || model && baseId(model) === baseId(writer))) {
+      fail(409, 'Для независимого ревью нужна подтверждённая модель автора и другая модель ревьюера');
+    }
     const reviewMode = executionPolicy(config, { caller: worker, agent,
       requested: profile?.meta.approvalMode === 'plan' ? 'plan' : rc.approvalMode });
     const inheritTools = !reviewMode.readOnly && FULL_ACCESS_MODES.includes(reviewMode.mode) &&
@@ -3444,7 +3448,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     } else {
       reviewer = await sessions.create({ kind: 'chat', agent, cwd: worker.cwd, role: 'reviewer', profile: profile ? rc.profile : null, parentId: worker.id, taskId: task.id, model,
         modelGrade: pick.grade,
-        ...(cross && writer ? { modelExcludedIds: [writer] } : {}),
+        ...(differentModel && writer ? { modelExcludedIds: [writer] } : {}),
         modelExcludedFamilies: [...new Set([...(strict ? [reviewModelFamily(writer)] : []),
           ...(cross ? completed.map(item => reviewModelFamily(item.model)) : [])].filter(Boolean))],
         adaptiveModel: !cross, approvalMode: mode, includeDirs: candidates.map((candidate) => candidate.cwd),
@@ -3543,6 +3547,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           const model = reviewer.cliModel ?? null;
           const launchModel = reviewer.modelSelection?.chosen ?? rv.requestedModel;
           const family = reviewModelFamily(model);
+          if (needsDifferentModel(native.state(worker)) && (!worker.cliModel || !model || reviewer.cliModelTurn !== reviewer.turnCount ||
+              baseId(worker.cliModel) === baseId(model))) {
+            fail(409, 'Для независимого ревью провайдер должен подтвердить модель, отличную от модели автора');
+          }
           if (native.state(worker)?.independentModel && (!rv.cross || !reviewer.blindReview || !model || reviewer.cliModelTurn !== reviewer.turnCount ||
             !launchModel || !catalogueHit([model], launchModel) || !family ||
             catalogueHit([worker.cliModel ?? worker.model], model) ||
@@ -6482,12 +6490,13 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           logTaskReport(task, c, a);
         }
         const ready = tasks.list({ ready: true }).filter((t) => !activeWorker(t) && !t.hidden);
-        const what = portRec ? ` the port of ${tasks.key(task)} to ${portRec.target}` : task ? ` task ${tasks.key(task)} "${task.title}" (${task.id})` : '';
+        const key = task && tasks.key(task);
+        const what = task ? [key, key !== task.id && task.id, portRec && 'перенос в ' + portRec.target].filter(Boolean).join(' · ') : c.title;
         const report = [
-          `Worker ${label(c)} finished${what} with status: ${status}.`,
-          `Summary: ${a.summary}`,
-          `Ready tasks: ${ready.length ? ready.map((t) => `${t.id} "${t.title}"`).join(', ') : 'none'}`,
-        ].join('\n');
+          `${what} · ${status === 'done' ? 'Исполнитель завершил работу' : 'Ошибка исполнителя'} (${c.id})`,
+          a.summary,
+          ready.length && `Готовы к запуску на доске: ${ready.length}. Список — task_list(ready: true, brief: true).`,
+        ].filter(Boolean).join('\n\n');
         if (task && !portRec && status === 'done' && c.role === 'worker' && checkTargets(task, c).some((t) => t.command)) {
           // the project's own check first (tests, lint): a failure goes back to the worker, a pass continues as below
           void trackBackgroundUpdate(() => runChecks(task, c, { summary: a.summary, report }))

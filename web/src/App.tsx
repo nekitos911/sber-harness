@@ -19,7 +19,6 @@ import { TooltipLayer } from './components/ui'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { FindBar } from './components/chat/FindBar'
 import { TabVisible } from './lib/live'
-import { ChatView } from './views/ChatView'
 import { useGitWatch } from './lib/git'
 import { useUnreadTitle } from './lib/notify'
 import { modKey } from './lib/keys'
@@ -36,6 +35,7 @@ const AgentsView = lazy(() => import('./views/AgentsView').then(m => ({ default:
 const InboxView = lazy(() => import('./views/InboxView').then(m => ({ default: m.InboxView })))
 const PrsView = lazy(() => import('./views/PrsView').then(m => ({ default: m.PrsView })))
 const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })))
+const ChatView = lazy(() => import('./views/ChatView').then(m => ({ default: m.ChatView })))
 const TerminalView = lazy(() => import('./views/TerminalView'))
 const BoardView = lazy(() => import('./views/BoardView').then((m) => ({ default: m.BoardView })))
 const FileView = lazy(() => import('./views/FileView'))
@@ -246,7 +246,7 @@ function SessionTab({ id, active }: { id: string; active: boolean }) {
   const kind = useStore((s) => s.sessions.find((x) => x.id === id)?.kind)
   if (!kind) return <Loading />
   if (kind === 'terminal') return <Suspense fallback={<Loading />}><TerminalView id={id} active={active} /></Suspense>
-  return <ChatView id={id} active={active} />
+  return <Suspense fallback={<Loading />}><ChatView id={id} active={active} /></Suspense>
 }
 
 function ConnectionBanner() {

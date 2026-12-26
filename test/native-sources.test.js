@@ -341,6 +341,35 @@ test('локальный Markdown с ревизией принимается т�
   assert.ok(result.sources.some(row => row.path === 'SDD.md' && row.status === 'read'));
 });
 
+test('OpenSpec from a tracker task requires opsx-verify even when the agent omits it', async t => {
+  const authority = { id: 'task', documentSources: [], sourceSnapshot: { status: 'read', digest: 'first' } };
+  const h = setup(t, { authority });
+  const file = h.put(h.cwd, 'openspec/changes/cache/tasks.md', '- [ ] Keep TTL');
+  await h.begin();
+  const prepared = await h.prepare([{ kind: 'sdd', path: file }], { verifyRequired: false });
+  assert.equal(h.flow.state(h.s).verifyProcedure, 'opsx-verify');
+  h.s.cliModel = 'Alpha-1';
+  await h.flow.beginReview(h.s);
+  await h.flow.acceptReview(h.s, prepared.requirements.map(r => r.id), () => ({ id: 'reviewer' }));
+  h.s.cliModel = 'Alpha-1-128k';
+  await assert.rejects(h.flow.beginVerify(h.s), /opsx-verify/);
+  assert.equal(h.s.nativeWorkflow.change, 'cache');
+  assert.equal(h.s.nativeWorkflow.verifyName, 'opsx-verify');
+  assert.equal(h.s.nativeWorkflow.missingResource, 'verify');
+});
+
+test('tracker default can be specialized on re-prepare but an explicit procedure stays pinned', async t => {
+  const h = setup(t, { authority: { id: 'task', documentSources: [], sourceSnapshot: { status: 'read', digest: 'first' } } });
+  const sources = [{ kind: 'sdd', path: h.put(h.cwd, 'openspec/changes/cache/tasks.md', '- [ ] Keep TTL') }];
+  await h.begin();
+  await h.prepare(sources);
+  h.flow.mark(h.s, 'blocked', 'Procedure unavailable');
+  await h.prepare(sources, { verifyProcedure: 'openspec-verify' });
+  assert.equal(h.flow.state(h.s).verifyProcedure, 'openspec-verify');
+  h.flow.mark(h.s, 'blocked', 'Procedure unavailable');
+  await assert.rejects(h.prepare(sources, { verifyProcedure: 'opsx-verify' }), { status: 409 });
+});
+
 test('обычный SDD во внешнем хранилище готовится без OpenSpec change', async (t) => {
   const h = setup(t, { storage: 'documentation' });
   const doc = h.put(path.join(h.temp, 'documentation'), 'design.md', '## Requirements\n1. Keep TTL\n');

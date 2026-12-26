@@ -170,11 +170,12 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
   const [retry, setRetry] = useState(0)
   const [details, setDetails] = useState<WorkflowDetails | null>(null)
   const [error, setError] = useState('')
-  const { phase, revision, required, verified, reason } = workflow
+  const { phase, revision, required, verified, reason, reviewProgress, change, verifyName } = workflow
   const sourceReceipt = useStore((state) => state.messages[sessionId]?.findLast((message) => message.tool?.name === 'workflow_read_source')?.id)
   useEffect(() => {
     if (!open) return
     let active = true
+    setDetails(null)
     setError('')
     api<WorkflowDetails>('GET', `/sessions/${encodeURIComponent(sessionId)}/workflow`)
       .then((result) => { if (active) setDetails(result) })
@@ -185,6 +186,18 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
   const issues = details?.issues?.filter((issue) => issue.state === 'open') ?? []
   return <>
     {reason && <p className="ov-stage-reason">{reason}</p>}
+    {(reviewProgress || change) && <div className="ov-checks" role="group" aria-label="Проверки результата">
+      {reviewProgress && <div>
+        {reviewProgress.models.length === reviewProgress.required ? <Check aria-label="Пройдено" role="img" /> : <Circle aria-hidden />}
+        <span>Ревью {reviewProgress.models.length} из {reviewProgress.required}</span>
+        <span className="muted">{reviewProgress.models.join(' · ') || (phase === 'reviewing' ? 'Идёт ревью' : 'Нет одобрений')}</span>
+      </div>}
+      {change && <div>
+        {workflow.trust === 'observed-verify' ? <Check aria-label="Пройдено" role="img" /> : <Circle aria-hidden />}
+        <span>{verifyName || 'OpenSpec verify'}</span>
+        <span className="muted">{workflow.missingResource === 'verify' ? 'Недоступна' : change}</span>
+      </div>}
+    </div>}
     {phase === 'blocked' && workflow.documentationAlternative?.kind === 'markdown' && <p className="ov-plan-row">
       <span>Можно продолжить в этом чате</span><code>{workflow.documentationAlternative.prompt}</code>
     </p>}
@@ -217,7 +230,7 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
       {details.mode && METHOD_MODE[details.mode] && <span>{METHOD_MODE[details.mode]}</span>}
       <span className="muted">Риск · {PROFILE_LABEL[workflow.profile]}</span>
       {workflow.trust && VERIFICATION_SOURCE[workflow.trust] && <span>{VERIFICATION_SOURCE[workflow.trust]}</span>}
-      {workflow.reviewRequired && <span>Независимое ревью включено</span>}
+      {workflow.reviewRequired && !reviewProgress && <span>Независимое ревью включено</span>}
       {details.change && <span>OpenSpec · <code>{details.change}</code></span>}
       {details.authority && <span className="muted">Источник задачи · {details.authority}</span>}
       {details.sources?.map((source) => {

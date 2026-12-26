@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { bindingTaskKey } from '../../../server/task-intent.js'
 import { Folder, FolderOpen, FolderPlus, Folders, GitBranch } from 'lucide-react'
 import { api, errorText, qs, tryApi } from '../api'
 import { closeDialog, showPanel, openWorktree, panelChatId, setState, toast, upsert, useFeature, useStore, type DialogRequest } from '../store'
@@ -818,7 +819,8 @@ function BindTaskDialog({ id }: { id: string }) {
   const [ref, setRef] = useState('')
   const [rename, setRename] = useState(true)
   const [busy, run] = useBusy()
-  const key = /[A-Z][A-Z0-9_]+-\d+/.exec(ref)?.[0] ?? null
+  const settings = useSettings()
+  const key = settings && bindingTaskKey(ref.trim(), settings.integrations?.tasks?.urlTemplate)
   return (
     <Modal
       title="Привязать задачу"
@@ -829,7 +831,7 @@ function BindTaskDialog({ id }: { id: string }) {
       onSubmit={() => run(async () => {
         const r = await tryApi<{ task: Task; renamed: string[]; worktrees: unknown[] }>('POST', `/sessions/${id}/task`, { ref: ref.trim(), rename })
         if (!r) return
-        toast(`Задача ${key} привязана${r.worktrees.length ? ` · рабочих деревьев: ${r.worktrees.length}` : ''}${r.renamed.length ? ` · ветка: ${r.renamed.join(', ')}` : ''}`, 'ok')
+        toast(`Задача ${r.task.externalId || r.task.id} привязана${r.worktrees.length ? ` · рабочих деревьев: ${r.worktrees.length}` : ''}${r.renamed.length ? ` · ветка: ${r.renamed.join(', ')}` : ''}`, 'ok')
         closeDialog()
       })}
     >
@@ -837,7 +839,7 @@ function BindTaskDialog({ id }: { id: string }) {
       <div className="field">
         <span>Задача</span>
         <input className="input" autoFocus aria-label="Ключ или ссылка на задачу" placeholder="PROJ-123 или ссылка на задачу" value={ref} onChange={(e) => setRef(e.target.value)} />
-        {ref.trim() && !key && <span className="field-error">Не вижу ключа задачи, например PROJ-123</span>}
+        {ref.trim() && !key && <span className="field-error">{settings ? 'Укажите один ключ или точную ссылку из настроенного трекера' : 'Загружаем настройки трекера…'}</span>}
       </div>
       <Checkbox checked={rename} onChange={setRename}>Переименовать ветку по правилу веток задач (feature/{key ?? 'КЛЮЧ'}), если она ещё не отправлена</Checkbox>
     </Modal>

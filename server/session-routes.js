@@ -7,7 +7,7 @@ import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs
 import { createTurnEditPager, transcriptTurnEditPreview, turnEditDiffReader } from './turn-edits.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
-import { exactTaskIntent, hasTaskLink } from './task-intent.js';
+import { bindingTaskKey, exactTaskIntent, hasTaskLink } from './task-intent.js';
 import { fullTaskCommand } from './work-routing.js';
 import { targetRequest, releaseContextReply } from './releases.js';
 import { importIssue } from './integrations/tasks.js';
@@ -457,9 +457,12 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     const s = sessions.get(params.id);
     if (s.kind !== 'chat' || s.virtual) fail(400, 'задачу можно привязать только к чату');
     const ref = body.ref.trim();
-    const key = ref.match(/[A-Z][A-Z0-9_]+-\d+/)?.[0] || fail(400, 'нужен ключ задачи (например PROJ-123) или ссылка на неё');
-    let task = db.tasks.find((t) => t.externalId === key) || null;
-    if (!task && config.integrations.tasks?.enabled) task = await importIssue({ config, mcp, tasks, ref }).catch(() => null);
+    const tracker = config.integrations.tasks;
+    const key = bindingTaskKey(ref, tracker?.urlTemplate) || fail(400, 'Укажите один ключ задачи (например PROJ-123) или точную ссылку на неё');
+    const matches = db.tasks.filter(t => t.externalId === key);
+    if (matches.length > 1) fail(409, 'Несколько карточек с этим ключом. Уточните привязку на доске.');
+    let task = matches[0];
+    if (!task && tracker?.enabled) task = await importIssue({ config, mcp, tasks, ref: tracker.urlTemplate ? key : ref }).catch(() => null);
     task ||= tasks.create({ title: key, externalId: key, ...(/^https?:\/\//.test(ref) ? { externalUrl: ref } : {}) }, 'user');
     return orch.bindTask(task, s, { rename: body.rename !== false });
   });

@@ -37,6 +37,11 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
         reply({});
       }
     } else if (method === 'session/prompt') {
+      if (snapshot.switchTo) {
+        sessions.set(params.sessionId, snapshot.switchTo);
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,
+          update: { sessionUpdate: 'current_model_update', modelId: snapshot.switchTo } } });
+      }
       const model = sessions.get(params.sessionId);
       if (!snapshot.models.includes(model)) {
         fail('Model is not present in the current backend catalogue');

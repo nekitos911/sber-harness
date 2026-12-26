@@ -53,6 +53,20 @@ async function setup(t, transport, { defaultId = undefined, configured = [], dis
   return { h, root, set, api, open, get, session, requests, prompt, info, refresh, done };
 }
 
+test('a provider model switch cannot silently change the next pinned prompt on warm ACP', async t => {
+  const f = await setup(t, 'acp');
+  f.set([old, bare], old, { switchTo: bare });
+  const { id } = await f.open({ model: old });
+  await f.prompt(id, 'first');
+  assert.equal((await f.done(id)).cliModel, bare);
+  f.set([old, bare], old);
+  await f.prompt(id, 'second');
+  await f.done(id, 2);
+  const prompts = f.requests().filter(row => row.method === 'session/prompt');
+  assert.equal(prompts.at(-1).pid, prompts[0].pid);
+  assert.equal(prompts.at(-1).model, old);
+});
+
 test('model identity prefers exact context variants and accepts only unambiguous legacy aliases', () => {
   assert.equal(catalogueHit([small, large], large), large);
   assert.equal(catalogueHit([small, large], 'Wide-70B'), null);

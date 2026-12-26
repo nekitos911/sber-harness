@@ -22,6 +22,22 @@ test('comparison followed by requested edits keeps multi-project execution avail
   for (const text of ['Compare the update policies', 'Compare both and do not update them',
     'Сравни проекты и не обновляй файлы', 'Compare add and update operations']) assert.ok(investigationRequest(text), text);
 });
+test('Авто сохраняет исследование на чтение при явном запрете правок в продолжении', () => {
+  for (const text of ['Сделай 2 задачи по сервисам, только чтение', 'Сделай отчёт для QA без правок',
+    'Сделай список для аналитика, не меняй файлы']) {
+    assert.equal(authorizesInvestigationEdit(text), false, text);
+  }
+});
+
+test('QA chat starter keeps pasted requirements read-only without restricting requested test files', () => {
+  const prompt = 'Составь тест-кейсы в чате без изменения файлов. Для каждого укажи шаги. Требования: ';
+  assert.ok(investigationRequest(prompt + 'Вход\nВосстановление пароля'));
+  assert.equal(prepareTextWorkflow({ text: prompt + 'Вход' }), null);
+  assert.equal(authorizesInvestigationEdit('Сделай тест-план без изменения файлов'), false);
+  assert.equal(investigationRequest('Подготовь тест-кейсы в test/plan.md'), false);
+  assert.equal(investigationRequest('Составь тест-кейсы в чате без правок кода. Затем сохрани их в docs/qa.md'), false);
+});
+
 test('one line of a composite request cannot decide the permissions of the whole turn', () => {
   assert.equal(investigationRequest('Compare the two APIs.\nThen fix the implementation.'), false);
   assert.equal(investigationRequest('Сравни контракты.\n\nВложения:\n1. example.yaml'), true);

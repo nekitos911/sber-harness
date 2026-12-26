@@ -6,6 +6,7 @@ import { expandHome } from './config.js';
 import { analystRequest } from './sdd-document-intent.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
 import { continuationTail, remainingWorkRequest } from './work-resume.js';
+import { batchAssignment, readOnlyInstruction } from './project-batch.js';
 import { attachmentBlock, outsideClipboard } from './clipboard-attachments.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -164,6 +165,7 @@ export function turnBriefIntent(text, { crossRepo } = {}) {
   if (remainingWorkRequest(clean)) return 'remaining';
   const request = clean.replace(/^(?:пожалуйста|please)[\s,]+/iu, '').replace(/^(?:#{1,6}\s+[^\n]+\n\s*)+/u, '');
   if (continuationTail(request) !== null && !/^доработа/u.test(request)) return 'remaining';
+  if (batchAssignment(clean, [])) return 'complex';
   const action = /^(?:исправь|почини|добавь|реализуй|сделай|обнови|доработай|выполни|посмотри|разберись|нужно|требуется|implement|fix|add|update)(?=$|[\s,.:!])/iu;
   if (!action.test(request) || /\?$/u.test(request)) return null;
   const dependencies = /(?:^|[^\p{L}])(?:dependencies|compatibility|contracts?|multiple (?:repositories|services)|зависимост[ьи]|совместимост[ьи]|смежн\p{L}*|контракт\p{L}*|нескольк\p{L}*\s+(?:репозитор\p{L}*|сервис\p{L}*))(?=$|[^\p{L}])/iu;
@@ -175,6 +177,8 @@ export function turnBriefIntent(text, { crossRepo } = {}) {
 
 export function investigationRequest(text) {
   const lead = outsideClipboard(text).replace(/\r\n/g, '\n').replace(attachmentBlock, '').trim().replace(/^пожалуйста[,\s]+/iu, '');
+  if (/^(?:составь|подготовь|напиши)\s+(?:тест[- ]кейсы|чек[- ]лист|тест[- ]план)(?=\s)/iu.test(lead) &&
+      readOnlyInstruction(lead.split(/[.!?;\n]/u, 1)[0])) return true;
   if (/[\r\n]/u.test(lead)) return false;
   if (!/^(?:investigate why|check whether|research why|compare|find where|найди[,\s]+где|проверь[,\s]+какие|сравни|разберись[,\s]+почему|проверь[,\s]+соответствует\s+ли)(?=\s)/iu.test(lead)) return false;
   // A pair of operation names in the object of "compare" is not a second instruction.
@@ -195,7 +199,7 @@ export function authorizesInvestigationEdit(text) {
   // continuation or the first sentence of a longer message is insufficient.
   const lead = outsideClipboard(text).replace(/\r\n/g, '\n').replace(attachmentBlock, '').trim()
     .replace(/^пожалуйста[,\s]+/iu, '').replace(/^(?:теперь|да)[,\s]+/iu, '');
-  if (/[\r\n?]|[.;!]\s+\p{L}/u.test(lead)) return false;
+  if (/[\r\n?]|[.;!]\s+\p{L}/u.test(lead) || readOnlyInstruction(lead)) return false;
   return !!textIntent(lead) ||
     /^(?:внеси\s+(?:правки|исправления|изменения)\s+в\s+код|поправь\s+код)(?=$|[\s.!])/iu.test(lead);
 }

@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { batchAssignment, batchPlanGap, batchGuidance } from '../server/project-batch.js';
-import { executionChoice } from '../server/workflow-intent.js';
+import { executionChoice, turnBriefIntent } from '../server/workflow-intent.js';
 import { createScheduler } from '../server/orchestration-plan.js';
 
 const projects = ['catalog-service', 'reports-service', 'third-service'].map((name, i) => ({ id: 'w' + i, name, isGit: true }));
@@ -24,6 +24,45 @@ test('an explicit work list selects a team without a second assessment or new pr
   assert.equal(batchPlanGap(batch, [a,b]), null);
   assert.equal(executionChoice(batchText, { batch, preference: 'solo' }).executionMode, 'solo');
   assert.equal(executionChoice(batchText, { batch, approvalMode: 'plan' }).executionMode, 'plan');
+});
+
+test('Авто учитывает сервисы после меток аналитика и QA и проверяет оба результата', () => {
+  const text = 'Подготовь материалы к релизу:\n1. Аналитик: catalog-service — уточни критерии\n2. QA: reports-service — составь тест-кейсы';
+  const batch = batchAssignment(text, [...projects, { id: 'other', name: 'qa' }]);
+  assert.deepEqual(batch, { count: 2, lines: [2, 3], workspaceIds: ['w0', 'w1'] });
+  assert.equal(turnBriefIntent(text), 'complex');
+  assert.equal(executionChoice(text, { batch }).executionMode, 'team');
+  const nodes = [{ workspaceId: 'w0', access: 'read', teamRole: 'analyst' },
+    { workspaceId: 'w1', access: 'read', teamRole: 'tester' }];
+  assert.match(batchPlanGap(batch, [nodes[0], nodes[0]]), /w1/);
+  assert.equal(batchPlanGap(batch, nodes), null);
+  const guidance = batchGuidance(batch, { global: 4, task: 3, checks: 1 });
+  assert.match(guidance, /analyst.*tester/);
+  assert.match(guidance, /access="read"/);
+  for (const options of [{ investigating: true }, { preference: 'solo' }, { approvalMode: 'plan' }]) {
+    const choice = executionChoice(text, { ...options, batch });
+    assert.equal(choice.executionMode, options.approvalMode ?? 'solo');
+    assert.equal(choice.batch, undefined);
+  }
+});
+
+test('Авто различает роль QA и имя проекта и сохраняет строки исходного сообщения', () => {
+  const workspaces = [...projects, { id: 'testing', name: 'qa' }];
+  const text = 'Подготовь материалы для сервисов catalog-service и reports-service, кроме third-service:' +
+    '\n```\nпример\n```\n- Аналитик — уточни требования\n- QA — составь сценарии';
+  assert.deepEqual(batchAssignment(text, workspaces), { count: 2, lines: [5, 6], workspaceIds: ['w0', 'w1'] });
+  const services = 'Обнови сервисы:\n- qa: обнови схему\n- reports-service: обнови клиент';
+  assert.deepEqual(batchAssignment(services, workspaces).workspaceIds, ['testing', 'w1']);
+});
+
+test('Авто не принимает упоминание ролей, пример или ограничение на чтение за поручение команде', () => {
+  const list = '\n- Аналитик: catalog-service — требования\n- QA: reports-service — проверки';
+  for (const text of ['Подготовь памятку для аналитика и QA', 'Подготовь пример:' + list,
+    'Подготовь материалы без агентов:' + list, 'Подготовь материалы:\n```' + list + '\n```',
+    'Подготовь материалы:\n- Аналитик: требования\n- Проверь сроки',
+    'Подготовь материалы для сервисов, только чтение:' + list, 'Подготовь 2 задачи без правок:' + list]) {
+    assert.equal(batchAssignment(text, projects), null, text);
+  }
 });
 
 test('batch recognition uses direct instructions and distinct destinations, not sample texts or validation checklists', () => {

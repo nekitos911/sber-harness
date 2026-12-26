@@ -1,7 +1,16 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { answerWaitLabel, changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary, STATE_LABEL } from './sessionState.ts'
+import { answerWaitLabel, changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary, STATE_LABEL, workflowStage } from './sessionState.ts'
+
+test('review does not imply final verification or override outstanding issues', () => {
+  const workflow = { phase: 'implementing', profile: 'STRICT', required: 3, verified: 0, revision: 1, reviewRequired: true } as const
+  const reviewProgress = { required: 2, models: ['A'] }
+  assert.equal(workflowStage({ ...workflow, reviewProgress }), 'Реализация')
+  reviewProgress.models.push('B')
+  assert.equal(workflowStage({ ...workflow, reviewProgress }), 'Ревью пройдено · ожидается проверка')
+  assert.equal(workflowStage({ ...workflow, reviewProgress, openIssues: 1 }), 'Исправление замечаний')
+})
 
 test('only an active coordination question pauses the worker in chat', () => {
   const waiting = { waitingFor: 'answer', waitingForCoordinator: true } as const

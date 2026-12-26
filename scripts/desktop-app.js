@@ -119,8 +119,9 @@ export async function serve({ root, argv = [], electron, env = process.env }) {
   app.setPath('userData', profile);
   if (!app.requestSingleInstanceLock()) { app.quit(); return; }
   if (env.HARNESS_ELECTRON_DEBUG) app.commandLine.appendSwitch('remote-debugging-port', String(env.HARNESS_ELECTRON_DEBUG));
-  let lifecycle, pending = 0;
-  app.on('second-instance', () => { if (lifecycle) lifecycle.open(undefined, true); else pending++; });
+  // The initial open covers all launches while Electron and the Runtime are starting.
+  let lifecycle;
+  app.on('second-instance', () => lifecycle?.open());
   await app.whenReady();
   const icon = await appIcon(root);
   if (icon && app.dock) app.dock.setIcon(icon);
@@ -130,7 +131,6 @@ export async function serve({ root, argv = [], electron, env = process.env }) {
     if (!runtime?.ready) throw new Error('Сервер не подтвердил готовность.');
     lifecycle = desktopLifecycle({ api, runtime, icon, show: () => showWindow(BrowserWindow, shell, runtime.url, { preload: path.join(root, 'scripts', 'desktop-preload.js'), icon, dialog }) });
     lifecycle.open();
-    while (pending-- > 0) lifecycle.open(undefined, true);
     app.on('activate', () => lifecycle.open());
     if (app.dock) app.focus({ steal: true });
   } catch (e) {

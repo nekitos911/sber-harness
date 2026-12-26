@@ -97,6 +97,7 @@ test('chat session: two turns resume the same CLI session; crash shows stderr', 
 });
 
 test('coordinator spawns a worker; worker_done moves the task to review and wakes the parent', async () => {
+  const unrelated = (await h.api('POST', '/api/tasks', { title: 'Unrelated board item', status: 'todo' })).body;
   const coord = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', role: 'coordinator', cwd: repo, prompt: '#spawn do X #done' })).body;
   const worker = await waitFor(async () => (await state()).sessions.find((s) => s.parentId === coord.id), { what: 'worker session' });
   assert.equal(worker.role, 'worker');
@@ -106,7 +107,10 @@ test('coordinator spawns a worker; worker_done moves the task to review and wake
   assert.equal(task.assigneeSessionId, worker.id);
   assert.ok(task.log.some((l) => l.type === 'agent_done' && l.text === 'Агент закончил' && l.data.summary));
   const delivered = await waitFor(async () => (await messages(coord.id)).find((m) => m.kind === 'user' && m.from === worker.id), { what: 'delivery to parent' });
-  assert.match(delivered.text, /^Worker .*finished task/s);
+  assert.ok(delivered.text.startsWith(task.id + ' · Исполнитель завершил работу'));
+  assert.match(delivered.text, /task_list\(ready: true, brief: true\)/);
+  assert.doesNotMatch(delivered.text, /Unrelated board item/);
+  await h.api('PATCH', '/api/tasks/' + unrelated.id, { status: 'done' });
   assert.equal(delivered.agentMessage.kind, 'report');
   assert.equal(delivered.agentMessage.priority, 'normal');
   assert.ok((await state()).notifications.some((n) => n.kind === 'done' && n.sessionId === worker.id));

@@ -317,7 +317,7 @@ test('assigned blind reviewers and installed verifiers read the historical SDD f
   function enter(actor) {
     actor.turnCount++;
     Object.assign(actor, { status: 'running', externalSessionId: 'provider-' + actor.id,
-      cliModel: 'Review-Fixture', cliModelTurn: actor.turnCount, mcpLease: { id: 'lease-' + actor.id } });
+      cliModel: actor.parentId ? 'Review-Fixture' : 'Writer-Fixture', cliModelTurn: actor.turnCount, mcpLease: { id: 'lease-' + actor.id } });
     activeLeases.set(actor.id, actor.mcpLease);
     return actor;
   }

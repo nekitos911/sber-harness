@@ -115,6 +115,8 @@ const WORKFLOW_PHASE: Record<Workflow['phase'], string> = {
 }
 
 export function workflowStage(workflow: Workflow) {
+  if (workflow.phase === 'implementing' && !workflow.openIssues && workflow.reviewProgress &&
+    workflow.reviewProgress.models.length === workflow.reviewProgress.required) return 'Ревью пройдено · ожидается проверка'
   return workflow.phase === 'implementing' && workflow.openIssues ? 'Исправление замечаний' : WORKFLOW_PHASE[workflow.phase]
 }
 

@@ -15,6 +15,9 @@ test('--demo seeds repositories (projects folder, bare origin), workspaces and t
   const dataDir = path.join(root, 'data demo');
   const configFile = path.join(root, 'harness.config.json');
   fs.copyFileSync(path.join(CODE_ROOT, 'harness.config.json'), configFile);
+  const local = path.join(root, 'harness.config.local.json');
+  const profile = JSON.stringify({ agents: { mock: { approvalMode: 'plan' } } });
+  fs.writeFileSync(local, profile);
   const start = () => startServer({ demo: true, dataDir, configFile, port: 0 });
   let srv = await start();
   const api = (method, p, body) => fetch(srv.url + p, { method, headers: { 'x-harness-token': srv.token, 'content-type': 'application/json' }, body: body && JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
@@ -22,6 +25,9 @@ test('--demo seeds repositories (projects folder, bare origin), workspaces and t
     const st = (await api('GET', '/api/state')).body;
     assert.equal(st.demo, true);
     assert.ok(st.features.includes('demo'));
+    assert.notEqual((await api('GET', '/api/settings')).body.agents.mock.approvalMode, 'plan');
+    assert.equal((await api('PUT', '/api/settings', { agents: { mock: { approvalMode: 'default' } } })).status, 200);
+    assert.equal(fs.readFileSync(local, 'utf8'), profile);
     assert.deepEqual(st.workspaces.filter((w) => !w.kind).map((w) => w.name).sort(), ['demo-service', 'ledger-service']);
     assert.equal(st.tasks.length, 5);
     const hotfix = st.tasks.find((t) => t.title.startsWith('Хотфикс'));
@@ -76,6 +82,7 @@ test('--demo seeds repositories (projects folder, bare origin), workspaces and t
   try {
     const st = (await api('GET', '/api/state')).body;
     assert.equal(st.tasks.filter((t) => !t.source).length, 5, 'local demo tasks are not seeded twice');
+    assert.equal((await api('GET', '/api/settings')).body.agents.mock.approvalMode, 'default');
     assert.equal(st.workspaces.filter((w) => !w.kind).length, 2);
     assert.equal(gitIn(path.join(dataDir, 'projects', 'demo-service'), 'rev-list', '--all', '--count'), commits);
   } finally {

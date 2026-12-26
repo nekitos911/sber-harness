@@ -108,11 +108,26 @@ export function configuredTaskKey(ref, template) {
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) return null;
     const configured = template?.includes('{key}') && template.split('{key}');
     if (configured?.length !== 2) return null;
-    const comparable = configured[1] ? ref : ref.replace(/[?#].*$/, '');
+    const comparable = configured[1] || /[?#]/.test(configured[0]) ? ref : ref.replace(/[?#].*$/, '');
     if (!comparable.startsWith(configured[0]) || !comparable.endsWith(configured[1])) return null;
     const key = comparable.slice(configured[0].length, comparable.length - configured[1].length);
     return TASK_KEY.test(key) ? key : null;
   } catch { return null; }
+}
+
+export function bindingTaskKey(ref, template) {
+  const externalKey = /^[A-Z][A-Z0-9_]+-\d+$/u;
+  if (externalKey.test(ref)) return ref;
+  if (!/^https?:\/\/[^\s<>()"`«»]+$/iu.test(ref)) return null;
+  if (template) {
+    const key = configuredTaskKey(ref, template);
+    return externalKey.test(key) ? key : null;
+  }
+  // Manual binding without a template also accepts a single key at the end of the URL path.
+  const url = URL.parse(ref);
+  if (!url || url.username || url.password || ref.match(/[A-Z][A-Z0-9_]+-\d+/g)?.length !== 1) return null;
+  const key = url.pathname.replace(/\/$/, '').split('/').pop();
+  return externalKey.test(key) ? key : null;
 }
 
 function trackerTaskKey(ref, template) {

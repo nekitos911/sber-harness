@@ -37,17 +37,4 @@ if ! node_ok; then
   node_ok || fail "Не найден Node.js 22 или новее — без него харнес не запустить: https://nodejs.org"
 fi
 
-# a half-finished install (no node_modules/.bin, an Electron package without its files) is put right here
-node scripts/ensure-bin.js
-# and what is really absent is installed: `npm install` is cheap when almost everything is already in place
-if [ ! -x "node_modules/.bin/vite" ] || ! node -e "require('electron')" >/dev/null 2>&1; then
-  echo "Ставлю зависимости проекта…"
-  npm install --no-audit --no-fund || fail "Не удалось установить зависимости (npm install)."
-  # npm keeps an installed package as it is: an Electron binary an earlier download lost is fetched here
-  node -e "require('electron')" >/dev/null 2>&1 || node node_modules/electron/install.js || fail "Не удалось скачать Electron."
-fi
-if [ ! -f "web/dist/index.html" ]; then
-  echo "Собираю интерфейс…"
-  npm run build || fail "Не удалось собрать интерфейс (npm run build)."
-fi
 exec node scripts/desktop.js --ui "$@"

@@ -325,7 +325,7 @@ test('режим сна общий для окон, зависит от акти
   assert.equal(fs.readFileSync(prefs, 'utf8'), '{');
 });
 
-test('a reopened desktop accepts a slow authenticated health response from the running Runtime', async t => {
+test('повторные запуски до ready, при медленном ответе Runtime и после сворачивания используют одно окно профиля', async t => {
   const dir = tmp('desktop-reopen-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const dataDir = path.join(dir, 'data');
@@ -340,25 +340,43 @@ test('a reopened desktop accepts a slow authenticated health response from the r
     const request = new URL(url);
     assert.equal(request.origin, runtime.url);
     assert.equal(request.pathname, '/api/health');
+    app.emit('second-instance');
     await sleep(1300, undefined, { signal });
     return Response.json({ ...runtime, ok: true, proof: runtimeProof(token, request.searchParams.get('challenge'), runtime) });
   });
-  const errors = [], loaded = [];
+  const errors = [], loaded = [], windows = [], actions = [];
+  const profile = path.join(dir, 'profile');
   const app = Object.assign(new EventEmitter(), {
-    setName() {}, setAppUserModelId() {}, setPath() {}, requestSingleInstanceLock: () => true,
-    whenReady: async () => {}, quit() {},
+    setName() {}, setAppUserModelId() {}, setPath(name, value) { assert.deepEqual([name, value], ['userData', profile]); },
+    requestSingleInstanceLock: () => true,
+    async whenReady() {
+      app.emit('second-instance');
+      app.emit('second-instance');
+      assert.equal(windows.length, 0);
+    },
+    quit() {},
   });
   class BrowserWindow extends EventEmitter {
-    static getAllWindows() { return []; }
-    webContents = Object.assign(new EventEmitter(), { ipc: { on() {}, handle() {} }, setWindowOpenHandler() {} });
+    constructor() { super(); windows.push(this); }
+    static getAllWindows() { return windows; }
+    webContents = Object.assign(new EventEmitter(), { ipc: { on() {}, handle() {} }, setWindowOpenHandler() {}, isDestroyed: () => false, send() {} });
     async loadURL(url) { loaded.push(url); }
-    isMinimized() { return false; }
-    show() {}
-    focus() {}
+    isMinimized() { return this.minimized; }
+    restore() { this.minimized = false; actions.push('restore'); }
+    show() { actions.push('show'); }
+    focus() { actions.push('focus'); }
   }
-  await serve({ root: CODE_ROOT, env: { HARNESS_CONFIG: configFile, HARNESS_ELECTRON_PROFILE: path.join(dir, 'profile') },
+  await serve({ root: CODE_ROOT, env: { HARNESS_CONFIG: configFile, HARNESS_ELECTRON_PROFILE: profile },
     electron: { app, BrowserWindow, dialog: { showErrorBox: (_, detail) => errors.push(detail) } } });
   assert.deepEqual(errors, []);
+  assert.equal(windows.length, 1);
+  assert.deepEqual(actions, ['show', 'focus']);
+  windows[0].minimized = true;
+  actions.length = 0;
+  app.emit('second-instance');
+  app.emit('second-instance');
+  assert.equal(windows.length, 1);
+  assert.deepEqual(actions, ['restore', 'show', 'focus', 'show', 'focus']);
   assert.deepEqual(loaded, [runtime.url]);
 });
 

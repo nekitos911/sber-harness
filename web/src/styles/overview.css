@@ -73,6 +73,11 @@
 .ov-plan .disclosure-toggle { flex-wrap: wrap; text-align: left; min-height: 32px; height: auto; }
 .ov-stage { margin: 8px 0 2px; font-size: 15px; font-weight: 650; }
 .ov-stage-reason { margin: 4px 0 8px; color: var(--ink-2); overflow-wrap: anywhere; }
+.ov-checks { display: grid; gap: 6px; margin-block: 8px; font-size: var(--fs-sm); }
+.ov-checks > div { display: grid; grid-template-columns: 14px minmax(0, 1fr) minmax(0, 1fr); align-items: baseline; gap: 6px; overflow-wrap: anywhere; }
+.ov-checks svg { width: 14px; height: 14px; align-self: start; margin-top: 2px; color: var(--ink-3); }
+.ov-checks svg[role="img"] { color: var(--lamp-done); }
+.ov-checks .muted { text-align: end; }
 .ov-plan-row { display: grid; gap: 2px; min-width: 0; padding: 5px 12px 6px 24px; overflow-wrap: anywhere; }
 .ov-plan-row .link-file { text-align: left; justify-self: start; min-height: 26px; overflow-wrap: anywhere; }
 .ov-requirement { display: grid; grid-template-columns: 13px minmax(0, 1fr); align-items: start; gap: 6px; margin-inline-start: 18px; padding: 3px 4px; overflow-wrap: anywhere; }

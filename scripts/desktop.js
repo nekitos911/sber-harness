@@ -2,7 +2,7 @@
 // The harness and its agents run under Node (node:sqlite, node-pty), so Electron must not own them: from a terminal
 // this entry point opens the window; inside Electron, with the desktop marker, it shows the same window in this process.
 // Without `--ui` it runs the server itself, which is also how the window's own server starts.
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -23,7 +23,7 @@ export const nodeCommand = (env = process.env) => /[\\/]electron(\.exe)?$/i.test
 /** The window hands its flags to the same entry, so `npm run desktop -- --demo` stays an offline demo. */
 export function npmArgs(script, flag, argv, scripts = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).scripts || {}, entry = 'scripts/desktop.js') {
   const words = (scripts[script] || '').split(/\s+/).filter(Boolean);
-  // `npm run desktop` is `[node, scripts/ensure-bin.js, &&, node, scripts/desktop.js, --ui]`: start after its entry point
+  // Start after the entry point even if a local script also runs a preparation step.
   const at = words.findIndex((w) => w.replace(/\\/g, '/').endsWith(entry));
   if (at < 0) return []; // another script runs another entry: neither the marker nor this script's flags belong to it
   const flags = words.slice(at + 1).filter(w => w.startsWith('-') && !argv.includes(w));
@@ -98,6 +98,34 @@ export function electronBinary(root = ROOT, requireFrom, inside = isElectron()) 
   const load = typeof requireFrom === 'function' ? requireFrom : createRequire(resolve(root, 'package.json'));
   const loaded = load(resolve(entry));
   return typeof loaded === 'string' ? loaded : join(dirname(entry), 'dist', readFileSync(join(dirname(entry), 'path.txt'), 'utf8'));
+}
+
+// Installation and build output belong to the checkout, even across different data directories.
+export async function prepareDesktopFiles(root) {
+  const { withLaunchLock } = await import('./launch-lock.js');
+  const { ensureBin } = await import('./ensure-bin.js');
+  return withLaunchLock(root, () => {
+    const options = { cwd: root, windowsHide: true, stdio: 'inherit' };
+    const vite = join(root, 'node_modules', 'vite', 'bin', 'vite.js');
+    const electron = join(root, 'node_modules', 'electron');
+    ensureBin(root);
+    if (!existsSync(vite) || !existsSync(join(electron, 'package.json')) || !existsSync(join(electron, 'index.js'))) {
+      console.log('Устанавливаю зависимости проекта…');
+      execSync('npm install --no-audit --no-fund', options);
+      ensureBin(root);
+    }
+    // Loading Electron can itself download its binary. Keep it inside the lock.
+    const load = createRequire(join(root, 'package.json'));
+    try { load(electron); }
+    catch {
+      execFileSync(process.execPath, [join(electron, 'install.js')], options);
+      load(electron);
+    }
+    if (!existsSync(join(root, 'web', 'dist', 'index.html'))) {
+      console.log('Собираю интерфейс…');
+      execFileSync(process.execPath, [vite, 'build', '--mode', 'desktop'], options);
+    }
+  });
 }
 
 export async function prepareDesktopRuntime(root, argv, env = process.env) {
@@ -179,4 +207,7 @@ async function runServer(argv) {
 
 // a plain `node scripts/desktop.js …`. Inside Electron this file is never an entry: the window gets desktop-window.cjs,
 // which Electron can load as an ordinary CommonJS app.
-if (process.argv[1] && !isElectron() && realpathSync(process.argv[1]) === realpathSync(SELF)) await runDesktop();
+if (process.argv[1] && !isElectron() && realpathSync(process.argv[1]) === realpathSync(SELF)) {
+  if (process.argv.includes('--ui') && !process.argv.some(arg => INSPECT_FLAGS.includes(arg))) await prepareDesktopFiles(ROOT);
+  await runDesktop();
+}

@@ -35,38 +35,8 @@ goto :prepare
 node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)" >nul 2>nul
 if errorlevel 1 goto :node-missing
 
-rem repairs what a killed install leaves behind: node_modules\.bin, the Electron package, a half-downloaded binary
-node scripts\ensure-bin.js
-if not exist "node_modules\.bin\vite.cmd" goto :install
-node -e "require('electron')" >nul 2>nul
-if errorlevel 1 goto :install
-goto :build
-
-:install
-echo Ставлю зависимости...
-call npm install --no-audit --no-fund
-if errorlevel 1 goto :error
-rem npm keeps an installed package as it is: an Electron binary an earlier download lost is fetched here
-node -e "require('electron')" >nul 2>nul
-if errorlevel 1 node node_modules\electron\install.js
-if errorlevel 1 goto :error
-
-:build
-if exist "web\dist\index.html" goto :desktop
-echo Собираю интерфейс...
-node scripts\ensure-bin.js
-if exist "node_modules\.bin\vite.cmd" goto :vite
-rem npm's `vite build` needs the shim npm itself puts in .bin, so the build is asked of npm in that case
-call npm run build
-if errorlevel 1 goto :error
-goto :desktop
-
-:vite
-call "node_modules\.bin\vite.cmd" build
-if errorlevel 1 goto :error
-
-:desktop
 node scripts\desktop.js --ui %*
+if errorlevel 1 goto :error
 exit /b %errorlevel%
 
 :node-missing

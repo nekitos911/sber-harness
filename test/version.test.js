@@ -13,6 +13,13 @@ test('bump: patch +1, a missing part counts as 0', () => {
   assert.equal(bump('2.4'), '2.4.1');
 });
 
+test('release manifest and both lockfile versions agree for live installation', () => {
+  const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
+  assert.equal(lock.version, manifest.version);
+  assert.equal(lock.packages[''].version, manifest.version);
+});
+
 test('appVersion: the build stamp wins over package.json; without one only the version is known', () => {
   const root = tmpDir('харнесс версия ');
   try {

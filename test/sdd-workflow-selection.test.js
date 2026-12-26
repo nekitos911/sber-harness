@@ -18,6 +18,22 @@ function fixture(t) {
   return { options, write };
 }
 
+test('GigaCode exposes all twelve hyphenated OPSX commands and prefers them to nested aliases', t => {
+  const { options, write } = fixture(t);
+  const stages = ['update', 'verify', 'sync', 'propose', 'onboard', 'new', 'ff', 'explore', 'continue', 'bulk-archive', 'archive', 'apply'];
+  for (const stage of stages) write('.gigacode/commands/opsx-' + stage + '.md');
+  for (const stage of ['verify', 'apply']) write('.gigacode/commands/opsx/' + stage + '.md');
+  const { resources, catalog } = discoverSddWorkflows({ ...options, includeCatalog: true });
+  for (const stage of stages) {
+    const name = 'opsx-' + stage;
+    const command = catalog.find(entry => entry.stage === stage && entry.name === name);
+    assert.equal(readSddWorkflow(command)?.invocation.command, '/' + name);
+  }
+  assert.equal(resources.apply.name, 'opsx-apply');
+  assert.equal(resources.verify.name, 'opsx-verify');
+  assert.equal(resources.validate, null);
+});
+
 test('catalog entries retain their read checks without exposing instruction bodies or enabling lifecycle actions', t => {
   const { options, write } = fixture(t);
   write('.agents/skills/openspec-propose/SKILL.md');

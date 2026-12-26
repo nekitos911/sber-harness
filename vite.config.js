@@ -27,12 +27,19 @@ const versionStamp = (mode) => {
       return [{ tag: 'meta', attrs: { name: 'harness-ui-version', content: buildVersion() }, injectTo: 'head' }]
     },
     closeBundle() {
-      if (mode !== 'production') return // dev keeps the version: a rebuild on save would bump it on every word
-      const pkg = readPackage()
-      pkg.version = buildVersion()
-      fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`)
-      fs.writeFileSync(path.join(webRoot, 'dist', 'build.json'), JSON.stringify({ version: pkg.version, builtAt: new Date().toISOString() }, null, 2))
-      console.log(`версия ${pkg.version}`)
+      if (mode !== 'production' && mode !== 'desktop') return
+      const version = buildVersion()
+      if (mode === 'production') {
+        const lockFile = new URL('./package-lock.json', import.meta.url)
+        if (fs.existsSync(lockFile)) {
+          const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8'))
+          lock.version = lock.packages[''].version = version
+          fs.writeFileSync(lockFile, `${JSON.stringify(lock, null, 2)}\n`)
+        }
+        fs.writeFileSync(file, `${JSON.stringify({ ...readPackage(), version }, null, 2)}\n`)
+      }
+      fs.writeFileSync(path.join(webRoot, 'dist', 'build.json'), JSON.stringify({ version, builtAt: new Date().toISOString() }, null, 2))
+      console.log(`версия ${version}`)
     },
   }
 }

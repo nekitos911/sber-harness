@@ -2,9 +2,14 @@ import { resumeTerms } from './work-resume.js';
 
 // A candidate is a pointer for inspection. Never forward a user message based on word overlap.
 export function assignmentHint(text, candidates, revision) {
+  const addressed = revision != null && /^\s*(?:узел|(?:уточнение\s+)?для\s+узла|node)\s+([a-z0-9_-]{1,48})\s*:/iu.exec(text)?.[1];
   const terms = resumeTerms(text);
   const hits = [];
   for (const { id, key, task, goal, node } of candidates) {
+    if (addressed) {
+      if (node === addressed) hits.push({ id, node, score: 100 });
+      continue;
+    }
     const exact = [id, key, task].some(value => value && terms.has(String(value).toLowerCase()));
     const words = resumeTerms(goal, 40);
     let common = 0;

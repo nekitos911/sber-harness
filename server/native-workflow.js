@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './config.js';
+import { baseId } from './models.js';
 import { MAX_TEXT, resolveInside } from './fs.js';
 import { git, isService, lineStats, resolveCommit, status as gitStatus } from './git.js';
 import { applyObservedFindings, applyObservedResolutions, attemptToolMessages, candidateEvidence, installedVerificationOutcome, isOpenSpecValidate, makeEvidenceProbe, openVerificationIssues, outcomeOfProbes, unboundNegativeResults, updateVerificationIssues } from './orchestration-evidence.js';
@@ -31,6 +32,7 @@ const conflictPrefix = 'Противоречие между требования
 const clarificationDigest = (text) => sha(text.trim().replace(/\s+/gu, ' '));
 
 export const nativeWork = (session) => session?.workflow?.harness === true;
+export const needsDifferentModel = record => !!(record?.independentModel || record?.change || record?.method?.guidance?.mode === 'sdd');
 export const nativeLead = (session) => nativeWork(session) && (!!session.atRoot || session.role === 'coordinator');
 
 export function createNativeWorkflow({ store, sessions, config, workspaces, taskFor, refreshTask, checkFor, recordCheck, planFor = () => null, planNodeFor = () => null, childrenFor }) {
@@ -75,7 +77,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   const reviewPolicy = (s, record, count = record.reviewCount) => sha(JSON.stringify([
     record.revision, sessionScope(s), record.preparedScope, record.authorityProof, sourceProof(record.sources), record.requirementKeys,
     record.profile, count, record.independentModel === true, record.method?.guidance?.risks ?? [],
-    ...(record.independentModel ? [s.cliModel ?? s.model] : []),
+    ...(needsDifferentModel(record) ? [baseId(s.cliModel ?? s.model ?? '')] : []),
   ]));
   const authorityProof = (task) => task ? sha(JSON.stringify([task.id, task.title, task.description, task.workspaceId, task.targets,
     task.sourceSnapshot?.authorityDigest ?? task.sourceSnapshot?.digest ?? null])) : null;
@@ -173,10 +175,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   const publish = (s, record) => {
     const previous = v(s);
     state[s.id] = record;
+    const review = record.review;
+    const reports = review && review.revision === record.revision && review.candidate?.fingerprint === record.methodFingerprint
+      && review.policy === reviewPolicy(s, record) ? review.completed : [];
+    const verify = record.verification?.procedures?.find(p => p.stage === 'verify');
     const nativeWorkflow = {
       phase: record.phase, profile: record.profile, revision: record.revision, required: record.requirements.length,
       methodRevision: record.methodRevision ?? 0,
       verified: record.verification?.passed ? record.verification.items.length : 0, openIssues: openVerificationIssues(record).length, reviewRequired: record.reviewRequired === true,
+      ...(record.reviewCount && !nativeLead(s) ? { reviewProgress: { required: record.reviewCount,
+        models: reports.map(item => item.model).filter(Boolean) } } : {}),
+      ...(record.change ? { change: record.change, verifyName: verify?.name ?? record.verifyProcedure } : {}),
       ...(record.verification?.passed ? { trust: record.verification.trust } : {}),
       ...(record.warning ? { warning: record.warning } : {}),
       ...(record.reason ? { reason: record.reason } : {}), ...(record.missingResource ? { missingResource: record.missingResource } : {}),
@@ -986,7 +995,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         ...(previous?.goalConditions ? { goalConditions: previous.goalConditions } : {}),
         ...(previous?.coverage ? { coverage: previous.coverage } : {}),
         ...(previous?.workScope && !requirements.length && !answered ? { workScope: previous.workScope } : {}),
-        ...(previous?.verifyProcedure ? { verifyProcedure: previous.verifyProcedure } : {}),
+        ...(previous?.verifyProcedure && !previous.defaultVerify ? { verifyProcedure: previous.verifyProcedure } : {}),
         ...(previous?.verifyRequired ? { verifyRequired: true } : {}),
         ...(previous?.validateProcedure ? { validateProcedure: previous.validateProcedure } : {}),
         ...(previous?.validateRequired ? { validateRequired: true } : {}),
@@ -1312,13 +1321,14 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (verifyNames.size) requestedVerify = verifyNames;
         if (validateNames.size) requestedValidate = validateNames;
       }
-      const selectedNames = new Set([...(requestedVerify.size ? requestedVerify : [record.verifyProcedure]), args.verifyProcedure].filter(value => value != null));
+      const selectedNames = new Set([...(requestedVerify.size || record.defaultVerify ? requestedVerify : [record.verifyProcedure]), args.verifyProcedure].filter(value => value != null));
       const validations = new Set([...(requestedValidate.size ? requestedValidate : [record.validateProcedure]), args.validateProcedure].filter(value => value != null));
       if ([...selectedNames].some((name) => typeof name !== 'string' || !/^(?:opsx[-:]verify|openspec[-:]verify(?:-change)?)$/.test(name))) {
         fail(400, 'Укажите точное имя процедуры OpenSpec verify');
       }
       if (selectedNames.size > 1) fail(409, 'Уточните, какая процедура OpenSpec verify обязательна');
-      const [verifyProcedure] = selectedNames;
+      const defaultVerify = !selectedNames.size && !!change && !!(authority?.sourceSnapshot || s.workflow.taskSnapshot);
+      const [verifyProcedure = defaultVerify ? 'opsx-verify' : undefined] = selectedNames;
       if ([...validations].some(name => typeof name !== 'string' || !/^(?:opsx[-:]validate|openspec[-:]validate-change)$/.test(name))) {
         fail(400, 'Укажите точное имя процедуры OpenSpec validate');
       }
@@ -1380,7 +1390,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
       const next = { ...record, liveReprepare: undefined, goalConditions, ...(coverage ? { coverage } : {}), ...(workScope && { workScope }),
         ...(retiringInTurn ? { revision: record.revision + 1, review: null } : {}),
-        change, changeDirectory, wholeChange, externalSdd, automaticVerify, verifyRequired, verifyProcedure, validateRequired, validateProcedure, phase: 'implementing',
+        change, changeDirectory, wholeChange, externalSdd, automaticVerify, verifyRequired, verifyProcedure, defaultVerify, validateRequired, validateProcedure, phase: 'implementing',
         reason: undefined, warning: undefined, missingResource: undefined, profile, method,
         risks: method.guidance.risks, methodPaths: paths, pendingVersions, reviewAmbiguous: args.obvious === false,
         methodFingerprint: method.reviewCount ? undefined : record.baseline?.fingerprint,

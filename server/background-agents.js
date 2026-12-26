@@ -71,7 +71,7 @@ export function backgroundResult(file, { quietMs = QUIET_MS, now = Date.now() } 
     try {
       ev = JSON.parse(lines[i]);
     } catch {
-      continue;
+      return null; // A partial step after the text may still become a tool call or an error.
     }
     if (ev?.type !== 'assistant') return null; // the last step is a tool's answer or the person's: still at work
     const parts = Array.isArray(ev.message?.parts) ? ev.message.parts : Array.isArray(ev.message?.content) ? ev.message.content : [];

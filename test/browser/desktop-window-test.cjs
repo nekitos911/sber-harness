@@ -50,9 +50,20 @@ async function until(fn, what) {
     return samples.sort((a, b) => a - b)[2];
   };
   if (phase === 'first') {
+    assert.equal(windows().length, 1);
+    win.minimize();
+    await until(() => win.isMinimized(), 'minimized window');
+    app.emit('second-instance');
+    await until(() => win.isVisible() && !win.isMinimized(), 'restored window');
+    assert.equal(windows().length, 1);
+    assert.equal(windows()[0], win);
+    assert.equal(await js('window.harnessDesktop.newWindow()'), true);
+    assert.equal(windows().length, 2);
+    const extra = windows().find(w => w !== win);
+    await until(() => extra.webContents.executeJavaScript('!!document.querySelector(".app")').catch(() => false), 'explicit second window');
     app.emit('second-instance');
     assert.equal(windows().length, 2);
-    windows()[1].close();
+    extra.close();
     await until(() => windows().length === 1, 'one window');
     const before = metrics().map(p => p.memory.workingSetSize);
     const last = windows()[0];

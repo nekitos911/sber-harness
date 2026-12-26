@@ -1,6 +1,6 @@
 {
   "name": "sber-harness",
-  "version": "0.1.99",
+  "version": "0.1.100",
   "private": true,
   "description": "Local UI harness for coding agents (GigaCode and others): chats, orchestration, task board, terminals, git.",
   "type": "module",
@@ -14,7 +14,7 @@
     "dev": "node server/index.js --dev",
     "build": "node scripts/ensure-bin.js && vite build",
     "start": "node server/index.js",
-    "desktop": "node scripts/ensure-bin.js && node scripts/desktop.js --ui",
+    "desktop": "node scripts/desktop.js --ui",
     "shortcut": "node scripts/shortcut.js",
     "check": "node server/index.js --check",
     "test": "node --test --test-concurrency=6 --test-force-exit --test-timeout=180000 \"test/*.test.js\"",

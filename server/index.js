@@ -160,7 +160,8 @@ export async function startServer(opts = {}) {
     port ??= Number.isInteger(own.port) ? own.port : DEMO_PORT;
     overrides = deepMerge(demoOverrides(root, dataDir), overrides || {});
   }
-  const config = loadConfig({ root, overrides, dataDir, configFile: opts.configFile });
+  const config = loadConfig({ root, overrides, dataDir, configFile: opts.configFile,
+    localConfigFile: opts.demo ? path.join(dataDir, 'demo.config.local.json') : undefined });
   const literal = findLiteralSecrets(config);
   if (literal.length) {
     console.warn(`\n!!! WARNING: config values look like literal credentials: ${literal.join(', ')}\n!!! Move them to the secrets file (${secretsFile(config)}) and reference them as $secret:<scope>/<name>.\n`);

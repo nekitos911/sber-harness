@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CODE_ROOT } from '../server/config.js';
 import { desktopConfig } from './desktop-config.js';
+import { withLaunchLock } from './launch-lock.js';
 import { readRuntimeHealth, readRuntimeRecord, runtimeProof } from '../server/runtime-control.js';
 import { samePath } from '../server/workspace-paths.js';
 
@@ -26,13 +27,17 @@ export async function inspectRuntime(dataDir, { timeoutMs } = {}) {
   return { pid: health.pid, url: record.url, instanceId: health.instanceId, dataDir: health.dataDir, ready: health.ready };
 }
 
-export async function ensureRuntime({ dataDir, root = CODE_ROOT, node = process.execPath, argv = [], env = process.env }) {
+export async function ensureRuntime(options) {
+  fs.mkdirSync(options.dataDir, { recursive: true });
+  return withLaunchLock(options.dataDir, () => startRuntime(options));
+}
+
+async function startRuntime({ dataDir, root = CODE_ROOT, node = process.execPath, argv = [], env = process.env }) {
   const existing = await inspectRuntime(dataDir);
   if (existing?.ready) return existing;
   let child;
   let spawnError;
   if (!existing) {
-    fs.mkdirSync(dataDir, { recursive: true });
     const output = fs.openSync(path.join(dataDir, 'harness.log'), 'a');
     try {
       const args = argv.slice();

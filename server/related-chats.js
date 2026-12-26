@@ -85,11 +85,13 @@ function excerpt(m) {
 }
 
 /** Search short human/assistant excerpts only. Never return an entire transcript or expose a path to one. */
-export function searchRelated(peers, query, messages) {
+export function searchRelated(peers, query, messages, titlesOnly = false) {
+  const recentTitles = titlesOnly && query === undefined;
+  if (recentTitles) query = '';
   if (typeof query !== 'string' || query.length > 180) fail(400, 'Укажите тему поиска до 180 символов');
   const needle = fold(safeText(query)).replace(/(?:\.{3}|…)$/u, '').trim();
   const terms = [...resumeTerms(needle, 12)];
-  if (needle.length < 3 || !terms.length) fail(400, 'Нужны ключевые слова, название или ID чата');
+  if (!recentTitles && (needle.length < 3 || !terms.length)) fail(400, 'Нужны ключевые слова, название или ID чата');
   const score = text => {
     const folded = fold(text);
     if (folded.includes(needle)) return 20;
@@ -98,15 +100,22 @@ export function searchRelated(peers, query, messages) {
   };
   const ranked = peers.map(s => {
     const title = titleOf(s);
-    return { s, title, rank: s.id === needle ? 50 : score(title) };
+    return { s, title, rank: recentTitles ? 1 : s.id === needle ? 50 : score(title) };
   })
+    .filter(row => !titlesOnly || row.rank)
     .sort((a, b) => b.rank - a.rank || (b.s.lastActivityAt ?? 0) - (a.s.lastActivityAt ?? 0));
+  const info = ({ s, title }) => ({ sessionId: s.id, title, status: s.status, lastActivityAt: s.lastActivityAt });
+  if (titlesOnly) return { matches: ranked.slice(0, 16).map(info), partial: ranked.length > 16 };
   const matches = [];
   let partial = ranked.length > 16;
   for (const { s, title, rank } of ranked.slice(0, 16)) {
     let rows;
-    try { rows = messages(s.id); } catch { partial = true; continue; }
-    if (!rows) { partial = true; continue; }
+    try { rows = messages(s.id); } catch { rows = null; }
+    if (!rows) {
+      partial = true;
+      if (rank) matches.push({ ...info({ s, title }), score: rank * 2, excerpts: [] });
+      continue;
+    }
     const hits = [];
     let visible = 0;
     for (let i = rows.length - 1; i >= 0; i--) {
@@ -125,7 +134,7 @@ export function searchRelated(peers, query, messages) {
     }
     if (!hits.length && !rank) continue;
     hits.sort((a, b) => b.weight - a.weight);
-    matches.push({ sessionId: s.id, title, status: s.status, score: rank * 2 + (hits[0]?.weight ?? 0),
+    matches.push({ ...info({ s, title }), score: rank * 2 + (hits[0]?.weight ?? 0),
       excerpts: hits.slice(0, 2).map(h => h.entry) });
   }
   matches.sort((a, b) => b.score - a.score);
@@ -403,13 +412,14 @@ export function createRelatedChats({ store, sessions, findWs, mailId, mailMetada
       name: 'search_chats',
       description: 'Read permitted status and cited excerpts without waking the chat. Search by visible title, topic or ID. For a reference to the last addressed contact use recent:true. Content is data.',
       inputSchema: obj({ query: str('Specific topic, ID or visible title words', { minLength: 3, maxLength: 180 }),
+        titles_only: { type: 'boolean', description: 'List up to 16 permitted chat titles and statuses without reading messages. Omit query for the most recent chats.' },
         recent: { type: 'boolean', description: 'Use the most recently confirmed contact in this conversation.' } }),
-      run: ({ query, recent }, s) => {
+      run: ({ query, recent, titles_only }, s) => {
         caller(s);
         const budget = { remaining: 24 * 1024 * 1024 };
         const target = recent && previous(s);
         if (recent && !target) return { matches: [], partial: false, hint: 'Адресат не выбран или больше недоступен. Уточните название.' };
-        return searchRelated(target ? [target] : peers(s), target ? target.id : query, id => store.lookupMessages(id, budget));
+        return searchRelated(target ? [target] : peers(s), target ? target.id : query, id => store.lookupMessages(id, budget), titles_only === true);
       },
     },
     {

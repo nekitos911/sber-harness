@@ -93,6 +93,7 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
   const coverage = original && { requirements: [{ id: 'keep-ttl', criterion: 'Keep TTL', sourceRefs: [{ messageId: original.id, fromLine: 1, toLine: 1 }] }],
     compatibility: { mode: 'independent', reason: 'The other repository is an independent read-only probe' } };
   const prepared = await tool(id, 'workflow_prepare', { sources: [], criteria: ['Keep TTL'], risks, independentModel: strict, workspaceIds,
+    ...(sdd && !planned ? { sources: [{ kind: 'sdd', path: 'openspec/changes/cache/tasks.md' }] } : {}),
     ...(coverage ? { coverage } : {}) });
   assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
   if (!planned) fs.appendFileSync(path.join(repo, 'README.md'), '\nKeep TTL\n');
@@ -130,8 +131,19 @@ async function setup(t, { models = [writer, alternative], actual = {}, risks = [
     fs.writeFileSync(file, JSON.stringify(persisted));
     srv = await startServer({ port: 0, dataDir, configFile, configOverrides: { ...configOverrides, recovery: { autoResume: true } } });
   }
-  return { id, begin, review, state, runs, tool, workspaceIds, repo, restartFixture, api };
+  return { id, begin, review, state, runs, tool, workspaceIds, repo, restartFixture, api, criteria: prepared.body.requirements.map(r => r.id) };
 }
+
+test('SDD review cannot approve a provider fallback to the author model', async t => {
+  const h = await setup(t, { risks: [], sdd: true, actual: { [alternative]: writer + '-128k' } });
+  assert.equal((await h.begin()).body.phase, 'reviewing');
+  const reviewer = await h.review(null, h.criteria);
+  assert.equal(reviewer.requested, alternative);
+  assert.equal((await reviewer.report()).body.verdict, 'INCONCLUSIVE');
+  const work = (await h.state()).sessions.find(x => x.id === h.id).nativeWorkflow;
+  assert.equal(work.phase, 'blocked');
+  assert.match(work.reason, /модел/i);
+});
 
 test('native ordinary review prefers the other available model in a single review launch', async t => {
   const h = await setup(t, { risks: [] });
@@ -140,6 +152,8 @@ test('native ordinary review prefers the other available model in a single revie
   assert.equal(reviewer.requested, alternative);
   assert.equal(reviewer.seen, alternative);
   assert.equal((await reviewer.report()).body.verificationPending, true);
+  const workflow = (await h.state()).sessions.find(x => x.id === h.id).nativeWorkflow;
+  assert.deepEqual(workflow.reviewProgress, { required: 1, models: [alternative] });
   assert.equal(h.runs().length, 2);
 });
 

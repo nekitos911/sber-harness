@@ -56,7 +56,7 @@ export function readJsonFile(file) {
 export const localFileFor = (file) => file.replace(/(\.json)?$/i, '.local.json');
 
 /** @returns {object} config with absolute `root`, `dataDir`, `configFile`, `localConfigFile` */
-export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFile } = {}) {
+export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFile, localConfigFile } = {}) {
   const profile = !configFile && !process.env.HARNESS_CONFIG && !fs.existsSync(path.join(root, 'harness.config.json'))
     ? readJsonFile(path.join(root, 'harness.profile.local.json')) : {};
   const asked = configFile || process.env.HARNESS_CONFIG || profile.configFile;
@@ -73,7 +73,7 @@ export function loadConfig({ root = CODE_ROOT, overrides = {}, dataDir, configFi
       file = stock;
     }
   }
-  const localFile = localFileFor(file);
+  const localFile = localConfigFile ?? localFileFor(file);
   let cfg = readJsonFile(file);
   cfg = deepMerge(cfg, readJsonFile(localFile));
   cfg = deepMerge(cfg, overrides);

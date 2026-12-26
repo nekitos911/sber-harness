@@ -231,6 +231,9 @@ export interface Session {
     required: number
     verified: number
     reviewRequired: boolean
+    reviewProgress?: { required: number; models: string[] }
+    change?: string
+    verifyName?: string
     trust?: string
     reason?: string
     documentationAlternative?: { kind: 'markdown'; prompt: string; example: string }

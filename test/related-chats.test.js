@@ -47,6 +47,23 @@ test('related search returns bounded cited excerpts, excluding other actors, raw
   assert.ok(Buffer.byteLength(JSON.stringify(page)) < 12000);
 });
 
+test('title lookup finds older neighbors without opening any transcripts', () => {
+  const chats = Array.from({ length: 20 }, (_, i) => ({ ...beta, id: 's_' + i, lastActivityAt: i, title: 'Отчёт ' + i }));
+  chats[0].title = 'Продолжай, citrix поднят переноси фикс и проверяй';
+  let reads = 0;
+  const lookup = () => { reads++; return null; };
+  const recent = searchRelated(chats, undefined, lookup, true);
+  assert.equal(recent.matches.length, 16);
+  assert.ok(recent.partial);
+  assert.equal(recent.matches[0].lastActivityAt, 19);
+  const byTitle = searchRelated(chats, 'citrix поднят…', lookup, true);
+  assert.deepEqual(byTitle.matches.map(m => m.sessionId), ['s_0']);
+  assert.equal(reads, 0);
+  const missing = searchRelated(chats, 'citrix поднят', lookup);
+  assert.ok(missing.partial);
+  assert.deepEqual(missing.matches[0].excerpts, []);
+});
+
 test('a chat question needs a direct human instruction and a unique address', () => {
   assert.equal(directedQuestion('Спроси в чате «Сверка акта», что осталось?', [beta])?.target, beta);
   assert.equal(directedQuestion('Спроси у s_00000002: где отчёт?', [beta])?.text, 'где отчёт?');
@@ -219,6 +236,10 @@ test('a lookup never wakes a chat and a provider cannot invent consent or target
   const neighbor = await x.open('Blueberry', 'Сводка запроса Blueberry');
   const foreign = await x.open('Blueberry', 'Blueberry out of scope', x.other);
   const lead = await x.open('Search', 'Проверь Blueberry #hang 25000');
+  const titles = await x.call(lead, 'search_chats', { titles_only: true });
+  assert.equal(titles.status, 200);
+  assert.deepEqual(titles.body.matches.map(m => m.sessionId), [neighbor]);
+  assert.doesNotMatch(JSON.stringify(titles.body), /excerpts|Сводка|out of scope/);
   const result = await x.call(lead, 'search_chats', { query: 'Blueberry' });
   assert.equal(result.status, 200, result.body.error);
   assert.deepEqual(result.body.matches.map(m => m.sessionId), [neighbor]);

@@ -962,6 +962,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           }
         }
         const events = acpEvents(params.update);
+        // fitModel must compare the next prompt with the live session, not the initial catalogue.
+        const model = events.find(event => event.type === 'init')?.model;
+        if (withoutId && typeof model === 'string' && model.trim()) c.models = { ...c.models, currentModelId: model };
         // New output after end_turn closes this window; usage telemetry alone does not.
         const invalidatesFollowup = events.some((event) => ['text', 'thought', 'tool_call', 'tool_result', 'init', 'session'].includes(event.type));
         if (invalidatesFollowup) c.followup = null;
