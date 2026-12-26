@@ -6,7 +6,7 @@ import { loadDraft, saveDraft } from '../../lib/draft'
 import { PROJECT_FILE, projectFileDrop } from '../../lib/mention'
 import { ChatAttachment } from './ChatAttachment'
 import { PastedTextChip } from './PastedTextChip'
-import { draftPastes, draftPasteSpans, encodePasteDraft, isLargePaste, MAX_PASTED_BYTES, pasteDeleteSpan, pasteTag, saveDraftPaste, uploadPaste, type PasteRef } from '../../lib/pastedText'
+import { detachPasteLabels, draftPastes, draftPasteSpans, encodePasteDraft, isLargePaste, MAX_PASTED_BYTES, pasteDeleteSpan, pasteTag, saveDraftPaste, uploadPaste, type PasteRef } from '../../lib/pastedText'
 import { attRef, deleteRefs, detachedRefs, displayRefs, dropRefs, insertRef, isImagePath, numberImagesFirst, plainRefs, refSpans, snapCaret } from '../../lib/attachments'
 import { IconButton } from '../ui'
 import { MentionMirror } from './Suggest'
@@ -84,9 +84,9 @@ export function useComposerFiles({ ref, session, draftText, readText, writeText,
       uploaded.push({ path: r.path, name: f.name || 'файл', image: isImagePath(r.path) })
     }
     if (!uploaded.length) return
-    // Apply one picker/drop operation to the latest draft, including edits made during the upload.
+    // Another Home tab may have saved a different draft while this file was uploading.
     let filesNow = attachments.current
-    let cur = detachedRefs(displayRefs(readText(), filesNow), filesNow)
+    let cur = detachedRefs(uploadUrl ? history.currentText() : displayRefs(readText(), filesNow), filesNow)
     let at = ref.current?.selectionStart ?? cur.length
     for (const file of uploaded) {
       // «[Изображение №1]» where the caret was (as in Orca): the agent sees which part of the question the file is about
@@ -173,23 +173,20 @@ export function useComposerFiles({ ref, session, draftText, readText, writeText,
       if (e.clipboardData.files.length) { e.preventDefault(); void attach([...e.clipboardData.files]); return }
       const pasted = e.clipboardData.getData('text/plain')
       if (composing.current || !pasted.trim()) return
-      if (!isLargePaste(pasted)) {
-        const plain = detachedRefs(pasted)
-        if (plain !== pasted) {
-          e.preventDefault()
-          discardFollowup()
-          replaceSelection(e.currentTarget.selectionStart, e.currentTarget.selectionEnd, plain.replace(/\r\n?/g, '\n'))
-        }
-        return
+      let value: string
+      if (isLargePaste(pasted)) {
+        try { value = pasteTag(saveDraftPaste(session.id, pasted)) }
+        catch { toast('Не удалось сохранить отдельное вложение. Текст вставлен в поле', 'info'); return }
+      } else {
+        value = detachPasteLabels(detachedRefs(pasted), text)
+        if (value === pasted) return
+        value = value.replace(/\r\n?/g, '\n')
       }
-      let slot: string
-      try { slot = saveDraftPaste(session.id, pasted) }
-      catch { toast('Не удалось сохранить отдельное вложение. Текст вставлен в поле', 'info'); return }
-      const { selectionStart, selectionEnd } = e.currentTarget
       e.preventDefault()
       discardFollowup()
+      const { selectionStart, selectionEnd } = e.currentTarget
       const range = selectionStart === selectionEnd ? null : pasteDeleteSpan(e.currentTarget.value, selectionStart, selectionEnd, false)
-      replaceSelection(range?.start ?? selectionStart, range?.end ?? selectionEnd, pasteTag(slot))
+      replaceSelection(range?.start ?? selectionStart, range?.end ?? selectionEnd, value)
     },
     onCompositionStart: () => { history.startComposition(); composing.current = true; setIme(true) },
     onCompositionEnd: () => { history.endComposition(); composing.current = false; setIme(false) },
@@ -210,10 +207,10 @@ export function useComposerFiles({ ref, session, draftText, readText, writeText,
     <div className="composer-atts" role="list" aria-label="Вложения">
       {pastes.map((clip) => (
         <div key={clip.id} className="att pasted-text-att" role="listitem">
-          <PastedTextChip clip={{ ...clip, owner: session.id }} number={pastes.length > 1 ? clip.slot : undefined} />
+          <PastedTextChip clip={{ ...clip, owner: session.id }} uploadUrl={uploadUrl} number={pastes.length > 1 ? clip.slot : undefined} />
           <button type="button" className="att-x" disabled={disabled} aria-label={`Убрать вставленный текст №${clip.slot}`} onClick={() => {
-            const span = draftPasteSpans(ref.current?.value ?? text).find((r) => r.slot === clip.slot)
-            if (span) replaceSelection(span.start, span.end, '')
+            const tag = pasteTag(clip.slot)
+            history.edit(text.replaceAll(tag, ''), text.indexOf(tag))
           }}><X /></button>
         </div>
       ))}

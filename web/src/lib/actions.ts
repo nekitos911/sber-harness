@@ -1,9 +1,17 @@
 import { api } from '../api'
 import { runAction } from './jobs'
 import { containingWorktree, getState, openSession, setState, toast, upsert, upsertSession, wtKey } from '../store'
-import type { Session, Workspace } from '../types'
+import type { Session, Task, TaskStatus, Workspace } from '../types'
 
 export interface Where { workspaceId?: string | null; cwd?: string | null }
+
+export function moveTask(task: Task, status: TaskStatus) {
+  if (task.status === status) return
+  return runAction(`move-task:${task.id}`, 'Меняем статус задачи', async () => {
+    const saved = await api<Task>('POST', `/tasks/${encodeURIComponent(task.id)}/move`, { status, beforeId: null })
+    setState((s) => ({ tasks: upsert(s.tasks, saved) }))
+  })
+}
 
 /** Keep the session we just got from the API (the WS echo may arrive later) and open its tab in its worktree. */
 export function adoptSession(s: Session, activate = true) {

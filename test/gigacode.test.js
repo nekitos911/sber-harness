@@ -379,6 +379,15 @@ test('--model goes without the /models context suffix (GigaCode rejects «X-262k
   assert.equal(modelOf(g.buildArgs({ prompt: 'x', session: { model: 'GigaChat-3-Demo' }, agentCfg: {} })), 'GigaChat-3-Demo', 'an id without a suffix is kept');
 });
 
+test('native parallel limits reach GigaCode without leaking the Harness grade table', () => {
+  const file = path.join(root, 'limits-settings.json');
+  const limits = { maxParallelAgents: 3, maxParallelAgentsByModel: { 'Demo-1': 1 } };
+  launchers.gigacode.prepare({ settingsPath: file, agentCfg: { launcher: 'gigacode', settings: { agents: {
+    ...limits, allowedGrades: ['review'], modelGrades: { review: 'Demo-1' }, modelGradeFallbacks: { review: ['Demo-2'] },
+  } } }, harnessMcp: { command: 'node', args: [] }, agentMcpServers: {} });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).agents, limits);
+});
+
 test('model grades stay in the harness configuration and do not go into the GigaCode run settings', () => {
   const file = path.join(root, 'grades-settings.json');
   launchers.gigacode.prepare({ settingsPath: file, agentCfg: { settings: { agents: { modelGrades: { review: 'GLM-5.3-Flash', strong: 'GigaChat-3-Demo' }, allowedGrades: ['review'] } } }, harnessMcp: { command: 'node', args: [] }, agentMcpServers: {} });

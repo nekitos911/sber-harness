@@ -193,6 +193,15 @@ test('Home free text with a tracker URL does not import it, even with a full-tas
   assert.equal((await h.api('GET', '/api/state')).body.tasks.length, before.body.tasks.length);
 });
 
+test('Home recognizes an explicit polite implementation request but not examples or negation', async () => {
+  const link = 'https://tracker.example/swtr/units/all/unit/PROJ-80071';
+  const preview = input => h.api('POST', '/api/handoff', { input, dryRun: true });
+  assert.equal((await preview('Прошу реализовать задачу ' + link)).body.taskKey, 'PROJ-80071');
+  for (const prefix of ['Прошу не реализовывать задачу ', 'Пример: прошу реализовать задачу ', 'Прошу описать задачу ']) {
+    assert.equal((await preview(prefix + link)).body.taskKey, null);
+  }
+});
+
 test('Home explicit Markdown URL and task key resolve to the already assigned chat', async () => {
   const link = 'https://tracker.example/swtr/units/all/unit/PROJ-14904';
   const input = `Сделай задачу по ссылке [задача](${link}) и проверь кеш`;
@@ -200,7 +209,7 @@ test('Home explicit Markdown URL and task key resolve to the already assigned ch
   assert.equal(preview.status, 200);
   assert.match(preview.body.prompt, /^https:/);
   const task = (await h.api('GET', '/api/state')).body.tasks.find((t) => t.externalId === 'PROJ-14904');
-  for (const text of [input, 'Возьми в работу PROJ-14904']) {
+  for (const text of [input, 'Возьми в работу PROJ-14904', 'Прошу реализовать задачу ' + link]) {
     const started = await h.api('POST', '/api/handoff', { input: text });
     assert.equal(started.status, 200);
     assert.equal(started.body.session.id, task.assigneeSessionId);

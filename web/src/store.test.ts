@@ -133,6 +133,26 @@ test('right panel manual choices survive worker events, navigation and reload', 
   assert.equal(reloaded.panelPreference(reloaded.getState()), 'history')
 })
 
+test('opening a worker dismisses the overlay and closing a paste preview restores the source', async () => {
+  saved.clear()
+  perTab.clear()
+  const store = await boot()
+  const folder = 'D:/data/runs/s_home_1/attachments/clipboard/00000000-0000-4000-8000-000000000001'
+  const paste = file(folder, 'Вставленный текст.txt')
+  store.openScreen('home')
+  store.openTab(paste)
+  store.closeTab(folder, store.tabKey(paste))
+  assert.equal(store.getState().view.kind, 'screen')
+  store.setState({ sessions: [chat], panelOverlay: true })
+  store.openSession(chat.id, false)
+  assert.equal(store.getState().panelOverlay, true)
+  store.openSession(chat.id)
+  assert.equal(store.getState().panelOverlay, false)
+  store.openTab(paste)
+  store.closeTab(folder, store.tabKey(paste))
+  assert.equal(store.activeTabOfView(store.getState()), 's:chat')
+})
+
 test('tab reordering keeps the selected file and closing it allows reopening', async () => {
   saved.clear()
   perTab.clear()

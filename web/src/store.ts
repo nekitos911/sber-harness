@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { loadDraft } from './lib/draft.ts'
+import { isClipboardDirectory } from './lib/attachments.ts'
 import { canKeepWorker, protectWorker } from './lib/finishedSubagents.ts'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
 import type { PrObservations } from './lib/prStateModel'
@@ -576,7 +577,7 @@ export function openTab(tab: Tab, activate = true) {
       tabs = at < 0 ? [...tabs, placed] : [...tabs.slice(0, at + 1), placed, ...tabs.slice(at + 1)]
     }
     const wt = { ...s.wt, [k]: { ...entry, tabs } }
-    return activate ? go(s, { cwd: entry.cwd, tab: key }, wt) : { wt }
+    return activate ? { ...go(s, { cwd: entry.cwd, tab: key }, wt), panelOverlay: false } : { wt }
   })
 }
 
@@ -660,7 +661,14 @@ export function closeTab(cwd: string, key: string, force = false) {
   }
   const closing = entry.tabs[i]
   const canReopen = closing.kind !== 'session' || s.sessions.some((session) => session.id === closing.id && session.kind === 'chat' && !session.archived)
-  setState({ wt: { ...s.wt, [k]: { ...entry, tabs, active } }, dirty,
+  const wt = { ...s.wt, [k]: { ...entry, tabs, active } }
+  // A clipboard preview has no workspace overview of its own.
+  if (!active && isClipboardDirectory(cwd) && s.view.kind === 'wt' && wtKey(s.view.cwd) === k) {
+    const back = s.back.filter(loc => hasTab({ wt }, loc) && (!('cwd' in loc) || wtKey(loc.cwd) !== k))
+    setState({ ...applyLoc(wt, back.pop() ?? { screen: 'home' }), back, dirty })
+    return
+  }
+  setState({ wt, dirty,
     closedTabs: canReopen ? { ...s.closedTabs, [k]: closing } : s.closedTabs })
 }
 

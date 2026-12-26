@@ -1,15 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, ArrowUp, ChevronRight, EyeOff, Folder, FolderGit2, GitCompareArrows, Search, ClipboardCopy, Ellipsis, FolderMinus, FolderOpen, GitBranchPlus, Info, ListChecks, Mail, MessageSquarePlus, Code, Moon, Pin, PinOff, RefreshCw, SquareTerminal, Sun, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
-import { closeDialog, dirtyKey, getState, hasFeature, openDialog, openSession, openTask, wtKey, openWorktree, openWorktreeOverview, showPanel, setState, toast, upsert, useStore } from '../store'
+import { closeDialog, dirtyKey, getState, hasFeature, openDialog, openSession, openTask, wtKey, openWorktree, openWorktreeOverview, showPanel, setState, toast, useStore } from '../store'
 import { basename, COLUMNS, normPath } from '../lib/format'
 import { archiveMany, CLI_LIVE_TIP } from '../lib/sessionActions'
 import { cliLive } from '../lib/sessionState'
 import { isMac } from '../lib/keys'
-import { newChat, newTerminal, sessionActionKey } from '../lib/actions'
+import { moveTask, newChat, newTerminal, sessionActionKey } from '../lib/actions'
 import { runAction, useActionJob } from '../lib/jobs'
 import { loadWorktrees } from '../ws'
-import type { Task, TaskStatus, Workspace, Worktree } from '../types'
+import type { Task, Workspace, Worktree } from '../types'
 import { Button, Checkbox, Dialog, Input, Segmented, Textarea, type MenuItem } from './ui'
 
 type BranchMode = 'no' | 'safe' | 'force'
@@ -113,13 +113,6 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
     { label: 'Ещё', icon: <Ellipsis />, children: more },
     ...(!wt.main ? [{ label: 'Удалить рабочее дерево', disabled: external, hint: external ? CLI_LIVE_TIP : undefined, icon: <Trash2 />, danger: true, divider: true, onSelect: () => openDialog({ kind: 'wt-delete', workspaceId: ws.id, path: wt.path }) }] : []),
   ]
-}
-
-function moveTask(task: Task, status: TaskStatus) {
-  return runAction(`move-task:${task.id}`, 'Меняем статус задачи', async () => {
-    const saved = await api<Task>('POST', `/tasks/${encodeURIComponent(task.id)}/move`, { status, beforeId: null })
-    setState((s) => ({ tasks: upsert(s.tasks, saved) }))
-  })
 }
 
 /** Project row menu. */

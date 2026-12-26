@@ -125,13 +125,38 @@ try {
   await evaluate(() => window.field().focus());
   const before = (await app.api('GET', '/api/state')).body.sessions.length;
   assert.equal(await evaluate(() => !!window.field().closest('.handoff-box').querySelector('.composer-bar button[aria-label="Приложить файл"]')), true);
+  await insert('Окно А');
+  const primary = socket;
+  const { targetId } = await call('Target.createTarget', { url: app.srv.url, background: true });
+  try {
+    const tabs = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+    socket = new WebSocket(tabs.find(tab => tab.id === targetId).webSocketDebuggerUrl);
+    await once(socket, 'open');
+    await waitFor(() => evaluate(() => document.querySelector('.handoff textarea')?.value === 'Окно А').catch(() => false),
+      { what: 'second Home tab' });
+    await evaluate(() => { const el = document.querySelector('.handoff textarea'); el.focus(); el.select(); });
+    await insert('Окно Б');
+    assert.equal(await evaluate(() => document.querySelector('.handoff textarea').value), 'Окно Б');
+  } finally {
+    if (socket !== primary) socket.close();
+    socket = primary;
+    await call('Target.closeTarget', { targetId });
+  }
+  await expectText('Окно А');
+  await attach(false);
+  assert.match((await state()).text, /^Окно А /);
+  await undo();
+  await expectText('Окно А');
+  await undo();
+  await expectText('');
   await attach(false);
   await attach(true);
-  await evaluate(() => {
+  const pasteDocument = (text = 'line of a long document\n'.repeat(45)) => evaluate(text => {
     const data = new DataTransfer();
-    data.setData('text/plain', 'line of a long document\n'.repeat(45));
+    data.setData('text/plain', text);
     window.field().dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
-  });
+  }, text);
+  await pasteDocument();
   await waitFor(async () => (await state()).pastes === 1);
   assert.equal((await app.api('GET', '/api/state')).body.sessions.length, before, 'a picker never starts a chat');
   await undo();
@@ -143,6 +168,46 @@ try {
   await undo();
   await evaluate(() => window.field().focus());
   await suggestion();
+  await select(0, (await state()).text.length);
+  await pasteDocument();
+  const marker = (await state()).text;
+  await select(0, 4);
+  await insert('замена');
+  await expectText('замена');
+  assert.equal((await state()).pastes, 0);
+  await undo();
+  await expectText(marker, 0, 4);
+  await select(marker.length);
+  await insert(' ' + marker);
+  await expectText(marker + ' ' + marker);
+  await evaluate(() => document.querySelector('.handoff .pasted-text-att .att-x').click());
+  assert.equal((await state()).pastes, 0, 'remove all occurrences of the same paste');
+  await select(0, (await state()).text.length);
+  await insert(marker);
+  assert.equal((await state()).pastes, 0, 'typing a removed label must not restore its contents');
+  await undo();
+  await pasteDocument('[Файл №1] ' + marker);
+  assert.equal((await state()).pastes, 0, 'pasting old labels must not restore their contents');
+  assert.match((await state()).text, /«Файл №1» «Вставленный текст №\d+»/);
+  await undo();
+  await undo();
+  assert.equal((await state()).pastes, 1);
+  await evaluate(() => {
+    const request = window.fetch;
+    window.clipboardGitCalls = [];
+    window.fetch = (...args) => {
+      const url = new URL(args[0]?.url ?? args[0], location.href);
+      if (url.pathname === '/api/git/status' && /attachments[\\/]clipboard/.test(url.searchParams.get('cwd'))) window.clipboardGitCalls.push(url.pathname);
+      return request(...args);
+    };
+    document.querySelector('.handoff .pasted-text-chip').click();
+  });
+  await evaluate(() => [...document.querySelectorAll('[role=menuitem]')].find(el => el.textContent.trim() === 'Открыть во вкладке').click());
+  await waitFor(() => evaluate(() => document.querySelector('.cm-content[contenteditable=false]')?.textContent.includes('line of a long document')),
+    { what: 'read-only preview of an unsent Home paste' });
+  assert.equal((await app.api('GET', '/api/state')).body.sessions.length, before, 'preview never starts a chat');
+  assert.deepEqual(await evaluate(() => window.clipboardGitCalls), [], 'an attachment preview has no Git repository');
+  assert.equal(await evaluate(() => !!document.querySelector('#workspace-panel, [aria-label="Панель файлов и изменений"]')), false);
   await open(first);
   await evaluate(() => document.querySelector('.tabpanel:not([hidden]) .chat-starters .handoff-example').click());
   const starter = await state();

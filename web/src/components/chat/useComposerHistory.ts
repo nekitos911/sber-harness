@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, type ChangeEvent, type KeyboardEvent, type RefObject } from 'react'
 import { displayRefs, dropRefs, refSpans } from '../../lib/attachments'
+import { detachPasteLabels, pasteDeleteSpan } from '../../lib/pastedText'
 import { ComposerHistory, historyShortcut, type DraftFile, type DraftSnapshot } from './composerHistory'
 
 const noFiles: DraftFile[] = []
@@ -75,7 +76,14 @@ export function useComposerHistory(
         if (!e.cancelable) return
         e.preventDefault()
         move(action)
-      } else editor.before = selected()
+      } else {
+        editor.before = selected()
+        const { text, start, end } = editor.before
+        if (start !== end) {
+          const span = pasteDeleteSpan(text, start, end, false)
+          if (span) el.setSelectionRange(span.start, span.end)
+        }
+      }
     }
     const rememberSelection = () => { editor.current = selected() }
     el.addEventListener('beforeinput', beforeInput)
@@ -101,7 +109,7 @@ export function useComposerHistory(
       }
     }
     const files = nextFiles ?? previous.files
-    const text = displayRefs(value, files)
+    const text = displayRefs(native ? detachPasteLabels(value, previous.text) : value, files)
     const next = { text, files, ...range }
     if (!editor.composition) editor.history.record(before, next, native?.inputType)
     apply(next, !native || text !== input.current?.value)
@@ -143,5 +151,5 @@ export function useComposerHistory(
     editor.composition = null
     apply({ text: '', files: noFiles, ...caret(0) }, false)
   }
-  return { onChange, onKeyDown, edit, reset, startComposition, endComposition }
+  return { onChange, onKeyDown, edit, reset, startComposition, endComposition, currentText: () => editor.current.text }
 }

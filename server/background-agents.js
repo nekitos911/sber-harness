@@ -30,6 +30,9 @@ export function outputFileIn(text) {
   return /^(.+?\.jsonl)/.exec(line)?.[1] ?? null;
 }
 
+const assistantParts = (message) => Array.isArray(message?.parts) ? message.parts : Array.isArray(message?.content) ? message.content : [];
+const textPart = (part) => typeof part?.text === 'string' && (part.type === undefined || part.type === 'text');
+
 /** The sub-agent's final answer, from the tail of its output file (null while it has not said one). */
 export function backgroundResult(file, { quietMs = QUIET_MS, now = Date.now() } = {}) {
   let text = '';
@@ -74,9 +77,9 @@ export function backgroundResult(file, { quietMs = QUIET_MS, now = Date.now() } 
       return null; // A partial step after the text may still become a tool call or an error.
     }
     if (ev?.type !== 'assistant') return null; // the last step is a tool's answer or the person's: still at work
-    const parts = Array.isArray(ev.message?.parts) ? ev.message.parts : Array.isArray(ev.message?.content) ? ev.message.content : [];
+    const parts = assistantParts(ev.message);
     if (parts.some((c) => c?.functionCall || c?.type === 'tool_use')) return null;
-    const out = parts.map((c) => (typeof c?.text === 'string' && (c.type === undefined || c.type === 'text') ? c.text : '')).join('').trim();
+    const out = parts.filter(textPart).map(c => c.text).join('').trim();
     if (out) return { output: out, isError: false };
     // an empty one (parts: [], only usageMetadata — seen on the target) says nothing: the answer is before it
   }
@@ -87,7 +90,7 @@ const QUIET_MS = 15000;
 /**
  * The sub-agent's steps written since `offset` (bytes): its texts and tool calls, as stream-json lines carry them
  * ({ type: 'assistant', message: { content: [{ type: 'text' | 'tool_use', … }] } }). Only whole lines are taken: a line
- * still being written is read on the next look. → { offset, items: [{ kind: 'text', text } | { kind: 'tool', id, name, input }] }
+ * still being written is read on the next look. A tool_result can arrive in a later poll.
  */
 export function backgroundSteps(file, offset = 0) {
   let chunk = '';
@@ -116,12 +119,24 @@ export function backgroundSteps(file, offset = 0) {
     } catch {
       continue;
     }
+    if (ev?.type === 'user' && Array.isArray(ev.message?.content)) {
+      for (const block of ev.message.content) {
+        if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string' || !block.tool_use_id.trim() ||
+            typeof block.is_error !== 'boolean') continue;
+        items.push({ kind: 'tool_result', id: block.tool_use_id, status: block.is_error ? 'error' : 'ok' });
+      }
+    }
     if (ev?.type !== 'assistant') continue;
     // GigaCode writes Gemini-style parts ({ text } | { functionCall: { id, name, args } }, seen on the target
     // 2026-11-25); the stream-json shape (content: [{ type: 'text' | 'tool_use' }]) is read too
-    const parts = Array.isArray(ev.message?.parts) ? ev.message.parts : Array.isArray(ev.message?.content) ? ev.message.content : [];
+    const parts = assistantParts(ev.message);
+    if (parts.length > 1 && parts.every(textPart)) {
+      const text = parts.map(c => c.text).join('');
+      if (text.trim()) items.push({ kind: 'text', text });
+      continue;
+    }
     for (const c of parts) {
-      if (typeof c?.text === 'string' && c.text.trim() && (c.type === undefined || c.type === 'text')) items.push({ kind: 'text', text: c.text });
+      if (textPart(c) && c.text.trim()) items.push({ kind: 'text', text: c.text });
       else if (c?.functionCall?.name) items.push({ kind: 'tool', id: c.functionCall.id ?? null, name: c.functionCall.name, input: c.functionCall.args ?? null });
       else if (c?.type === 'tool_use' && c.name) items.push({ kind: 'tool', id: c.id ?? null, name: c.name, input: c.input ?? null });
     }

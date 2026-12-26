@@ -33,16 +33,21 @@ export function draftPasteSpans(text: string) {
   return [...text.matchAll(TAG)].map((m) => ({ slot: m[1], start: m.index, end: m.index + m[0].length }))
 }
 
+// Removed clips remain available for undo. Typing their labels must not attach them again.
+export function detachPasteLabels(text: string, previous: string) {
+  return text.replace(TAG, (tag, slot) => previous.includes(tag) ? tag : `«Вставленный текст №${slot}»`)
+}
+
 export function draftPastes(owner: string, text: string) {
   const saved = drafts(owner)
   return [...new Set(draftPasteSpans(text).map(({ slot }) => slot))]
     .flatMap((slot) => saved[slot] ? [{ slot, ...saved[slot] }] : [])
 }
 
-export async function uploadPaste(owner: string, clip: DraftPaste): Promise<PasteRef | undefined> {
-  const result = await tryApi<{ sha: string }>('POST', `/sessions/${encodeURIComponent(owner)}/attachments${qs({ clipboard: clip.id })}`,
+export async function uploadPaste(owner: string, clip: DraftPaste, url = `/sessions/${encodeURIComponent(owner)}/attachments`) {
+  const result = await tryApi<{ sha: string; path?: string }>('POST', url + qs({ clipboard: clip.id }),
     new Blob([clip.text], { type: 'text/plain;charset=utf-8' }), { timeoutMs: 15000 })
-  return result ? { owner, id: clip.id, sha: result.sha } : undefined
+  return result ? { owner, id: clip.id, ...result } : undefined
 }
 
 const pasteUrl = (ref: PasteRef) => `/sessions/${encodeURIComponent(ref.owner)}/clipboard/${encodeURIComponent(ref.id)}${qs({ sha: ref.sha })}`

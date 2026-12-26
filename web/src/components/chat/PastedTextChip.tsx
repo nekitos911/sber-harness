@@ -8,13 +8,17 @@ import { isMenuKey, Menu, type MenuItem } from '../ui'
 
 type Clip = PasteRef | (DraftPaste & { owner: string })
 
-export function PastedTextChip({ clip, number }: { clip: Clip; number?: number | string }) {
+export function PastedTextChip({ clip, number, uploadUrl }: { clip: Clip; number?: number | string; uploadUrl?: string }) {
   const anchor = useRef<HTMLButtonElement>(null)
   const [menu, setMenu] = useState(false)
   const canOpen = useFeature('open-file')
   const file = async () => {
-    const ref = 'sha' in clip ? clip : await uploadPaste(clip.owner, clip)
-    return ref ? pasteFile(ref) : undefined
+    if ('sha' in clip) return pasteFile(clip)
+    const ref = await uploadPaste(clip.owner, clip, uploadUrl)
+    if (!ref) return
+    if (!uploadUrl) return pasteFile(ref)
+    if (ref.path) return { path: ref.path, text: clip.text }
+    toast('Для просмотра вставки на главной обновите сервер', 'info')
   }
   const browse = async () => {
     const result = await file()

@@ -20,6 +20,7 @@ import { ErrorBoundary } from './components/ErrorBoundary'
 import { FindBar } from './components/chat/FindBar'
 import { TabVisible } from './lib/live'
 import { useGitWatch } from './lib/git'
+import { isClipboardDirectory } from './lib/attachments'
 import { useUnreadTitle } from './lib/notify'
 import { modKey } from './lib/keys'
 
@@ -50,7 +51,8 @@ export function App() {
   const rail = useRail()
   const view = useStore((s) => s.view)
   const settingsOpen = view.kind === 'screen' && view.screen === 'settings'
-  const drawer = rail && sbOverlay ? 'workspace-sidebar' : compact && panelOverlay && view.kind === 'wt' ? 'workspace-panel' : null
+  const workspace = view.kind === 'wt' && !isClipboardDirectory(view.cwd) ? view.cwd : null
+  const drawer = rail && sbOverlay ? 'workspace-sidebar' : compact && panelOverlay && workspace ? 'workspace-panel' : null
   const wt = useStore((s) => s.wt)
   const conn = useStore((s) => s.conn)
   const hasDirtyFiles = useStore((s) => Object.values(s.dirty).some(Boolean))
@@ -135,7 +137,7 @@ export function App() {
   useEffect(() => setPageFind(0), [view])
   useUnreadTitle()
   // The worktree on screen keeps its git state fresh (tab badges, panel, sidebar counts).
-  useGitWatch(view.kind === 'wt' ? view.cwd : null)
+  useGitWatch(workspace)
 
   const here = view.kind === 'wt' ? wtKey(view.cwd) : null
   const hereTabs = here ? wt[here] : undefined
@@ -182,7 +184,7 @@ export function App() {
           )}
         </div>
       </main>
-      {view.kind === 'wt' && (compact ? panelOverlay : panel) && <ErrorBoundary area="панель файлов и изменений"><WorkspacePanel /></ErrorBoundary>}
+      {workspace && (compact ? panelOverlay : panel) && <ErrorBoundary area="панель файлов и изменений"><WorkspacePanel /></ErrorBoundary>}
       {drawer && (
         <div className="overlay-scrim" aria-hidden onClick={() => setState({ sbOverlay: false, panelOverlay: false })} />
       )}

@@ -7,7 +7,7 @@ import { PrCommentAction } from '../components/PrCommentAction'
 import { Markdown } from '../components/Markdown'
 import { openDialog, openSession, openTask, openWorktree, useFeature, useStore, type Detail } from '../store'
 import { changePrState, loadPrExact, prActionBlock, reloadPrsMine, type PrItem } from '../lib/prsMine'
-import { latestPr, mergePrDetail, prIdentity, type PrDetail } from '../lib/prStateModel'
+import { latestPr, mergePrDetail, prIdentity, rejectedPrReceipt, type PrDetail } from '../lib/prStateModel'
 import { useVisibleRefresh } from '../lib/useVisibleRefresh'
 import { ago, reviewKind } from '../lib/format'
 import { copy } from '../components/WorktreeMenu'
@@ -118,6 +118,23 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
     return () => { live = false }
   }, [identity, it.workspaceId, it.index, it.head, it.base, attempt])
   const refresh = () => { setAttempt((n) => n + 1); void loadPrExact(pr); reloadPrsMine() }
+  const receipt = connected && exactOn && rejectedPrReceipt(it, exact)
+  const confirmRejection = () => {
+    if (!receipt) return
+    const operation = receipt.operation === 'merge-pr' ? 'вливание' : 'закрытие'
+    openDialog({
+      kind: 'confirm', wait: true, title: `Сервис отклонил ${operation} PR #${it.index}?`,
+      text: `Проверьте в ${it.repo}, что сервис окончательно отклонил ${operation} PR #${it.index}. Открытого статуса для этого недостаточно. Подтверждение снимет блокировку в Harness без повторной отправки.`,
+      ok: 'Проверил, запрос отклонён',
+      onConfirm: async () => {
+        await api('POST', `/integrations/mutations/${encodeURIComponent(receipt.id)}/resolve`,
+          { revision: receipt.revision, outcome: 'rejected', verified: true })
+        await loadPrExact(it)
+        reloadPrsMine()
+        return true
+      },
+    })
+  }
   const st = prStanding(it)
   const forYou = pendingYourReview(it, viewer)
   const ok = d
@@ -221,7 +238,8 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
               <span className="add">+{added}</span><span className="del">−{removed}</span>
               {totals.files < files.length && <span className="muted" data-tip="Есть файлы без точной статистики строк">по {totals.files} из {files.length}</span>}
             </span>}
-            {actionsOn && (forYou ? <Button icon={<ExternalLink />} onClick={browse} disabled={!it.url}>Открыть для ревью</Button>
+            {receipt ? <Button onClick={confirmRejection}>Подтвердить отказ сервиса…</Button>
+              : actionsOn && (forYou ? <Button icon={<ExternalLink />} onClick={browse} disabled={!it.url}>Открыть для ревью</Button>
               : <Button icon={<GitMerge />} disabled={!!mergeTip} tip={mergeTip}
                   onClick={() => prAction(it, 'merge')}>Влить в {it.base}</Button>)}
           </section>

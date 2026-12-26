@@ -96,3 +96,66 @@ test('разрешённый фон без результата и без жив
   assert.equal(rows.find(v => v.id === call.subSessionId).status, 'failed');
   assert.equal(call.stillRunning, false);
 });
+
+async function replayBackground(t, lines) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-jsonl-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'agent.jsonl');
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  const quiet = new Date(Date.now() - 60000);
+  fs.utimesSync(file, quiet, quiet);
+  const [call, reply] = capture('subagent-background').map(JSON.parse);
+  const block = reply.message.content[0];
+  block.content = block.content.replace(/output_file: .*/, () => 'output_file: ' + file);
+  const { root, messages } = await replay(t, [JSON.stringify(call), JSON.stringify(reply)], { builtin: true });
+  const card = messages(root.id).find(m => m.tool).tool;
+  return { card, steps: messages(card.subSessionId) };
+}
+
+test('фоновый вызов без своей квитанции не становится успешным после обрыва', async t => {
+  const call = capture('stream-tool')[2];
+  const other = capture('slash')[2];
+  const { steps } = await replayBackground(t, [call, other]);
+  const tool = steps.find(m => m.tool).tool;
+  assert.equal(tool.name, 'read_file');
+  assert.equal(tool.status, 'error');
+  assert.equal(tool.output, UNFINISHED_TOOL);
+});
+
+test('итог фонового агента не заменяет статусы его инструментов', async t => {
+  const { card, steps } = await replayBackground(t, capture('slash'));
+  assert.equal(card.status, 'ok');
+  assert.deepEqual(steps.filter(m => m.tool).map(m => [m.tool.name, m.tool.status]), [
+    ['skill', 'ok'], ['mcp__onework__sbertrack_getIssue', 'error'],
+  ]);
+
+  const withoutReceipt = capture('stream-tool').filter(line => JSON.parse(line).type !== 'user');
+  const incomplete = await replayBackground(t, withoutReceipt);
+  assert.equal(incomplete.card.status, 'ok');
+  const read = incomplete.steps.find(m => m.tool).tool;
+  assert.equal(read.status, 'error');
+  assert.equal(read.output, UNFINISHED_TOOL);
+});
+
+test('фоновый ответ появляется один раз и с явным result, и после тишины файла', async t => {
+  const [, answer, result] = JSON.parse(fs.readFileSync(
+    new URL('./fixtures/gigacode-context-detail-headless-26.11.141.live.json', import.meta.url), 'utf8'));
+  // Та же фраза в двух частях формата message.parts из фонового JSONL.
+  const parts = [{ text: result.result.slice(0, 8) }, { text: result.result.slice(8) }];
+  for (const events of [[answer, result], [answer], [{ type: 'assistant', message: { parts } }]]) {
+    const { card, steps } = await replayBackground(t, events.map(event => JSON.stringify(event)));
+    assert.equal(card.output, result.result);
+    assert.deepEqual(steps.filter(m => m.kind === 'assistant').map(m => m.text), [result.result]);
+  }
+});
+
+test('фоновый ответ сохраняет отдельный промежуточный текст и не скрывает ошибку', async t => {
+  const [answer, result] = capture('stream-tool').slice(-2);
+  const prior = capture('resume').at(-2);
+  const failure = { ...JSON.parse(result), subtype: 'error', is_error: true };
+  const { card, steps } = await replayBackground(t, [prior, answer, JSON.stringify(failure)]);
+  assert.equal(card.status, 'error');
+  assert.deepEqual(steps.filter(m => ['assistant', 'error'].includes(m.kind)).map(m => [m.kind, m.text]), [
+    ['assistant', JSON.parse(prior).message.content[0].text], ['error', failure.result],
+  ]);
+});

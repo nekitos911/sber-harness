@@ -72,7 +72,7 @@ export function nearWord(word, expected) {
 
 export function exactTaskIntent(text, template, knownKey = () => false, allowExplicit = false) {
   const clean = text.trim().replace(/^пожалуйста[, \t]+/iu, '');
-  const command = /^(?:(?:сд(?:ел|ле)ай|реализуй|выполни)\s+задачу|(?:исправь|поправь|почини)\s+(?:баг|ошибку)|возьми\s+в\s+работу(?:\s+задачу)?|(?<postposed>возьми\s+задачу))(?::[ \t]*|[ \t]+)(?:по[ \t]+ссылке[ \t]+)?/iu.exec(clean);
+  const command = /^(?:(?:сд(?:ел|ле)ай|реализуй|выполни|прошу[ \t]+(?:реализовать|выполнить|сделать))\s+задачу|(?:исправь|поправь|почини)\s+(?:баг|ошибку)|возьми\s+в\s+работу(?:\s+задачу)?|(?<postposed>возьми\s+задачу))(?::[ \t]*|[ \t]+)(?:по[ \t]+ссылке[ \t]+)?/iu.exec(clean);
   const slash = allowExplicit && /^\/full-task(?:-harness)?[ \t]+/u.exec(clean);
   if (!command && !allowExplicit) return null;
   const target = taskReference(clean.slice(command?.[0].length ?? slash?.[0].length ?? 0), template);

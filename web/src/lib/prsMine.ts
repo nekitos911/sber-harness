@@ -1,7 +1,8 @@
 import { api, ApiError, errorText, qs } from '../api'
 import { getState, hasFeature, setState, toast } from '../store'
 import { loadPr } from './pr'
-import { prIdentity, projectBranchPr, projectPrList, type PrMutation, type PrObservation } from './prStateModel'
+import { prActionBlock, prIdentity, projectBranchPr, projectPrList, type PrMutation, type PrObservation } from './prStateModel'
+export { prActionBlock }
 
 /** GET /api/prs (feature prs-mine): every open PR of the person across repositories, or those behind tasks. */
 export type PrScope = 'mine' | 'tracked' | 'review' | 'all' // review / all and states other than open: feature prs-filters
@@ -68,7 +69,7 @@ export function reloadPrsMine() {
 }
 
 
-type ExactReply = { pr: PrItem | null; mutation?: PrMutation | null; error?: string }
+type ExactReply = Pick<PrObservation, 'pr' | 'mutation' | 'receipt' | 'error'>
 const exactReads = new Map<string, Promise<PrObservation | undefined>>()
 const mutating = new Set<string>()
 
@@ -108,7 +109,7 @@ export function loadPrExact(it: PrItem): Promise<PrObservation | undefined> {
       if (!r?.pr || prIdentity(r.pr) !== key || !['open', 'merged', 'declined'].includes(r.pr.state)) {
         return { pr: previous?.pr ?? null, mutation: r?.mutation ?? previous?.mutation, error: r?.error || 'Статус этого PR не подтверждён.' }
       }
-      return { pr: { ...it, ...r.pr, url: r.pr.url || it.url }, mutation: r.mutation }
+      return { pr: { ...it, ...r.pr, url: r.pr.url || it.url, mutation: r.mutation ?? undefined }, mutation: r.mutation, receipt: r.receipt }
     })
     .catch((e): PrObservation => ({ pr: previous?.pr ?? null, mutation: previous?.mutation, error: errorText(e) }))
     .then((result) => {
@@ -121,21 +122,11 @@ export function loadPrExact(it: PrItem): Promise<PrObservation | undefined> {
   return request
 }
 
-export function prActionBlock(it: PrItem, exact?: PrObservation) {
-  if (exact?.mutation === 'pending') return 'Операция выполняется.'
-  if (exact?.mutation === 'unknown' || exact?.error) return 'Итог не подтверждён. Обновите статус PR.'
-  if (exact?.checking) return 'Проверяем статус PR.'
-  if (!exact && it.mutation) return it.mutation === 'pending' ? 'Операция выполняется.' : 'Итог не подтверждён. Обновите статус PR.'
-  if (exact?.pr?.state && exact.pr.state !== 'open') return 'PR уже завершён.'
-  return null
-}
-
 export async function changePrState(it: PrItem, action: 'merge' | 'decline') {
   const key = prIdentity(it)
   if (!hasFeature('pr-exact-status') || getState().conn !== 'open' || mutating.has(key) || !it.workspaceId ||
       prActionBlock(it, getState().prsExact[key])) return
-  const previous = getState().prsExact[key]
-  const current = previous?.pr ? previous : await loadPrExact(it)
+  const current = await loadPrExact(it)
   if (!current?.pr || current.pr.state !== 'open' || prActionBlock(it, current) || mutating.has(key)) {
     if (current?.pr && current.pr.state !== 'open') reloadPrsMine()
     toast(current ? prActionBlock(it, current) ?? 'PR уже завершён.' : 'Не удалось проверить статус PR.', 'info')
@@ -147,7 +138,7 @@ export async function changePrState(it: PrItem, action: 'merge' | 'decline') {
   const wanted = action === 'merge' ? 'merged' : 'declined'
   try {
     const r = await api<{ ok: boolean; state?: PrItem['state']; updatedAt?: number }>('POST', `/prs/${action}`,
-      { workspaceId: it.workspaceId, repo: it.repo, index: it.index })
+      { workspaceId: it.workspaceId, repo: it.repo, index: it.index, head: it.head, base: it.base })
     if (!r || (r.state !== 'merged' && r.state !== 'declined')) throw new Error('Сервис пока не подтвердил итог операции.')
     publishPr(key, { pr: { ...current.pr, state: r.state, updatedAt: r.updatedAt || current.pr.updatedAt }, observedAt: Date.now() })
     if (r.ok && r.state === wanted) toast(action === 'merge' ? `PR #${it.index} влит` : `PR #${it.index} закрыт`, 'ok')

@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, ChevronDown, Copy, Ellipsis, FileText, GitBranch, ExternalLink, EyeOff, GitMerge, History, Link2, Lock, Paperclip, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../../api'
-import { closeDetail, getState, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession } from '../../store'
+import { closeDetail, getState, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession, wtKey } from '../../store'
+import { AgentGitLine } from '../AgentGit'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
 import { isImported, pendingDeps, taskKey } from '../../lib/tasks'
 import { useNow } from '../../lib/useNow'
@@ -18,7 +19,9 @@ import { TargetsLine } from '../ReleaseTargets'
 import { PrChip, PrGlyph } from '../PrChip'
 import { TaskReport } from './TaskReport'
 import { reportGitRoot, taskReports } from './taskReportData'
-import { branchPrIdentity, prIdentity } from '../../lib/prStateModel'
+import { branchPrIdentity, prIdentity, taskPulls } from '../../lib/prStateModel'
+import { loadPrsMine } from '../../lib/prsMine'
+import { useVisibleRefresh } from '../../lib/useVisibleRefresh'
 import { openPrSettings, usePr } from '../../lib/pr'
 import { AgentBadge, chipChat, TaskQuickAction, type BoardCtx } from './TaskCard'
 import { Modal } from '../ui/Dialog'
@@ -27,6 +30,7 @@ import { batchTargets } from '../../lib/taskBatch'
 import { taskProject } from '../../lib/taskProjects'
 import { PLAN_STATE, dur, sessionVisualState } from '../../lib/sessionState'
 import { runAction, useActionJob } from '../../lib/jobs'
+import { moveTask } from '../../lib/actions'
 import { deliver } from '../../lib/outbox'
 import { copy } from '../WorktreeMenu'
 import { listedChat, taskAttentionChat } from '../../lib/pending'
@@ -125,16 +129,13 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
   const patch = (fields: Partial<Task>) => patchTask(task.id, fields)
   const statusKey = `move-task:${task.id}`
   const statusJob = useActionJob(statusKey)
-  const changeStatus = (status: TaskStatus) => runAction(statusKey, 'Меняем статус задачи', async () => {
-    const saved = await api<Task>('PATCH', `/tasks/${encodeURIComponent(task.id)}`, { status })
-    setState((s) => ({ tasks: upsert(s.tasks, saved) }))
-  })
+  const syncsTracker = board?.moveSyncsTracker && trackerOn && !!task.externalId
 
   const imported = isImported(task)
   const trackerUrl = materialUrl(task.externalUrl)
-  const column = <Select size="sm" label="Колонка на доске" disabled={!connected || !!statusJob} busy={!!statusJob}
+  const column = <Select size="sm" label={syncsTracker ? 'Изменить колонку и статус в трекере' : 'Колонка на доске'} disabled={!connected || !!statusJob} busy={!!statusJob}
     value={task.status} display={statusJob ? 'Меняем…' : <><span className="col-mark" data-s={task.status} aria-hidden />{statusLabel(task.status, board)}</>}
-    onChange={(v) => void changeStatus(v as TaskStatus)} options={COLUMNS.map(c => ({ value: c.id, label: statusLabel(c.id, board) }))} />
+    onChange={(v) => void moveTask(task, v as TaskStatus)} options={COLUMNS.map(c => ({ value: c.id, label: statusLabel(c.id, board) }))} />
   // Imported tasks are only hidden by DELETE (re-import keeps them hidden); local ones are deleted.
   const removeKey = `remove-task:${task.id}`
   const removeJob = useActionJob(removeKey)
@@ -189,7 +190,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
                 В трекере <strong>{task.externalStatus || 'Неизвестен'}</strong> <ChevronDown aria-hidden />
               </Button>
               : <span className="muted">Трекер не подключён{task.externalStatus && ` · Последний статус — ${task.externalStatus}`}</span>)}
-            {imported && <span className="muted">На доске</span>}{column}
+            {imported && <span className="muted">{syncsTracker ? 'Доска и трекер' : 'На доске'}</span>}{column}
             {project && <span className="task-project-name ellipsis" data-tip={project.path}>{project.name}</span>}
             {task.hidden && <span className="chip">скрыта с доски</span>}
             <span className="muted" data-tip={`обновлено ${fullTime(task.updatedAt)}`}>
@@ -388,7 +389,11 @@ function BranchField({ task }: { task: Task }) {
       data-tip={task.branch ?? undefined}
       value={v}
       onChange={(e) => setV(e.target.value)}
-      onBlur={() => { if (v.trim() !== (task.branch ?? '')) void patchTask(task.id, { branch: v.trim() || null }) }}
+      onBlur={() => {
+        const branch = v.trim().replace(/\s/g, '-')
+        if (branch !== v) setV(branch)
+        if (branch !== (task.branch ?? '')) void patchTask(task.id, { branch: branch || null })
+      }}
       onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
     />
   )
@@ -518,7 +523,7 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
 interface Transitions { current: string; transitions: { id: string; label: string }[] }
 
 /**
- * Changing the tracker status is explicit; moving the card never touches the tracker.
+ * A direct transition is separate from optional board.moveSyncsTracker synchronization.
  * Newer servers list the allowed transitions; older ones take a free-text status.
  */
 function TrackerStatus({ task, onClose }: { task: Task; onClose: () => void }) {
@@ -994,22 +999,41 @@ function SendForm({ task, linkOnly, onDone }: { task: Task; linkOnly: boolean; o
   )
 }
 
-/** «Пулл-реквесты»: one row per target branch (the task branch into targets[0], each port into its target). */
+/** A port has its own branch. Without a port, a single task branch can have several PRs. */
 function TaskPrs({ task, mainCwd }: { task: Task; mainCwd: string | null }) {
   const enabled = useStore((s) => s.integrations.pr)
+  const ownJob = useStore(s => mainCwd && s.agentGit[wtKey(mainCwd)]?.taskId === task.id)
+  const filters = useFeature('prs-filters')
+  const multiple = task.targets.length > 1 || !!task.publishTargets?.length
+  const lookup = enabled && filters && multiple && !!task.branch && task.targets.some(target => !currentPorts(task, target).length)
+  const list = useStore(s => lookup ? s.prsMine['tracked|all'] : undefined)
+  const refresh = () => loadPrsMine('tracked', true, 'all')
+  useVisibleRefresh(lookup ? task.id : null, () => {
+    if (list && typeof list === 'object' && 'at' in list && Date.now() - list.at < 60_000) return
+    refresh()
+  })
+  const tracked = list && typeof list === 'object' && 'items' in list ? list : null
+  const byTarget = taskPulls(task, tracked?.items ?? [])
   if ((!task.targets.length && !task.pr) || (!task.branch && !task.pr && !task.assigneeSessionId && !task.ports.length)) return null
   return (
     <section className="dp-card">
       <h3 className="dp-card-head">Пулл-реквесты</h3>
+      {mainCwd && ownJob && <AgentGitLine cwd={mainCwd} />}
       {!enabled && !task.pr && !task.ports.some(p => p.pull?.index) ? (
         <div className="pr-off"><span className="muted">PR-сервис не подключён.</span><button type="button" className="btn btn-sm" onClick={openPrSettings}>Настроить</button></div>
       ) : (
         <div className="ports">
-          {task.targets.length > 1 || (task.targets.length > 0 && task.publishTargets?.length)
+          {multiple
             ? task.targets.flatMap((target) => {
                 const rows = currentPorts(task, target)
-                if (!rows.length && task.pr && target === task.targets[0]) {
-                  return [<PrRow key={target} task={task} target={target} cwd={null} branch={task.branch} known={task.pr} />]
+                const known = byTarget.get(target) ?? (!lookup && target === task.targets[0] ? task.pr : null)
+                if (!rows.length && known) {
+                  return [<PrRow key={target} task={task} target={target} cwd={null} branch={task.branch} known={known} />]
+                }
+                if (!rows.length && lookup && (!tracked || tracked.refreshError || tracked.errors.length)) {
+                  return [<div className="port-row" key={target}><span className="mono ellipsis">{target}</span>
+                    {list == null ? <span className="muted">Проверяем PR…</span> :
+                      <button type="button" className="btn btn-sm" onClick={refresh}>Повторить проверку PR</button>}</div>]
                 }
                 return (rows.length ? rows : [null]).map((row) =>
                   <TargetPrRow key={`${target}:${row?.repoId ?? ''}`} task={task} target={target} row={row} />)
@@ -1057,7 +1081,8 @@ function TaskPrLink({ task, pr, workspaceId, head, base }: {
   const item = useStore(s => {
     for (const list of Object.values(s.prsMine)) {
       if (!list || typeof list !== 'object' || !('items' in list)) continue
-      const match = list.items.find(p => p.index === pr.index && (p.url === pr.url || identity === prIdentity(p)))
+      const match = list.items.find(p => p.index === pr.index && p.base === base && (!head || p.head === head) &&
+        (p.url === pr.url || identity === prIdentity(p)))
       if (match) return match
     }
   })
@@ -1073,7 +1098,7 @@ function TaskPrLink({ task, pr, workspaceId, head, base }: {
 
 function PrRow({ task, target, cwd, branch, known }: { task: Task; target: string; cwd: string | null; branch: string | null; known: Task['pr'] }) {
   const pr = usePr(known ? null : cwd)
-  const live = pr && typeof pr === 'object' && !('error' in pr) ? pr : null
+  const live = pr && typeof pr === 'object' && !('error' in pr) && pr.base === target ? pr : null
   const shown = known ?? live
   return (
     <div className="port-row">
@@ -1082,6 +1107,8 @@ function PrRow({ task, target, cwd, branch, known }: { task: Task; target: strin
       <span className="grow" />
       {shown ? <TaskPrLink pr={shown} task={task} workspaceId={task.workspaceId} head={branch} base={target} /> : !cwd || !branch ? (
         <span className="muted">ветки ещё нет</span>
+      ) : pr && typeof pr === 'object' && 'error' in pr ? (
+        <span className="muted" title={pr.error}>Статус PR не подтверждён</span>
       ) : pr === undefined ? (
         <span className="muted">проверяем…</span>
       ) : (

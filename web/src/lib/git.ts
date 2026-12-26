@@ -9,6 +9,7 @@ import { useTranscriptContext } from './transcriptContext'
 import { descendants } from './overview'
 import { touchedRoots, type Root } from './toolRun'
 import { basename, normPath } from './format'
+import { isClipboardDirectory } from './attachments'
 
 const inflight = new Map<string, Promise<void>>()
 const again = new Set<string>()
@@ -111,7 +112,7 @@ export function refreshGit(cwd: string, manual = false) {
   if (!manual && getState().git[k]?.accessBlocked) return
   if (!getState().loaded) return // workspaces unknown yet; the watchers run again once /state arrives
   // The projects folder and plain folders are not repositories: say so without asking git.
-  if (getState().workspaces.some((w) => (w.kind === 'root' || w.kind === 'folder') && wtKey(w.path) === k)) {
+  if (isClipboardDirectory(cwd) || getState().workspaces.some((w) => (w.kind === 'root' || w.kind === 'folder') && wtKey(w.path) === k)) {
     if (!getState().git[k]) setState((s) => ({ git: { ...s.git, [k]: { status: null, error: 'не git-репозиторий', files: null } } }))
     return
   }

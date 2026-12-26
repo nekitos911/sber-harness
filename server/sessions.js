@@ -2877,6 +2877,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function settleVirtualCard(v, why, status = 'error') {
+    if (v.background) finishVirtualTools(v);
     const m = virtualCard(v);
     if (!m) return;
     m.tool = { ...m.tool, status, stillRunning: false, output: why };
@@ -2896,16 +2897,25 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       v.bgOffset = steps.offset;
       for (const st of steps.items) {
         if (st.kind === 'text') addMessage(v, { kind: 'assistant', text: st.text });
-        else addMessage(v, { kind: 'tool', text: st.name, tool: { id: st.id, name: st.name, input: st.input, output: null, status: 'ok' } });
+        else if (st.kind === 'tool') addMessage(v, { kind: 'tool', text: st.name, tool: { id: st.id, name: st.name, input: st.input, output: null, status: 'running' } });
+        else if (st.kind === 'tool_result') {
+          const call = store.messages(v.id).findLast(m => m.tool?.id === st.id);
+          if (call?.tool.status !== 'running') continue;
+          call.tool = { ...call.tool, status: st.status };
+          updateMessage(v, call);
+        }
       }
-      if (steps.items.length) Object.assign(v, { lastActivityAt: Date.now(), preview: steps.items.at(-1).text?.slice(-200) ?? `${steps.items.at(-1).name}` });
+      if (steps.items.length) Object.assign(v, { lastActivityAt: Date.now(), preview: store.messages(v.id).at(-1)?.text?.slice(-200) ?? v.preview });
       emit(v);
     }
     const res = backgroundResult(file);
     // no answer yet: it works on (a process that really ended settles it in finishLingered / when ACP unloads)
     if (!res) return false;
-    // its chat keeps the launch note (a system line) and gets the result: the chat is the report
-    addMessage(v, { kind: res.isError ? 'error' : 'assistant', text: res.output });
+    // The final assistant step may already be visible from an earlier poll.
+    const last = store.messages(v.id).at(-1);
+    if (last?.kind !== 'assistant' || last.text.trim() !== res.output.trim()) {
+      addMessage(v, { kind: res.isError ? 'error' : 'assistant', text: res.output });
+    } else if (res.isError) updateMessage(v, { ...last, kind: 'error' });
     Object.assign(v, { backgroundFile: file, status: res.isError ? 'failed' : 'done', preview: res.output.slice(-200), lastActivityAt: Date.now() });
     emit(v);
     settleVirtualCard(v, res.output, res.isError ? 'error' : 'ok');

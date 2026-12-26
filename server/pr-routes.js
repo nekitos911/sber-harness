@@ -2,7 +2,7 @@ import * as git from './git.js';
 import { limiter } from './execution-admission.js';
 import { getPath } from './integrations/tasks.js';
 import { pendingMutations } from './integrations/mutations.js';
-import { prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationState, pullState, openPullKeys, pullReviewScope } from './integrations/pr.js';
+import { prStatus, refreshTaskPr, declinePullRequest, mergePullRequest, pullRequestDetail, prEnabled, prMe, repoPulls, prAuthor, readPullRequest, prMutationInfo, prMutationState, pullState, openPullKeys, pullReviewScope } from './integrations/pr.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
 export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions, demo = false }) {
@@ -106,7 +106,8 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
   function prItem(ws, { project, repo }, p, wts) {
     const cfg = config.integrations.pr;
     const head = p.head?.name ?? null;
-    const own = (t) => !t.workspaceId || t.workspaceId === ws.id;
+    const base = p.base?.name ?? null;
+    const own = (t) => (!t.workspaceId || t.workspaceId === ws.id) && (!base || !t.targets?.length || t.targets.includes(base));
     const token = (k) => k && head && new RegExp(`(^|[^A-Za-z0-9])${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![0-9])`, 'i').test(head);
     const task = db.tasks.find((t) => own(t) && head && (t.branch === head || (t.worktrees || []).some((w) => w.branch === head)))
       || db.tasks.find((t) => own(t) && !t.hidden && (token(t.externalId) || token(t.id)));
@@ -116,7 +117,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
     const sessionId = (agentWt && meta.createdBySession) || task?.assigneeSessionId || null;
     return {
       workspaceId: ws.id, repo, project, index: Number(p.index), title: p.title ?? '', state: pullState(p),
-      url: getPath(p, cfg.urlPath ?? 'html_url') ?? null, head, base: p.base?.name ?? null, author: prAuthor(p),
+      url: getPath(p, cfg.urlPath ?? 'html_url') ?? null, head, base, author: prAuthor(p),
       reviewers: Array.isArray(p.reviewers) ? p.reviewers.map((r) => ({ name: r?.username ?? r?.name ?? r?.login ?? null, status: r?.status ?? null })) : [],
       mergeable: typeof p.mergeable === 'boolean' ? p.mergeable : null,
       updatedAt: Date.parse(p.updated_at) || null, createdAt: Date.parse(p.created_at) || null,
@@ -176,7 +177,7 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
     try {
       const raw = await readPullRequest({ config, mcp, ...target });
       const { tracked, ...pr } = prItem(ws, remote, raw, await git.worktrees(ws.path).catch(() => []));
-      return { pr, mutation: prMutationState(config, target) };
+      return { pr, ...prMutationInfo(config, target) };
     } catch (e) {
       return { pr: null, error: e.message, mutation: prMutationState(config, target) };
     }
@@ -198,10 +199,12 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
   });
   route('POST', '/api/prs/:action', async ({ params, body }) => {
     if (!['merge', 'decline'].includes(params.action)) fail(404, 'действие: merge или decline');
-    check(body, { workspaceId: 'string', repo: 'string?' });
+    check(body, { workspaceId: 'string', repo: 'string?', head: 'string?', base: 'string?' });
     const ws = db.workspaces.find((w) => w.id === body.workspaceId && w.isGit) || fail(404, `репозиторий ${body.workspaceId} не найден`);
     try {
-      return await (params.action === 'merge' ? mergePullRequest : declinePullRequest)({ config, mcp, cwd: ws.path, index: body.index, repo: body.repo });
+      return await (params.action === 'merge' ? mergePullRequest : declinePullRequest)({
+        config, mcp, cwd: ws.path, index: body.index, repo: body.repo, head: body.head, base: body.base,
+      });
     } finally {
       prsCache.clear();
       refreshPrs().catch(() => {});

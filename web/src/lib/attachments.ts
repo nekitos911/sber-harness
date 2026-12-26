@@ -4,6 +4,8 @@ import type { Element, ElementContent, Root } from 'hast'
 
 const HEAD = 'Вложения:'
 
+export const isClipboardDirectory = (cwd: string) => /[\\/]attachments[\\/]clipboard[\\/][a-f0-9-]{36}$/.test(cwd)
+
 /** «текст\n\nВложения:\n1. C:\…\a.png\n2. …» — the agent reads one path per line (no quoting needed). */
 export function withAttachments(text: string, paths: string[]): string {
   if (!paths.length) return text

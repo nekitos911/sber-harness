@@ -133,7 +133,11 @@ function claimWriter(dataDir, staleClaim) {
         let alive = localClaims.has(owner);
         if (pid !== process.pid) {
           try { process.kill(pid, 0); alive = true; }
-          catch (probe) { if (probe.code !== 'ESRCH') throw probe; }
+          catch (probe) {
+            // A protected process may have reused the PID. startServer verifies its birth before reclaiming this exact marker.
+            if (probe.code === 'EPERM') alive = true;
+            else if (probe.code !== 'ESRCH') throw probe;
+          }
         }
         if (alive && owner !== staleClaim) throw Object.assign(new Error(`Каталог данных занят процессом ${pid}: ${dataDir}`),
           { code: 'ELOCKED', claim: owner, ownerPid: pid, claimedAt: Number(match[2]) });

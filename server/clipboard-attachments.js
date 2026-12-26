@@ -47,7 +47,8 @@ export function storeClipboard(dir, id, bytes) {
     if (error.code !== 'EEXIST') throw error;
     if (contents(dir, id).sha !== sha) fail(409, 'Этот вставленный текст уже сохранён с другим содержимым');
   }
-  return { sha };
+  // Home drafts have no session clipboard endpoint. Open the staged read-only file directly.
+  return path.basename(path.dirname(dir)).startsWith('s_home_') ? { sha, path: abs } : { sha };
 }
 
 export function clipboardFile(dir, id, sha) {

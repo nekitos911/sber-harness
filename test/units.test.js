@@ -108,7 +108,8 @@ test('expandCommand: the command file\'s text with the arguments, the project\'s
   const x = (p, o = {}) => expandCommand(p, { cwd, home: '.gigacode', commandsDir: user, ...o });
   assert.equal(x('/a PROJ-1 $&').text, 'Сделай: PROJ-1 $& и PROJ-1 $&', 'every slot, the arguments literally');
   assert.equal(x('/plain').text, 'Просто текст.', 'BOM and frontmatter dropped');
-  assert.equal(x('/plain и ещё').text, 'Просто текст.', 'no slot and no «Задача:» line: the text as is, the CLI\'s own rule for the arguments');
+  assert.equal(x('/plain и ещё').text, 'Просто текст.\n\n/plain и ещё', 'a command without a placeholder must still receive the request');
+  assert.equal(x('/plain PROJ-7\nСохрани $&').text, 'Просто текст.\n\n/plain PROJ-7\nСохрани $&');
   assert.equal(x('/task PROJ-7 сверь').text, 'Выполни задачу до конца.\n\nЗадача:\nPROJ-7 сверь\nПравила: коротко.', 'no slot: the task goes to its own «Задача:» line, not to the end of a long command');
   assert.equal(x('/task').text, 'Выполни задачу до конца.\n\nЗадача:\nПравила: коротко.', 'no arguments: the text as is');
   assert.equal(x('/git:commit fix').text, 'Коммит fix');

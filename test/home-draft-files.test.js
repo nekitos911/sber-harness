@@ -20,6 +20,13 @@ test('Home keeps unsent files outside chats and binds only the selected uploads 
     assert.equal(res.status, 200);
     return res.json();
   };
+  const clip = randomUUID();
+  const pasted = 'large pasted line\n'.repeat(50);
+  const preview = await upload(draft + '/attachments?clipboard=' + clip, pasted);
+  assert.deepEqual(await upload(draft + '/attachments?clipboard=' + clip, pasted), preview);
+  const file = { cwd: path.dirname(preview.path), path: path.basename(preview.path) };
+  assert.equal((await h.api('GET', '/api/fs/file?' + new URLSearchParams(file))).body.content, pasted);
+  assert.equal((await h.api('PUT', '/api/fs/file', { ...file, content: 'changed' })).status, 409);
   const doc = await upload(draft + '/attachments?name=terms.pdf', 'sample document');
   const removed = await upload(draft + '/attachments?name=removed.txt', 'draft only');
   const image = await upload(draft + '/attachments?name=screen.png', 'image');
@@ -39,8 +46,8 @@ test('Home keeps unsent files outside chats and binds only the selected uploads 
   assert.deepEqual(paths.map(file => fs.readFileSync(file, 'utf8')), ['image', 'sample document']);
   assert.ok(paths.every(file => path.dirname(file) === path.join(h.dataDir, 'runs', sessionId, 'attachments')));
   assert.equal(fs.existsSync(path.join(path.dirname(paths[0]), path.basename(removed.path))), false);
-  const clip = randomUUID();
-  const saved = await upload('/api/sessions/' + sessionId + '/attachments?clipboard=' + clip, 'large pasted line\n'.repeat(50));
+  const saved = await upload('/api/sessions/' + sessionId + '/attachments?clipboard=' + clip, pasted);
+  assert.deepEqual(saved, { sha: preview.sha });
   const text = '[Изображение №1] [Файл №2] [[harness-paste:' + sessionId + ':' + clip + ':' + saved.sha +
     ']]\n\nВложения:\n1. ' + paths[0] + '\n2. ' + paths[1];
   const send = () => h.api('POST', '/api/sessions/' + sessionId + '/messages', { text, clientMessageId: requestId, manualSend: true });

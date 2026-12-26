@@ -1000,7 +1000,11 @@ function toolExclusion(agentCfg, rest, names, cwd) {
 export function sessionSettings({ agentCfg, harnessMcp, agentMcpServers, chatRecording = true, harnessTimeoutMs = 3600000, noBuiltinAgent = false, session = null, managedMcpDeny: hardDeny = [], acpRecovery = false, rootShell = false, rootEditors = [] }) {
   // `agents` (modelGrades/allowedGrades) is the HARNESS's own grade table: the CLI would validate every id against
   // its account catalogue and refuse to start on a mismatch. The harness picks the sub-agent model itself.
-  const { permissions: _own, agents: _grades, mcpServers, ...rest } = agentCfg.settings || {};
+  const { permissions: _own, agents, mcpServers, ...rest } = agentCfg.settings || {};
+  if (agentCfg.launcher === 'gigacode' && agents) {
+    const limits = Object.entries(agents).filter(([key]) => key === 'maxParallelAgents' || key === 'maxParallelAgentsByModel');
+    if (limits.length) rest.agents = Object.fromEntries(limits);
+  }
   // GigaCode merges `mcpServers` from the run file with the user's ~/.gigacode/settings.json; the same keys win, so the
   // harness entry is added on top. Never write a whole server list here: a `servers` sibling key is ignored by the CLI,
   // and `trust: true` on a stdio server denies every tool call headlessly.
@@ -1741,7 +1745,8 @@ function expandCommandBody(name, file, contents, args, prompt) {
   const slot = /\{\{args\}\}|\$ARGUMENTS/g;
   const hasSlot = slot.test(body);
   const marked = !hasSlot && args ? body.replace(/^([ \t]*Задача:[ \t]*)(?:\r?\n|$)/m, (all, head) => `${head}\n${args}\n`) : null;
-  const text = hasSlot ? body.replace(slot, () => args) : marked || (args ? `${body.trimEnd()}\n\n${prompt}` : body);
+  const text = hasSlot ? body.replace(slot, () => args) : !args ? body
+    : marked !== body ? marked : `${body.trimEnd()}\n\n${prompt}`;
   return { name, file, text: text.replace(/^\s+|\s+$/gu, '') };
 }
 

@@ -16,6 +16,26 @@ function directory(t) {
 const session = { id: 's', queue: [{ id: 'q1', text: 'first' }, { id: 'q2', text: 'second' }] };
 const db = JSON.stringify({ sessions: [session], deliveryBySession: { s: { one: { state: 'queued' } } } });
 
+test('a protected PID keeps the writer lock until the exact stale claim is verified', t => {
+  const dir = directory(t);
+  const marker = path.join(dir, '.store-writer');
+  const owner = `${process.ppid}-1000-${'ab'.repeat(12)}`;
+  fs.mkdirSync(marker);
+  fs.writeFileSync(path.join(marker, owner), '');
+  const kill = process.kill;
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid === process.ppid && signal === 0) throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+    return kill(pid, signal);
+  });
+  for (const other of [undefined, 'different-owner']) {
+    assert.throws(() => createStore(dir, other), { code: 'ELOCKED', claim: owner, ownerPid: process.ppid, claimedAt: 1000 });
+    assert.deepEqual(fs.readdirSync(marker), [owner]);
+  }
+  const recovered = createStore(dir, owner);
+  recovered.close();
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test('a missing primary restores both db and transcript immediately, before close', t => {
   const dir = directory(t);
   const transcript = path.join(dir, 'transcripts', 's.json');

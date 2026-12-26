@@ -2,6 +2,7 @@ import { memo, useCallback, useMemo, useLayoutEffect, useRef, useState, type Ref
 import { useCompact, useRail } from '../lib/useMedia'
 import { Archive, ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, ClipboardCopy, FileText, History, GitCompare, List, MessageSquare, PanelLeft, PanelRight, Pencil, Pin, PinOff, Search, Undo2, X } from 'lucide-react'
 import { desktopPanel, togglePanel, activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
+import { isClipboardDirectory } from '../lib/attachments'
 import { workerName, workerPlan } from '../lib/workerName'
 import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../lib/sessionActions'
 import { copy } from './WorktreeMenu'
@@ -63,7 +64,7 @@ export const TopBar = memo(function TopBar({ onCommand }: { onCommand: () => voi
           <span className="topbar-command-label ellipsis">Команды</span>
           <kbd>{shortcut('K')}</kbd>
         </button>
-        {cwd && (
+        {cwd && !isClipboardDirectory(cwd) && (
           <button type="button" className="icon-btn" aria-pressed={panelOn} aria-controls={panelOn ? 'workspace-panel' : undefined} aria-label="Панель файлов и изменений" data-tip="Панель файлов и изменений" onClick={() => togglePanel(compact)}>
             <PanelRight />
           </button>

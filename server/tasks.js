@@ -185,6 +185,9 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
       if (by === 'harness' && 'documentSources' in f) task.documentSources = f.documentSources;
       if (by === 'harness' && 'attachments' in f) task.attachments = f.attachments;
       if (by === 'harness' && 'sourceSnapshot' in f) task.sourceSnapshot = f.sourceSnapshot;
+      if (!('pr' in f) && (('branch' in f && f.branch !== task.branch) ||
+          ('workspaceId' in f && f.workspaceId !== task.workspaceId) ||
+          (f.targets && f.targets[0].trim() !== task.targets[0]))) task.pr = null;
       for (const k of EDITABLE) if (k in f) task[k] = k === 'title' ? f.title.trim() : f[k];
       if ('targets' in f) {
         task.targets = distinctTargets(task.targets);

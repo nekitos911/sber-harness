@@ -11,7 +11,7 @@ import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
 import { FileComment } from '../components/panel/FileComment'
 import { shortcut } from '../lib/keys'
-import { attachmentName } from '../lib/attachments'
+import { attachmentName, isClipboardDirectory } from '../lib/attachments'
 import { codeHighlight, codeLanguage } from '../lib/codeSyntax'
 import { Markdown } from '../components/Markdown'
 import { IconButton, MenuButton, RefreshButton, Segmented } from '../components/ui'
@@ -51,7 +51,7 @@ const separator = (content: string) => content.match(/\r\n|\n|\r/)?.[0] ?? '\n'
 
 export default function FileView({ cwd, path, active }: { cwd: string; path: string; active: boolean }) {
   const key = dirtyKey(cwd, tabKey({ kind: 'file', cwd, path }))
-  const clipboardFile = path === 'Вставленный текст.txt' && /[\\/]attachments[\\/]clipboard[\\/][a-f0-9-]{36}$/.test(cwd)
+  const clipboardFile = path === 'Вставленный текст.txt' && isClipboardDirectory(cwd)
   const [load, setLoad] = useState<Load>({ state: 'loading' })
   const readOnly = clipboardFile || (load.state === 'ready' && !!load.file.readOnly)
   const extension = path.match(/\.([^./\\]+)$/)?.[1].toLowerCase() ?? ''

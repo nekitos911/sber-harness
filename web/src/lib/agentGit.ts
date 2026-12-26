@@ -12,6 +12,7 @@ export type GitVia = 'agent' | 'harness'
 /** A commit / push / PR the agent does (git.via «agent»): its hooks and skills run; the result comes when its turn ends. */
 export interface AgentGitJob {
   kind: GitKind
+  taskId?: string
   sessionId: string | null
   started: number
   status: 'running' | 'ok' | 'error'
@@ -38,6 +39,8 @@ export const gitActionKey = (cwd: string) => `git:${wtKey(cwd)}`
 
 export async function gitAction<T>(cwd: string, kind: GitKind, body: Record<string, unknown>, via: GitVia | undefined, onOk?: () => void, onError?: (error: string) => void): Promise<T | 'agent' | undefined> {
   const k = wtKey(cwd)
+  const view = getState().view
+  const taskId = kind === 'pr' && view.kind === 'screen' && view.detail?.kind === 'task' ? view.detail.id : undefined
   if (getState().agentGit[k]?.status === 'running') {
     onError?.('В этом дереве уже идёт операция Git через агента.')
     return undefined
@@ -67,7 +70,7 @@ export async function gitAction<T>(cwd: string, kind: GitKind, body: Record<stri
       return res
     }
     const direct = () => void gitAction(cwd, kind, body, 'harness', onOk).then((r) => { if (r && r !== 'agent') { clear(cwd); onOk?.(); refreshGit(cwd); loadPr(cwd, true); settleErrors(res.sessionId) } })
-    setState((s) => ({ agentGit: { ...s.agentGit, [k]: { kind, sessionId: res.sessionId ?? null, started: Date.now(), status: 'running', direct } } }))
+    setState((s) => ({ agentGit: { ...s.agentGit, [k]: { kind, taskId, sessionId: res.sessionId ?? null, started: Date.now(), status: 'running', direct } } }))
     const confirmEffect = deferConfirmation()
     watchJob(typeof res.job === 'string' ? res.job : jobId, (ev: JobDone) => {
       confirmEffect()

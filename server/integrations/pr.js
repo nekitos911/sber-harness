@@ -9,7 +9,7 @@
  *      branch   current branch of cwd (already pushed by the user via "Push"); base: target branch
  *      project, repository: last two path segments of `git remote get-url origin` (git.remoteInfo); repo = "project/repository"
  *    Throws status 501 when integrations.pr.enabled is not true, 400 when title/body exceed integrations.pr.limits.
- *    prStatus({ config, mcp, branch, project, repository, repo }) -> { pr: { index, title, state, url, mergeable,
+ *    prStatus({ config, mcp, branch, base?, project, repository, repo }) -> { pr: { index, title, state, url, mergeable,
  *      reviewers: [{ status }], base, updatedAt } | null }   observe-only, via listTool: OPEN first, else the newest
  *      MERGED/DECLINED pull request whose head is `branch` (501 when disabled or no listTool).
  *    refreshTaskPr({ config, mcp, tasks, task, cwd }) -> boolean   keeps task.pr = { index, state, url, updatedAt } | null.
@@ -198,15 +198,7 @@ export async function repoPulls({ config, mcp, project, repository, author = nul
   let pulls = null;
   if (author) pulls = await call({ ...args, author }).catch(() => null);
   if (!Array.isArray(pulls)) pulls = await call(args);
-  const known = knownPulls(config);
-  const repo = { project, repository };
-  const items = new Map(pulls.filter((p) => identifies(p, { ...repo, index: Number(p?.index) })).map((p) => {
-    const key = pullKey({ ...repo, index: p.index });
-    const observed = known.get(key);
-    return [key, observed ? { ...p, ...observed } : p];
-  }));
-  for (const [key, p] of known) if (key.startsWith(repoKey(repo) + '#') && !items.has(key)) items.set(key, p);
-  return [...items.values()].filter((p) => {
+  return listedPulls(config, { project, repository }, pulls).filter((p) => {
     const current = pullState(p);
     const a = prAuthor(p);
     return !!current && (state === 'all' || current === state) && (!author || a == null || a.toLowerCase() === author.toLowerCase());
@@ -289,19 +281,15 @@ function mapPull(p, cfg) {
   };
 }
 
-export async function prStatus({ config, mcp, branch, project = null, repository = null, repo = null }) {
+export async function prStatus({ config, mcp, branch, base, project = null, repository = null, repo = null }) {
   const cfg = config.integrations?.pr;
   if (!prEnabled(config, mcp)) throw disabled('интеграция PR выключена (integrations.pr.enabled)');
   if (!cfg.listTool) throw disabled('не настроен integrations.pr.listTool');
-  const args = fillTemplate({ ...LIST_ARGS, ...cfg.listArgs }, { repo, project, repository, branch, head: branch });
+  const args = fillTemplate({ ...LIST_ARGS, ...cfg.listArgs }, { repo, project, repository, branch, head: branch, base });
   const list = async (state) => {
     const pulls = await listPulls(cfg, mcp, { ...args, state });
-    const target = { project, repository };
-    const known = knownPulls(config);
-    const items = new Map(pulls.filter((p) => identifies(p, { ...target, index: Number(p?.index) }))
-      .map((p) => [pullKey({ ...target, index: p.index }), p]));
-    for (const [key, p] of known) if (key.startsWith(repoKey(target) + '#')) items.set(key, { ...items.get(key), ...p });
-    return [...items.values()].filter((p) => p?.head?.name === branch &&
+    return listedPulls(config, { project, repository }, pulls).filter((p) => p.head?.name === branch &&
+      (!base || p.base?.name === base) &&
       (state === 'open' ? pullState(p) === 'open' : ['merged', 'declined'].includes(pullState(p))));
   };
   const open = await list('open');
@@ -313,7 +301,10 @@ export async function prStatus({ config, mcp, branch, project = null, repository
 
 /** Refreshes task.pr from the code host; true when it changed (only then the task is saved and broadcast). */
 export async function refreshTaskPr({ config, mcp, tasks, task, cwd }) {
-  const { pr } = await prStatus({ config, mcp, branch: task.branch, ...(await remoteInfo(cwd)) });
+  const { branch, workspaceId } = task;
+  const base = task.targets?.[0];
+  const { pr } = await prStatus({ config, mcp, branch, base, ...(await remoteInfo(cwd)) });
+  if (task.branch !== branch || task.workspaceId !== workspaceId || task.targets?.[0] !== base) return false;
   const next = pr && { index: pr.index, state: pr.state, url: pr.url, updatedAt: pr.updatedAt };
   if (JSON.stringify(next ?? null) === JSON.stringify(task.pr ?? null)) return false;
   tasks.update(task.id, { pr: next ?? null }, 'harness');
@@ -340,12 +331,17 @@ function prReceiptKeys(config, target) {
   return keys;
 }
 
-export function prMutationState(config, target) {
+export function prMutationInfo(config, target) {
   const keys = [mutationKey(config, target), oldMutationKey(config, target)];
   const current = keys.map((key) => mutationReceipt(config, key)).filter(Boolean);
   if (!current.length) current.push(...prReceiptKeys(config, target).map((key) => mutationReceipt(config, key)).filter(Boolean));
-  return current.some((r) => r.active) ? 'pending' : current.length ? 'unknown' : null;
+  if (!current.length) return { mutation: null };
+  if (current.some(r => r.active)) return { mutation: 'pending' };
+  const { id, revision, operation } = current[0];
+  return { mutation: 'unknown', receipt: { id, revision, operation } };
 }
+
+export const prMutationState = (config, target) => prMutationInfo(config, target).mutation;
 
 export function pullState(p) {
   const state = String(p?.state ?? '').toLowerCase();
@@ -531,6 +527,27 @@ function knownPulls(config) {
   return confirmed.get(config);
 }
 
+// A reopened PR must be strictly newer. A list never resolves a write receipt.
+function listedPulls(config, repo, pulls) {
+  const known = knownPulls(config);
+  const items = new Map();
+  for (const p of pulls) {
+    const target = { ...repo, index: Number(p?.index) };
+    if (!identifies(p, target)) continue;
+    const key = pullKey(target);
+    const old = known.get(key);
+    if (old && pullState(p) && (changedAt(p) > changedAt(old) ||
+        (changedAt(p) === changedAt(old) && pullState(old) === 'open' && pullState(p) !== 'open'))) {
+      known.set(key, p);
+    }
+    items.set(key, old ? { ...p, ...known.get(key) } : p);
+  }
+  for (const [key, p] of known) {
+    if (key.startsWith(repoKey(repo) + '#') && !items.has(key) && pullState(p) !== 'open') items.set(key, p);
+  }
+  return [...items.values()];
+}
+
 function observeExact(config, target, pull) {
   const known = knownPulls(config);
   const key = pullKey(target);
@@ -538,12 +555,12 @@ function observeExact(config, target, pull) {
   const state = pullState(pull);
   const stale = old && (changedAt(pull) < changedAt(old) || state === 'open' && changedAt(pull) === changedAt(old));
   const current = stale ? { ...pull, ...old } : { ...pull, state };
-  if (current.state === 'open') known.delete(key);
-  else {
-    known.set(key, current);
-    if (config.dataDir) {
-      for (const key of prReceiptKeys(config, target)) reconcileMutation(config, key);
-    }
+  if (stale && pullState(old) !== state) {
+    throw Object.assign(new Error('Сервис вернул устаревшее состояние PR.'), { status: 502 });
+  }
+  if (old || current.state !== 'open') known.set(key, current);
+  if (current.state !== 'open' && config.dataDir) {
+    for (const key of prReceiptKeys(config, target)) reconcileMutation(config, key);
   }
   return current;
 }
@@ -585,7 +602,7 @@ export async function readPullRequest({ config, mcp, exactOnly = false, ...targe
 export const declinePullRequest = (o) => updatePullRequest(o, 'decline');
 export const mergePullRequest = (o) => updatePullRequest(o, 'merge');
 
-async function updatePullRequest({ config, mcp, cwd, index, repo }, action) {
+async function updatePullRequest({ config, mcp, cwd, index, repo, head, base }, action) {
   const cfg = config.integrations?.pr;
   if (!prEnabled(config, mcp)) throw disabled('интеграция PR выключена (integrations.pr.enabled)');
   if (!Number.isInteger(index) || index <= 0) throw Object.assign(new Error('index: нужно целое положительное число'), { status: 400 });
@@ -602,6 +619,9 @@ async function updatePullRequest({ config, mcp, cwd, index, repo }, action) {
     try { before = await readPullRequest({ config, mcp, ...target }); }
     catch (e) { e.mutationOutcome = 'rejected'; throw e; }
     if (before.state !== 'open') throw Object.assign(new Error('PR уже завершён.'), { status: 409, mutationOutcome: 'rejected' });
+    if ((head !== undefined && before.head?.name !== head) || (base !== undefined && before.base?.name !== base)) {
+      throw Object.assign(new Error('Ветки PR изменились. Обновите PR и проверьте цель.'), { status: 409, mutationOutcome: 'rejected' });
+    }
     const stillLegacy = mutationReceipt(config, oldMutationKey(config, target));
     if (stillLegacy && !stillLegacy.active) throw Object.assign(new Error('Результат предыдущей операции неизвестен.'), { status: 409, mutationOutcome: 'rejected' });
     const tool = action === 'merge' ? cfg.mergeTool || 'git_merge_pull_request' : cfg.declineTool || 'git_decline_pull_request';

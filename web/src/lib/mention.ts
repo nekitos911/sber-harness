@@ -73,6 +73,7 @@ export function quickCommands(profile?: { compressCommand?: string | null; conte
 export function catalogEntries(catalog: ComposerCatalog, kind: '/' | '$', query: string, parent?: string) {
   const needle = query.toLowerCase()
   const path = parent ? parent.toLowerCase() + ' ' : ''
+  const opsx = !path && kind === '/' && needle.startsWith('opsx:') ? needle.replace(':', '-') : ''
   const prefixMatch = path + needle
   const rows = new Map<string, ComposerEntry & { kind: '/' | '$'; more?: boolean }>()
   function add(list: ComposerEntry[], prefix: '/' | '$') {
@@ -89,7 +90,7 @@ export function catalogEntries(catalog: ComposerCatalog, kind: '/' | '$', query:
         if (word !== rest) row.more = true
         else row.description ??= entry.description
         rows.set(word, row)
-      } else if (name.toLowerCase().includes(needle) && !rows.has(prefix + name)) {
+      } else if ((name.toLowerCase().includes(needle) || opsx && prefix === '/' && name.startsWith(opsx)) && !rows.has(prefix + name)) {
         rows.set(prefix + name, { name, description: entry.description, source: entry.source, kind: prefix })
       }
     }
@@ -98,6 +99,7 @@ export function catalogEntries(catalog: ComposerCatalog, kind: '/' | '$', query:
   if (!path) {
     // Keep a full multi-word command searchable when its root isn't a matching entry.
     for (const [key, row] of rows) {
+      if (key.startsWith('/opsx:') && rows.has(key.replace(':', '-'))) { rows.delete(key); continue }
       const space = row.name.indexOf(' ')
       if (space < 0) continue
       const root = rows.get('/' + row.name.slice(0, space))

@@ -16,6 +16,16 @@ test('slash commands in this chat are available before the full catalogue', () =
   assert.deepEqual(catalogEntries(quickCommands({ tasksCommand: '/tasks' }), '/', 'tasks').map(row => row.name), ['tasks'])
 })
 
+test('OPSX autocomplete prefers an installed hyphenated command without inventing or executing it', () => {
+  const known = quickCommands({}, ['opsx:verify', 'opsx-verify', 'opsx-apply', 'opsx:legacy', 'git:commit'])
+  const names = (query: string) => catalogEntries(known, '/', query).map(row => row.name)
+  assert.deepEqual(names('opsx:ve'), ['opsx-verify'])
+  assert.deepEqual(names('opsx:apply'), ['opsx-apply'])
+  assert.deepEqual(names('opsx'), ['opsx-verify', 'opsx-apply', 'opsx:legacy'])
+  assert.deepEqual(names('opsx:archive'), [])
+  assert.deepEqual(names('git:'), ['git:commit'])
+})
+
 test('tokenAt finds @file anywhere and /command only as the first word', () => {
   assert.deepEqual(tokenAt('fix @src/su', 11), { kind: '@', query: 'src/su', start: 4 })
   assert.deepEqual(tokenAt('@', 1), { kind: '@', query: '', start: 0 })
