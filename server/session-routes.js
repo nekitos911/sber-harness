@@ -14,6 +14,8 @@ import { importIssue } from './integrations/tasks.js';
 import { turnPulls } from './integrations/pr.js';
 import { check, fail, pick, notGarbled } from './route-validation.js';
 import { autonomyDirective } from './workspace-operations.js';
+import { ordinaryChat } from './related-chats.js';
+import { safeToolText } from './chat-diff.js';
 
 const CLI_LIVE_TEXT = 'Владение внешней сессией CLI не подтверждено. Завершите работу в исходном терминале или создайте независимое ответвление.';
 
@@ -66,7 +68,46 @@ function userNavigation(list, query) {
   return { count, before, total, offset, items };
 }
 
-export function registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake }) {
+// Match only the displayed conversation. Never search a hidden prompt to produce a visible snippet.
+function projectMessages(chats, needle, lookupMessages) {
+  const budget = { remaining: 24 * 1024 * 1024 };
+  const items = [];
+  let partial = chats.length > 16;
+  let chars = 2_000_000;
+  for (const chat of chats.slice(0, 16)) {
+    let rows;
+    try { rows = lookupMessages(chat.id, budget); } catch { rows = null; }
+    if (!rows) { partial = true; continue; }
+    if (rows.length > 1000) partial = true;
+    for (let i = rows.length - 1; i >= Math.max(0, rows.length - 1000); i--) {
+      const m = rows[i];
+      if (m.sessionId !== chat.id || m.hidden || m.imported || m.provenance || m.agentMessage || m.peerReply || m.answerTo ||
+          m.tool || m.permission || m.question || m.command || m.link || m.deliveryState === 'cancelled' ||
+          (chat.status === 'running' && m.turn === chat.turnCount)) continue;
+      if (!(m.kind === 'user' && m.from === 'user' || m.kind === 'assistant' && m.from == null)) continue;
+      const raw = m.displayText ?? m.text;
+      if (typeof raw !== 'string' || raw.length > 64000) { partial = true; continue; }
+      chars -= raw.length;
+      if (chars < 0) return { items, partial: true };
+      const text = safeToolText(outsideClipboard(raw.replace(/\r\n/g, '\n').replace(attachmentBlock, '')))
+        .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)|~{3}[\s\S]*?(?:~{3}|$)/g, ' ')
+        .replace(/<!--[\s\S]*?(?:-->|$)|\]\([^)\n]*\)/g, ' ')
+        .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|sk-(?:live-|proj-)?)[\w-]{12,}|\bAKIA[A-Z\d]{16}\b/gi, '[скрыто]')
+        .replace(/[A-Za-z0-9+/_-]{80,}={0,2}/g, '[данные]')
+        .replace(/[\s\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
+      const at = text.toLowerCase().indexOf(needle);
+      if (at < 0) continue;
+      const start = Math.max(0, at - 32);
+      const end = at + needle.length + 64;
+      items.push({ sessionId: chat.id, messageId: m.id,
+        text: (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '') });
+      if (items.length >= 30) return { items, partial: true };
+    }
+  }
+  return { items, partial };
+}
+
+export function registerSessionRoutes({ route, config, db, lookupMessages, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake }) {
   const {
     existingTask, taskEntryWorkspace, workScope, openTaskInput, attachDraftIssue, answerRelease,
     planReleases, releaseScopeTask, openReleaseInput, answerReleaseProposal,
@@ -101,6 +142,17 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
   });
 
   // sessions
+  route('POST', '/api/workspaces/:id/message-search', ({ params, body }) => {
+    const { q, sessionIds } = check(body ?? {}, { q: 'string', sessionIds: 'array' });
+    const needle = compactQuote(q).toLowerCase();
+    if (needle.length < 3 || q.length > 180 || sessionIds.length > 256) fail(400, 'Укажите от 3 до 180 символов и до 256 чатов');
+    if (!db.workspaces.some(w => w.id === params.id)) fail(404, 'Проект не найден');
+    const visible = new Set(sessionIds);
+    const chats = db.sessions.filter(s => visible.has(s.id) && s.workspaceId === params.id &&
+        !s.sidebarHidden && ordinaryChat(s) && sessions.chatTrusted(s))
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    return projectMessages(chats, needle, lookupMessages);
+  });
   route('POST', '/api/sessions', async ({ body }) => {
     notGarbled(body?.title, body?.prompt);
     const opts = pick(body, ['kind', 'agent', 'cwd', 'workspaceId', 'title', 'prompt', 'role', 'approvalMode', 'autonomy', 'model', 'command', 'includeDirs', 'shellProfile']);
@@ -199,7 +251,8 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     if (query.view === 'user-nav') return userNavigation(list, query);
     const s = sessions.find(params.id);
     const live = !!s && sessions.isRunning(s.virtual ? s.parentId : s.id); // a sub-agent lives while its parent runs
-    if (query.view === 'search') return transcriptSearch(list, String(query.q ?? '').slice(0, 512));
+    if (query.view === 'search') return transcriptSearch(list, String(query.q ?? '').slice(0, 512),
+      query.offset === undefined ? undefined : Number(query.offset));
     if (query.view === 'context') return { items: transcriptContext(list) };
     const page = query.view === 'page';
     const window = page ? transcriptPage(list, query, (id) => sessions.messageIndex(params.id, id)) : null;

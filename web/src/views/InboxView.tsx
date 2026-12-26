@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CheckCheck, ChevronDown, CircleAlert, CircleCheck, CircleHelp, GitCommitHorizontal, GitCompare, GitPullRequest, Inbox, Info, Megaphone, RotateCcw, ShieldAlert, TriangleAlert, Wrench } from 'lucide-react'
 import { tryApi } from '../api'
-import { openAgentModels, openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, useStore } from '../store'
+import { getState, openAgentModels, openDialog, openSession, openTab, openTask, openWorktree, setState, showPanel, toast, useStore } from '../store'
 import { doneForReview, inboxRequests, notificationQuestionKey, missingReport, openEscalations, questionIdentity, settledAsk, unreadCount, type InboxRequest } from '../lib/pending'
 import { questionAddress } from '../lib/questionDraft'
 import { ReworkPopover } from '../components/board/Rework'
@@ -9,7 +9,9 @@ import { TaskReport } from '../components/board/TaskReport'
 import { reportGitRoot } from '../components/board/taskReportData'
 import { fullTime, NOTIFY_KIND, relTime } from '../lib/format'
 import { saveDraft } from '../lib/draft'
+import { reviveSession, useReviving } from '../lib/revive'
 import { useNow } from '../lib/useNow'
+import { Button } from '../components/ui'
 import type { Notification, NotificationKind } from '../types'
 import { LinkButton } from '../components/chat/MessageItem'
 import { PermissionCard, permissionSettled, QuestionDock, questionSettled } from '../components/chat/Attention'
@@ -55,14 +57,14 @@ function WaitingForYou({ sessions, waiting, done, escalations, count }: {
   </>
 }
 
-function InboxRow({ icon: Icon, title, source, action, expanded = false, children }: {
-  icon: typeof CircleHelp; title: string; source?: ReactNode; action: string; expanded?: boolean; children: ReactNode
+function InboxRow({ icon: Icon, title, expandedTitle, source, action, expanded = false, children }: {
+  icon: typeof CircleHelp; title: string; expandedTitle?: string; source?: ReactNode; action: string; expanded?: boolean; children: ReactNode
 }) {
   const [open, setOpen] = useState(expanded)
   const id = useId()
   return <article className="inbox-wait inbox-action-row">
     <button type="button" className="inbox-row-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
-      <Icon aria-hidden /><span className="inbox-row-title">{title}</span>
+      <Icon aria-hidden /><span className="inbox-row-title">{open && expandedTitle ? expandedTitle : title}</span>
       <span className="inbox-row-action">{open ? 'Свернуть' : action}<ChevronDown aria-hidden /></span>
     </button>
     {source && <div className="inbox-row-source">{source}</div>}
@@ -80,6 +82,8 @@ function EscalationItem({ n }: { n: Notification }) {
   const task = useStore((s) => (n.taskId ? s.tasks.find((t) => t.id === n.taskId) : undefined))
   const [reworking, setReworking] = useState(false)
   const reworkRef = useRef<HTMLButtonElement>(null)
+  const retrying = useReviving(n.sessionId)
+  const [error, setError] = useState('')
   const missing = missingReport(n)
   const read = () => {
     if (n.read) return
@@ -94,6 +98,15 @@ function EscalationItem({ n }: { n: Notification }) {
       return { closedEscalations }
     })
   }
+  const retry = async () => {
+    if (!session) return
+    setError('')
+    const result = await reviveSession(session, setError)
+    if (result === 'unknown') {
+      openSession(session.id)
+      toast('Не удалось подтвердить запуск. Проверьте состояние чата перед повтором.', 'error')
+    } else if (result && getState().notifications.some(item => item.id === n.id && item.at === n.at)) settle()
+  }
   // older escalations carry no actions: the same ones, from what they point at
   const actions = n.actions ?? (task ? ['open', 'rework', 'accept'] : ['open'])
   const cwd = useStore(s => task ? reportGitRoot(task, session, s.workspaces) : session?.worktreePath)
@@ -107,7 +120,7 @@ function EscalationItem({ n }: { n: Notification }) {
     <InboxRow icon={Megaphone} title={n.text} source={<>{session?.title ?? task?.title}
       {(n.count ?? 1) > 1 && <span>Повторений: {n.count}</span>}</>} action="Разобрать">
       <span className="inbox-actions">
-        {actions.includes('retry') && session && <button type="button" className="btn btn-sm btn-primary" onClick={() => { settle(); void tryApi('POST', `/sessions/${session.id}/revive`) }}><RotateCcw />Повторить</button>}
+        {actions.includes('retry') && session && <Button size="sm" variant="primary" icon={<RotateCcw />} busy={retrying} onClick={() => void retry()}>Повторить</Button>}
         {actions.includes('open') && session && <button type="button" className="btn btn-sm" onClick={() => { read(); openSession(session.id) }}>Открыть чат</button>}
         {actions.includes('rework') && task && (
           <>
@@ -118,6 +131,7 @@ function EscalationItem({ n }: { n: Notification }) {
         {actions.includes('accept') && cwd && <button type="button" className="btn btn-sm" onClick={review} data-tip="Рабочее дерево задачи с изменениями и готовым коммитом"><GitCompare />Проверить изменения</button>}
         <button type="button" className="btn btn-sm btn-ghost" onClick={settle}>{missing ? 'Закрыть решение' : 'Отметить прочитанным'}</button>
       </span>
+      {error && <span className="field-error" role="alert">{error}</span>}
     </InboxRow>
   )
 }
@@ -158,13 +172,14 @@ export function WaitingItem({ s, showTask, expanded = !showTask, request, compac
   </>
   return (
     <InboxRow icon={open ? ShieldAlert : CircleHelp} expanded={expanded} action={open ? 'Рассмотреть' : s.waitingFor === 'auth' ? 'Войти' : 'Ответить'}
+      expandedTitle={!open && questions.length ? 'Вопросы агента' : undefined}
       title={open ? `Разрешить ${open.permission!.tool}?` : questions[0]?.question?.parts?.[0]?.text || questions[0]?.question?.text ||
         (s.waitingFor === 'auth' ? 'Требуется вход в CLI' : s.waitingFor === 'permission' ? 'Запрос разрешения' : 'Агент ждёт ответа')}
-      source={<><button type="button" onClick={() => openSession(s.id)}>{s.title}</button>
-        {task && <button type="button" onClick={() => openTask(task.id)}>{task.externalId ?? task.title}</button>}
+      source={<><button type="button" data-tip="Открыть чат" onClick={() => openSession(s.id)}>{s.title}</button>
+        {task && <button type="button" data-tip="Открыть задачу" onClick={() => openTask(task.id)}>{task.externalId ?? task.title}</button>}
         {questions.length > 1 && <span>Вопросов: {questions.length}</span>}</>}>
       {open && <PermissionCard m={open} />}
-      {questions.length > 0 && <QuestionDock sessionId={s.id} questions={questions} />}
+      {questions.length > 0 && <QuestionDock sessionId={s.id} questions={questions} compact />}
       {s.waitingFor === 'auth'
         ? <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть вход в CLI</button>
         : !open && !questions.length && (showTask
@@ -278,9 +293,10 @@ export function InboxView() {
         <h1>Входящие</h1>
         {pending > 0 ? <span className="count count-signal" data-tip="Ждёт меня">{pending}</span> : unread > 0 && <span className="count">{unread}</span>}
         <span className="grow" />
-        {unread > 0 && <button type="button" className="btn" disabled={reading} onClick={() => void readAll()}>
+        {unread > 0 && <button type="button" className="btn" disabled={reading} onClick={() => void readAll()}
+          data-tip="Отметить все уведомления прочитанными. Вопросы и запросы разрешений останутся открытыми.">
           <CheckCheck />
-          Прочитать все
+          Отметить все прочитанными
         </button>}
       </header>
       <div className="inbox-scroll"><div className="inbox-column">
@@ -378,7 +394,7 @@ function Item({ n }: { n: Notification }) {
             {change.fallback && <p>Резервная модель на момент обновления: {change.fallback}</p>}
           </details>}
         </div> : <>
-          {session || task ? <button type="button" className="inbox-text" onClick={open}>{summary}</button>
+          {session || task ? <button type="button" className="inbox-text" data-tip={session ? 'Открыть чат' : 'Открыть задачу'} onClick={open}>{summary}</button>
             : <p className="inbox-text">{summary}</p>}
           {details.some(Boolean) && <details className="inbox-error-detail">
             <summary>Технические подробности</summary>

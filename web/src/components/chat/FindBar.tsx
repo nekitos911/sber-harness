@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 import { ChevronDown, ChevronUp, X } from 'lucide-react'
 import { IconButton } from '../ui'
 import { firstIndex } from '../../lib/sorted'
-import type { TranscriptSearch } from '../../lib/transcriptPages'
+import type { TranscriptSearchPage } from '../../ws'
+import { TRANSCRIPT_SEARCH_LIMIT } from '../../../../server/transcript-view.js'
 
 // CSS Custom Highlight API: matches are painted without touching the DOM React renders (styles: ::highlight(chat-find))
 const hl = typeof Highlight !== 'undefined' && typeof CSS !== 'undefined' && 'highlights' in CSS ? CSS.highlights : null
@@ -37,7 +38,7 @@ function findRanges(root: HTMLElement, q: string): Range[] {
 export function FindBar({ root, focusKey, search, jump, onClose, label = 'Найти в чате', mark = 'chat-find', className = 'chat-find-anchor' }: {
   root: RefObject<HTMLElement | null>
   focusKey: number // changes on each Ctrl+F: the input takes focus again
-  search?: (query: string) => Promise<TranscriptSearch>
+  search?: (query: string, offset: number, signal: AbortSignal) => Promise<TranscriptSearchPage>
   jump?: (id: string) => void
   onClose: () => void
   label?: string
@@ -45,8 +46,9 @@ export function FindBar({ root, focusKey, search, jump, onClose, label = 'Най
   className?: string
 }) {
   const [q, setQ] = useState('')
-  const [results, setResults] = useState<TranscriptSearch | null>(null)
-  const [searchFailed, setSearchFailed] = useState(false)
+  const [results, setResults] = useState<TranscriptSearchPage | null>(null)
+  const [move, setMove] = useState<{ index: number } | null>(null)
+  const [status, setStatus] = useState<'loading' | 'error' | null>(null)
   const [ranges, setRanges] = useState<Range[]>([])
   const [cur, setCur] = useState(0)
   const [go, setGo] = useState(0) // a move to a match (new query, Enter, arrows): scroll to it; a refresh while streaming does not
@@ -57,20 +59,30 @@ export function FindBar({ root, focusKey, search, jump, onClose, label = 'Най
 
   useEffect(() => {
     const needle = q.trim()
-    setResults(null)
-    setCur(0)
-    setSearchFailed(false)
-    if (!search || !needle) return
-    let active = true
+    if (!move) {
+      setResults(null)
+      setCur(0)
+    }
+    if (!search || !needle) { setStatus(null); return }
+    const index = move?.index ?? 0
+    const offset = Math.floor(index / TRANSCRIPT_SEARCH_LIMIT) * TRANSCRIPT_SEARCH_LIMIT
+    const controller = new AbortController()
+    setStatus('loading')
     const timer = window.setTimeout(() => {
-      search(needle).then((value) => {
-        if (!active) return
+      search(needle, offset, controller.signal).then((value) => {
+        if (controller.signal.aborted) return
+        const i = index - offset
+        if (move && (value.offset !== offset || !value.ids[i])) { setStatus('error'); return }
+        setStatus(null)
         setResults(value)
-        if (value.ids[0]) jump?.(value.ids[0])
-      }, () => { if (active) setSearchFailed(true) })
-    }, 180)
-    return () => { active = false; window.clearTimeout(timer) }
-  }, [q, search, jump])
+        setCur(i)
+        if (value.ids[i]) jump?.(value.ids[i])
+      }, () => {
+        if (!controller.signal.aborted) setStatus('error')
+      })
+    }, move ? 0 : 180)
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [q, search, jump, move])
 
   // what is on screen is searched again when it changes (streaming, a block unfolded, older messages shown)
   useEffect(() => {
@@ -119,16 +131,22 @@ export function FindBar({ root, focusKey, search, jump, onClose, label = 'Най
 
   useEffect(() => () => clearMarks(mark), [mark])
 
-  const length = search ? results?.ids.length ?? 0 : ranges.length
+  // Servers without an offset echo only support navigation within the first page.
+  const offset = results?.offset ?? 0
+  const length = !search ? ranges.length : results?.offset === undefined ? results?.ids.length ?? 0 : results.total
+  const loading = status === 'loading'
   const step = (d: number) => {
-    if (!length) return
-    const next = (cur + d + length) % length
-    setCur(next)
-    if (search && results) jump?.(results.ids[next])
+    if (!length || loading) return
+    const next = (offset + cur + d + length) % length
+    const local = next - offset
+    if (results && !results.ids[local]) { setMove({ index: next }); return }
+    setStatus(null)
+    setCur(local)
+    if (search && results) jump?.(results.ids[local])
     else setGo((g) => g + 1)
   }
-  const count = !q.trim() ? '' : searchFailed ? 'Ошибка поиска' : search && !results ? 'Поиск…'
-    : length ? `${cur + 1} из ${results?.total ?? length}${(results?.total ?? 0) > length ? ` (первые ${length})` : ''}` : 'нет'
+  const count = !q.trim() ? '' : status === 'error' ? 'Ошибка поиска' : search && (loading || !results) ? 'Поиск…'
+    : length ? `${offset + cur + 1} из ${results?.total ?? length}${(results?.total ?? 0) > length ? ` (первые ${length})` : ''}` : 'нет'
 
   return (
     <div className={className}>
@@ -139,7 +157,7 @@ export function FindBar({ root, focusKey, search, jump, onClose, label = 'Най
           placeholder={label}
           aria-label={label}
           value={q}
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => { setQ(e.target.value); setMove(null) }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') { e.preventDefault(); step(e.shiftKey ? -1 : 1) }
             else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); step(e.key === 'ArrowUp' ? -1 : 1) }
@@ -147,8 +165,8 @@ export function FindBar({ root, focusKey, search, jump, onClose, label = 'Най
           }}
         />
         <span className="chat-find-count muted num" aria-live="polite">{count}</span>
-        <IconButton size="sm" label="Предыдущее (Shift+Enter)" icon={<ChevronUp />} disabled={!length} onClick={() => step(-1)} />
-        <IconButton size="sm" label="Следующее (Enter)" icon={<ChevronDown />} disabled={!length} onClick={() => step(1)} />
+        <IconButton size="sm" label="Предыдущее (Shift+Enter)" icon={<ChevronUp />} disabled={!length || loading} onClick={() => step(-1)} />
+        <IconButton size="sm" label="Следующее (Enter)" icon={<ChevronDown />} disabled={!length || loading} onClick={() => step(1)} />
         <IconButton size="sm" label="Закрыть (Esc)" icon={<X />} onClick={onClose} />
       </div>
     </div>

@@ -20,10 +20,17 @@ import { Button, Disclosure, Menu, MenuButton, RefreshButton, Segmented, type Me
 
 let prListScroll = 0
 
+export function PrBranches({ head, base }: { head: string; base: string }) {
+  return <span className="mono pr-row-branches">
+    <span className="ellipsis" data-tip={`Ветка PR: ${head}`} data-tip-trunc>{head}</span> →
+    <span className="ellipsis" data-tip={`Целевая ветка: ${base}`} data-tip-trunc>{base}</span>
+  </span>
+}
+
 const stop = (e: MouseEvent) => e.stopPropagation()
 
 const STATES: { value: PrState; label: string }[] = [
-  { value: 'open', label: 'Открытые' }, { value: 'merged', label: 'Влитые' }, { value: 'declined', label: 'Закрытые' }, { value: 'all', label: 'Все' },
+  { value: 'open', label: 'Открытые' }, { value: 'merged', label: 'Влитые' }, { value: 'declined', label: 'Закрытые' }, { value: 'all', label: 'Все статусы' },
 ]
 const FILTERS: { key: keyof PrFilters; label: string }[] = [
   { key: 'repo', label: 'Репозиторий' }, { key: 'author', label: 'Автор' }, { key: 'reviewer', label: 'Запрошено ревью у' }, { key: 'base', label: 'Целевая ветка' },
@@ -99,7 +106,7 @@ export function MinePrs() {
   if (nFilters) filterItems.push({ label: 'Сбросить фильтры', divider: true, onSelect: () => setFilters(NO_PR_FILTERS) })
 
   const scopes = [
-    ...(filtersOn ? [{ value: 'all' as const, label: 'Все', hint: 'Все PR проектов с origin на сервере' }] : []),
+    ...(filtersOn ? [{ value: 'all' as const, label: 'Все PR', hint: 'Все PR проектов с origin на сервере' }] : []),
     { value: 'mine' as const, label: 'Мои', hint: 'Мои PR в проектах с origin на сервере' },
     ...(filtersOn ? [{ value: 'review' as const, label: 'Я в ревьюерах', hint: 'PR, где вам назначено ревью' }] : []),
     { value: 'tracked' as const, label: 'По задачам', hint: 'PR веток задач и рабочих деревьев harness' },
@@ -235,7 +242,7 @@ function PrRow({ it, now, viewer }: { it: PrItem; now: number; viewer?: string |
         <span className="pr-row-meta">
           {it.author && <span data-tip={it.author} data-tip-trunc>{it.author}</span>}
           <span data-tip={it.repo} data-tip-trunc>{it.repo}</span>
-          <span className="mono" data-tip={`${it.head} → ${it.base}`} data-tip-trunc>{it.head} → {it.base}</span>
+          <PrBranches head={it.head} base={it.base} />
           {it.taskId && <button type="button" className="chip chip-mono" onClick={(e) => { stop(e); openTask(it.taskId!) }} data-tip="Открыть задачу">{it.taskKey ?? it.taskId}</button>}
           {it.sessionId && <span className="chip pr-agent" data-tip="С этим PR связан чат"><Bot aria-hidden />чат</span>}
         </span>

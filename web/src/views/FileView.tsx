@@ -6,7 +6,7 @@ import { syntaxHighlighting } from '@codemirror/language'
 import { gotoLine, openSearchPanel } from '@codemirror/search'
 import { Check, ClipboardCopy, Ellipsis, FileWarning, FolderOpen, ListOrdered, MessageSquarePlus, Save, Search, WrapText } from 'lucide-react'
 import { api, ApiError, errorText, isSystemFailure, qs } from '../api'
-import { dirtyKey, openDialog, setDirty, tabKey, toast, useFeature } from '../store'
+import { dirtyKey, openDialog, setDirty, setState, tabKey, toast, useFeature, useStore } from '../store'
 import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
 import { FileComment } from '../components/panel/FileComment'
@@ -62,6 +62,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   const focusSource = useRef(untitled)
   const [wrap, setWrap] = useState(isMarkdown)
   const reading = isMarkdown && mode === 'read'
+  const jump = useStore(s => active && s.fileJump?.view === s.view ? s.fileJump : undefined)
   const [draft, setDraft] = useState<string | null>(null)
   const [dirty, setLocalDirty] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -269,6 +270,17 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
       view.current.focus()
     }
   }, [active, reading, load])
+
+  useEffect(() => {
+    const editor = view.current
+    if (!jump || !editor) return
+    if (reading) { setMode('source'); return }
+    const doc = editor.state.doc
+    const anchor = doc.line(Math.min(jump.line, doc.lines)).from
+    editor.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: 'center' }) })
+    editor.focus()
+    setState({ fileJump: undefined })
+  }, [jump, reading, load])
 
   if (load.state === 'loading') return <Loading label="Открываем файл…" />
   if (load.state === 'error') return <div className="empty"><h2>Не удалось открыть файл</h2><p className="mono">{load.error}</p>

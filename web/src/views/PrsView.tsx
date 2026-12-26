@@ -11,7 +11,7 @@ import { useNow } from '../lib/useNow'
 import { loadWorktrees } from '../ws'
 import type { PrInfo, Task, TaskPr } from '../types'
 import { PrGlyph } from '../components/PrChip'
-import { MinePrs } from './MinePrs'
+import { MinePrs, PrBranches } from './MinePrs'
 import { Dialog, MenuButton, RefreshButton } from '../components/ui'
 
 interface Row { key: string; pr: PrInfo | TaskPr; repo: string; head: string | null; task: Task | null; cwd: string | null }
@@ -128,7 +128,7 @@ function WorktreePrs() {
                         </span>
                         <span className="pr-row-meta">
                           {r.repo && <span>{r.repo}</span>}
-                          {r.head && <span className="mono">{r.head} → {full?.base ?? r.task?.targets[0] ?? '?'}</span>}
+                          {r.head && <PrBranches head={r.head} base={full?.base ?? r.task?.targets[0] ?? '?'} />}
                           {full && reviewText(full) && <span>{reviewText(full)}</span>}
                           {full?.mergeable === false && r.pr.state === 'open' && <span className="pr-warn">вливание недоступно</span>}
                           <span>{PR_STATE[r.pr.state]} {ago(r.pr.updatedAt, now)}</span>

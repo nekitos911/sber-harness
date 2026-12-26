@@ -85,6 +85,7 @@ const settingsCategories = ['Рабочее место', 'Ресурсы', 'Аг
 
 export interface State extends Prefs {
   closedTabs: Record<string, Tab>
+  fileJump?: { view: View; line: number }
   defaultProjectsDir?: string
   conn: 'connecting' | 'open' | 'closed'
   connectionAttempt?: number

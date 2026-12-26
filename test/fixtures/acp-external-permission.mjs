@@ -235,6 +235,38 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const attempt = 1 + (attempts.get(sessionId) ?? 0);
   attempts.set(sessionId, attempt);
+  const partial = process.env.MOCK_PARTIAL_READ;
+  if (partial) {
+    if (attempt === 1) {
+      const call = (toolCallId, title, rawInput, rawOutput, status = 'completed') => {
+        update({ sessionUpdate: 'tool_call', toolCallId, title, rawInput, status: 'pending',
+          _meta: { toolName: title, provenance: 'builtin' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput });
+      };
+      if (partial === 'git') {
+        call('status', 'run_shell_command', { command: 'git status' }, 'clean');
+        call('log', 'run_shell_command', { command: 'git log -1' }, 'private-content');
+      } else {
+        call('a', 'read_file', { path: 'tasks.md' }, '- [ ] example');
+        call('b', 'read_file', { path: 'tasks.md' }, 'MUST private-content');
+      }
+      if (partial === 'mixed') call('write', 'write_file', { path: 'file.txt' }, 'saved');
+      if (partial === 'shell') call('mixed', 'run_shell_command', { command: 'git status && build' }, 'done');
+      const command = partial === 'pair' ? 'git -C ../private-path log -1 && git -C ../private-path status' : 'dir ../private-path';
+      call('denied', 'run_shell_command', { command }, 'Access is denied.', 'failed');
+      if (partial === 'stop') {
+        guardedPrompt = { sessionId, id };
+        fs.writeFileSync(process.env.MOCK_PERMISSION_LOG + '.ready', '');
+        return;
+      }
+      if (process.env.MOCK_PERMISSION_GATE) {
+        fs.writeFileSync(process.env.MOCK_PERMISSION_GATE + '.ready', '');
+        for (let i = 0; i < 400 && !fs.existsSync(process.env.MOCK_PERMISSION_GATE); i++) await pause(25);
+      }
+    }
+    if (attempt > 1 || partial === 'answered') update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Independent reply' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   const pullMode = process.env.MOCK_PR_ARGUMENTS;
   if (pullMode && (text.includes('#read-required') || pullMode === 'repeat')) {
     const list = ['list', 'title', 'structured'].includes(pullMode);

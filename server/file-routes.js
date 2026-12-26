@@ -11,6 +11,7 @@ import { plainFolderEvidence, plainFolderIdentity } from './plain-folder-evidenc
 import { beginPublicationCheck } from './project-settings.js';
 import { registerProjectHooks } from './project-hooks.js';
 import { readSdd } from './sdd.js';
+import { secretsFile } from './mcp-client.js';
 import { check, fail, cwdOf } from './route-validation.js';
 
 export function registerFileRoutes({ route, config, store, sessions, tasks, bus, wss, projectSettings, reservedPath }) {
@@ -54,6 +55,19 @@ export function registerFileRoutes({ route, config, store, sessions, tasks, bus,
   });
   route('GET', '/api/fs/list', ({ query }) => wfs.list(cwdOf(query), query.path || ''));
   route('GET', '/api/fs/search', ({ query }) => wfs.searchFiles(cwdOf(query), query.q || '', query.limit));
+  route('GET', '/api/fs/search-content', async ({ req, query }) => {
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    req.socket.once('close', cancel);
+    try {
+      return await wfs.searchContent(cwdOf(query), query.q, {
+        limit: query.limit, signal: controller.signal, exclude: config.git.excludeFromCommit,
+        protectedPaths: [store.dataDir, secretsFile(config), config.localConfigFile],
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally { req.socket.off('close', cancel); }
+  });
   const runs = path.join(store.dataDir, 'runs');
   const uploadOwner = file => {
     const [id, folder, name, ...rest] = path.relative(runs, file).split(path.sep);

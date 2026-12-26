@@ -1,5 +1,8 @@
 import type { Message, PermissionOption, SkillDelivery, ToolCall } from '../web/src/types.js'
 
+export const TRANSCRIPT_SEARCH_LIMIT: number
+export function transcriptSearch(list: readonly Message[], query: string, offset: number): { ids: string[]; total: number; offset: number }
+
 export type SkillCallState = ToolCall['status'] | 'denied'
 export type SkillActivityRow = { position: number; turn: number; name: string } & (
   { kind: 'delivery'; source: SkillDelivery['source']; state: SkillDelivery['state'] } |

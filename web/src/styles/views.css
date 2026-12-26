@@ -749,6 +749,10 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 /* Keep the search, filters and list headings aligned with the task list. */
 .prs-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 16px; border-bottom: 1px solid var(--rule-soft); }
 .prs-toolbar .count { margin-left: 4px; }
+@media (max-width: 460px) {
+  .prs-toolbar .segmented { width: 100%; }
+  .prs-toolbar .segmented button { flex: 1 1 auto; padding-inline: 5px; min-height: 32px; }
+}
 .prs-search { flex: 1 1 155px; min-width: 144px; max-width: 240px; }
 .prs-search .input { width: 100%; }
 .pr-table { display: grid; grid-template-columns: 90px minmax(0, 1fr) fit-content(clamp(130px, 22cqi, 280px)) 140px 112px max-content; }
@@ -764,9 +768,10 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .pr-standing[data-k="merged"] { background: color-mix(in srgb, var(--lamp-done) 12%, transparent); color: var(--ink-2); }
 .pr-tr .pr-actions { justify-content: flex-end; }
 /* one line of context per row: a long branch is cut, not wrapped into a second line */
-.pr-tr .pr-row-meta { flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+.pr-tr .pr-row-meta { min-width: 0; overflow: hidden; }
 .pr-tr .pr-row-meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pr-tr .pr-row-meta > .mono { flex-shrink: 3; }
+.pr-row-meta .pr-row-branches { display: inline-flex; gap: 5px; align-items: baseline; }
+.pr-row-branches > :last-child { flex: none; max-width: 48%; }
 .pr-tr .pr-row-meta > .chip { flex: none; max-width: 40%; }
 .pr-tr .pr-row-title strong { font-weight: 600; }
 /* Empty lists share the same reading position and action spacing. */
@@ -787,7 +792,6 @@ button.prs-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
   .pr-table .pr-tr .pr-row-main { grid-column: 1 / -1; order: -1; }
   .pr-table .pr-tr .pr-standing-cell { overflow-wrap: anywhere; min-width: 0; }
   .pr-table .pr-tr .pr-row-title { white-space: normal; overflow-wrap: anywhere; }
-  .pr-table .pr-tr .pr-row-meta { flex-wrap: wrap; }
   .pr-table .pr-tr .pr-row-meta > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 }
 .prs-errors { margin-top: 16px; }

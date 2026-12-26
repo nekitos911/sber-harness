@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { Check, ChevronRight, File, Folder, FolderOpen, FolderTree, ListFilter, Search, X } from 'lucide-react'
-import { MenuButton } from '../ui'
+import { Check, ChevronRight, File, Folder, FolderOpen, FolderTree, ListFilter, Search, TextSearch, X } from 'lucide-react'
+import { IconButton, MenuButton } from '../ui'
 import { PanelRows } from './PanelRows'
 import { PROJECT_FILE } from '../../lib/mention'
 import { ApiError, api, errorText, qs } from '../../api'
@@ -11,7 +11,8 @@ import { gsLetter } from '../../lib/git'
 import type { FsEntry, GitStatus, SddPlan } from '../../types'
 
 type Dir = FsEntry[] | 'loading' | { error: string }
-type SearchResult = { paths: string[] } | { error: string } | 'legacy'
+type Hit = { path: string; line?: number }
+type SearchResult = { matches: Hit[]; truncated?: boolean } | { error: string } | 'legacy'
 
 const SEARCH_LIMIT = 100
 const groups = [
@@ -22,7 +23,7 @@ const slash = (p: string) => p.replace(/\\/g, '/')
 
 // The shared folder and compact overlay remount the tree when a file takes focus.
 // Retain paths and the clicked row's viewport offset, never directory contents.
-type FilePosition = { path: string; open: string[]; filter: string; group: typeof groups[number][0]; offset: number }
+type FilePosition = Hit & { open: string[]; filter: string; group: typeof groups[number][0]; offset: number }
 const positions = new Map<string, FilePosition>()
 
 export function filePosition(cwd: string) {
@@ -63,6 +64,8 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
   const [dirs, setDirs] = useState<Record<string, Dir>>({})
   const [open, setOpen] = useState<Set<string>>(() => new Set(saved?.open))
   const [filter, setFilter] = useState(saved?.filter ?? '')
+  const [byText, setByText] = useState(!!saved?.line)
+  const selectedLine = useStore(() => filePosition(cwd)?.line)
   const [search, setSearch] = useState<{ query: string; result: SearchResult } | null>(null)
   const [revealed, setRevealed] = useState(saved && !saved.filter.trim() ? saved.path : '')
   const [revealError, setRevealError] = useState('')
@@ -70,7 +73,9 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
   const revealedRow = useRef<HTMLButtonElement>(null)
   const pendingReveal = useRef('')
   const searchOn = useFeature('fs-search')
-  const needle = filter.trim()
+  const content = searchOn && byText
+  const needle = content && filter.trim() ? filter : filter.trim()
+  const label = content ? 'Найти текст в файлах' : 'Найти файлы'
 
   const load = (path: string) => {
     setDirs((d) => ({ ...d, [path]: 'loading' }))
@@ -103,20 +108,23 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
 
   useEffect(() => {
     if (!needle || !searchOn) return
-    let current = true
+    const controller = new AbortController()
+    const { signal } = controller
     const timeout = window.setTimeout(async () => {
       try {
-        const hits = await api<{ path: string }[]>('GET', `/fs/search${qs({ cwd, q: slash(needle), limit: SEARCH_LIMIT })}`)
-        if (current) setSearch({ query: needle, result: { paths: hits.map((hit) => hit.path) } })
+        const result = content
+          ? await api<{ matches: Hit[]; truncated: boolean }>('GET', '/fs/search-content' + qs({ cwd, q: needle, limit: SEARCH_LIMIT }), undefined, { signal })
+          : { matches: await api<Hit[]>('GET', '/fs/search' + qs({ cwd, q: slash(needle), limit: SEARCH_LIMIT }), undefined, { signal }) }
+        if (!signal.aborted) setSearch({ query: needle, result })
       } catch (e) {
-        if (current) {
-          const result = e instanceof ApiError && [404, 501].includes(e.status) ? 'legacy' : { error: errorText(e) }
-          setSearch({ query: needle, result })
-        }
+        if (signal.aborted) return
+        const missing = e instanceof ApiError && [404, 501].includes(e.status)
+        const result = missing ? content ? { error: 'Сервер не поддерживает поиск по содержимому' } : 'legacy' : { error: errorText(e) }
+        setSearch({ query: needle, result })
       }
-    }, 180)
-    return () => { current = false; window.clearTimeout(timeout) }
-  }, [cwd, needle, searchOn])
+    }, content ? 350 : 180)
+    return () => { controller.abort(); window.clearTimeout(timeout) }
+  }, [cwd, needle, searchOn, content])
 
   const changes = useMemo(() => {
     const map = new Map<string, string>()
@@ -144,7 +152,7 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
 
   const changeFilter = (value: string) => {
     restoring.current = undefined
-    if (value.trim() !== needle) setSearch(null)
+    if (content ? value !== needle : value.trim() !== needle) setSearch(null)
     pendingReveal.current = ''
     setRevealed('')
     setRevealError('')
@@ -192,17 +200,23 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
 
   const result = search?.query === needle ? search.result : null
   const legacy = !searchOn || result === 'legacy'
-  const matches = !needle ? [] : legacy
+  const matches: Hit[] = !needle ? [] : legacy
     ? Object.values(dirs).flatMap((d) => Array.isArray(d) ? d : [])
-      .filter((e) => !e.dir && slash(e.path).toLowerCase().includes(slash(needle).toLowerCase())).map((e) => e.path)
-    : result && 'paths' in result ? result.paths : []
-  const visible = matches.filter((p) => group === 'all' || category(p) === group)
-  const searchStatus = matches.length && !visible.length ? 'В этой группе совпадений нет' : legacy
-    ? (matches.length ? 'Поиск по загруженным папкам' : 'В загруженных папках ничего не найдено')
-    : !result ? 'Ищем файлы…'
-      : 'error' in result ? `Не удалось найти файлы: ${result.error}`
-        : matches.length === SEARCH_LIMIT ? `Первые ${SEARCH_LIMIT} результатов. Уточните запрос.`
-          : matches.length ? `Найдено: ${visible.length}` : 'Файлы не найдены'
+      .filter((e) => !e.dir && slash(e.path).toLowerCase().includes(slash(needle).toLowerCase()))
+    : result && 'matches' in result ? result.matches : []
+  const visible = matches.filter(({ path }) => group === 'all' || category(path) === group)
+  const searchStatus = () => {
+    if (result && result !== 'legacy' && 'matches' in result && result.truncated) {
+      return `Показано: ${visible.length}. Поиск выполнен не полностью.`
+    }
+    if (matches.length && !visible.length) return 'В этой группе совпадений нет'
+    if (legacy) return matches.length ? 'Поиск по загруженным папкам' : 'В загруженных папках ничего не найдено'
+    if (!result) return content ? 'Ищем текст…' : 'Ищем файлы…'
+    if ('error' in result) return content ? `Ошибка поиска: ${result.error}` : `Не удалось найти файлы: ${result.error}`
+    if (!content && matches.length === SEARCH_LIMIT) return `Первые ${SEARCH_LIMIT} результатов. Уточните запрос.`
+    if (matches.length) return `Найдено: ${visible.length}`
+    return content ? 'Текст не найден' : 'Файлы не найдены'
+  }
 
   const draggableFile = (path: string) => ({
     draggable: true,
@@ -211,18 +225,18 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
       event.dataTransfer.setData(PROJECT_FILE, JSON.stringify({ cwd, path }))
     },
   })
-  const openFile = (path: string, button: HTMLButtonElement) => {
+  const openFile = (path: string, button: HTMLButtonElement, line?: number) => {
     const panel = button.closest('.wpanel-body')
     const offset = button.getBoundingClientRect().top - (panel?.getBoundingClientRect().top ?? 0)
     positions.delete(wtKey(cwd))
-    positions.set(wtKey(cwd), { path, open: [...open], filter, group, offset })
+    positions.set(wtKey(cwd), { path, line, open: [...open], filter, group, offset })
     if (positions.size > 20) positions.delete(positions.keys().next().value!)
     batch(() => {
       openTab({ kind: 'file', cwd, path })
       // Files and chats have different panel preferences. Keep the tree visible.
       selectPanelTab('files')
       if (!compact && !desktopPanel(getState())) togglePanel(false, true)
-      setState({ panelOverlay: false })
+      setState({ panelOverlay: false, fileJump: line ? { view: getState().view, line } : undefined })
     })
   }
 
@@ -284,12 +298,18 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
       <div className="files-tools">
         <div className="search files-search">
           <Search aria-hidden />
-          <input ref={inputRef} className="input" type="search" placeholder="Найти файлы" aria-label="Найти файлы" value={filter}
+          <input ref={inputRef} className="input" type="search" placeholder={label} aria-label={label} value={filter}
             onChange={(e) => changeFilter(e.target.value)} onKeyDown={(e) => {
               if (e.key === 'Escape' && filter) { e.preventDefault(); e.stopPropagation(); clearFilter() }
             }} />
           {filter && <button type="button" className="icon-btn icon-btn-sm files-clear" aria-label="Очистить поиск" onClick={clearFilter}><X aria-hidden /></button>}
         </div>
+        {searchOn && <IconButton label="Поиск по содержимому" icon={<TextSearch />} aria-pressed={content}
+          className={content ? 'files-filter-active' : ''} onClick={() => {
+            setSearch(null)
+            setByText(!content)
+            inputRef.current?.focus()
+          }} />}
         <MenuButton label={`Показать файлы: ${groupName}`} icon={<ListFilter />} placement="bottom-end"
           className={group === 'all' ? '' : 'files-filter-active'} items={groups.map(([value, label]) => ({
             label, icon: value === group ? <Check aria-label="Выбрано" /> : undefined,
@@ -299,22 +319,25 @@ export function FilesTab({ cwd, status, plans = [] }: { cwd: string; status: Git
       <div className="files-list">
         {needle ? (
           <>
-            <div className="files-search-note" role="status">{searchStatus}</div>
+            <div className="files-search-note" role="status">{searchStatus()}</div>
             <PanelRows key={needle + ':' + group} items={visible}
-              revealIndex={saved?.filter === filter ? visible.indexOf(saved.path) : -1}>{(path) => {
+              revealIndex={saved?.filter === filter ? visible.findIndex(hit => hit.path === saved.path && hit.line === saved.line) : -1}>{({ path, line }) => {
               const cut = path.lastIndexOf('/')
               const name = path.slice(cut + 1)
               const dir = path.slice(0, cut + 1)
               const st = changes.get(path)
+              const location = line ? path + ':' + line : path
               return (
-                <div className="file-hit" key={path}>
-                  <button type="button" className="file-row file-hit-open" data-tip={path} data-git={st} aria-current={active === 'f:' + path || undefined}
-                    {...draggableFile(path)} onClick={event => openFile(path, event.currentTarget)}>
+                <div className="file-hit" key={location}>
+                  <button type="button" className="file-row file-hit-open" data-tip={location} data-git={st}
+                    aria-current={active === 'f:' + path && (!line || line === selectedLine) || undefined}
+                    {...draggableFile(path)} onClick={event => openFile(path, event.currentTarget, line)}>
                     <File aria-hidden />
                     <span className="file-hit-text grow">
                       <span className="ellipsis">{name}</span>
                       {dir && <span className="ellipsis file-hit-dir" dir="auto">{dir}</span>}
                     </span>
+                    {line && <span className="num" aria-label={`Строка ${line}`}>стр. {line}</span>}
                     {st && <span className="gs" data-s={st}>{gsLetter(st)}</span>}
                   </button>
                   <button type="button" className="icon-btn icon-btn-sm file-hit-reveal" data-tip="Показать в дереве" aria-label={`Показать в дереве: ${path}`} onClick={() => reveal(path)}>

@@ -52,10 +52,47 @@ const idleRecipient = s => !mailClosed(s) && s.status !== 'running' && !s.bgShel
 
 export function createAgentMail({
     config, store, tasks, sessions, scheduler, native, gitCfg, findWs, writeClaims,
-    notify, openWorkConflict, freshMcpAttempt, releaseCall, descendants,
+    notify, openWorkConflict, freshMcpAttempt, releaseCall, descendants, settlePlan,
 }) {
   const db = store.db;
   const recentMail = new Map();
+  const replyTimers = new Map();
+
+  function peerWait(s) {
+    const wait = s?.peerWait;
+    if (!wait || s.plan?.attemptId !== wait.attemptId || s.report || mailClosed(s)) return;
+    const member = teamMembership(s);
+    if (member?.node?.state !== 'running' || member.node.unknown || member.node.recovery ||
+        member.node.attemptRevision !== wait.revision || member.plan.id !== wait.planId) return;
+    return wait;
+  }
+
+  function clearReplyTimer(id) {
+    clearTimeout(replyTimers.get(id));
+    replyTimers.delete(id);
+  }
+
+  // Keep the assignment addressable between turns without keeping a process alive.
+  function parkForReply(s) {
+    const wait = peerWait(s);
+    // turnEnded can run after the final response but before the process exits.
+    if (!wait || !idleRecipient(s) || s.status !== 'idle' || s.inFlight) return false;
+    clearReplyTimer(s.id);
+    const timer = setTimeout(() => {
+      replyTimers.delete(s.id);
+      if (sessions.find(s.id) !== s || !idleRecipient(s) || s.status !== 'idle' || s.inFlight ||
+          sessions.isRunning(s.id) || s.peerWait !== wait || !peerWait(s)) return;
+      settlePlan(s, 'blocked', null, 'За пять минут не получен ответ коллеги. Сверьте переписку команды.');
+    }, Math.max(0, wait.deadlineAt - Date.now()));
+    timer.unref();
+    replyTimers.set(s.id, timer);
+    return true;
+  }
+
+  function clearPeerWait(s) {
+    clearReplyTimer(s.id);
+    delete s.peerWait;
+  }
 
   function countMail(sender) {
     const now = Date.now();
@@ -646,9 +683,11 @@ export function createAgentMail({
 
   const sendMessageTool = {
     name: 'send_message',
-    description: 'Always pass both to and body, for example {"to":"parent","body":"Report ready"}. For a peer use worker_list(scope="contacts") and the exact session ID. Info follows FIFO. To correct a worker use requirements_clarification. Do not relay conversations or exchange acknowledgements. Use answer_question for addressed answers.',
+    description: 'Always pass both to and body, for example {"to":"parent","body":"Report ready"}. For a peer use worker_list(scope="contacts") and the exact session ID. Ask a plan peer with expect_reply:true. Reply directly to senderSessionId with reply_to=requestId. To correct a worker use requirements_clarification. Do not exchange acknowledgements. Use answer_question for addressed decisions.',
     inputSchema: obj({ to: str('session id | "parent" | "user" | "affected" (confirmation) | "@all" | "@idle" | "@worktree:<path>"'), body: str('message text'),
       subtype: str('message purpose', { enum: mailSubtypes }), client_op_id: str('optional stable caller operation ID for retries'),
+      expect_reply: { type: 'boolean', description: 'Wait up to five minutes for an active plan peer. End the turn without worker_done if waiting.' },
+      reply_to: str('requestId from the peer message'),
       expected_turn: { type: 'number', description: 'For a live correction copy the complete clarification object from plan_status or worker_inspect, then add body. Do not guess the turn. Never reopen a finished assignment.' },
       plan_revision: { type: 'number', description: 'current plan revision from inspect_context.team' },
       issue_kind: str('contract issue', { enum: ['functional', 'api', 'semantic'] }), evidence: str('short observed evidence'),
@@ -673,6 +712,10 @@ export function createAgentMail({
       if (a.client_op_id != null && !/^[\w.:-]{1,100}$/.test(a.client_op_id)) fail(400, 'Некорректный client_op_id');
       if (c && (mailClosed(c) || c.interrupted?.reason === 'unknown_result')) fail(409, 'Попытка отправителя закрыта или требует сверки');
       const subtype = a.subtype ?? 'info';
+      if ((a.expect_reply || a.reply_to != null) && (!member?.node || a.to.startsWith('@') ||
+          ['parent', 'user', 'affected', c.parentId].includes(a.to) ||
+          (a.reply_to != null ? a.expect_reply || !['info', 'dependency_result'].includes(subtype) :
+            !['info', 'read_request'].includes(subtype)))) fail(400, 'Укажите одного коллегу из текущего плана для вопроса или ответа');
       if (a.expected_turn != null && (!c || a.to.startsWith('@') || ['user', 'parent', 'affected'].includes(a.to) ||
           !['info', 'requirements_clarification'].includes(subtype))) fail(400, 'Для expected_turn укажите исполнителя и тип info или requirements_clarification.');
       const record = (result, key) => {
@@ -706,7 +749,8 @@ export function createAgentMail({
       const metadata = c && mailMetadata(c, 'message', subtype, member ? { planRevision: member.plan.revision } : {});
       const op = a.client_op_id ?? newId('m');
       const idFor = (target) => attempt ? mailId(sender, attempt, op, target) : mailId(sender, op, target);
-      const routeKey = mailId('payload', subtype, a.body);
+      const routeKey = a.expect_reply || a.reply_to != null ? mailId('payload', subtype, a.body, !!a.expect_reply, a.reply_to) :
+        mailId('payload', subtype, a.body);
       const parent = a.to === 'parent' && c?.parentId ? sessions.find(c.parentId) : null;
       if (a.to === 'user' || (a.to === 'parent' && !parent)) {
         if (a.to === 'parent' && c?.parentId) fail(409, 'Чат координатора закрыт');
@@ -736,7 +780,8 @@ export function createAgentMail({
         const previous = sessions.readDelivery(target.id, id);
         if (previous) {
           if (!sessions.readDelivery(target.id, id, routeKey)) fail(409, 'client_op_id уже занят другим сообщением');
-          return { accepted: true, target: target.id, receipt: previous.receipt, queued: previous.queued };
+          return { accepted: true, target: target.id, receipt: previous.receipt, queued: previous.queued,
+            ...(peerWait(c)?.requestId === id && (a.expect_reply || subtype === 'read_request') && { requestId: id }) };
         }
         if (a.expected_turn != null && (c.id !== target.parentId || target.role !== 'worker' || !sharesActivity(target) ||
             target.turnCount !== a.expected_turn || target.status !== 'running' || target.turnClosing || target.report ||
@@ -745,19 +790,49 @@ export function createAgentMail({
         }
         const retask = !group && c?.id === target.parentId && target.report && !target.plan && !nativeWork(target) && target.role !== 'reviewer';
         const chat = c && canConverse(target, recipient);
-        if (recipient && !chat && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует. Сверь canMessage и retry в plan_status. Для повторного поручения используй retry_plan_nodes.');
+        if (recipient && !chat && !teamMayMessage(target, recipient)) fail(409, 'Попытка адресата в плане больше не действует. Сверь canMessage в plan_status. Повтор доступен ведущему, только если возвращено поле retry.');
         if (mailClosed(target) || target.report && !retask && !chat) fail(409, 'Адресат завершил работу или чат закрыт');
         if (retask && target.askedParent && target.report.handoff?.scope === reportScope(target, c) && !reportToAsker(target)) {
           fail(409, 'Сначала нужна квитанция сохранённого итога исполнителя');
         }
         if (c && target.queue?.filter((item) => item.from === sender && item.agentMessage?.kind === 'message').length >= 12) fail(429, 'Очередь сообщений адресату заполнена');
+        const direct = !group && !chat && member && recipient?.node?.state === 'running' &&
+          (a.expected_turn == null || subtype !== 'info');
+        const peers = direct && member.node?.state === 'running';
+        const question = peers && (a.expect_reply || subtype === 'read_request');
+        const pending = peers && peerWait(target);
+        const answering = pending && pending.peerId === sender && pending.peerAttemptId === member.node.attemptId &&
+          !question && ['info', 'dependency_result'].includes(subtype) &&
+          (!pending.required || a.reply_to === pending.requestId);
+        if (a.reply_to != null && (!answering || a.reply_to !== pending.requestId)) fail(409, 'Запрос коллеги уже закрыт или принадлежит другой попытке');
+        if (a.expect_reply && !peers) fail(409, 'Для ожидания нужен активный коллега из текущего плана');
+        const current = peers && peerWait(c);
+        if (question && current?.required) fail(409, 'Сначала дождитесь ответа на предыдущий вопрос');
         if (c) countMail(sender);
-        const deliver = () => queueAgentMail(target, c, a.body, metadata, id, { routeKey });
+        const meta = direct ? { ...metadata, direct: true, ...(question && { requestId: id }),
+          ...(answering && { replyTo: pending.requestId }) } : metadata;
+        // An ordinary peer note only keeps the sender reachable if it ends without reporting.
+        const remember = question || peers && subtype === 'info' && !answering && !current?.required;
+        const commitPlanInput = () => {
+          if (remember) c.peerWait = { requestId: id, peerId: target.id, peerAttemptId: recipient.node.attemptId,
+            planId: member.plan.id, revision: member.node.attemptRevision, attemptId: member.node.attemptId,
+            required: !!a.expect_reply, deadlineAt: Date.now() + 300000 };
+          if (answering) delete target.peerWait;
+          try { store.commitDb(); }
+          catch (error) {
+            if (remember) { if (current) c.peerWait = current; else delete c.peerWait; }
+            if (answering) target.peerWait = pending;
+            throw error;
+          }
+          if (answering) clearReplyTimer(target.id);
+        };
+        const deliver = () => queueAgentMail(target, c, a.body, meta, id, { routeKey, ...(peers && { commitPlanInput }) });
         const result = chat ? deliverConversation(target, recipient, deliver) : c ? deliver()
           : sessions.deliver(target.id, { from: 'user', text: a.body, clientMessageId: id, routeKey, deliveryMode: 'queue' });
         if (retask) sessions.update(target.id, { report: null, askedParent: true, ...freshMcpAttempt(target) });
         if (metadata?.priority === 'important' && target.awaitedBy === c?.id) releaseCall(c, target.id);
-        return { accepted: true, target: target.id, receipt: result.receipt, queued: result.queued };
+        return { accepted: true, target: target.id, receipt: result.receipt, queued: result.queued,
+          ...(question && { requestId: id, next: 'Заверши независимые действия. Пока ждёшь ответ, закончи ход без worker_done и без опроса.' }) };
       };
       if (a.to.startsWith('@')) {
         if (c?.plan || c?.role === 'reviewer' || c?.readOnly && !member) fail(403, 'групповые сообщения запрещены в этой роли');
@@ -799,7 +874,8 @@ export function createAgentMail({
     }
   };
 
-  return { teamMembership, teamMayMessage, canReceiveMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
+  return { peerWait, parkForReply, clearPeerWait, closePeerWaits() { for (const id of replyTimers.keys()) clearReplyTimer(id); },
+    teamMembership, teamMayMessage, canReceiveMessage, conversationOpen, deliverConversation, planTeam, scopedPeers, workerMcpScope,
     deliverIntegrationNotices, deliverAddressedContracts, notifyClaimOverlap, blindRoundOpen,
     mailMetadata, countMail, queueAgentMail, relatedMail, mayAddress, mailContacts, reportMail, saveRunReport, reportToAsker, sendMessageTool, workerStops };
 }

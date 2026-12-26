@@ -126,6 +126,10 @@
 
 .ag-limits { color: var(--ink-2); font-size: var(--fs-sm); }
 .ag-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-1) var(--sp-2); }
+.ag-row[data-cat="fail"] .ag-identity > .ellipsis {
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  white-space: normal; overflow-wrap: anywhere; line-height: 1.5;
+}
 .ag-team-count { justify-self: start; text-align: left; padding: 2px 0; border: 0; background: transparent; color: var(--signal); }
 .ag-workplace { padding: 0; border: 0; background: none; text-align: left; color: var(--signal); overflow-wrap: anywhere; }
 .ag-workplace:hover, .ag-team-count:hover { text-decoration: underline; }

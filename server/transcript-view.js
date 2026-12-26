@@ -72,17 +72,19 @@ export function transcriptRefs(list, session) {
   return { first, refs };
 }
 
-export function transcriptSearch(list, query) {
+export const TRANSCRIPT_SEARCH_LIMIT = 500;
+
+export function transcriptSearch(list, query, offset) {
   const needle = query.trim().toLowerCase();
-  const ids = [];
-  let total = 0;
-  if (!needle) return { ids, total };
+  const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
+  const page = { ids: [], total: 0 };
+  if (offset !== undefined) page.offset = start;
+  if (!needle) return page;
   for (const m of list) {
     if (![m.text, m.question?.text, m.tool?.name].some((text) => text?.toLowerCase().includes(needle))) continue;
-    total++;
-    if (ids.length < 500) ids.push(m.id);
+    if (page.total++ >= start && page.ids.length < TRANSCRIPT_SEARCH_LIMIT) page.ids.push(m.id);
   }
-  return { ids, total };
+  return page;
 }
 
 export function transcriptContext(list) {

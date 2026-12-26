@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createMemoryPressure } from './execution-admission.js';
 import { acpLookup, ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
-import { endChild, exitCodeText, readTail, spawnOptions } from './runner.js';
+import { endChild, exitCodeText, processIdentity, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
 import { acpCacheRead, editorTargets, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed, withProviderIdentity } from './launchers.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -672,7 +672,7 @@ function changesExecutionPolicy(command) {
  */
 export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () => {}, idleFullAccess = () => false, blocksNative = null,
   settings = () => ({}), heldBySession = () => null, beforeEvict = () => {}, onCapacity = () => {}, hasWaiters = () => false,
-  memoryFloorMiB = () => 0,
+  onRetiring = () => {}, memoryFloorMiB = () => 0,
   memoryPressure = createMemoryPressure(memoryFloorMiB) } = {}) {
   const conns = new Map();
   const retiring = new Map();
@@ -733,7 +733,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     if (![...retiring.values()].some(c => c.agent === agent)) {
       candidates(agent).some(c => evict(c, 'capacity'));
     }
-    return false; // a process counts until its actual close event
+    return false; // a process counts until its exit is confirmed
   }
   function refresh() {
     clearTimeout(timer);
@@ -773,12 +773,39 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       onCapacity();
     });
   }
+  function trackRetirement(sid, c) {
+    retiring.set(sid, c);
+    c.exited.then(() => {
+      if (retiring.get(sid) !== c) return;
+      retiring.delete(sid);
+      onRetiring(sid, null);
+      changed();
+    });
+  }
+
+  function restoreRetirement(sid, agent, pid) {
+    // No handle survives a restart. Only ESRCH proves absence, never signal a saved PID.
+    const exited = new Promise(resolve => {
+      const check = async () => {
+        if (closed) return;
+        if (await processIdentity(pid, null) === 'lost') resolve();
+        else setTimeout(check, 1000).unref();
+      };
+      check();
+    });
+    trackRetirement(sid, { sid, agent, child: { pid }, dead: true, exited });
+  }
+
   function drop(sid) {
     const c = conns.get(sid);
     if (!c) return;
     conns.delete(sid);
     c.dead = true;
-    retiring.set(sid, c);
+    if (c.child.pid) onRetiring(sid, c.child.pid);
+    trackRetirement(sid, c);
+    // A descendant can keep stdout open past exit. Only retired calls have already been fenced.
+    if (c.child.exitCode !== null || c.child.signalCode !== null) c.finishExit(c.child.exitCode, c.child.signalCode);
+    else c.child.once('exit', c.finishExit);
     c.rpc.failAll(new Error('ACP: соединение закрыто'));
     for (const resolve of c.held.values()) resolve({ outcome: { outcome: 'cancelled' } });
     c.held.clear();
@@ -792,7 +819,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let timer;
     try {
       await Promise.race([previous.exited, new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('ACP: предыдущий процесс не завершился')), PROCESS_EXIT_MS);
+        timer = setTimeout(() => reject(Object.assign(new Error('ACP: предыдущий процесс не завершился'),
+          { errorCode: 'ACP_RETIRING' })), PROCESS_EXIT_MS);
         timer.unref?.();
       })]);
     } finally { clearTimeout(timer); }
@@ -863,7 +891,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     const c = { sid: o.sid, policy, provider, idleMs: o.idleMs, idleSince: 0, readOnly: !!o.readOnly, agent: o.agent ?? null, keepAlive: o.keepAlive ?? null, cwd: o.cwd, mcp: acpMcpServers(o.ctx.harnessMcp, { timeoutMs: o.ctx.mcpTimeoutMs }), child, held: new Map(), helpers: new Map(), loading: false, turn: null, dead: false, errFile, sessionId: null };
     conns.set(o.sid, c);
     const exited = new Promise((resolve) => {
-      child.once('close', (code, signal) => resolve({ code, signal }));
+      c.finishExit = (code, signal) => resolve({ code, signal });
+      child.once('close', c.finishExit);
       child.once('error', (error) => { if (!child.pid) resolve({ error }); });
     });
     c.exited = exited;
@@ -871,7 +900,6 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     child.stdin.on('error', (e) => c.rpc?.failAll(e));
     exited.then(({ code, signal }) => {
       c.dead = true;
-      if (retiring.get(o.sid) === c) retiring.delete(o.sid);
       if (conns.get(o.sid) === c) {
         conns.delete(o.sid);
         onWarm(o.sid, false);
@@ -1839,6 +1867,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       }
     },
     drop,
+    restoreRetirement,
     canRetireForSettings,
     retireForSettings,
     waitForRetired,

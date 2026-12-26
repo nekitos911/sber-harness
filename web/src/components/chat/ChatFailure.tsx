@@ -3,6 +3,7 @@ import { Check, ChevronRight, CircleAlert, CirclePause, GitCompareArrows, GitPul
 import { api, ApiError, errorText } from '../../api'
 import { openScreen, openSession, setState, showPanel, toast, upsertSession, useStore } from '../../store'
 import { useCountdown } from '../../lib/live'
+import { refreshSession, reviveSession, useReviving } from '../../lib/revive'
 import { needsPullReview, reconnectLabel } from '../../lib/sessionState'
 import { continueInNewChat, NEW_CLI_SESSION_TIP } from '../../lib/sessionActions'
 import type { Message, Session } from '../../types'
@@ -56,7 +57,8 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   const hook = errorMessage ? hookDiagnostic(errorMessage, session.launcherId) : null
   const technical = !hook && errorMessage ? errorDiagnostic(errorMessage, session.launcherId) : null
   const hideRawDiagnostics = !!hook
-  const [busy, setBusy] = useState(false)
+  const [pending, setPending] = useState(false)
+  const busy = useReviving(session.id) || pending
   const [feedback, setFeedback] = useState('')
   const [reviewed, setReviewed] = useState<string>()
   const submitting = useRef(false)
@@ -99,10 +101,9 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   const run = async (action: 'revive' | 'cancel-retry' | 'stop' | 'resume' | 'dismiss' | 'confirm' | 'confirm-push') => {
     if (submitting.current) return
     submitting.current = true
-    setBusy(true)
+    setPending(true)
     setFeedback('')
     try {
-      const expected = action === 'revive' && recovery?.attemptId ? { expectedAttemptId: recovery.attemptId } : retryAt ? { expectedRetryAt: retryAt } : undefined
       if (action === 'confirm' || action === 'confirm-push') {
         const pushOnly = action === 'confirm-push'
         if (!reviewed || reviewed !== (pushOnly ? session.pushReviewRevision : session.reconciliationRevision)) return
@@ -117,19 +118,10 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
         if (!accepted?.length) throw new Error('Состояние изменилось или действие сейчас недоступно.')
         if (action === 'resume') toast('Запрос продолжения принят', 'ok')
       } else if (action === 'revive') {
-        const response = await api<{ queued?: boolean; attemptId?: string }>('POST', url + '/revive', expected, { timeoutMs: 12000 })
-        if (response.queued === true) {
-          if (recovery) onRecoveryStart()
-          toast('Запуск поставлен в очередь', 'ok')
-        } else {
-          const state = await api<{ sessions: Session[] }>('GET', '/state', undefined, { timeoutMs: 5000 })
-          const current = state.sessions.find((s) => s.id === session.id)
-          if (current) setState((s) => ({ sessions: upsertSession(s.sessions, current) }))
-          if (current?.acpRecovery?.state === 'running') onRecoveryStart()
-          else if (current?.status !== 'running' && !current?.executionQueued && !response.attemptId) {
-            throw new Error('Сервер не подтвердил запуск.')
-          }
-        }
+        const result = await reviveSession(session, setFeedback)
+        if (result === 'unknown') setFeedback('Не удалось подтвердить запуск. Проверьте состояние чата перед повтором.')
+        if (result === 'recovering' || result === 'queued' && recovery) onRecoveryStart()
+        if (result === 'queued') toast('Запуск поставлен в очередь', 'ok')
       } else {
         const response = await api<Session>('POST', url + '/' + action, undefined, { timeoutMs: 12000 })
         if (!response?.id) throw new Error('Сервер не подтвердил изменение состояния.')
@@ -138,12 +130,10 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
       }
     } catch (e) {
       if (e instanceof ApiError && e.responseLost) {
-        const state = await api<{ sessions: Session[] }>('GET', '/state', undefined, { timeoutMs: 5000 }).catch(() => undefined)
-        const current = state?.sessions.find((s) => s.id === session.id)
-        if (current) setState((s) => ({ sessions: upsertSession(s.sessions, current) }))
+        await refreshSession(session.id).catch(() => undefined)
         setFeedback('Ответ сервера потерян. Проверьте текущее состояние перед повтором.')
       } else setFeedback(errorText(e))
-    } finally { submitting.current = false; setBusy(false) }
+    } finally { submitting.current = false; setPending(false) }
   }
   const loadLog = async () => {
     setLoadingLog(true)

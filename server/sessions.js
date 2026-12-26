@@ -341,6 +341,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     settings: agent => config.agents[agent] ?? {},
     memoryPressure: () => !!memoryPressure(),
     onCapacity: () => admission.wake(),
+    onRetiring(sid, pid) {
+      if (pid) (db.acpRetiring ??= {})[sid] = pid;
+      else if (db.acpRetiring) delete db.acpRetiring[sid];
+      store.save();
+    },
     hasWaiters: () => [...rt].some(([sid, r]) => r.waitingForConnection && admission.waiting(sid)),
     heldBySession(sid, externalId, agent) {
       const s = find(sid);
@@ -393,6 +398,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
     },
   });
+  for (const s of db.sessions) {
+    const pid = db.acpRetiring?.[s.id];
+    if (Number.isSafeInteger(pid) && pid > 0) acp.restoreRetirement(s.id, s.agent, pid);
+  }
   const hooks = { preamble: () => '', turnEnded: () => {}, turnClosed: () => {}, midTurn: () => {} };
 
   const find = (sid) => db.sessions.find((s) => s.id === sid);
@@ -661,6 +670,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       fail(400, 'Не удалось подтвердить автора межагентного сообщения');
     }
     return { kind, priority, senderSessionId, senderRole, taskId: taskId ?? null, revision,
+      ...(kind === 'message' && message.direct === true && { direct: true,
+        ...(message.requestId && { requestId: message.requestId }), ...(message.replyTo && { replyTo: message.replyTo }) }),
       ...(['peer_question', 'peer_report'].includes(subtype) && typeof message.peerScope === 'string' &&
         Number.isSafeInteger(message.sourceTurn) && { peerScope: message.peerScope, sourceTurn: message.sourceTurn,
           ...(message.resumeOnAnswer === true && { resumeOnAnswer: true }) }),
@@ -5742,8 +5753,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
     }
     const failureText = `${res.error || ''}\n${res.stderrTail || ''}`;
+    const retiring = isAcp && res.errorCode === 'ACP_RETIRING';
     const busy = !res.promptSent && !res.promptFailed && !res.promptActivity && !res.sideEffectPossible &&
-      !res.eventCount && !res.priorOutput && !res.sawResult && failureText.match(START_BUSY)?.[0];
+      !res.eventCount && !res.priorOutput && !res.sawResult && (retiring || failureText.match(START_BUSY)?.[0]);
     const disposition = ['AGENT_EXECUTABLE_NOT_FOUND', 'ACCESS_DENIED', 'ELEVATION_REQUIRED'].includes(res.errorCode) ? { kind: 'manual' }
       : res.settingsBusy ? { kind: 'retryable' } : isAcp ? acpFailureDisposition(res) : null;
     res.permanentFailure = disposition && disposition.kind !== 'retryable' ? disposition.kind : null;
@@ -5903,7 +5915,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     else if (res.sawResult && !res.error) s.lastStartFailure = null;
     s.startFailStreak = failedStart ? (s.startFailStreak || 0) + 1 : res.eventCount ? 0 : s.startFailStreak || 0;
     const giveUp = s.startFailStreak >= START_STREAK_MAX;
-    const retryDelays = busy || res.settingsBusy ? BUSY_RETRY_SEC : START_RETRY_SEC;
+    // Re-enter admission once. The pool holds this session until the old process actually exits.
+    const retryDelays = retiring ? [0] : busy || res.settingsBusy ? BUSY_RETRY_SEC : START_RETRY_SEC;
     const retryCount = s.startRetryCount ?? 0;
     if (unsent && items.some(retryableInput) && !res.stopped && !r.stopRequested && !closed && !giveUp &&
         !res.permanentFailure && !res.action && !START_FATAL.test(failureText) &&
@@ -5926,7 +5939,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       Object.assign(r, { running: false, handle: null });
       Object.assign(s, { status: 'idle', pid: null, pidStartedAt: null, phase: null, turnOffset: null });
       revokeMcpAttempt(s, r);
-      addMessage(s, { kind: 'system', text: `Агент был занят другим запуском (${busy}) — повторяю через ${Math.ceil((due - Date.now()) / 1000)} с (попытка ${retryCount + 1} из ${retryDelays.length + 1})` });
+      addMessage(s, { kind: 'system', text: retiring
+        ? 'ACP: запрос не отправлен. Очередь продолжится после подтверждения выхода предыдущего процесса.'
+        : `Агент был занят другим запуском (${busy}) — повторяю через ${Math.ceil((due - Date.now()) / 1000)} с (попытка ${retryCount + 1} из ${retryDelays.length + 1})` });
       emit(s);
       store.flush();
       armStartRetry(s);
@@ -6528,6 +6543,46 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       !calls.some(m => m.tool.subSessionId || m.tool.status === 'running');
   }
 
+  // Display only. Count tool receipts, never infer requirements or replay an operation from its output.
+  function partialReadNotice(r, res, last) {
+    if (last?.status !== 'error' || res.stopReason !== 'end_turn' || res.untrackedSideEffect ||
+        r.retryItems || r.cur.unsettledStep || r.cur.acpConflicts?.size || r.cur.acpOrphans?.size ||
+        r.lastItems?.length !== 1 || r.lastItems[0].from !== 'user' || r.lastItems[0].answerTo) return;
+    const counts = new Map();
+    let errors = 0, failure;
+    for (const { tool } of r.cur.tools.values()) {
+      if (tool.unconfirmed || tool.stillRunning || tool.bgShell || tool.mcpCall || tool.mcpIdentityConflict ||
+          tool.mcpArtifact || mutationTool(tool) || !['ok', 'error'].includes(tool.status)) return;
+      let action;
+      if (commandTool(tool)) {
+        const command = tool.input?.command ?? tool.input?.cmd;
+        if (typeof command !== 'string') return;
+        const gitRead = /^\s*git(?:\.exe)?\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?(log|status)(?:\s|$)/i;
+        const git = gitRead.exec(command);
+        if (/[;&|<>$`\r\n]/.test(command)) {
+          // A refused batch counts as one failure, never as individual successful reads.
+          const parts = command.split(/&&|;|\r?\n/);
+          if (tool !== last || parts.length < 2 || !parts.every(part => !/[&|<>$`\r]/.test(part) && gitRead.test(part))) return;
+          action = 'группа команд Git';
+        } else if (git) action = 'git ' + git[1].toLowerCase();
+        else if (/^\s*(?:dir|ls|Get-ChildItem)(?:\s|$)/i.test(command)) action = 'просмотр каталога';
+        else return;
+      } else if (/^(?:read_file|readfile|read_many_files)$/i.test(tool.name)) action = 'чтение файлов';
+      else if (tool.name === 'list_directory') action = 'просмотр каталога';
+      else if (/^(?:glob|grep|grep_search|search_file_content)$/i.test(tool.name)) action = 'поиск';
+      else if (tool.status === 'ok' && (acpLookup(tool.name) || tool.name === 'tool_search' || tool.name === 'skill')) continue;
+      else return;
+      if (tool === last) failure = action;
+      if (tool.status === 'error' || tool.exitCode) errors++;
+      else counts.set(action, (counts.get(action) ?? 0) + 1);
+    }
+    if (!counts.size || !failure) return;
+    const facts = [...counts].map(([action, count]) => action + ' — ' + count).join(', ');
+    return `Частичный итог Harness. Вызовы без ошибки: ${facts}. Ошибок: ${errors}. Последний сбой — ${failure}` +
+      (Number.isInteger(last.exitCode) ? ` (код ${last.exitCode})` : '') +
+      '. Откройте «Подробнее», чтобы сверить причину. При отказе в доступе исключите недоступные данные из выводов. Результат проверки не подтверждён.';
+  }
+
   function currentPullCheck(s, check, turn) {
     const profile = config.agents[s.agent];
     return profile?.launcher === 'gigacode' && profile.enabled !== false && sessionTransport(s) === 'acp' &&
@@ -6932,7 +6987,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           'Продолжайте только проверку. Не повторяйте push и другие операции записи.'
         : args
         ? 'Нет итогового ответа. Инструмент чтения файла отклонил параметры.'
-        : 'Агент остановился после ошибки инструмента. Нет итогового ответа.';
+        : partialReadNotice(r, res, last) ?? 'Агент остановился после ошибки инструмента. Нет итогового ответа.';
       // Parallel calls appear in start order. Link the actual failure to its turn in history.
       addMessage(s, { kind: 'system', text, systemInfo: 'tool-stop',
         stoppedToolMessageId: last?.status === 'error' ? r.cur.lastCompletedTool.id : null });
@@ -8358,7 +8413,7 @@ ${note.trim()}` : text });
         const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
         if (from === 'harness' && report && internalDeliveryId && planTasks) item.planTasks = planTasks;
         // A pending permission or question delays delivery, not eligibility. reserveSteerReply checks it again.
-        if (userSteer || important) prepareInTurn(s, r, item);
+        if (userSteer || important || agentMessage?.direct) prepareInTurn(s, r, item);
         const beforeCompression = new Set(s.compression?.queuedBefore);
         // Compression cannot be cut. Keep urgent inputs FIFO ahead of the normal queue.
         const boundary = cut && !(r.running && r.compressing) ? (s.queue[0]?.steer?.checkpoint || s.queue[0]?.interruptTurn === r.turn ? 1 : 0) : cut || deliveryMode === 'steer' || important
@@ -9325,6 +9380,8 @@ ${note.trim()}` : text });
       return {
         sessions: groups.map(({ lead, subs }) => ({
           id: lead.id, title: lead.title, cwd: lead.cwd, taskId: lead.taskId, role: lead.role,
+          revision: createHash('sha256').update(JSON.stringify([lead, ...subs].map(s =>
+            [s.id, s.turnCount, s.interrupted?.at, s.interrupted?.reason, s.interrupted?.queued, s.plan?.attemptId]))).digest('hex'),
           interrupted: !!lead.interrupted,
           reason: [lead, ...subs].some((s) => s.interrupted?.reason === 'unknown_result') ? 'unknown_result'
             : (lead.interrupted || subs.find((x) => x.interrupted)?.interrupted)?.reason ?? 'crash',

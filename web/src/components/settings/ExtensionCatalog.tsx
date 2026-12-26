@@ -1,8 +1,10 @@
 import { useEffect, useId, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Bot, BookOpen, Cable, ChevronRight, Command, Globe, RefreshCw, Webhook } from 'lucide-react'
+import { Bot, BookOpen, Cable, ChevronRight, Command, Globe, Puzzle, RefreshCw, Webhook } from 'lucide-react'
+import { pluginCatalog, pluginSource } from './pluginCatalog'
 import { api, errorText } from '../../api'
 import { ScrollList } from '../ScrollList'
+import { copy } from '../WorktreeMenu'
 import { HookSessionPicker } from '../HookActivity'
 import { Button } from '../ui'
 import type { McpEntry } from './McpAccessTable'
@@ -13,7 +15,7 @@ import './ExtensionCatalog.css'
 import './ExtensionSources.css'
 
 type Scope = { workspaceId?: string; sessionId?: string; cwd?: string; treePath?: string }
-type Tab = 'skills' | 'commands' | 'profiles' | 'hooks' | 'mcp'
+type Tab = 'skills' | 'commands' | 'profiles' | 'hooks' | 'mcp' | 'plugins'
 type Resource = { kind: 'command' | 'skill'; name: string; file: string }
 type HookHandler = { name?: string; disabled?: boolean; fileState?: 'present' | 'missing' }
 type SkillInvocationReason = 'disabled' | 'scoped' | 'manual' | 'paths' | 'hidden' | 'delivery'
@@ -24,7 +26,7 @@ type Item = { name?: string; file?: string; id?: string; description?: string; s
   model?: string; role?: string; approvalMode?: string; tools?: string[]; event?: string; state?: string; extension?: string;
   transport?: string | null; reported?: string; reason?: string | null; roles?: ('tasks' | 'pr')[];
   verified?: { state: 'unknown' | 'ready' | 'unavailable'; checkedAt: number | null } | null }
-type Catalog = Record<Tab, Item[]> & {
+type Catalog = Record<Exclude<Tab, 'plugins'>, Item[]> & {
   startupSkillChoices?: string[]
   sddStorage: string | null
   openSpecCli: boolean
@@ -33,11 +35,11 @@ type Catalog = Record<Tab, Item[]> & {
 type Response = { extensions: Catalog; scopeLabel: string; resources: Record<string, Resource | null> }
 
 const categories = [
-  { value: 'mcp', label: 'Подключения к сервисам (MCP)' },
-  { value: 'skills', label: 'Навыки' }, { value: 'commands', label: 'Команды' },
+  { value: 'mcp', label: 'MCP' }, { value: 'skills', label: 'Навыки' },
+  { value: 'plugins', label: 'Плагины' }, { value: 'commands', label: 'Команды' },
   { value: 'profiles', label: 'Агенты' }, { value: 'hooks', label: 'Хуки' },
 ] satisfies { value: Tab; label: string }[]
-const icons = { skills: BookOpen, profiles: Bot, commands: Command, mcp: Cable, hooks: Webhook }
+const icons = { skills: BookOpen, plugins: Puzzle, profiles: Bot, commands: Command, mcp: Cable, hooks: Webhook }
 const origins: Record<string, string> = {
   user: 'Глобально', project: 'Проект', configured: 'Настроенная папка',
   agent: 'Профиль CLI', provider: 'Сообщено CLI', 'managed-agent': 'Инструменты агентов',
@@ -51,6 +53,7 @@ const reported: Record<string, string> = {
 function searchCategory(query: string): Tab | undefined {
   const words = query.toLowerCase().split(/[^\p{L}\p{N}]+/u)
   if (words.some((word) => word === 'mcp' || word === 'мсп')) return 'mcp'
+  if (words.some(word => /^(?:plugin|плагин)/.test(word))) return 'plugins'
   if (words.some((word) => /^(?:hooks?|ху[кч])/.test(word))) return 'hooks'
   if (words.some((word) => /^(?:commands?|команд)/.test(word))) return 'commands'
   if (words.some((word) => /^(?:profiles?|agents?|профил|агент)/.test(word))) return 'profiles'
@@ -58,7 +61,8 @@ function searchCategory(query: string): Tab | undefined {
 }
 
 function itemSource(item: Item) {
-  if (item.extension) return 'Расширение · ' + item.extension
+  const plugin = pluginSource(item)
+  if (plugin) return 'Плагин · ' + plugin
   const source = item.source && (origins[item.source] ?? item.source)
   const folder = item.scope?.split(/[\\/]/).filter(Boolean).at(-1)
   return [source, folder].filter(Boolean).join(' · ')
@@ -134,7 +138,8 @@ function skillInvocation(item: Item): { status?: string; detail?: string } {
 }
 
 const empty: Record<Tab, [string, string]> = {
-  skills: ['Навыков пока нет', 'Добавьте SKILL.md в папку навыка и обновите список.'],
+  plugins: ['Нет видимых плагинов', 'Выберите другой профиль или проект и обновите список. Здесь видны плагины, которые добавляют навыки или хуки.'],
+  skills: ['Навыков пока нет', 'Создайте подпапку с именем навыка, добавьте в неё SKILL.md и обновите список.'],
   commands: ['Нет пользовательских команд', 'После добавления файла в .gigacode/commands обновите список.'],
   profiles: ['Профили агентов не найдены', 'Добавьте профиль в .gigacode/agents или в папку профилей CLI.'],
   hooks: ['Хуки не найдены', 'Здесь появятся события из настроек GigaCode и выбранных личных расширений.'],
@@ -163,8 +168,9 @@ function Procedures({ response, query }: { response: Response; query: string }) 
   </details>
 }
 
-export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, hookControls, skillControls, startupSkills, category, query = '', policyRevision = '' }: {
+export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, hookControls, skillControls, startupSkills, skillsDir, category, query = '', policyRevision = '' }: {
   agentId: string
+  skillsDir?: string
   scope?: Scope
   scopeControls?: ReactNode
   mcpControls?: (entries: McpEntry[], refresh: () => void, refreshing: boolean) => ReactNode
@@ -218,16 +224,35 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
     overrides.set(row.name, sources)
   }
   const agentMcp = mcpCatalogRows(catalog?.mcp ?? []).map(row => ({ ...row, shadowed: overrides.get(row.name) }))
-  const rows = catalog?.[tab] ?? []
+  const plugins = catalog ? pluginCatalog(catalog.skills, catalog.hooks) : []
+  const rows = tab === 'plugins' ? [] : catalog?.[tab] ?? []
   const TabIcon = icons[tab]
   const scoped = !!scope?.workspaceId
-  const showSource = tab === 'hooks' || scoped || new Set(rows.map(itemSource)).size > 1
+  const showSource = tab === 'hooks' || scoped || rows.some(pluginSource) || new Set(rows.map(itemSource)).size > 1
   const orchestration = catalog?.skills.find(skill => skill.name === 'harness-orchestration')
   const orchestrationUse = orchestration && skillInvocation(orchestration)
   const refresh = () => setGeneration(value => value + 1)
   const managedMcp = tab === 'mcp' && !!mcpControls && !!catalog
   const results = catalog && <>
-      {rows.length ? <div className="extension-catalog-list" aria-label={categories.find((category) => category.value === tab)?.label}>
+      {tab === 'plugins' && plugins.length ? <div className="extension-catalog-list">
+        <ScrollList key={requestKey} items={plugins} search={{ label: 'Найти плагин, навык или хук',
+          text: p => [p.name, ...p.skills.map(itemSearchText), ...p.hooks.map(itemSearchText)].join(' ') }}
+          render={p => <details className="extension-catalog-item" key={p.name}>
+            <summary className="extension-catalog-row" data-single>
+              <ChevronRight className="extension-catalog-chevron" aria-hidden />
+              <span className="extension-catalog-name">{p.name}</span>
+              <span className="extension-catalog-description">Навыки · {p.skills.length}　Хуки · {p.hooks.length}</span>
+            </summary>
+            <div className="extension-catalog-details">
+              {p.skills.map(skill => <div key={skill.file ?? skill.name}>
+                <strong>{skill.name}</strong> · {skillInvocation(skill).status ?? 'Навык'}
+                {skill.description && <p>{skill.description}</p>}
+                <small className="mono">{skill.file}</small>
+              </div>)}
+              {p.hooks.map(hook => <div key={hook.event}><strong>{hook.event}</strong><HookDetails entry={hook} /></div>)}
+            </div>
+          </details>} />
+      </div> : rows.length ? <div className="extension-catalog-list" aria-label={categories.find((category) => category.value === tab)?.label}>
         <ScrollList key={requestKey + tab} items={rows} size={16} search={{ label: 'Поиск по названию или источнику', text: itemSearchText }}
           render={(entry) => {
             const skill = tab === 'skills' ? skillInvocation(entry) : null
@@ -276,12 +301,16 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
           }} />
       </div> : <div className="extension-empty" role="status">
         <TabIcon aria-hidden /><strong>{empty[tab][0]}</strong><p>{empty[tab][1]}</p>
+        {tab === 'skills' && skillsDir && <>
+          <code>{skillsDir}</code>
+          <Button size="sm" onClick={() => void copy(skillsDir, 'путь к папке навыков')}>Скопировать путь</Button>
+        </>}
       </div>}
       {tab === 'mcp' && <p className="set-note">Harness · встроенный канал диагностики{catalog.system.reported ? ' · ' + (reported[catalog.system.reported] ?? 'CLI сообщил состояние') : ''}</p>}
     </>
   return <section className="settings-section extension-catalog" aria-label="Каталог инструментов">
     {scopeControls && <div className="extension-context" role="group" aria-label="Область применения">
-      <span><Globe size={15} aria-hidden />{scoped ? 'Настройки проекта' : 'Настройки агента'}</span>
+      <span><Globe size={15} aria-hidden />{scoped ? 'Настройки проекта' : 'Настройки агента'} · {agentId}</span>
       {scopeControls}
     </div>}
     <div role="tablist" aria-label="Вид расширения" className="extension-tabs">
@@ -292,16 +321,18 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
             : e.key === 'Home' ? 0 : e.key === 'End' ? categories.length - 1 : -1
           if (next < 0) return
           e.preventDefault(); setTab(categories[next].value); document.getElementById(tabsId + categories[next].value)?.focus()
-        }}><TabLabel tab={value} />{label}{catalog && <small className="num">{value === 'mcp' ? agentMcp.length : catalog[value].length}</small>}</button>)}
+        }}><TabLabel tab={value} />{label}{catalog && <small className="num">{value === 'mcp' ? agentMcp.length : value === 'plugins' ? plugins.length : catalog[value].length}</small>}</button>)}
     </div>
     <div role="tabpanel" aria-labelledby={tabsId + tab} id={tabsId + '-panel'} aria-busy={refreshing}>
-      {error && <p className="field-error" role="alert">{error}</p>}
+      {error && <p className="field-error" role="alert">{catalog && 'Показан предыдущий список. '}{error}</p>}
+      {!catalog && refreshing && <p className="set-note" role="status">Загружаем каталог…</p>}
 
       {!managedMcp && <div className="extension-catalog-query">
         <strong><TabIcon aria-hidden />{categories.find(c => c.value === tab)?.label}</strong>
         <Button size="sm" icon={<RefreshCw />} onClick={refreshing ? undefined : refresh}
           aria-disabled={refreshing} aria-label="Обновить список">Обновить</Button>
       </div>}
+      {tab === 'plugins' && plugins.length > 0 && <p className="set-note">Только просмотр. Здесь видны плагины, которые добавляют навыки или хуки в выбранную область.</p>}
       {tab === 'hooks' && hookControls}
       {tab === 'hooks' && hookControls && <HookSessionPicker agentId={agentId} workspaceId={scope?.workspaceId}
         sessionId={scope?.sessionId} generation={generation} />}

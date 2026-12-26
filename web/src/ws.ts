@@ -1,11 +1,13 @@
 import { api, ApiError, errorText, qs, resumeVisibleHistory, wsUrl } from './api'
-import { activeTabOfView, batch, closeSessionTab, getState, hasFeature, receiveSession, reconcileTabs, setState, toast, upsert, without, wtKey } from './store'
+import { activeTabOfView, batch, closeSessionTab, getState, hasFeature, openSession, receiveSession, reconcileTabs, setState, toast, upsert, without, wtKey } from './store'
+import { gotoMessage } from './lib/overview'
 import { desktopNotify } from './lib/notify'
 import { saveDraft } from './lib/draft'
 import { StreamBatch } from './lib/streamBatch'
 import { createWorktreeLoader } from './lib/worktreeLoading'
 import { stateAgents } from './lib/apiShapes'
 import { beforeTranscriptTail, isHistoryAsk, legacyPage, PAGE_SIZE, pendingMessage, type MessagePage, type PageTarget, type TranscriptMeta, type TranscriptSearch } from './lib/transcriptPages'
+import { transcriptSearch } from '../../server/transcript-view.js'
 import { applyJobEvent } from './lib/jobs'
 import { publishedCopies } from './lib/branchFreshness'
 import { applyAgentCatalog, mergeAgentSnapshot, updateCatalogMeta } from './lib/agents'
@@ -230,14 +232,32 @@ export async function fetchMessagePage(id: string, target: PageTarget, signal?: 
   return page
 }
 
-export async function searchTranscript(id: string, q: string): Promise<TranscriptSearch> {
-  const snapshot = await api<TranscriptSearch | LegacyTranscript>('GET', endpoint(id) + qs({ view: 'search', q }))
+export type TranscriptSearchPage = TranscriptSearch & { offset?: number }
+
+// A newly opened chat has no goto listener until its lazy view mounts and the first page arrives.
+let pendingHit: { sessionId: string; messageId: string } | undefined
+
+export function openSearchHit(sessionId: string, messageId: string) {
+  if (visibleSession() === sessionId && getState().messages[sessionId]) {
+    pendingHit = undefined
+    gotoMessage(sessionId, messageId)
+    return
+  }
+  pendingHit = { sessionId, messageId }
+  openSession(sessionId)
+}
+
+export function takeSearchHit(sessionId: string) {
+  const hit = pendingHit
+  pendingHit = undefined
+  return hit?.sessionId === sessionId ? hit.messageId : undefined
+}
+
+export async function searchTranscript(id: string, q: string, offset = 0, signal?: AbortSignal): Promise<TranscriptSearchPage> {
+  const snapshot = await api<TranscriptSearchPage | LegacyTranscript>('GET', endpoint(id) + qs({ view: 'search', q, offset }),
+    undefined, { signal, timeoutMs: PAGE_TIMEOUT_MS })
   if (!Array.isArray(snapshot) && 'ids' in snapshot) return snapshot
-  const needle = q.trim().toLowerCase()
-  const matching = itemsOf(snapshot).filter((m) =>
-    [m.text, m.question?.text, m.tool?.name].some((text) => text?.toLowerCase().includes(needle)),
-  )
-  return { ids: matching.slice(0, 500).map((m) => m.id), total: matching.length }
+  return transcriptSearch(itemsOf(snapshot), q, offset)
 }
 
 export async function loadTranscriptContext(id: string) {

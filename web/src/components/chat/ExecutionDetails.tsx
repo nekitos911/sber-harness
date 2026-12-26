@@ -3,7 +3,6 @@ import { Bot, ChevronDown, Workflow, X } from 'lucide-react'
 import { showPanel } from '../../store'
 import { needsPullReview } from '../../lib/sessionState'
 import type { Session } from '../../types'
-import { statusText } from '../bits'
 import { IconButton, Popover } from '../ui'
 
 const grades: Record<string, string> = {
@@ -24,7 +23,7 @@ export function ExecutionDetails({ session }: { session: Session }) {
     : assessment === 'unresolved' ? 'Объём не определён'
     : assessment === 'ended' ? 'Ход завершён'
     : assessment === 'working' ? 'Выполняется в этом чате'
-    : assessment === 'inactive' && !session.interrupted?.noticeOnly && !needsPullReview(session) ? statusText(session)
+    : assessment === 'inactive' && !session.interrupted?.noticeOnly && !needsPullReview(session) ? 'Детали хода'
     : assessment === 'pending' || route?.assessmentPending && !plan ? 'Оценка задачи'
     : route?.executionMode === 'plan' ? 'Только план' : team ? 'Команда'
     : session.parentId ? 'Исполнитель' : route?.strategy === 'direct' ? 'Ответ в чате' : 'Один агент'
@@ -33,7 +32,7 @@ export function ExecutionDetails({ session }: { session: Session }) {
   const accepted = plan?.nodes.filter(n => n.state === 'accepted').length
   return <>
     <button ref={anchor} type="button" className="btn btn-ghost btn-sm execution-trigger" aria-haspopup="dialog"
-      aria-expanded={open} aria-label={'Как выполняется задача · ' + label} onClick={() => setOpen(!open)}>
+      aria-expanded={open} aria-label={'Как выполняется задача · ' + label} data-tip={'Как выполняется задача · ' + label} onClick={() => setOpen(!open)}>
       <Icon aria-hidden /><span>{label}</span><ChevronDown aria-hidden />
     </button>
     <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} placement="bottom-end" label="Как выполняется задача" className="execution-info">

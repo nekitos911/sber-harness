@@ -253,7 +253,7 @@ export function SettingsView() {
               </div>}
               {(q || page.name === 'MCP') && <ExtensionSettings key={toolOrigin?.id} defaultId={giga} query={q} form={form} update={update}
                 fieldError={fieldError} initial={toolOrigin} />}
-              {(q || page.name === 'tasks-connection') && <McpPage form={form} update={update} main={main} fieldError={fieldError} scope="services" />}
+              {(q || page.name === 'tasks-connection') && <McpPage form={form} update={update} main={main} fieldError={fieldError} scope="services" onOpenGlobalMcp={() => showCategory('MCP')} />}
               {(q || page.name === 'tasks-connection') && <BoardSection form={form} update={update} />}
               {(q || category === 'Проекты') && (!q && workspace
                 ? <ProjectPreferences key={workspace.id} workspace={workspace} form={form} update={update}>
@@ -483,18 +483,22 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError, initial
     s.settings?.agents[agentId]?.mcpExclude, s.settings?.orchestration?.subagentMcpExclude, s.settings?.agents[agentId]?.userHooks,
   ]))
   const profile = form.agents[agentId]
+  const skillFile = useAgentMeta(profile?.launcher === 'gigacode' && !workspaceId ? agentId : null)?.orchestrationSkillPath
+  const skillsDir = project ? (treePath || project.path).replace(/[\\/]+$/, '') + '/.gigacode/skills'
+    : skillFile?.replace(/[\\/]harness-orchestration[\\/]SKILL\.md$/i, '')
   const startupSkills = !workspaceId && profile?.launcher === 'gigacode' && profile.enabled !== false &&
     form.orchestration?.smartFeatures?.skills !== false && Array.isArray(profile.startupSkills) ? {
       value: profile.startupSkills,
       onSave: (value: string[]) => update({
         ...form, agents: { ...form.agents, [agentId]: { ...profile, startupSkills: value } },
-      }, 'При запуске чата'),
+      }, 'Навыки для новых чатов'),
     } : undefined
   if (selection.project && !project) return <div className="git-empty" role="status">Проект недоступен.
     <Button size="sm" onClick={() => selectProject('')}>Открыть общие настройки</Button></div>
-  return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины openspec opsx sdd mcp расширения">
+  return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины plugins openspec opsx sdd mcp расширения">
     <h2 className="sr-only">Каталог инструментов</h2>
     <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId, treePath } : undefined} category={query ? undefined : initial?.tool} query={query} policyRevision={policyRevision}
+      skillsDir={skillsDir}
       startupSkills={startupSkills}
       skillControls={gigaProfiles.some(a => a.id === agentId) && !workspaceId ? <details className="extension-methods">
         <summary>Навык оркестрации Harness</summary>

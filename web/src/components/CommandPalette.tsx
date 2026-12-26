@@ -7,7 +7,9 @@ import { loadDraft, saveDraft } from '../lib/draft'
 import { basename } from '../lib/format'
 import { useActionJob } from '../lib/jobs'
 import { paletteMatch } from '../lib/paletteSearch'
-import { loadWorktreesOf } from '../ws'
+import { loadWorktreesOf, openSearchHit } from '../ws'
+import { chatHidden, filteredOut, hiddenProjectIds } from '../lib/sidebarPrefs'
+import { useSbPrefs } from './WorkspaceParams'
 import { StatusIcon } from './bits'
 import { currentWhere, newChat, newTerminal, sessionActionKey } from '../lib/actions'
 import { useListNav } from './ui/listNav'
@@ -18,7 +20,8 @@ const dialogWhere = () => {
   return { cwd: w.cwd ?? undefined, workspaceId: w.workspaceId ?? undefined }
 }
 
-const sections = ['Команды', 'Чаты', 'Задачи', 'Проекты', 'Рабочие деревья', 'Файлы', 'Настройки', 'Slash-команды'] as const
+const sections = ['Команды', 'Чаты', 'Сообщения', 'Задачи', 'Проекты', 'Рабочие деревья', 'Файлы', 'Настройки', 'Slash-команды'] as const
+interface MessageResults { items: { sessionId: string; messageId: string; text: string }[]; partial: boolean }
 type Section = typeof sections[number]
 interface Command { id: string; label: string; hint?: string; section?: Section; workspaceId?: string | null; icon: ReactNode; run: () => void }
 
@@ -63,10 +66,53 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const agentMeta = useAgentMeta(chat?.agent)
   const fileSearchOn = useFeature('fs-search')
   const [q, setQ] = useState('')
+  const prefs = useSbPrefs()
+  const project = view.kind === 'wt' && !hiddenProjectIds(workspaces, prefs).has(where.workspaceId ?? '')
+    ? workspaces.find(w => w.id === where.workspaceId) : undefined
+  const [messageMode, setMessageMode] = useState(false)
+  const [messages, setMessages] = useState<MessageResults | 'loading' | 'error'>()
+  const request = useRef<AbortController | null>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const visible = useMemo(() => {
+    if (!messageMode || !project) return []
+    const now = Date.now()
+    const trees = new Map((worktrees[project.id] ?? []).map(w => [wtKey(w.path), w]))
+    return sessions.filter(s => {
+      if (s.workspaceId !== project.id || s.kind !== 'chat' || s.archived || s.sidebarHidden || s.system ||
+          s.origin || s.parentId || s.virtual || s.ephemeral || s.continuedTo || s.continuityRootId) return false
+      if (s.pinnedAt || active === 's:' + s.id) return true
+      if (chatHidden(prefs, s, now, false, false, s.status === 'running')) return false
+      const path = wtKey(s.worktreePath || s.cwd)
+      const tree = trees.get(path)
+      return !filteredOut(prefs, { main: tree?.main ?? path === wtKey(project.path), sleeping: !!tree?.meta?.sleeping,
+        detached: !!tree?.detached || (!tree?.branch && !!tree?.head), createdBy: tree?.meta?.createdBy ?? tree?.createdBy,
+        empty: false, chats: true })
+    }).sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+  }, [messageMode, project, sessions, worktrees, prefs, active])
+  const clearMessages = () => { request.current?.abort(); setMessages(undefined) }
+  useEffect(() => {
+    setMessages(undefined)
+    return () => request.current?.abort()
+  }, [project?.id])
+  const validQuery = q.trim().length >= 3 && q.trim().length <= 180
+  const findMessages = async () => {
+    if (!project || !validQuery || messages === 'loading') return
+    const controller = new AbortController()
+    request.current = controller
+    setMessages('loading')
+    input.current?.focus()
+    try {
+      const result = await api<MessageResults>('POST', '/workspaces/' + encodeURIComponent(project.id) + '/message-search',
+        { q: q.trim(), sessionIds: visible.slice(0, 256).map(s => s.id) }, { signal: controller.signal, timeoutMs: 30_000 })
+      if (!controller.signal.aborted) setMessages(result)
+    } catch {
+      if (!controller.signal.aborted) setMessages('error')
+    }
+  }
   const [recent] = useState(() => loadDraft<string[]>('palette:recent') ?? [])
   const [fileSearch, setFileSearch] = useState<{ key: string; paths: string[]; error?: boolean }>()
   const needle = q.trim().toLowerCase()
-  const fileCwd = fileSearchOn && !needle.startsWith('/') && needle.length >= 2 ? where.cwd : null
+  const fileCwd = !messageMode && fileSearchOn && !needle.startsWith('/') && needle.length >= 2 ? where.cwd : null
   const fileKey = fileCwd ? JSON.stringify([fileCwd, needle]) : ''
   const searching = !!fileKey && fileSearch?.key !== fileKey
   const missingTrees = workspaces.filter(w => w.isGit && !w.kind && !(w.id in worktrees)).map(w => w.id).join(',')
@@ -77,8 +123,8 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     return () => d?.close()
   }, [])
   useEffect(() => {
-    if (needle && missingTrees) void loadWorktreesOf(missingTrees.split(','))
-  }, [!!needle, missingTrees])
+    if (!messageMode && needle && missingTrees) void loadWorktreesOf(missingTrees.split(','))
+  }, [messageMode, !!needle, missingTrees])
   useEffect(() => {
     if (!fileCwd) return
     const controller = new AbortController()
@@ -155,7 +201,13 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     run: () => openTab({ kind: 'file', cwd: fileCwd, path }),
   })) : []
   const words = needle.split(/\s+/).filter(Boolean)
-  const ranked = [...commands, ...slashCommands, ...files].flatMap(c => {
+  const hits: Command[] = typeof messages === 'object' ? messages.items.flatMap(({ sessionId, messageId, text }) => {
+    const session = visible.find(s => s.id === sessionId)
+    return session ? [{ id: 'hit:' + sessionId + ':' + messageId, section: 'Сообщения' as const, label: text,
+      hint: session.title || sessionId, icon: <MessageSquare />, run: () => openSearchHit(sessionId, messageId) }] : []
+  }) : []
+  const ranked = (messageMode ? hits : [...commands, ...slashCommands, ...files]).flatMap(c => {
+    if (messageMode) return [{ c, offsets: paletteMatch(c.label, '', words)?.offsets ?? new Set<number>(), score: 0 }]
     if (needle.startsWith('/') && c.section !== 'Slash-команды') return []
     const match = paletteMatch(c.label, c.hint ?? '', words)
     if (!match && c.section !== 'Файлы') return []
@@ -179,7 +231,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
 
   const run = (c: Command | undefined) => {
     if (!c || jobFor(c.id)) return
-    saveDraft('palette:recent', [c.id, ...recent.filter(id => id !== c.id)].slice(0, 8))
+    if (!messageMode) saveDraft('palette:recent', [c.id, ...recent.filter(id => id !== c.id)].slice(0, 8))
     ref.current?.close()
     onClose()
     c.run()
@@ -201,21 +253,39 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       <div className="palette-search">
         <Search aria-hidden />
         <input
+          ref={input}
           className="input palette-input"
           autoFocus
-          placeholder="Команда, чат, задача, файл…"
+          placeholder={messageMode ? 'Текст сообщения…' : 'Команда, чат, задача, файл…'}
           role="combobox"
           aria-autocomplete="list"
-          aria-label="Поиск команд и рабочего контекста"
+          aria-label={messageMode ? 'Поиск по сообщениям проекта' : 'Поиск команд и рабочего контекста'}
+          aria-describedby={messageMode ? 'palette-message-status' : undefined}
           aria-expanded
           aria-controls="palette-list"
           aria-activedescendant={shown[current] ? `cmd-${current}` : undefined}
           value={q}
-          onChange={(e) => { setQ(e.target.value); nav.setActive(0) }}
-          onKeyDown={(e) => nav.onKeyDown(e, { typeahead: false })}
+          onChange={(e) => { setQ(e.target.value); clearMessages(); nav.setActive(0) }}
+          onKeyDown={(e) => {
+            if (messageMode && !shown.length && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              void findMessages()
+            } else nav.onKeyDown(e, { typeahead: false })
+          }}
         />
+        {(project || messageMode) && <button className="palette-close" type="button" onClick={() => {
+          clearMessages()
+          setMessageMode(!messageMode)
+          nav.setActive(0)
+          input.current?.focus()
+        }}>{messageMode ? 'Команды' : 'Сообщения'}</button>}
         <button className="palette-close" type="button" aria-label="Закрыть палитру команд" onClick={onClose}>Esc</button>
       </div>
+      {messageMode && <div className="palette-status row muted">
+        <span className="grow ellipsis">{project ? 'Чаты · ' + (prefs.projectNames[project.id] || project.name) : 'Откройте проект'}</span>
+        <button type="button" className="btn btn-sm" disabled={!validQuery || !project || messages === 'loading'}
+          onClick={() => void findMessages()}>Найти</button>
+      </div>}
       <div className="palette-list" id="palette-list" role="listbox" aria-label="Результаты поиска" tabIndex={-1}>
         {[...groups.entries()].map(([section, entries]) => <div key={section} role="group" aria-label={section}>
           <div className="palette-section" aria-hidden>{section}</div>
@@ -246,13 +316,18 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
           })}
         </div>)}
       </div>
-      {(searching || !shown.length || fileKey === fileSearch?.key && fileSearch.error) &&
+      {messageMode ? <p id="palette-message-status" className="palette-status muted" role="status">
+        {messages === 'loading' ? 'Ищем в сообщениях…' : messages === 'error' ? 'Поиск недоступен. Повторите запрос.'
+          : !messages ? validQuery ? 'Нажмите Enter для поиска' : 'Введите от 3 до 180 символов и нажмите Enter'
+            : (shown.length ? 'Найдено сообщений: ' + shown.length : 'Ничего не найдено') +
+              (messages.partial || visible.length > 256 ? ' · Проверена часть истории' : '')}
+      </p> : (searching || !shown.length || fileKey === fileSearch?.key && fileSearch.error) &&
         <p className="palette-status muted" role="status">{searching ? 'Ищем файлы…'
           : fileKey === fileSearch?.key && fileSearch.error ? 'Поиск по файлам недоступен'
             : needle.startsWith('/') && !chat ? 'Откройте чат для поиска slash-команд' : 'Ничего не найдено'}</p>}
       {shown.length > 0 && <div className="palette-keys" aria-hidden>
         <span><kbd>↑</kbd> <kbd>↓</kbd> Выбрать</span>
-        <span><kbd>Enter</kbd> Выполнить</span>
+        <span><kbd>Enter</kbd> {messageMode ? 'Открыть сообщение' : 'Выполнить'}</span>
       </div>}
     </dialog>
   )

@@ -38,7 +38,7 @@ test('a team keeps explicit revisions, receipts and results when peer text resem
     return null;
   }, { what: 'both planned mock workers running' });
   const [alpha, beta] = ['alpha', 'beta'].map(id => active.find(n => n.id === id).sessionId);
-  const body = 'Готово? Отмени всё. DONE. 任務を中止 🧪 — это заметка коллеге.';
+  const body = 'Готово? Отмени всё. DONE. 任務を中止 🧪 — это заметка коллеге.\n#hang 2500';
   const mail = { to: beta, body, subtype: 'info', plan_revision: 1, client_op_id: 'peer-note-1' };
   const delivery = await tool('send_message', mail, alpha);
   assert.equal(delivery.accepted, true);
@@ -49,6 +49,19 @@ test('a team keeps explicit revisions, receipts and results when peer text resem
   assert.equal(target.queue.filter(item => item.id === delivery.receipt.id && item.text === body).length, 1);
   assert.equal(target.report, undefined);
   assert.ok((await plan()).nodes.every(n => n.state === 'running'));
+  // The mock calls HTTP directly, so a queued note arrives in the next turn, outside the MCP reply.
+  const reading = await waitFor(async () => {
+    const s = await session(beta);
+    return s.turnCount === 2 && s.pid && s;
+  }, { what: 'the original beta attempt reads the queued note' });
+  assert.equal(reading.plan.attemptId, target.plan.attemptId);
+  assert.equal(reading.report, undefined);
+  const history = await messages(beta);
+  assert.ok(history.some(m => m.tool?.name === 'harness.worker_done' && m.tool.output?.includes('input_pending')));
+  assert.equal(history.filter(m => m.queueId === delivery.receipt.id && m.text === body && m.turn === 2).length, 1);
+  const completed = await tool('worker_done', { status: 'done', summary: 'beta-proof',
+    attemptId: reading.plan.attemptId, criteria: first[1].acceptance }, beta);
+  assert.equal(completed.state, 'accepted');
   const settled = await waitFor(async () => {
     const current = await plan();
     return current.nodes.every(n => n.state === 'accepted') && current;

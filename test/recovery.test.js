@@ -104,7 +104,16 @@ test('interrupted turns: reason, recovery notification, GET lists them, resume c
     assert.ok(st.notifications.some((n) => n.kind === 'recovery' && n.text === 'Прервано агентов: 2'));
     assert.equal(st.sessions.find((s) => s.id === a).status, 'idle');
 
-    const r = (await h.api('POST', '/api/recovery/resume', { sessionIds: [a], message: 'Продолжай' })).body;
+    const second = list.sessions.find(s => s.id === b);
+    for (const action of ['resume', 'dismiss']) {
+      const stale = await h.api('POST', '/api/recovery/' + action, {
+        sessionIds: [a, b], expectedRevisions: [item.revision, 'old'], message: 'Продолжай',
+      });
+      assert.equal(stale.status, 409);
+      assert.deepEqual((await h.api('GET', '/api/recovery')).body.sessions, list.sessions);
+    }
+    assert.ok(second.revision && second.revision !== item.revision);
+    const r = (await h.api('POST', '/api/recovery/resume', { sessionIds: [a], expectedRevisions: [item.revision], message: 'Продолжай' })).body;
     assert.deepEqual(r, { resumed: [a] });
     await waitFor(async () => (await h.messages(a)).some((m) => m.kind === 'assistant' && /resumed .*turn 2/.test(m.text)), { what: 'resumed turn' });
     assert.ok((await h.messages(a)).some((m) => m.kind === 'user' && m.text === 'Продолжай'));

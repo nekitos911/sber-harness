@@ -6,7 +6,7 @@ import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, Ex
 import { api, ApiError, errorText, qs, tryApi } from '../api'
 import type { TurnEditRow, TurnEditsPage } from '../../../server/turn-edits.js'
 import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, showPanel, sessionContinuityId, toast, useFeature, useStore } from '../store'
-import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript } from '../ws'
+import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript, takeSearchHit } from '../ws'
 import { isHistoryAsk, mergePages, pageCapacity, PAGE_SIZE, pendingMessage, prefetchEdge, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, fullTime, normPath, plural } from '../lib/format'
 import { isChatTechnicalNote, safeToolText } from '../lib/toolRun'
@@ -558,7 +558,8 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const jumpRef = useRef(jump)
   jumpRef.current = jump
   const jumpToMessage = useCallback((mid: string) => { void jumpRef.current(mid) }, [])
-  const findInHistory = useCallback((query: string) => searchTranscript(id, query), [id])
+  const findInHistory = useCallback((query: string, offset: number, signal: AbortSignal) =>
+    searchTranscript(id, query, offset, signal), [id])
   useLayoutEffect(() => {
     const target = pendingGoto.current
     const saved = anchor.current
@@ -588,7 +589,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   }, [active, history, id, cancelPage])
 
   useLayoutEffect(() => {
-    if (!active || !messages || !initialScroll.current) return
+    if (!active || !messages) return
+    const hit = takeSearchHit(id)
+    if (hit) {
+      initialScroll.current = null
+      jumpToMessage(hit)
+      return
+    }
+    if (!initialScroll.current) return
     const saved = initialScroll.current
     initialScroll.current = null
     if (typeof saved.id !== 'string') return
@@ -601,7 +609,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       showMsg(saved.id, saved.offset)
       viewportAnchor.current = saved
     } else void jumpRef.current(saved.id, saved.offset)
-  }, [active, messages])
+  }, [active, messages, id, jumpToMessage])
 
   const persistScroll = (el: HTMLDivElement) => {
     if (el.clientHeight && !initialScroll.current) {

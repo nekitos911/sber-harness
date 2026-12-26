@@ -954,7 +954,7 @@ export type ClientEvent =
   | { t: 'term.resize'; id: string; cols: number; rows: number }
 
 /** GET /api/recovery: sessions a restart interrupted mid-turn (feature recovery). */
-export interface RecoveryItem { id: string; title: string; cwd: string; taskId: string | null; role: SessionRole; reason: 'harness_restart' | 'reboot' | 'crash' | 'unknown_result'; at: number; lastActivity: string | null; interrupted?: boolean; subagents?: { id: string; title: string; role: SessionRole }[] } // one row per lead: its cut sub-agents are its to decide
+export interface RecoveryItem { id: string; revision?: string; title: string; cwd: string; taskId: string | null; role: SessionRole; reason: 'harness_restart' | 'reboot' | 'crash' | 'unknown_result'; at: number; lastActivity: string | null; interrupted?: boolean; subagents?: { id: string; title: string; role: SessionRole }[] } // one row per lead: its cut sub-agents are its to decide
 export interface RecoveryState { sessions: RecoveryItem[]; message: string }
 
 /** GET /api/history?cwd=: a chat the agent CLI recorded itself (feature cli-history). */

@@ -390,8 +390,8 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   else if (waiting) { primary = state === 'waiting_permission' ? 'Решить запрос' : 'Ответить'; run = showReply }
   else if (state === 'auth') primary = 'Открыть вход'
   else if (state === 'interrupted') primary = 'Открыть чат'
-  else if (missing) { primary = 'Разобрать'; run = () => openPanel(who.id, 'overview') }
-  else if (r.cat === 'fail') primary = 'Разобрать'
+  else if (missing) { primary = 'Открыть обзор'; run = () => openPanel(who.id, 'overview') }
+  else if (r.cat === 'fail') primary = 'Открыть чат'
   else if (r.cat === 'review' && task) { primary = 'Проверить'; run = () => openTask(task.id) }
   else if (s.orchestrationPlan?.nodes.some(n => n.state !== 'accepted')) { primary = 'Открыть план'; run = () => openPanel(s.id, 'overview') }
   else if (checkWork) { primary = r.cat === 'review' ? 'Проверить' : 'Открыть результат'; run = () => openPanel(s.id, 'overview') }

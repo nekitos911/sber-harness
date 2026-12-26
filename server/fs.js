@@ -1,10 +1,18 @@
 // Workspace file browser: list/read/write; every path is resolved against cwd and must stay inside it.
-import { insidePath } from './workspace-paths.js';
+import { insidePath, samePath } from './workspace-paths.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setImmediate } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { git } from './git.js';
+import { clearGitLocation, git } from './git.js';
+import { spawnOptions } from './runner.js';
+import { isPlainExcluded } from './plain-folder-evidence.js';
+import { validArtifactPath, validationArtifact } from './required-mcp.js';
+import { safeToolText } from './chat-diff.js';
+import { searchPage } from './workspace-pages.js';
 import { accessError, isSharingViolation } from './access-errors.js';
 
 export const MAX_TEXT = 2 * 1024 * 1024;
@@ -256,6 +264,102 @@ export async function searchFiles(cwd, query = '', limit = 30) {
     entry.lower = files.map(p => p.toLowerCase());
   }
   return bestFiles(files, q, n, entry.lower);
+}
+
+// Content search never uses the cached mention list: ignores may have changed.
+const heavy = ['node_modules', 'vendor', 'dist', 'build', 'target', 'out', 'coverage', 'venv', '__pycache__', 'graphify-out', 'obj', 'bin'];
+const privateFile = /(?:^|[./_-])(?:secrets?|credentials?|tokens?|passwords?|private[-_]?key|api[-_]?key|harness\.config\.local)(?:[./_-]|$)|\.(?:keystore|jks|log|class|zip|gz|bin|pdf|png|jpe?g|gif|webp|exe|dll|wasm|map)$/i;
+
+async function* contentFiles(root, allowed, signal) {
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })) {
+      // Unlike the shared git() wrapper this listing must stop on disconnect and cap stdout.
+      const list = async flags => {
+        const args = ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--exclude-standard', ...flags];
+        const { stdout, stderr } = await promisify(execFile)('git', args, spawnOptions({
+          cwd: root, env: clearGitLocation({ ...process.env }), maxBuffer: 4 * 1024 * 1024, signal,
+        })).catch(error => {
+          if (signal.aborted) throw error;
+          if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') fail(413, 'Список файлов Git превышает 4 МиБ');
+          fail(400, 'Не удалось получить список файлов Git');
+        });
+        if (stderr) fail(400, 'Не удалось проверить исключения Git');
+        return stdout.split('\0').filter(Boolean);
+      };
+      // --exclude-standard alone does not remove tracked files that are now ignored.
+      const ignored = new Set(await list(['--ignored']));
+      const files = await list(['--others', '--exclude=.*/', ...heavy.map(name => '--exclude=' + name + '/')]);
+      let entries = 0;
+      for (const file of new Set(files)) {
+        if (++entries > WALK_CAP) { yield null; return; }
+        if (entries % 512 === 0) { await setImmediate(); signal.throwIfAborted(); }
+        if (!ignored.has(file) && allowed(file)) yield file;
+      }
+      return;
+    }
+    if (dir === path.dirname(dir)) break;
+  }
+  const dirs = [''];
+  let entries = 0;
+  for (const rel of dirs) {
+    const dir = path.join(root, rel);
+    if (!samePath(dir, await fs.promises.realpath(dir))) continue;
+    // Outside Git, never guess which files an ignore rule or nested repository protects.
+    if (fs.existsSync(path.join(dir, '.git')) || fs.existsSync(path.join(dir, '.gitignore'))) {
+      yield null;
+      continue;
+    }
+    for await (const entry of await fs.promises.opendir(dir)) {
+      signal.throwIfAborted();
+      if (++entries > WALK_CAP) { yield null; return; }
+      const file = rel ? rel + '/' + entry.name : entry.name;
+      if (entry.isSymbolicLink() || !allowed(file)) continue;
+      if (entry.isDirectory()) dirs.push(file);
+      else if (entry.isFile()) yield file;
+    }
+  }
+}
+
+export async function searchContent(cwd, q, { limit, exclude, protectedPaths = [], signal } = {}) {
+  if (typeof q !== 'string' || !q.trim() || q.length > 500 || /[\0\r\n]/.test(q)) fail(400, 'Введите одну строку до 500 символов');
+  const { root } = resolveInside(cwd);
+  if (!samePath(root, cwd) || !fs.lstatSync(root).isDirectory()) fail(400, 'Нужна обычная папка без ссылок');
+  const n = Math.trunc(Math.min(Math.max(Number(limit) || SEARCH_LIMIT, 1), SEARCH_LIMIT));
+  const protectedRoots = protectedPaths.filter(Boolean);
+  const allowed = file => validArtifactPath(file) && !privateFile.test(file) && !isPlainExcluded(file, exclude) &&
+    !file.toLowerCase().split('/').some(part => heavy.includes(part)) &&
+    !protectedRoots.some(dir => insidePath(dir, path.join(root, file)));
+  const timeout = AbortSignal.timeout(5000);
+  const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const matches = [];
+  let count = 0, bytes = 0, truncated = false;
+  try {
+    stop.throwIfAborted();
+    for await (const file of contentFiles(root, allowed, stop)) {
+      if (!file) { truncated = true; continue; }
+      if (++count > 5000) return { matches, truncated: true };
+      if (count % 8 === 0) await setImmediate();
+      stop.throwIfAborted();
+      const stat = fs.lstatSync(path.join(root, file), { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.nlink !== 1 || stat.size > MAX_TEXT) continue;
+      bytes += stat.size;
+      if (bytes > 32 * 1024 * 1024) return { matches, truncated: true };
+      const text = validationArtifact(root, file)?.content;
+      if (!text?.includes(q) || /[\x01-\x08\x0e-\x1f]/.test(text) || safeToolText(text) !== text) continue;
+      const content = text.replace(/\r\n?/g, '\n');
+      let offset = 0;
+      while (offset !== undefined) {
+        const page = searchPage(content, { text: q, offset, limit: n - matches.length });
+        for (const { line } of page.matches) matches.push({ path: file, line });
+        offset = page.nextOffset;
+        if (offset !== undefined && matches.length === n) return { matches, truncated: true };
+      }
+    }
+  } catch (error) {
+    if (timeout.aborted) return { matches, truncated: true };
+    throw error;
+  }
+  return { matches, truncated };
 }
 
 // ---- folder browser (GET /api/fs/dirs): any folder on the machine, directories only ----

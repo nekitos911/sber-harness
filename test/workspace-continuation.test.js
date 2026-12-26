@@ -44,9 +44,13 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
     method: 'POST', headers: { 'x-harness-token': h.srv.token }, body: Buffer.from('archive fixture'),
   });
   assert.equal(res.status, 200);
-  const text = 'Собери контракты сервисов ' + directive + ' [Файл №1]\n\nВложения:\n1. ' + (await res.json()).path;
+  const text = env.MOCK_PARTIAL_READ ? directive : 'Собери контракты сервисов ' + directive + ' [Файл №1]\n\nВложения:\n1. ' + (await res.json()).path;
   const sent = await h.api('POST', route + '/messages', { text, clientMessageId, manualSend: true });
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  if (env.MOCK_PARTIAL_READ === 'stop') {
+    await waitFor(() => fs.existsSync(log + '.ready'));
+    assert.equal((await h.api('POST', route + '/stop')).status, 200);
+  }
   if (queue) {
     await waitFor(() => fs.existsSync(gate + '.ready'));
     const queued = await h.api('POST', route + '/messages', { text: 'Уточни отчёт', clientMessageId: 'new-request', deliveryMode: 'queue' });
@@ -61,6 +65,10 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   else assert.ok(state.routingId && state.readOnly && state.atRoot);
   const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   const messages = (await h.api('GET', route + '/messages')).body;
+  if (env.MOCK_PARTIAL_READ === 'stop') {
+    assert.equal(state.status, 'stopped');
+    return { prompts, messages, state };
+  }
   const receipt = (await h.api('GET', route + '/delivery/' + clientMessageId)).body.receipt;
   assert.equal(receipt.state, 'completed', 'the provider received the prompt even if the tool was denied');
   const users = messages.filter(m => m.kind === 'user' && m.from === 'user');
@@ -79,6 +87,23 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
 }
 
 const fileTurn = (t, mode, opts) => exercise(t, '#read-required', { MOCK_FILE_ARGUMENTS: mode }, { project: true, ...opts });
+
+for (const mode of ['opsx', 'git', 'pair', 'mixed', 'shell', 'answered', 'queued', 'stop']) test('silent access failure after reads: ' + mode, async t => {
+  const { prompts, messages, state } = await exercise(t, mode === 'opsx' ? '/opsx-verify demo' : 'Проверь проект',
+    { MOCK_PARTIAL_READ: mode }, { project: mode !== 'git', queue: mode === 'queued', followThrough: mode !== 'git' });
+  assert.equal(prompts.length, mode === 'queued' ? 2 : 1);
+  const notes = messages.filter(m => m.systemInfo === 'tool-stop');
+  if (['answered', 'queued', 'stop'].includes(mode)) return assert.equal(notes.length, 0);
+  assert.equal(notes.length, 1);
+  assert.equal(state.incompleteReason, 'tool_error');
+  assert.equal(messages.find(m => m.id === notes[0].stoppedToolMessageId).tool.id, 'denied');
+  assert.doesNotMatch(notes[0].text, /private-|MUST|\[ \]/);
+  if (mode === 'mixed' || mode === 'shell') return assert.doesNotMatch(notes[0].text, /Частичный итог/);
+  assert.match(notes[0].text, /Частичный итог.*Ошибок: 1.*доступ.*не подтвержд/i);
+  assert.ok(notes[0].text.includes(mode === 'git' ? 'git status — 1, git log — 1' : 'чтение файлов — 2'));
+  assert.match(notes[0].text, mode === 'pair' ? /Последний сбой — группа команд Git/ : /Последний сбой — просмотр каталога/);
+  assert.equal(messages.filter(m => m.kind === 'assistant').length, 0);
+});
 
 for (const mode of ['get', 'list', 'structured', 'mixed', 'opaque', 'repeat', 'unknown', 'foreign', 'conflict', 'present', 'title', 'disabled']) {
   test('silent PR schema refusal: ' + mode, async t => {

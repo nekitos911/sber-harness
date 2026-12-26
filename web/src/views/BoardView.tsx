@@ -80,6 +80,7 @@ export function BoardView() {
   const [batchOpen, setBatchOpen] = useState(false)
   const [trackerTarget, setTrackerTarget] = useState<string | null>(null)
   const importOn = useFeature('tracker-import')
+  const trackerOff = !syncEnabled && settings?.integrations?.tasks?.enabled === false
   const [importOpen, setImportOpen] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const filtersRef = useRef<HTMLButtonElement>(null)
@@ -304,6 +305,8 @@ export function BoardView() {
         <span className="count" role="status" aria-atomic="true"><span className="sr-only">Показано задач </span>{listIds.length === tasks.length ? tasks.length : `${listIds.length} из ${tasks.length}`}</span>
         <div className="board-head-actions">
           {batchOn && listIds.length > 0 && <Button size="sm" variant="ghost" onClick={() => setBatchOpen(true)}>Выбрать задачи</Button>}
+          {importOn && trackerOff && tasks.length > 0 && !trackerProblem && !syncError &&
+            <Button size="sm" variant="ghost" onClick={() => { setState({ settingsCategory: 'tasks-connection' }); openScreen('settings') }}>Настроить трекер</Button>}
           {importOn && syncEnabled && (
             <>
               <button ref={importRef} type="button" className="btn btn-sm" aria-expanded={importOpen} onClick={() => setImportOpen(!importOpen)} data-tip="Добавить задачу из трекера по ключу или ссылке">
@@ -343,7 +346,7 @@ export function BoardView() {
           {doneLane ? 'Показать более ранние' : 'Показать завершённые'} · {earlier}
         </button>}
       </div>
-      {(importOn || trackerProblem || syncError) && <TrackerNotice problem={trackerProblem?.error || syncError}
+      {(importOn && !trackerOff || trackerProblem || syncError) && <TrackerNotice problem={trackerProblem?.error || syncError}
         checked={tracker.tasksCheckedAt ? ago(tracker.tasksCheckedAt, now) : undefined} syncing={syncing} retry={() => void sync()} />}
 
       <div className="board-area">

@@ -7,7 +7,7 @@ import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
 import { candidateEvidence } from '../server/orchestration-evidence.js';
 import { plainFolderEvidence, plainFolderIdentity } from '../server/plain-folder-evidence.js';
-import { makeRepo, rmrf, tmpDir } from './helpers.js';
+import { makeRepo, rmrf, tmpDir, waitFor } from './helpers.js';
 
 // Real queue and durable receipts, with execution paused throughout. No provider process.
 function fixture(t, { plain = false } = {}) {
@@ -174,6 +174,77 @@ async function reportFixture(t, access = 'read') {
   }, authorized);
   return { ...h, worker, node, report };
 }
+
+test('direct plan mail holds worker_done until the queued or in-flight message is received', async t => {
+  const h = await reportFixture(t);
+  const request = { to: 'worker', body: 'Check the source again', client_op_id: 'source' };
+  await h.call('lead', 'send_message', request);
+  t.mock.method(h.sessions, 'isRunning', id => id === h.worker.id);
+  assert.equal((await h.report('too early')).state, 'input_pending');
+  const items = h.worker.queue.splice(0);
+  h.store.db.steerInFlight = { worker: { turn: 1, items } };
+  assert.equal((await h.report('still early')).state, 'input_pending');
+  assert.equal(h.node.state, 'running');
+  delete h.store.db.steerInFlight.worker;
+  assert.equal((await h.report('reviewed')).state, 'accepted');
+});
+
+test('peer question survives the end of the turn and matches only the addressed attempt, once', async t => {
+  const h = await reportFixture(t);
+  const peer = h.member('peer');
+  h.member('other');
+  const request = { to: peer.id, body: 'Which field?', expect_reply: true, client_op_id: 'field' };
+  const sent = await h.call('worker', 'send_message', request);
+  assert.equal(sent.requestId, peer.queue[0].agentMessage.requestId);
+  assert.equal((await h.call('worker', 'send_message', request)).requestId, sent.requestId);
+  assert.equal((await h.report('too early')).state, 'waiting_reply');
+  h.sessions.hooks.turnEnded(h.worker, { turn: 1, queueEmpty: true });
+  assert.equal(h.node.state, 'running');
+  const reply = { to: 'worker', body: 'items', reply_to: sent.requestId, client_op_id: 'answer' };
+  await assert.rejects(h.call('other', 'send_message', reply), { status: 409 });
+  await assert.rejects(h.call('peer', 'send_message', { ...reply, reply_to: 'wrong' }), { status: 409 });
+  await h.restart();
+  const answer = await h.call('peer', 'send_message', reply);
+  assert.equal((await h.call('peer', 'send_message', reply)).receipt.id, answer.receipt.id);
+  const worker = h.get('worker');
+  assert.equal(worker.peerWait, undefined);
+  assert.equal(worker.queue.length, 1);
+  assert.equal(worker.queue[0].agentMessage.replyTo, sent.requestId);
+  assert.equal((await h.report('reply still queued')).state, 'input_pending');
+});
+
+test('a concurrent note cannot answer a question and a stopped worker cannot be woken by a late reply', async t => {
+  const h = await reportFixture(t);
+  h.member('peer');
+  const { requestId } = await h.call('worker', 'send_message', { to: 'peer', body: 'Which field?', expect_reply: true });
+  h.sessions.hooks.turnEnded(h.worker, { turn: 1, queueEmpty: true });
+  const stop = { session_id: 'worker', expected_turn: 1, plan_revision: 1 };
+  await assert.rejects(h.call('lead', 'worker_stop', { ...stop, expected_turn: 2 }), { status: 409 });
+  await h.call('peer', 'send_message', { to: 'worker', body: 'Separate note' });
+  assert.equal(h.worker.peerWait.requestId, requestId);
+  assert.equal(h.worker.queue[0].agentMessage.replyTo, undefined);
+  assert.equal((await h.call('lead', 'worker_stop', stop)).stopped, true);
+  assert.equal(h.node.state, 'cancelled');
+  await assert.rejects(h.call('peer', 'send_message', { to: 'worker', body: 'items', reply_to: requestId }), { status: 409 });
+});
+
+test('an unanswered peer request expires without restarting either worker', async t => {
+  const h = await reportFixture(t);
+  const peer = h.member('peer');
+  await h.call('worker', 'send_message', { to: peer.id, body: 'What version?', expect_reply: true });
+  h.worker.peerWait.deadlineAt = Date.now() - 1;
+  const live = t.mock.method(h.sessions, 'isRunning', () => true);
+  h.sessions.hooks.turnEnded(h.worker, { turn: 1, queueEmpty: true });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(h.node.state, 'running');
+  live.mock.restore();
+  h.sessions.hooks.turnReleased(h.worker);
+  await waitFor(() => h.node.state === 'blocked');
+  assert.equal(h.node.state, 'blocked');
+  assert.match(h.node.reason, /ответ коллеги/);
+  assert.equal(h.worker.turnCount, 1);
+  assert.equal(peer.queue.length, 1);
+});
 
 test('auto-resume never resubmits an assignment with a tracked background shell', async t => {
   const h = await reportFixture(t);

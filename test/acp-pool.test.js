@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ChildProcess, spawn } from 'node:child_process';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createAcp } from '../server/acp.js';
@@ -28,6 +29,122 @@ async function setup(t, overrides = {}) {
   const put = patch => api('PUT', 'settings', { agents: { pooled: patch } });
   return { h, cwd, api, state, session, create, idle, put };
 }
+
+// Delay the OS notification for just this mock child. No real process is left running.
+function holdExit(t, pid, closeOnly = false) {
+  const held = [];
+  const emit = ChildProcess.prototype.emit;
+  const hook = t.mock.method(ChildProcess.prototype, 'emit', function (event, ...args) {
+    if (this.pid === pid && (event === 'close' || event === 'exit' && !closeOnly)) {
+      held.push(() => emit.call(this, event, ...args));
+      return true;
+    }
+    return emit.call(this, event, ...args);
+  });
+  const release = () => {
+    hook.mock.restore();
+    for (const deliver of held.splice(0)) deliver();
+  };
+  t.after(release);
+  return release;
+}
+
+for (const mode of ['close', 'late', 'stop']) test('ACP retirement before prompt: ' + mode, async t => {
+  const overrides = { approvalModes: ['default', 'auto'] };
+  if (mode === 'late') {
+    // The GigaCode launcher waits before writing settings, the mock launcher inside ensure().
+    const root = tmpDir();
+    t.after(() => rmrf(root));
+    const command = path.join(root, 'fixture.cmd');
+    fs.writeFileSync(command, 'set GIGACODE_PACKAGE_IDENTITY=' + 'a'.repeat(64) + '\n');
+    Object.assign(overrides, { launcher: 'gigacode', command, node: process.execPath, cliEntry: profile.command[1],
+      isolatedHome: true, userHooks: false, modelsDiscovery: null, userSettingsPath: path.join(root, 'settings.json') });
+  }
+  const x = await setup(t, overrides);
+  const id = await x.create('already-delivered-1');
+  const initial = await x.idle(id);
+  const prompts = () => JSON.parse(fs.readFileSync(path.join(process.env.MOCK_AGENT_STATE_DIR,
+    'acp-' + initial.externalSessionId + '.json'), 'utf8')).history;
+  const release = holdExit(t, initial.acpConnection.pid, mode === 'close');
+  const route = 'sessions/' + id;
+  await x.api('PATCH', route, { approvalMode: 'auto' });
+  const send = key => x.api('POST', route + '/messages', { text: key, clientMessageId: key, deliveryMode: 'queue' });
+  await send('waiting-one');
+  if (mode !== 'close') {
+    await waitFor(async () => (await x.session(id)).acpConnection.state === 'retiring');
+    await send('waiting-two');
+    const waiting = await waitFor(async () => {
+      const s = await x.session(id);
+      return (s.startBlocked || s.startRetryAt || s.acpConnection.waiting) && s;
+    }, { timeout: 12500, what: 'retirement timeout' });
+    assert.ok(!waiting.startBlocked, waiting.startBlocked);
+    assert.deepEqual(waiting.queue.map(q => q.clientMessageId), ['waiting-one', 'waiting-two']);
+    x.h.srv.flush();
+    const disk = JSON.parse(fs.readFileSync(path.join(x.h.dataDir, 'db.json'), 'utf8'));
+    assert.equal(disk.acpRetiring[id], initial.acpConnection.pid);
+    for (const q of waiting.queue) assert.equal((await x.api('GET', route + '/delivery/' + q.clientMessageId)).receipt.id, q.id);
+    if (mode === 'stop') await x.api('POST', route + '/stop', {});
+    await sleep(300);
+    assert.equal((await x.session(id)).turnCount, 2);
+    assert.equal(prompts().length, 1);
+    release();
+    if (mode === 'stop') {
+      await sleep(300);
+      assert.equal((await x.session(id)).status, 'stopped');
+      assert.equal((await x.session(id)).turnCount, 2);
+      assert.equal(prompts().length, 1);
+      return;
+    }
+  }
+  await waitFor(async () => {
+    const s = await x.session(id);
+    return s.warm && s.status === 'idle' && !s.queued && s.turnCount >= 2;
+  }, { timeout: 4500, what: 'replacement after proven exit' });
+  const final = await x.session(id);
+  assert.equal(final.externalSessionId, initial.externalSessionId);
+  assert.notEqual(final.acpConnection.pid, initial.acpConnection.pid);
+  const history = await x.api('GET', route + '/messages');
+  const expected = mode === 'close' ? ['waiting-one'] : ['waiting-one', 'waiting-two'];
+  assert.deepEqual(history.filter(m => m.kind === 'user').map(m => m.text), ['already-delivered-1', ...expected]);
+  assert.deepEqual(prompts().flatMap(text => text.match(/already-delivered-1|waiting-one|waiting-two/g) ?? []),
+    ['already-delivered-1', ...expected]);
+  for (const key of expected) {
+    const receipt = (await x.api('GET', route + '/delivery/' + key)).receipt;
+    assert.equal(receipt.state, 'completed');
+    assert.equal(receipt.id, history.find(m => m.clientMessageId === key).queueId);
+  }
+});
+
+test('a retirement saved before restart holds the queued prompt until the old PID is gone', async t => {
+  const x = await setup(t);
+  const id = await x.create('completed');
+  const first = await x.idle(id);
+  await x.h.srv.close();
+  const old = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { windowsHide: true });
+  t.after(() => old.stdin.end());
+  const file = path.join(x.h.dataDir, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
+  db.acpRetiring = { [id]: old.pid };
+  const saved = db.sessions.find(s => s.id === id);
+  saved.queue = [{ id: 'q_pending', from: 'user', text: 'only pending', at: Date.now() }];
+  saved.queued = 1;
+  saved.startRetryAt = Date.now();
+  fs.writeFileSync(file, JSON.stringify(db));
+  const srv = await startServer({ port: 0, dataDir: x.h.dataDir, configFile: x.h.configFile,
+    configOverrides: { defaultAgent: 'pooled', agents: { pooled: profile }, recovery: { autoResume: true }, history: { adopt: false }, mcpServersFrom: null } });
+  try {
+    const get = async route => (await fetch(srv.url + '/api/' + route, { headers: { 'x-harness-token': srv.token } })).json();
+    const current = async () => (await get('state')).sessions.find(s => s.id === id);
+    await sleep(600);
+    assert.equal((await current()).turnCount, 1);
+    assert.equal((await current()).acpConnection.state, 'retiring');
+    old.stdin.end();
+    await waitFor(async () => { const s = await current(); return s.turnCount === 2 && s.status === 'idle' && !s.queued; });
+    assert.equal((await current()).externalSessionId, first.externalSessionId);
+    const history = await get('sessions/' + id + '/messages');
+    assert.deepEqual(history.filter(m => m.kind === 'user').map(m => m.text), ['completed', 'only pending']);
+  } finally { await srv.close(); }
+});
 
 test('loaded cap retires LRU, exact session/load survives lowering warm limit', async t => {
   const x = await setup(t);

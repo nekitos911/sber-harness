@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import WebSocket from 'ws';
 import { startTestServer, waitFor } from './helpers.js';
 import { startServer } from '../server/index.js';
+import { registerSessionRoutes } from '../server/session-routes.js';
 import assert from 'node:assert/strict';
 import { transcriptPage, transcriptSearch, transcriptRefs, transcriptContext, transcriptSkillActivity } from '../server/transcript-view.js';
 
@@ -26,6 +27,95 @@ test('pages use stable message IDs across appends and give a bounded window arou
   assert.deepEqual(page({ around: 'm2' }).items.map((m) => m.id), ['m1', 'm2', 'm3']);
   assert.deepEqual(page({ after: 'm6' }).items.map((m) => m.id), ['m7', 'm8', 'm9']);
   assert.equal(page({ before: 'missing' }), null);
+});
+
+test('поиск по чату сохраняет старый ответ и выдаёт 501-е и 1001-е совпадения отдельными страницами', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock' })).body;
+  const messages = Array.from({ length: 2001 }, (_, n) => ({
+    id: 'm' + n, sessionId: id, at: n, turn: n, kind: 'user', text: n % 2 ? 'другое' : 'Тема',
+  }));
+  fs.writeFileSync(path.join(h.dataDir, 'transcripts', id + '.json'), JSON.stringify(messages));
+  const search = async suffix => (await h.api('GET', '/api/sessions/' + id + '/messages?view=search&q=тема' + suffix)).body;
+  const first = await search('');
+  assert.deepEqual(first, { ids: messages.filter(m => m.text === 'Тема').slice(0, 500).map(m => m.id), total: 1001 });
+  assert.deepEqual(await search('&offset=0'), { ...first, offset: 0 });
+  assert.deepEqual(await search('&offset=-1'), { ...first, offset: 0 });
+  const second = await search('&offset=500');
+  assert.equal(second.ids.length, 500);
+  assert.equal(second.ids[0], 'm1000');
+  assert.equal(second.ids.at(-1), 'm1998');
+  assert.deepEqual(await search('&offset=1000'), { ids: ['m2000'], total: 1001, offset: 1000 });
+  assert.deepEqual(await search('&offset=1001'), { ids: [], total: 1001, offset: 1001 });
+});
+
+test('поиск проекта возвращает только видимые реплики выбранных чатов и точные ID', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const project = async name => {
+    const dir = path.join(h.dataDir, name);
+    fs.mkdirSync(dir);
+    return (await h.api('POST', '/api/workspaces', { path: dir, kind: 'folder' })).body;
+  };
+  const ws = await project('first');
+  const open = async (w = ws) => {
+    const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', workspaceId: w.id, cwd: w.path })).body;
+    const rows = [
+      { kind: 'user', from: 'user', text: 'внутренний запрос', displayText: 'Видимый текст' },
+      { kind: 'assistant', text: 'Маяк token=private-key' },
+      { kind: 'tool', text: 'Маяк', tool: { output: 'Маяк' } },
+      { kind: 'thought', text: 'Маяк' },
+      { kind: 'user', from: 'harness', text: 'Маяк' },
+      { kind: 'assistant', imported: true, text: 'Маяк' },
+      { kind: 'user', from: 'user', text: 'Текст\n\nВложения:\n1. Маяк.txt' },
+    ].map((row, i) => ({ id: 'm' + i, sessionId: id, at: i, turn: 1, ...row }));
+    fs.writeFileSync(path.join(h.dataDir, 'transcripts', id + '.json'), JSON.stringify(rows));
+    return id;
+  };
+  const id = await open();
+  await open(); // hidden by the sidebar
+  const other = await open(await project('second'));
+  const archived = await open();
+  assert.equal((await h.api('PATCH', '/api/sessions/' + archived, { archived: true })).status, 200);
+  const search = (q, sessionIds = [id, other, archived]) =>
+    h.api('POST', '/api/workspaces/' + ws.id + '/message-search', { q, sessionIds });
+  const found = await search('маяк');
+  assert.deepEqual(found.body, { items: [{ sessionId: id, messageId: 'm1', text: 'Маяк token=[скрыто]' }], partial: false });
+  assert.equal((await search('видимый')).body.items[0].messageId, 'm0');
+  for (const q of ['внутренний', 'private-key']) assert.deepEqual((await search(q)).body.items, []);
+  assert.equal((await search('ма')).status, 400);
+  assert.equal((await search('маяк', Array(257).fill(id))).status, 400);
+  assert.equal((await search('маяк', [123])).status, 400);
+});
+
+test('поиск проверяет видимость до чтения, делит бюджет и не открывает все истории', () => {
+  const chat = { kind: 'chat', workspaceId: 'ws', role: 'solo' };
+  const excluded = [{ sidebarHidden: true, pinnedAt: 1 }, { archived: true }, { system: true }, { virtual: true },
+    { parentId: 'parent' }, { origin: 'cli' }, { workspaceId: 'other' }, { trusted: false }];
+  const sessions = [
+    ...excluded.map((props, i) => ({ ...chat, id: 'hidden' + i, ...props, lastActivityAt: 100 })),
+    ...Array.from({ length: 20 }, (_, i) => ({ ...chat, id: 'chat' + i, lastActivityAt: i })),
+  ];
+  let search;
+  const reads = [];
+  const budgets = new Set();
+  registerSessionRoutes({
+    intake: {}, db: { sessions, workspaces: [{ id: 'ws' }] }, sessions: { chatTrusted: s => s.trusted !== false },
+    route(method, url, fn) { if (url.endsWith('/message-search')) search = fn; },
+    lookupMessages(id, budget) {
+      reads.push(id);
+      budgets.add(budget);
+      if (id === 'chat19') throw Error('damaged');
+      if (id === 'chat18') return null;
+      return [{ id: 'hit', sessionId: id, kind: 'assistant', text: 'маяк' }];
+    },
+  });
+  const result = search({ params: { id: 'ws' }, body: { q: 'маяк', sessionIds: sessions.map(s => s.id) } });
+  assert.deepEqual(reads, Array.from({ length: 16 }, (_, i) => 'chat' + (19 - i)));
+  assert.deepEqual([...budgets], [{ remaining: 24 * 1024 * 1024 }]);
+  assert.equal(result.partial, true);
+  assert.equal(result.items.length, 14);
 });
 
 test('references keep the original prompt, pending question, and old background shell', () => {

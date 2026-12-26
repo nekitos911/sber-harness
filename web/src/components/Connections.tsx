@@ -6,7 +6,7 @@ import { McpAccessTable, type McpEntry } from './settings/McpAccessTable'
 import { api, errorText } from '../api'
 import { loadSettings } from '../lib/agents'
 import { mcpAccessDisplay } from '../lib/mcpPresentation'
-import { useFeature } from '../store'
+import { toast, useFeature } from '../store'
 import { Modal } from './ui/Dialog'
 import { Button, Disclosure, Input, Segmented, Switch, Textarea } from './ui'
 import { IntegrationSource, useIntegrationsCheck } from './IntegrationStatus'
@@ -129,7 +129,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     <p className="set-note">{server?.origin === 'local' ? 'Источник: локальная конфигурация Harness.' : 'Источник: настройки GigaCode.'}
       {server?.conflict && ' С сервером CLI совпадает имя. Здесь редактируется локальное подключение Harness.'}</p>
     {server && <div className="connection-buttons">
-      {server.editable && <Button size="sm" onClick={() => setEditor({ kind: 'address', server })}>Изменить адрес</Button>}
+      {server.editable && <Button size="sm" onClick={() => setEditor({ kind: 'address', server })}>{server.transport === 'stdio' ? 'Изменить команду' : 'Изменить адрес'}</Button>}
       <Button size="sm" onClick={() => setEditor({ kind: 'auth', server })}>Ключи доступа{server.credentials?.length ? ' (' + server.credentials.length + ')' : ''}</Button>
     </div>}
   </div>
@@ -174,7 +174,8 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
               <span>Источник для всех проектов <SettingHelp label={ROLE_LABEL[role]}>
                 <p>{desc}</p><p>Выберите сервер MCP. Harness проверит его до смены подключения.</p>
               </SettingHelp></span>
-              {!servers.some(entry => entry.name !== 'harness') && <small>Добавьте сервер в разделе «Инструменты».</small>}
+              {!servers.some(entry => entry.name !== 'harness') && onOpenGlobalMcp &&
+                <Button size="sm" variant="ghost" onClick={onOpenGlobalMcp}>Перейти к серверам MCP</Button>}
             </span>
             <IntegrationSource key={result?.server || server?.name} kind={role} current={result?.server ?? server?.name ?? ''}
               disabled={pending.has(role)} onApply={(name) => changeServer(role, name)}
@@ -188,9 +189,12 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     </article>
   }
 
+  const listError = errors.list && <div className="connection-error"><p role="alert" className="field-error">{errors.list}</p>
+    <Button size="sm" onClick={() => void run('list', reload)}>Повторить</Button></div>
   return <>
     {scope !== 'agents' && <section className="settings-section connection-service" id="set-connections-services" data-search="OneWork SourceControl трекер задачи пулл-реквесты">
       <h2>Подключения приложения</h2>
+      {listError}
       <div className="settings-service-list">
         {service('tasks', 'Загружает задачи на доску и обновляет их статусы.', tasksEnabled, tasks)}
         {service('pr', 'Показывает изменения и комментарии. Позволяет создавать и вливать пулл-реквесты.', prEnabled, pr)}
@@ -199,11 +203,10 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     {scope !== 'services' && <section className="settings-section connection-service" data-search="инструменты разработчика GigaCode подключения" id="set-mcp">
       <h2 className="sr-only">MCP агента {agentLabel}</h2>
       {onOpenGlobalMcp ? <div className="mcp-scope-note">
-        <p>Настройки проекта читаются из .gigacode/settings.json.</p>
+        <p>Здесь доступ можно только просмотреть. Настройки проекта читаются из <code>.gigacode/settings.json</code>.</p>
         <Button size="sm" variant="ghost" onClick={onOpenGlobalMcp}>К глобальным настройкам MCP</Button>
       </div> : null}
-      {errors.list && <div className="connection-error"><p role="alert" className="field-error">{errors.list}</p>
-        <Button size="sm" onClick={() => void run('list', reload)}>Повторить</Button></div>}
+      {scope === 'agents' && listError}
       <McpAccessTable help={<SettingHelp label="Доступ к MCP">
         <p>«Чаты» разрешает подключение профилю. «Исполнители» управляет доступом его команды.</p>
         <p data-testid="mcp-servers-from">{from?.path ? <>Файл GigaCode <code>{from.path}</code>. Перезапустите Harness после изменения файла.</>
@@ -219,9 +222,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
             {!!entry.roles?.length && <span>В приложении · {entry.roles.map(r => ROLE_LABEL[r]).join(', ')}</span>}
             {entry.scope && <span>Область · {entry.scope}</span>}
             <span>Чаты · {access(entry, false).state.toLowerCase()}</span>
-            <span>Команда · {access(entry, true).state.toLowerCase()}</span>
-            {entry.reason && <span>{entry.reason}</span>}
-            {entry.reported && <span>Последний статус CLI · {entry.reported}</span>}
+            <span>Исполнители · {access(entry, true).state.toLowerCase()}</span>
             {!onOpenGlobalMcp && server?.agentEditable && server.agentEnabled === false && <Button size="sm" busy={pending.has(server.name)}
               onClick={() => write(server.name, server, { agentEnabled: true })}>Разрешить подключение в профилях</Button>}
             {ref && errors[ref] && <span className="field-error" role="alert">{errors[ref]}</span>}
@@ -230,7 +231,11 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
         }} />
       {from?.error && <span className="field-error" role="alert">Файл не читается. {from.error}</span>}
     </section>}
-    {editor && createPortal(<ConnectionEditor editor={editor} credentialsWritable={credentialsWritable} onClose={() => setEditor(null)} onSaved={refresh} />, document.body)}
+    {editor && createPortal(<ConnectionEditor editor={editor} credentialsWritable={credentialsWritable} onClose={() => setEditor(null)}
+      onSaved={async () => {
+        try { await refresh() }
+        catch { toast('Изменения сохранены. Не удалось обновить список подключений. Нажмите «Обновить».', 'error') }
+      }} />, document.body)}
   </>
 }
 
@@ -300,25 +305,30 @@ function ConnectionEditor({ editor, credentialsWritable, onClose, onSaved }: { e
     } catch { setError('Не удалось удалить сохранённый ключ. Обновите список и проверьте состояние подключения.') }
     finally { submitting.current = false; setBusy(false) }
   }
-  return <Modal title={authOnly ? 'Доступ · ' + name : server ? 'Подключение · ' + name : 'Новый MCP-сервер'}
+  return <Modal title={authOnly ? 'Ключи доступа' : server ? 'Изменить подключение' : 'Новый MCP-сервер'}
+    cancelLabel={created ? 'Закрыть' : 'Отмена'}
     submitLabel={authOnly ? (source === 'none' ? 'Сохранить без авторизации' : hasSaved && source === 'value' ? 'Заменить ключ' : 'Сохранить авторизацию') : server ? 'Сохранить подключение' : 'Добавить сервер'} disabled={invalid || (authOnly && source === 'none' && !existing && !created)} busy={busy} lockWhileBusy
     onClose={() => { if (created) void onSaved(); onClose() }} onSubmit={() => void save()}>
+    {(server || created) && <div className="connection-target"><span>{transport === 'http' ? 'HTTP' : 'stdio'}</span><bdi>{name}</bdi></div>}
     {!authOnly && <>
-      {!server && <label className="field">Название<Input data-initial-focus value={name} placeholder="my-server" onChange={(e) => setName(e.target.value)} /></label>}
+      {!server && <label className="field">Название<Input data-initial-focus value={name} placeholder="my-server" onChange={(e) => setName(e.target.value)} />
+        <small className="muted">До 64 символов. Начните с латинской буквы или цифры. Допустимы точка и дефис.</small></label>}
       {!server && <Segmented label="Транспорт" value={transport} onChange={(v) => {
         setTransport(v); setAddress(''); setKey(v === 'http' ? 'Authorization' : 'API_KEY'); setBearer(false)
       }} options={[{ value: 'http', label: 'HTTP' }, { value: 'stdio', label: 'Процесс (stdio)' }]} />}
       <label className="field">{transport === 'http' ? 'Адрес сервера' : 'Команда запуска'}
         <Input data-initial-focus={server ? true : undefined} mono value={address} placeholder={transport === 'http' ? 'http://localhost:8080/mcp' : 'node'} onChange={(e) => setAddress(e.target.value)} />
+        {transport === 'http' && <small className="muted">HTTP или HTTPS без логина, пароля, параметров и фрагмента.</small>}
       </label>
       {transport === 'stdio' && <>
         <label className="field">Аргументы, по одному в строке<Textarea mono rows={2} value={args ?? ''}
           placeholder={args === null && server?.hasArgs ? 'Заданные аргументы сохранены' : undefined} onChange={(e) => setArgs(e.target.value)} /></label>
         {server?.hasArgs && args === null && <Button size="sm" variant="ghost" onClick={() => setArgs('')}>Очистить аргументы</Button>}
       </>}
-      {editor.kind === 'address' && credentials.length > 0 && <p className="muted">Перед сменой адреса или команды отключите ключи доступа к этому подключению.</p>}
+      {editor.kind === 'address' && credentials.length > 0 && <p className="muted">Сначала отключите авторизацию в разделе «Ключи доступа» этого сервера.</p>}
     </>}
     {auth && <div className="connection-auth">
+      <strong>Авторизация</strong>
       {(credentials.length > 0 || stored.length > 0) && <div className="credential-keys">{[...credentials,
         ...stored.filter((entry) => !credentials.some((c) => c.key === entry)).map((entry) => ({ key: entry }))].map((c) =>
           <Button size="sm" key={c.key} aria-pressed={c.key === key} onClick={() => selectKey(c)}>{c.key}</Button>)}
@@ -326,6 +336,7 @@ function ConnectionEditor({ editor, credentialsWritable, onClose, onSaved }: { e
       <Segmented initialFocus={authOnly} label="Способ авторизации" value={source} onChange={(next) => {
         resetPassword(); setConfirmRemoval(false); setSource(next)
       }} options={[{ value: 'none', label: 'Без авторизации' }, { value: 'value', label: 'Сохранённый ключ' }, { value: 'env', label: 'Переменная окружения' }]} />
+      {authOnly && source === 'none' && <p className="muted">{existing ? 'После сохранения этот ключ перестанет передаваться серверу.' : 'Чтобы передать ключ, выберите способ авторизации.'}</p>}
       {source === 'value' && !credentialsWritable && <p className="muted">Файл ключей меняет оператор. Выберите переменную окружения или отключите передачу ключа.</p>}
       {source !== 'none' && <>
         <label className="field">{transport === 'http' ? 'Имя HTTP-заголовка' : 'Переменная процесса'}<Input mono value={key} onChange={(e) => { setKey(e.target.value); setConfirmRemoval(false) }} /></label>

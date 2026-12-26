@@ -1262,7 +1262,17 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   }));
   route('GET', '/api/settings', () => settingsView());
   route('GET', '/api/recovery', () => sessions.recoveryList());
-  route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(body.sessionIds, check(body, { message: 'string?' }).message));
+  function recoverySelection(body) {
+    const { sessionIds, expectedRevisions } = check(body, { sessionIds: 'array', expectedRevisions: 'array?' });
+    if (expectedRevisions) {
+      const current = new Map(sessions.recoveryList().sessions.map(s => [s.id, s.revision]));
+      if (sessionIds.length !== expectedRevisions.length || sessionIds.some((id, i) => current.get(id) !== expectedRevisions[i])) {
+        fail(409, 'Список прерванных чатов изменился. Проверьте выбор во «Входящих».');
+      }
+    }
+    return sessionIds;
+  }
+  route('POST', '/api/recovery/resume', ({ body }) => sessions.recoveryResume(recoverySelection(body), check(body, { message: 'string?' }).message));
   route('POST', '/api/recovery/confirm', ({ req, body }) => {
     if (callerId(req) || !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) fail(403, 'Подтвердить сверку может только локальный пользователь');
     const { sessionId, revision, confirmed, continueWork, pushOnly } = check(body, { sessionId: 'string', revision: 'string', confirmed: 'boolean', continueWork: 'boolean?', pushOnly: 'boolean?' });
@@ -1273,7 +1283,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     }
     return sessions.confirmReconciliation(sessionId, revision, continueWork);
   });
-  route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(body.sessionIds, body.acknowledgeUnknown === true));
+  route('POST', '/api/recovery/dismiss', ({ body }) => sessions.recoveryDismiss(recoverySelection(body), body.acknowledgeUnknown === true));
   route('GET', '/api/sessions/:id/mcp-discovery', ({ params, query }) =>
     orch.sessionFacilities(sessions.get(params.id), query.nodeId));
   route('GET', '/api/agents/:id/info', ({ params, query }) => agentInfo(params.id, query.discover === '1'));
@@ -1388,7 +1398,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   const intake = registerHandoffRoutes({
     route, config, store, tasks, sessions, routing, orch, projectSettings, getWs, mcp, tracker, usesOneWork, refreshTaskSources,
   });
-  registerSessionRoutes({ route, config, db, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake });
+  registerSessionRoutes({ route, config, db, lookupMessages: store.lookupMessages, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake });
   registerGitRoutes({ route, config, store, sessions, tasks, orch, mcp, bus, commitScope, sessionsIn, registeredFolder, openableRoot, getUrl: () => url });
   const prs = registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, sessions, demo: opts.demo });
   const closeHistory = registerHistoryRoutes({ route, config, store, sessions, wss });

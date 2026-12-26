@@ -12,7 +12,7 @@ import { loadDraft, saveDraft } from '../lib/draft'
 import { useComposerFiles, uploadDraftText } from '../components/chat/useComposerFiles'
 import { withAttachments } from '../lib/attachments'
 import { clearDraftPastes } from '../lib/pastedText'
-import { ago, basename, normPath } from '../lib/format'
+import { ago, basename, fullTime, normPath } from '../lib/format'
 import { dur, sessionVisualState, STATE_LABEL, type VisualState } from '../lib/sessionState'
 import { useCurrentTool, useElapsed, useTurnStart } from '../lib/live'
 import { approvalOption, questionModes, questionOptions } from '../components/AgentModes'
@@ -418,10 +418,10 @@ function NowRow({ s, task }: { s: Session; task?: Task }) {
   const changes = trees.reduce((n, w) => n + (w.dirty ?? 0), 0)
   const since = s.lastEventAt ?? s.lastActivityAt
   const sec = useElapsed(start || s.lastActivityAt, RUN.has(v)) // the 30 s clock showed a fresh turn as «0 с» for half a minute
-  const activity = v === 'running' ? (tool ? `Выполняет: ${tool}` : 'думает') : v === 'starting' ? STATE_LABEL[v]
-    : v === 'waiting_permission' || v === 'waiting_answer' || v === 'stalled' ? `${STATE_LABEL[v]} ${dur(now - since)}`
-      : WAIT.has(v) || v === 'queued' ? STATE_LABEL[v] : resultLabel(task, v)
-  const elapsed = RUN.has(v) ? dur(sec * 1000) : ago(s.lastActivityAt, now)
+  const waiting = v === 'waiting_permission' || v === 'waiting_answer' || v === 'stalled'
+  const activity = v === 'running' ? (tool ? `Выполняет: ${tool}` : 'думает')
+    : WAIT.has(v) || v === 'queued' || v === 'starting' ? STATE_LABEL[v] : resultLabel(task, v)
+  const elapsed = waiting ? dur(now - since) : RUN.has(v) ? dur(sec * 1000) : ago(s.lastActivityAt, now)
   const key = task?.externalId ?? task?.id
   return (
     <div className="now-row" data-s={v} role="button" tabIndex={0} onClick={() => openSession(s.id)}
@@ -430,12 +430,12 @@ function NowRow({ s, task }: { s: Session; task?: Task }) {
       <span className="now-title">
         {key && key !== task?.title && <span className="mono now-key">{key}</span>}
         {s.origin === 'cli' && <CliGlyph />}
-        <span className="ellipsis">{task?.title ?? s.title}</span>
+        <span className="ellipsis" data-tip={task?.title ?? s.title} data-tip-trunc>{task?.title ?? s.title}</span>
       </span>
-      <span className="now-activity ellipsis">{activity}</span>
+      <span className="now-activity ellipsis" data-tip={activity} data-tip-trunc>{activity}</span>
       <span className="now-meta num">
         {changes > 0 && <span className="now-changes" aria-label={`незакоммиченных изменений: ${changes}`}>±{changes}</span>}
-        <span>{elapsed}</span>
+        <span data-tip={fullTime(waiting ? since : s.lastActivityAt)}>{elapsed}</span>
       </span>
       <span className="now-actions" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
         <button type="button" className="icon-btn icon-btn-sm" aria-label="Открыть чат" data-tip="Открыть" onClick={() => openSession(s.id)}><MessageSquare /></button>
