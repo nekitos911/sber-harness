@@ -8,6 +8,23 @@ import { backgroundStatus, mcpFailure, missingToolResult, missingEditTarget, isC
 const msg = (name: string, input: unknown, status = 'ok', output: string | null = null) =>
   ({ id: Math.random().toString(36), sessionId: 's', at: 0, kind: 'tool', text: '', from: null, turn: 1, tool: { id: 't', name, input, status, output } }) as never
 
+test('отклонённое ревью не становится успешным из-за доставки worker_done', () => {
+  const output = JSON.stringify({ ok: true, accepted: false, status: 'failed', reason: 'Изменился индекс' })
+  const row: Message = msg('mcp__harness__worker_done', { status: 'done' }, 'ok', output)
+  const tool = row.tool!
+  assert.equal(toolStatus(tool), 'error')
+  assert.equal(mcpFailure(tool)?.reason, 'Изменился индекс')
+  assert.equal(toolRunHeader([row], false, false).failed, 1)
+  assert.equal(toolStatus({ ...tool, name: 'harness.worker_done' }), 'error')
+  assert.equal(toolStatus({ ...tool, name: 'other.worker_done' }), 'ok')
+  assert.equal(toolStatus({ ...tool, mcpIdentityConflict: true }), 'ok')
+  assert.equal(toolStatus({ ...tool, outputTruncated: true }), 'ok')
+  assert.equal(toolStatus({ ...tool, name: 'tool', mcpCall: 'harness.worker_done' }), 'error')
+  assert.equal(toolStatus({ ...tool, output: '{"ok":true,"accepted":false,"status":"failed"}' }), 'error')
+  assert.equal(toolStatus({ ...tool, output: '{"ok":true}' }), 'ok')
+  assert.equal(toolStatus({ ...tool, output: '{"ok":true,"accepted":true,"status":"done"}' }), 'ok')
+})
+
 test('остановка показывает только ошибку завершившего ход вызова, не его аргументы', () => {
   const cause: Message = msg('mcp__harness__check_in', { text: 'private' }, 'error', 'Timeout. Bearer fake')
   const other: Message = msg('read_file', {}, 'error', 'unrelated error')

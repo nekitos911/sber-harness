@@ -12,6 +12,93 @@ import { startTestServer, tmpDir, rmrf, waitFor } from './helpers.js';
 const root = tmpDir();
 after(() => rmrf(root));
 
+async function teamFixture(t) {
+  const dataDir = tmpDir();
+  const common = { kind: 'chat', agent: 'mock', cwd: root, createdAt: Date.now(), lastActivityAt: Date.now(),
+    queue: [], role: 'worker', status: 'done', turnCount: 1, report: { status: 'done', turn: 1 } };
+  const rows = [
+    { id: 's_parent', role: 'coordinator', status: 'idle', report: null, finishedAt: Date.now() },
+    { id: 's_child', parentId: 's_parent' },
+    { id: 's_review', parentId: 's_child', role: 'reviewer' },
+    { id: 's_draft', parentId: 's_parent' },
+    { id: 's_pinned', parentId: 's_parent', pinnedAt: 1 },
+    { id: 's_wait', parentId: 's_parent', status: 'idle', report: null, waitingFor: 'answer' },
+    { id: 's_elsewhere', role: 'solo' },
+    { id: 's_orphan', parentId: 's_missing', persistent: true, placement: 'current',
+      plan: { planId: 'a', nodeId: 'reader', access: 'read', attemptId: 'att' } },
+    { id: 's_kept', parentId: 's_missing', workerKeepOpen: true },
+    { id: 's_interrupted', parentId: 's_missing', interrupted: { reason: 'unknown_result' } },
+  ].map(s => ({ ...common, ...s }));
+  fs.writeFileSync(path.join(dataDir, 'db.json'), JSON.stringify({ sessions: rows, orchestrationPlans: {
+    a: { id: 'a', owner: 's_missing', settledAt: Date.now(), revision: 1, nodes: [
+      { id: 'reader', sessionId: 's_orphan', attemptId: 'att', access: 'read', state: 'accepted' }] },
+  } }));
+  const srv = await startServer({ port: 0, dataDir, configOverrides: { defaultAgent: 'mock', history: { adopt: false },
+    sessions: { autoArchiveDays: 0 }, agents: { mock: { modelsDiscovery: null } }, mcpServersFrom: null } });
+  t.after(async () => { await srv.close(); rmrf(dataDir); });
+  const api = async (method, endpoint, body) => {
+    const r = await fetch(srv.url + '/api/' + endpoint, { method, headers: { 'x-harness-token': srv.token,
+      'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  const by = async id => (await api('GET', 'state')).body.sessions.find(s => s.id === id);
+  return { api, by };
+}
+
+test('team deletion preview and submit reject a foreign, stale or pinned child before deleting anything', async t => {
+  const { api, by } = await teamFixture(t);
+  const preview = await api('GET', 'sessions/s_parent/deletion-preview');
+  assert.equal(preview.status, 200);
+  const { eligible, protectedCount } = preview.body;
+  assert.deepEqual(eligible.map(x => x.id).sort(), ['s_child', 's_draft', 's_review']);
+  assert.equal(protectedCount, 2);
+  const remove = (children, keep) => api('POST', 'sessions/s_parent/delete-team', { children, keep });
+  assert.equal((await remove(['s_child'])).status, 400);
+  assert.equal((await remove(eligible, ['s_child'])).status, 409);
+  assert.equal((await remove(eligible.filter(s => s.id !== 's_review'))).status, 409);
+  for (const bad of [{ id: 's_elsewhere', turnCount: 1 }, { id: 's_pinned', turnCount: 1 }, { id: 's_review', turnCount: 0 }]) {
+    assert.equal((await remove([{ id: 's_child', turnCount: 1 }, bad])).status, 409);
+    assert.ok(await by('s_child'));
+  }
+  const result = await remove(eligible.filter(s => s.id !== 's_draft'), ['s_draft']);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body.removed.sort(), ['s_child', 's_parent', 's_review']);
+  for (const id of result.body.removed) assert.equal(await by(id), undefined);
+  for (const id of ['s_draft', 's_wait', 's_pinned', 's_elsewhere']) assert.ok(!(await by(id)).archived, id);
+});
+
+test('a late pin cancels the group confirmation and a draft-only request preserves the worker', async t => {
+  const { api, by } = await teamFixture(t);
+  const { eligible } = (await api('GET', 'sessions/s_parent/deletion-preview')).body;
+  assert.equal((await api('PATCH', 'sessions/s_child', { pinned: true })).status, 200);
+  const remove = request => api('POST', 'sessions/s_parent/delete-team', request);
+  assert.equal((await remove({ children: eligible })).status, 409);
+  assert.ok(await by('s_parent') && await by('s_review'));
+  const response = await remove({ children: [], keep: ['s_draft'] });
+  assert.deepEqual(response.body.removed, ['s_parent']);
+  assert.equal((await by('s_draft')).workerKeepOpen, true);
+  assert.ok(!(await by('s_child')).archived);
+});
+
+test('single delete preserves finished team history and startup archives only unprotected orphans', async t => {
+  const { api, by } = await teamFixture(t);
+  assert.equal((await by('s_orphan')).archiveSource, 'parent');
+  assert.equal((await api('PATCH', 'sessions/s_orphan', { archived: false })).status, 200);
+  assert.equal((await by('s_orphan')).workerKeepOpen, true);
+  assert.ok(!(await by('s_kept')).archived && !(await by('s_interrupted')).archived);
+  assert.equal((await api('DELETE', 'sessions/s_parent?force=1')).status, 200);
+  assert.equal(await by('s_parent'), undefined);
+  for (const id of ['s_child', 's_review', 's_draft']) assert.equal((await by(id)).archiveSource, 'parent', id);
+  for (const id of ['s_pinned', 's_wait']) assert.ok(!(await by(id)).archived, id);
+});
+
+test('parent archive follows settled descendants, retaining local drafts and pending work', async t => {
+  const { api, by } = await teamFixture(t);
+  assert.equal((await api('PATCH', 'sessions/s_parent', { archived: true, keepChildren: ['s_draft'] })).status, 200);
+  for (const id of ['s_parent', 's_child', 's_review']) assert.ok((await by(id)).archived, id);
+  for (const id of ['s_pinned', 's_wait', 's_draft']) assert.ok(!(await by(id)).archived, id);
+});
+
 test('auto-archive scans the session list a bounded number of times per batch', async t => {
   const store = createStore(path.join(root, 'batch'));
   const sessions = createSessions({ store, config: { root, agents: { mock: { launcher: 'mock' } }, sessions: { autoArchiveDays: 1 } },

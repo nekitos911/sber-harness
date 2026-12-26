@@ -154,6 +154,34 @@ test('a taskless plan reader sharing its owner checkout closes after acceptance,
   }
 });
 
+test('a shared-folder read team closes in another project after two minutes without archiving its reports', async t => {
+  const { sessions, store } = fixture(t, 3);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const lead = { id: 's_lead', kind: 'chat', agent: 'mock', role: 'coordinator', atRoot: true, cwd: store.dataDir,
+    workspaceId: 'ws-root', queue: [], status: 'idle' };
+  store.db.sessions.push(lead);
+  const nodes = [];
+  store.db.orchestrationPlans = { p: { owner: lead.id, nodes } };
+  for (const id of ['server', 'client', 'review']) {
+    nodes.push({ id, state: 'accepted', access: 'read', sessionId: id, attemptId: id });
+    store.db.sessions.push({ id, parentId: lead.id, agent: 'mock', kind: 'chat', role: 'worker',
+      workspaceId: 'project', cwd: path.join(store.dataDir, 'project'), placement: 'current', persistent: true,
+      plan: { planId: 'p', nodeId: id, attemptId: id, access: 'read' }, status: 'done', turnCount: 1,
+      report: { status: 'done', at: Date.now() }, queue: [] });
+    sessions.update(id, {});
+    assert.equal(sessions.get(id).workerClosesAt, Date.now() + 120000);
+  }
+  sessions.patch('client', { workerKeepOpen: true });
+  t.mock.timers.tick(120000);
+  for (const id of ['server', 'review']) {
+    const child = sessions.get(id);
+    assert.equal(child.sidebarHidden, true);
+    assert.equal(child.report.status, 'done');
+    assert.ok(!child.archived);
+  }
+  assert.ok(!sessions.get('client').sidebarHidden);
+});
+
 test('isolated plan workers close after acceptance or settled failure without losing reports or closing a live chat', async t => {
   const { sessions, store, create } = fixture(t, 1);
   const lead = await create(undefined, { role: 'coordinator' });

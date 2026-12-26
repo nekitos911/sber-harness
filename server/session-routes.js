@@ -157,9 +157,17 @@ export function registerSessionRoutes({ route, config, db, sessions, tasks, rout
     orch.planActions.decide(sessions.get(params.id), check(body, {
       action: 'string', planId: 'string', revision: 'number', turn: 'number', nodeIds: 'array?',
     })));
+  route('GET', '/api/sessions/:id/deletion-preview', ({ params }) => sessions.deletionPreview(params.id));
+  route('POST', '/api/sessions/:id/delete-team', ({ params, body }) => {
+    if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
+    const { children, force, keep } = check(body ?? {}, { force: 'boolean?', keep: 'array?' });
+    if (!Array.isArray(children) || children.some(row => typeof row?.id !== 'string' ||
+        !Number.isSafeInteger(row.turnCount) || row.turnCount < 0)) fail(400, 'Нужны идентификаторы чатов и номера ходов.');
+    return sessions.remove(params.id, { children, force, keep, withTeam: true });
+  });
   route('DELETE', '/api/sessions/:id', ({ params, query }) => {
     if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
-    return sessions.remove(params.id, { force: query.force === '1' });
+    sessions.remove(params.id, { force: query.force === '1', withTeam: true });
   });
   // the transcript keeps every tool output whole; the list sends at most 64 KB of each (full text on demand)
   const OUTPUT_MAX = 64 * 1024;

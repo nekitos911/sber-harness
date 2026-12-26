@@ -1,12 +1,14 @@
 import { Archive, ArchiveRestore, Pencil, Pin, PinOff, Square, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText, tryApi, type ApiOpts } from '../api'
-import { closeSessionTab, closeTab, dirtyKey, getState, hasFeature, openDialog, openSession, setState, tabKey, toast, updateExistingSession, upsertSession, useStore, without, wtKey, type Tab } from '../store'
+import { activeTabOfView, closeSessionTab, closeTab, dirtyKey, getState, hasFeature, openDialog, openSession, setState, tabKey, toast, updateExistingSession, upsertSession, useStore, wtKey, type Tab } from '../store'
 import { runAction, useActionJob } from './jobs'
 import { loadDraft, saveDraft } from './draft'
 import { Button, type MenuItem } from '../components/ui'
 import type { Session } from '../types'
 import { cliLive } from './sessionState'
-import { canKeepWorker, showFinishedSubagents, workerAction } from './finishedSubagents'
+import { canKeepWorker, hasLocalWork, selectChildren, showFinishedSubagents, workerAction, type ChildTurn } from './finishedSubagents'
+import { getOutbox, outboxSessionId } from './outbox'
+import { descendants } from './overview'
 import { useCountdown } from './live'
 
 export function requestCloseTabs(cwd: string, keys: string[], onClosed?: () => void) {
@@ -112,6 +114,49 @@ export function tryPatchSession(id: string, patch: Record<string, unknown>, opts
 /** Seen: out of «Ждут вас» (its answer, error or cut turn); the chat itself stays. */
 export const dismissSession = (s: Session) => tryPatchSession(s.id, { dismissed: true })
 
+type Preview = { eligible: ChildTurn[]; protectedCount: number }
+
+function pendingChats() {
+  const pending = new Set<string>()
+  for (const item of getOutbox()) {
+    pending.add(item.sessionId)
+    pending.add(outboxSessionId(item))
+    if (item.targetId) pending.add(item.targetId)
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem('harness.ui.v2') ?? 'null')?.drafts
+    for (const id of Object.keys(saved ?? {})) if (saved[id]) pending.add(id)
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key?.startsWith('harness.draft.question:')) pending.add(JSON.parse(key.slice('harness.draft.question:'.length))[0])
+    }
+  } catch { /* Storage can be disabled. In-memory drafts are checked separately. */ }
+  const tab = activeTabOfView(getState())
+  if (tab?.startsWith('s:') && document.querySelector('.chat [data-unsent-input="true"]')) pending.add(tab.slice(2))
+  return pending
+}
+
+function childChats(s: Session) {
+  return s.kind === 'chat' ? descendants(getState().sessions, s.id).map(n => n.s).filter(child => !child.archived && !child.virtual) : []
+}
+
+function teamSelection(s: Session, requested: ChildTurn[] = []) {
+  const chats = childChats(s)
+  return chats.length ? selectChildren(chats, requested, getState(), pendingChats()) : { keep: [], children: [] }
+}
+
+function archiveBody(s: Session, stop = false) {
+  const { keep } = teamSelection(s)
+  return { archived: true, ...(stop && { stop }), ...(keep.length && { keepChildren: keep }) }
+}
+
+export async function deletionPreview(s: Session) {
+  if (!childChats(s).length) return { children: [], remaining: 0, kept: 0 }
+  const preview = await api<Preview>('GET', `/sessions/${encodeURIComponent(s.id)}/deletion-preview`)
+  const { children, keep } = teamSelection(s, preview.eligible)
+  return { children, remaining: preview.protectedCount + preview.eligible.length - children.length, kept: keep.length }
+}
+
 /**
  * Archive (or bring back): hidden from the sidebar, transcript kept. Optimistic; says so if the server cannot.
  * A working session asks first («Остановить и убрать в архив»), then goes with stop: true.
@@ -121,11 +166,12 @@ export async function archiveSession(s: Session, archived = true, { stop = false
   if (!before) return false
   if (archived && cliLive(before)) { toast(CLI_LIVE_TIP, 'info'); return false }
   if (archived && !stop && isLive(before)) { openDialog({ kind: 'session-archive', id: s.id }); return false }
+  const body = archived ? archiveBody(before, stop) : { archived }
   const optimistic = { ...before, archived }
   setState((st) => ({ sessions: st.sessions.map(x => x === before ? optimistic : x) }))
   if (archived) closeSessionTab(s.id)
   try {
-    const saved = await api<Session>('PATCH', `/sessions/${encodeURIComponent(s.id)}`, archived && stop ? { archived, stop: true } : { archived })
+    const saved = await api<Session>('PATCH', `/sessions/${encodeURIComponent(s.id)}`, body)
     if (!!saved?.archived !== archived) throw new Error('этот сервер ещё не умеет архивировать сессии')
     setState((st) => ({ sessions: upsertSession(st.sessions, saved, optimistic) }))
     if (archived) toast(`«${s.title || s.id}» в архиве — вернуть можно на экране «Агенты»`, 'ok')
@@ -146,7 +192,9 @@ export async function archiveMany(list: Session[]) {
     const snapshot = getState().sessions.find(x => x.id === s.id)
     if (!snapshot || cliLive(snapshot) || isLive(snapshot)) continue
     try {
-      const saved = await api<Session>('PATCH', `/sessions/${encodeURIComponent(s.id)}`, { archived: true })
+      if (snapshot.archived) { done++; continue }
+      if (snapshot.parentId && (snapshot.pinnedAt || snapshot.workerKeepOpen || hasLocalWork(snapshot.id, getState(), pendingChats()))) continue
+      const saved = await api<Session>('PATCH', `/sessions/${encodeURIComponent(s.id)}`, archiveBody(snapshot))
       if (!saved?.archived) continue
       setState((st) => ({ sessions: upsertSession(st.sessions, saved, snapshot) }))
       if (!getState().sessions.find(x => x.id === s.id)?.archived) continue
@@ -178,11 +226,28 @@ export function StopSessionButton({ sessionId, danger }: { sessionId: string; da
 }
 
 /** Delete with its history. Called from the confirm dialog, so a working one is stopped by the server (?force=1). */
-export async function deleteSession(s: Session) {
-  if (cliLive(getState().sessions.find((x) => x.id === s.id) ?? s)) { toast(CLI_LIVE_TIP, 'info'); return false }
-  if ((await tryApi<unknown>('DELETE', `/sessions/${encodeURIComponent(s.id)}?force=1`)) === undefined) return false
-  closeSessionTab(s.id)
-  setState((st) => ({ sessions: without(st.sessions, s.id) }))
+export async function deleteSession(s: Session, children: ChildTurn[] = []) {
+  const current = getState().sessions.find(x => x.id === s.id)
+  if (!current) return false
+  if (cliLive(current)) throw new Error(CLI_LIVE_TIP)
+  const selection = teamSelection(current, children)
+  if (selection.children.length !== children.length) {
+    throw new Error('Состояние исполнителей изменилось. Откройте диалог заново и проверьте список.')
+  }
+  const { keep } = selection
+  const url = `/sessions/${encodeURIComponent(s.id)}`
+  let removed = [s.id]
+  if (children.length || keep.length) {
+    const result = await api<{ removed: string[] }>('POST', url + '/delete-team', {
+      force: isLive(s), children, ...(keep.length && { keep }),
+    })
+    removed = result.removed
+  } else {
+    await api('DELETE', url + '?force=1')
+  }
+  for (const id of removed) closeSessionTab(id)
+  const ids = new Set(removed)
+  setState(st => ({ sessions: st.sessions.filter(session => !ids.has(session.id)) }))
   return true
 }
 

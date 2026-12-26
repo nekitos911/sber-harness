@@ -2711,7 +2711,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       if (caller && now.awaitedBy === caller) sessions.update(sessionId, { awaitedBy: null });
       if (!now.report) return { done: true, sessionId, status: 'stopped', summary: now.independentReview
         ? `Независимое ревью остановлено, вердикт не получен. В очереди: ${now.queue?.length ?? 0}.` : 'Исполнитель остановлен' };
-      return { done: true, sessionId, status: now.report.status, summary: clipResult(now.report.summary, sessionId) };
+      return { done: true, sessionId, status: now.report.status, summary: clipResult(now.report.summary, sessionId),
+        ...(now.changeReviewSnapshot && now.report.reason && { accepted: false, reason: now.report.reason }) };
     }
     // The caller's call waits here (the long-poll) and is gone the moment it answers: whatever this child says later comes
     // as a message. Marked before every exit that is not its report, or the result goes to a call nobody holds any more.
@@ -6287,6 +6288,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             ownedPlan.nodes.flatMap(goalCriteria), ownedPlan.goalConditions, ownedPlan), undefined, true);
         }
         if (c.ephemeral && !c.plan) {
+          let reason;
           if (a.status === 'done' && c.changeReviewSnapshot && c.report?.turn !== c.turnCount) {
             const turn = c.turnCount;
             const current = await candidateEvidence(c.cwd, gitCfg().excludeFromCommit).catch(() => null);
@@ -6295,25 +6297,30 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
               fail(409, 'Попытка ревью закрыта или требует сверки');
             }
             if (!current || !isDeepStrictEqual(current, c.changeReviewSnapshot)) {
-              const reason = current ? 'Изменился HEAD или содержимое рабочей копии.' : 'Не удалось сверить рабочую копию.';
-              a = { ...a, status: 'failed', summary: 'Отчёт ревью устарел. ' + reason + ' Требуется повторное ревью.\n\n' + a.summary };
+              const change = !current ? 'Не удалось сверить рабочую копию.' : current.head !== c.changeReviewSnapshot.head
+                ? 'За время ревью изменился HEAD.' : 'За время ревью изменились файлы или индекс Git.';
+              reason = 'Отчёт ревью устарел. ' + change + ' После завершения правок проверьте новый снимок.';
+              a = { ...a, status: 'failed', summary: reason + '\n\nВыводы по прежнему снимку:\n' + a.summary };
             }
           }
           const earlier = c.report;
+          const outcome = report => c.changeReviewSnapshot ? { status: report.status, accepted: report.status === 'done',
+            ...(report.reason && { reason: report.reason, nextAction: 'Сообщи, что ревью не принято. Не повторяй worker_done для этого снимка.' }) } : {};
           if (earlier?.turn != null && earlier.turn === c.turnCount) {
             reportToAsker(c);
-            return { ok: true, duplicate: true };
+            return { ok: true, duplicate: true, ...outcome(earlier) };
           }
           sessions.flag(c.id, 'reported');
           sessions.setStatus(c.id, a.status);
+          const result = { status: a.status, summary: a.summary, ...(reason && { reason }) };
+          let receipt;
           if (earlier) {
             // reported again (a short probe first, the full result now): the caller's wait is over — the update comes as a message
-            saveRunReport(c, { status: a.status, summary: a.summary }, true);
-            const receipt = reportToAsker(c);
-            return { ok: true, ...(receipt?.receipt ? { receipt: receipt.receipt } : {}) };
-          }
-          settleRun(sessions.get(c.id), { status: a.status, summary: a.summary });
-          return { ok: true };
+            saveRunReport(c, result, true);
+            receipt = reportToAsker(c);
+          } else settleRun(sessions.get(c.id), result);
+          if (reason) sessions.note(c.id, '⚠ ' + reason);
+          return { ok: true, ...outcome(result), ...(receipt?.receipt ? { receipt: receipt.receipt } : {}) };
         }
         if (c.role === 'reviewer') return reviewerDone(a, c);
         const assigned = c.taskId && tasks.find(c.taskId);

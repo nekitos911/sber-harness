@@ -1,7 +1,15 @@
 // Run: node --test web/src/lib/sessionState.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { answerWaitLabel, changeReviewLabel, cliLive, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary, STATE_LABEL, workflowStage } from './sessionState.ts'
+import { answerWaitLabel, changeReviewLabel, cliLive, failedReviewReason, missingReply, sessionIndicatorState, sessionVisualState as v, teamProgress, stateSummary, STATE_LABEL, workflowStage } from './sessionState.ts'
+
+test('a failed independent review shows its stored reason even when the previous receipt was delivery only', () => {
+  const session = { independentReview: true, status: 'failed', report: { status: 'failed', at: 1, summary: 'Снимок устарел.\n\nТекст ревью' } } as const
+  assert.equal(failedReviewReason(session), 'Снимок устарел.')
+  assert.equal(failedReviewReason({ ...session, report: { ...session.report, reason: 'Поменялся индекс.' } }), 'Поменялся индекс.')
+  assert.equal(failedReviewReason({ ...session, independentReview: false }), null)
+  assert.equal(failedReviewReason({ ...session, status: 'running' }), null)
+})
 
 test('review does not imply final verification or override outstanding issues', () => {
   const workflow = { phase: 'implementing', profile: 'STRICT', required: 3, verified: 0, revision: 1, reviewRequired: true } as const

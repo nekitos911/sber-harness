@@ -86,7 +86,7 @@ test('active includeDirs observer blocks force and batch even when its chat look
   await registerWorkspaceRoutes({
     config: {}, store: { db }, getWs: () => ws, physicalPath: fs.realpathSync.native,
     route: (method, url, fn) => routes.set(method + ' ' + url, fn),
-    sessions: { hooks: {}, reresolveWorkspaces() {}, autoArchive() {}, purge() {}, activeRuntimeSessions: () => ['s'] },
+    sessions: { hooks: {}, reresolveWorkspaces() {}, archiveOrphanWorkers() {}, autoArchive() {}, purge() {}, activeRuntimeSessions: () => ['s'] },
     orch: { worktreeMeta: () => ({ createdBy: 'user' }) }, projectSettings: { baseFor: () => 'main' },
   });
   const remove = routes.get('DELETE /api/workspaces/:id/worktrees');
@@ -111,7 +111,7 @@ test('fast list returns placement while enrichment is blocked and explicit refre
   await registerWorkspaceRoutes({
     config: {}, store: { db }, getWs: () => ws,
     route: (method, url, fn) => routes.set(method + ' ' + url, fn),
-    sessions: { hooks: {}, reresolveWorkspaces() {}, autoArchive() {}, purge() {} },
+    sessions: { hooks: {}, reresolveWorkspaces() {}, archiveOrphanWorkers() {}, autoArchive() {}, purge() {} },
     projectSettings: { baseForAsync: async () => 'main' },
     orch: {
       worktreeMeta: () => ({}),

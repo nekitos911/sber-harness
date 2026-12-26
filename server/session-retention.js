@@ -16,8 +16,20 @@ export function keepsWorkerOpen(s, find, assignment) {
   if (assignment && s.plan?.access === 'write' && s.inWorktree) return false;
   if (s.taskId || s.placement !== 'current' || s.plan?.access !== 'read') return true;
   const owner = find(s.parentId);
+  // A shared-folder reader uses the target project's checkout rather than the coordinator's directory.
+  if (owner?.atRoot && s.cwd && s.workspaceId && !s.inWorktree) return false;
   return !owner?.cwd || !s.cwd || owner.workspaceId !== s.workspaceId ||
     !samePath(owner.worktreePath || owner.cwd, s.worktreePath || s.cwd);
+}
+
+export function protectedWorker(s, db) {
+  return !!(s.pinnedAt || s.askedParent || s.awaitedBy ||
+    s.report?.turn != null && s.report.turn !== s.turnCount ||
+    s.stopping || s.turnClosing || s.pid || s.waitingFor || s.openQuestionCount || s.pendingQuestion ||
+    s.deferredQuestionCount || s.queued || s.queue?.length || s.bgShells?.length || s.shellWakes?.length ||
+    s.interrupted || s.acpRecovery || s.startBlocked || s.reconciliation || s.startRetryAt || s.revive?.due ||
+    s.workerLiveness && s.workerLiveness.state !== 'settled' ||
+    s.workerMcpRequest || db.acpInFlight?.[s.id] || db.headlessInFlight?.[s.id] || db.steerInFlight?.[s.id]);
 }
 
 // Hiding a worker is purely visual. Keep ownership, reports, mail, tabs in other
@@ -26,14 +38,7 @@ export function workerVisibility({ db, config, find, busy, changed }) {
   const timers = new Map();
   const keepFinished = () => config.orchestration?.showFinishedSubagents ?? config.orchestration?.subagentRetention === 'keep';
   function settled(s) {
-    if (!managedWorkerChat(s) || keepFinished() || s.pinnedAt || s.askedParent || s.awaitedBy ||
-        s.report?.turn != null && s.report.turn !== s.turnCount ||
-        s.stopping || s.turnClosing || s.pid || s.waitingFor || s.openQuestionCount || s.pendingQuestion ||
-        s.deferredQuestionCount || s.queued || s.queue?.length || s.bgShells?.length || s.shellWakes?.length ||
-        s.interrupted || s.acpRecovery || s.startBlocked || s.reconciliation || s.startRetryAt || s.revive?.due ||
-        s.workerLiveness && s.workerLiveness.state !== 'settled' ||
-        s.workerMcpRequest || db.acpInFlight?.[s.id] || db.headlessInFlight?.[s.id] || db.steerInFlight?.[s.id] ||
-        busy(s) || !find(s.parentId)) return false;
+    if (!managedWorkerChat(s) || keepFinished() || protectedWorker(s, db) || busy(s) || !find(s.parentId)) return false;
     const assignment = s.plan && s.taskId && db.tasks.find(t => t.id === s.taskId && t.planAssignment);
     if (keepsWorkerOpen(s, find, assignment)) return false;
     const success = ['done', 'idle'].includes(s.status) && s.report?.status === 'done' &&

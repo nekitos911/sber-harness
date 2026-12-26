@@ -1,6 +1,6 @@
 import { createPlanInbox, planDeliveryFields } from './plan-chat.js';
 import { checkShellName, commandTool, gitShellName, harnessDisplayMethod, shellResultNotice } from './command-tools.js';
-import { keepsWorkerOpen, managedWorkerChat, retainedWorkSessions, settledWorkSession, workerVisibility, workParents } from './session-retention.js';
+import { keepsWorkerOpen, managedWorkerChat, protectedWorker, retainedWorkSessions, settledWorkSession, workerVisibility, workParents } from './session-retention.js';
 import { createExecutionAdmission, createMemoryPressure, executionLimits } from './execution-admission.js';
 import { redactAgentText } from './orchestration-common.js';
 import { safeToolText } from './chat-diff.js';
@@ -396,11 +396,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const hooks = { preamble: () => '', turnEnded: () => {}, turnClosed: () => {}, midTurn: () => {} };
 
   const find = (sid) => db.sessions.find((s) => s.id === sid);
-  const visibility = workerVisibility({ db, config, find,
-    busy(s) {
-      const r = rt.get(s.id);
-      return r?.running || r?.selfTurn || r?.retryItems || r?.bgHosts?.size || admission.waiting(s.id);
-    },
+  function workerBusy(s) {
+    const r = rt.get(s.id);
+    return r?.running || r?.selfTurn || r?.retryItems || r?.bgHosts?.size || admission.waiting(s.id);
+  }
+  const visibility = workerVisibility({ db, config, find, busy: workerBusy,
     changed(s) { store.save(); publishSession(s); },
   });
   const get = (sid) => find(sid) || fail(404, `сессия ${sid} не найдена`);
@@ -3557,6 +3557,56 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
     }
     emit(s);
+  }
+
+  function disposableWorker(s, held) {
+    if (!managedWorkerChat(s) || workParents(s).length !== 1 || !settledWorkSession(s) ||
+        s.workerKeepOpen || held.has(s.id) || protectedWorker(s, db) || workerBusy(s) ||
+        s.executionQueued || s.planConversation || s.continuedFrom || s.sddParticipant || s.sddImplementationOwner ||
+        s.workflow || s.persistent && !s.plan || hooks.claimHeldOnRemoval?.(s) ||
+        Object.values(db.deliveryBySession?.[s.id] ?? {}).some(r => r.state === 'unknown_delivery' && !r.retiredAcp)) return false;
+    if (!s.plan) return true;
+    const plan = db.orchestrationPlans?.[s.plan.planId] ?? db.closedTeamPlans?.[s.plan.planId]?.plan;
+    if (!plan) return !find(s.parentId) && s.plan.access === 'read' && !s.taskId;
+    const node = plan.nodes.find(n => n.id === s.plan.nodeId);
+    return plan.owner === s.parentId && !!plan.settledAt && node?.sessionId === s.id &&
+      node.attemptId === s.plan.attemptId && !node.unknown && !node.recovery && !node.clarification &&
+      ['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state);
+  }
+
+  // Follow ownership, never a shared project path. Process descendants before their parents.
+  function teamHistory(owners) {
+    const children = new Map();
+    for (const s of db.sessions) {
+      if (!managedWorkerChat(s)) continue;
+      if (!children.has(s.parentId)) children.set(s.parentId, []);
+      children.get(s.parentId).push(s);
+    }
+    const ids = new Set(owners);
+    const members = [];
+    for (const id of ids) for (const child of children.get(id) ?? []) {
+      if (ids.has(child.id)) continue;
+      if (workParents(child).length === 1) ids.add(child.id);
+      members.push(child);
+    }
+    const held = retainedWorkSessions(db);
+    const eligible = [];
+    for (const child of members.reverse()) {
+      if (disposableWorker(child, held)) eligible.push(child);
+      else held.add(child.parentId);
+    }
+    return { members, eligible };
+  }
+
+  function archiveTeam({ members, eligible }, keep) {
+    for (const s of members) if (keep.has(s.id) && !s.workerKeepOpen) {
+      s.workerKeepOpen = true;
+      emit(s);
+    }
+    for (const s of eligible) {
+      if (s.workerKeepOpen || keep.has(s.id)) keep.add(s.parentId);
+      else setArchived(s, true, 'parent');
+    }
   }
 
   /**
@@ -8796,7 +8846,7 @@ ${note.trim()}` : text });
       return true;
     },
 
-    archive(sid, archived = true, { stop = false, source = 'manual' } = {}) {
+    archive(sid, archived = true, { stop = false, source = 'manual', keepChildren = [] } = {}) {
       const s = get(sid);
       const r = runtime(sid);
       const live = (r.running && !r.closedEarly) || !!r.pty;
@@ -8804,12 +8854,19 @@ ${note.trim()}` : text });
       if (archived && (live || r.closedEarly)) api.stop(sid); // a process lingering after result is ended
       if (!!s.archived !== archived) {
         const settledParent = settledWorkSession(s) || (s.status === 'idle' && !!s.finishedAt);
-        const held = archived && source !== 'parent' && source !== 'management' && settledParent && !s.waitingFor && !s.queue?.length && !s.openQuestionCount
-          ? retainedWorkSessions(db) : null;
+        const team = archived && source === 'manual' && settledParent && !s.waitingFor && !s.queue?.length && !s.openQuestionCount
+          ? teamHistory([sid]) : null;
+        if (!archived && s.archiveSource === 'parent' && s.parentId && !find(s.parentId)) s.workerKeepOpen = true;
         setArchived(s, archived, source);
-        if (held) for (const child of db.sessions) {
-          const owners = workParents(child);
-          if (owners.length === 1 && owners[0] === sid) api.archiveSettled(child.id, { source: 'parent', held });
+        if (team) {
+          archiveTeam(team, new Set(keepChildren));
+          // Virtual CLI children and SDD sessions have their own ownership rules.
+          const held = retainedWorkSessions(db);
+          for (const child of db.sessions) {
+            if (managedWorkerChat(child) || child.archived) continue;
+            const owners = workParents(child);
+            if (owners.length === 1 && owners[0] === sid) api.archiveSettled(child.id, { source: 'parent', held });
+          }
         }
       }
       return s;
@@ -8870,12 +8927,44 @@ ${note.trim()}` : text });
       return n;
     },
 
-    remove(sid, { force = false } = {}) {
+    archiveOrphanWorkers() {
+      const ids = new Set(db.sessions.map(s => s.id));
+      const missing = db.sessions.filter(s => managedWorkerChat(s) && !ids.has(s.parentId)).map(s => s.parentId);
+      if (missing.length) archiveTeam(teamHistory(missing), new Set());
+    },
+
+    deletionPreview(sid) {
+      get(sid);
+      const { members, eligible } = teamHistory([sid]);
+      return { eligible: eligible.map(s => ({ id: s.id, turnCount: s.turnCount ?? 0 })),
+        protectedCount: members.length - eligible.length };
+    },
+
+    remove(sid, { force = false, children = [], keep = [], withTeam = false } = {}) {
       const s = get(sid);
       if (externalCli(s)) fail(409, 'Сессия принадлежит внешнему CLI');
       const r0 = runtime(sid);
       if (hooks.claimHeldOnRemoval?.(s)) fail(409, 'Сначала завершите фоновую запись или сверьте исход попытки');
       if (!force && ((r0.running && !r0.closedEarly) || r0.pty)) fail(409, 'сессия работает — остановите её или удалите с ?force=1');
+      if (withTeam) {
+        const team = teamHistory([sid]);
+        const selected = new Map(team.eligible.map(child => [child.id, child]));
+        const preserve = new Set(keep);
+        const remove = new Set();
+        for (const row of children) {
+          const child = selected.get(row?.id);
+          if (!child || remove.has(row.id) || preserve.has(row.id) || (child.turnCount ?? 0) !== row.turnCount) {
+            fail(409, 'Состав команды изменился. Откройте подтверждение заново.');
+          }
+          remove.add(row.id);
+        }
+        for (const child of team.members) if (child.parentId !== sid && !remove.has(child.id) && remove.has(child.parentId)) {
+          fail(409, 'У исполнителя остался защищённый дочерний чат.');
+        }
+        for (const child of team.eligible) if (remove.has(child.id)) api.remove(child.id);
+        team.eligible = team.eligible.filter(child => !remove.has(child.id));
+        archiveTeam(team, preserve);
+      }
       for (const v of db.sessions.filter((x) => x.virtual && x.parentId === sid)) api.remove(v.id, { force: true });
       admission.cancel(s.id);
       if (s.openQuestionCount || s.pendingQuestion || s.waitingFor === 'answer') cancelPending(s);
@@ -8901,6 +8990,7 @@ ${note.trim()}` : text });
       void trackBackgroundUpdate(() => git.removeDir(runDir(sid))).catch(() => {});
       store.save();
       bus.send({ t: 'session.del', id: s.id });
+      if (withTeam) return { removed: [...children.map(row => row.id), sid] };
     },
 
     /** strict false (internal callers): an includeDirs entry that no longer exists is dropped, not a 400. */
@@ -8943,7 +9033,9 @@ ${note.trim()}` : text });
       // «Закрепить вверху»: the sidebar's «Закреплённые», in the order they were pinned
       if ('pinned' in p) s.pinnedAt = p.pinned ? Date.now() : null;
       if ('workerKeepOpen' in p) s.workerKeepOpen = p.workerKeepOpen;
-      if ('archived' in p) api.archive(sid, p.archived, { stop: p.stop === true });
+      if ('keepChildren' in p && (!p.archived || !Array.isArray(p.keepChildren) || p.keepChildren.some(id => typeof id !== 'string')))
+        fail(400, 'Ожидается список идентификаторов чатов исполнителей');
+      if ('archived' in p) api.archive(sid, p.archived, { stop: p.stop === true, keepChildren: p.keepChildren });
       if (p.title?.trim()) {
         s.title = p.title.trim();
         if (s.plan) s.planTitleAuto = false;

@@ -344,6 +344,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   await registerConfiguredWorkspaces();
   syncRootWorkspace();
   await sessions.reresolveWorkspaces(); // data saved before the repo-first rule
+  sessions.archiveOrphanWorkers();
   sessions.autoArchive();
   sessions.purge();
   route('DELETE', '/api/workspaces/:id', ({ params }) => {

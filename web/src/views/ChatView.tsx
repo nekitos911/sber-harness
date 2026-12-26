@@ -41,7 +41,7 @@ import { MessageItem, PlanDeliveryStatus, SystemNote } from '../components/chat/
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { readTurnEditPages } from '../lib/turnEditPages'
-import { changeReviewLabel, incompleteState, missingReply, needsPullReview, sessionVisualState, workflowStage } from '../lib/sessionState'
+import { changeReviewLabel, failedReviewReason, incompleteState, missingReply, needsPullReview, sessionVisualState, workflowStage } from '../lib/sessionState'
 import { archiveSession, CLI_LIVE_TIP, dismissSession, NEW_CLI_SESSION_TIP, newCliSession, reconnectMcp, stopSession, StopSessionButton, tryPatchSession, unseenDone, unseenReply, WorkerCloseNotice } from '../lib/sessionActions'
 import { canKeepWorker } from '../lib/finishedSubagents'
 import { compactionWaitLabel, compressionDetail, isContextCompacting, quietCompactionTurns } from '../components/chat/contextCompaction'
@@ -808,6 +808,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     !session.parentId && !session.virtual && !session.archived && !cliLive && !session.continuedTo && !session.taskId &&
     !session.userInputRestriction && !session.orchestrationPlan && !session.interrupted && !session.waitingFor && !session.workRoute
   const historyRecovery = recoveryInHistory(session)
+  const reviewFailure = active && failedReviewReason(session)
   const noticeOnly = session.interrupted?.noticeOnly
   const failure = noticeOnly ? null : <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
     session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
@@ -816,6 +817,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
     <ChatModeContext.Provider value={mode}><ActiveToolTurnContext.Provider value={activeToolTurn}><div className="chat" ref={chatRoot} data-new={fresh || undefined} data-find={find > 0 || undefined}>
       <ChatHeader active={active} mode={mode} onMode={(value) => { setMode(value); saveDraft(`events:${id}`, value) }} session={session} cliLive={cliLive} showStop={!!session.continuedTo || !!session.archived || !!session.virtual || cliLive}
         onLog={showLog} onReset={reset} onReconnect={reconnect} onDelete={() => openDialog({ kind: 'session-delete', id })} />
+      {reviewFailure && <div className="worker-close-notice" role="status">
+        <span><strong>Ревью не принято.</strong> {safeToolText(reviewFailure)}</span>
+      </div>}
       {active && canKeepWorker(session) && <WorkerCloseNotice session={session} hasDraft={hasDraft || !!reply} />}
       <SddStrip cwd={session.cwd} sessionId={session.id} />
       {session.workRoute?.state === 'selection_required' && !session.workRoute.questionId && <ResumeChoices route={session.workRoute} />}

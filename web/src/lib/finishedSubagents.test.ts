@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Session } from '../types.ts'
-import { canKeepWorker, splitSubagents } from './finishedSubagents.ts'
+import { canKeepWorker, selectChildren, splitSubagents } from './finishedSubagents.ts'
 
 const child = (id: string, extra: Partial<Session> = {}) => ({ id, parentId: 'parent', kind: 'chat', status: 'done', ...extra } as Session)
+
+test('a late draft or pending delivery protects the reviewer and its author, but not a finished sibling', () => {
+  const chats = [child('author', { turnCount: 1 }), child('review', { parentId: 'author', turnCount: 2 }),
+    child('sibling', { turnCount: 3, sidebarHidden: true })]
+  const requested = chats.map(({ id, turnCount }) => ({ id, turnCount }))
+  const local = { drafts: {}, jobs: [] }
+  const expected = { keep: ['review', 'author'], children: [requested[2]] }
+  assert.equal(selectChildren(chats, requested, local, new Set()).children.length, 3)
+  assert.deepEqual(selectChildren(chats, requested, local, new Set(['review'])), expected)
+  assert.deepEqual(selectChildren(chats, requested, { ...local, drafts: { review: 'draft' } }, new Set()), expected)
+  chats[1].turnCount++
+  assert.deepEqual(selectChildren(chats, requested, local, new Set()).children, [requested[2]])
+})
 
 test('only assigned workers with server support can be kept, even without a task id', () => {
   const worker = child('worker', { role: 'worker', workerKeepOpen: false, persistent: true })

@@ -133,6 +133,35 @@ for (const change of ['untracked', 'tracked', 'HEAD']) test('устаревше�
   await waitFor(async () => (await messages(owner.id)).some(m => m.from === id && m.text.includes(report.summary)));
 });
 
+test('индексация во время ревью отклоняет done и сообщает один итог обеим сторонам', async t => {
+  const { h, id, owner, call, messages, lookup } = await backgroundReview(t, 'Проверь изменения\n#hang 15000');
+  gitIn(owner.cwd, 'add', '--', 'server.js');
+  const finish = () => call('worker_done', { status: 'done', summary: 'Проверил исходное состояние' }, id);
+  const first = await finish();
+  assert.equal(first.status, 200);
+  assert.equal(first.body.accepted, false, JSON.stringify(first.body));
+  assert.equal(first.body.status, 'failed');
+  assert.match(first.body.reason, /индекс/);
+  const repeat = await finish();
+  assert.equal(repeat.body.duplicate, true);
+  assert.equal(repeat.body.accepted, false);
+  assert.equal(repeat.body.reason, first.body.reason);
+  const report = (await lookup()).report;
+  assert.equal(report.status, 'failed');
+  assert.match(report.summary, /Проверил исходное состояние/);
+  const waited = await h.api('GET', '/api/agent/worker_wait?sessionId=' + id + '&timeoutMs=0', undefined,
+    { 'x-harness-session': owner.id });
+  assert.equal(waited.body.status, 'failed');
+  assert.equal(waited.body.accepted, false);
+  assert.equal(waited.body.reason, first.body.reason);
+  assert.equal(waited.body.summary, report.summary);
+  assert.equal((await messages(id)).filter(m => m.kind === 'system' && m.text.includes(first.body.reason)).length, 1);
+  const deliveries = async () => (await messages(owner.id)).filter(m => m.from === id && m.text.includes(report.summary));
+  await waitFor(async () => (await deliveries()).length);
+  assert.equal((await deliveries()).length, 1);
+  assert.equal((await deliveries())[0].agentMessage.status, 'failed');
+});
+
 test('фоновое ревью получает уточнение и вердикт без остановки или повторного запуска', async t => {
   const { id, owner, call, release, state, lookup, messages } = await backgroundReview(t, 'Проверь предел\n#hang 2400');
   const queued = await call('send_message', { to: id, body: 'Сверь границу. #done Проверил предел 45', client_op_id: 'review-boundary' });

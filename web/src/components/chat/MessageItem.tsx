@@ -254,7 +254,8 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     }
     const notice = coordinationNotice(m.agentMessage?.subtype, text)
     const intent = m.teamIntent ?? (sender && parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
-    const label = notice ? notice.label : m.agentMessage?.kind === 'escalation' ? 'Блокер' : m.agentMessage?.kind === 'answer' ? 'Ответ' :
+    const label = notice ? notice.label : m.agentMessage?.kind === 'report' && m.agentMessage.status === 'failed' ? 'Отчёт об ошибке' :
+      m.agentMessage?.kind === 'escalation' ? 'Блокер' : m.agentMessage?.kind === 'answer' ? 'Ответ' :
       { assignment: 'Поручение', message: 'Сообщение', report: 'Отчёт', question: 'Вопрос' }[intent]
     const role = { coordinator: 'Координатор', worker: 'Исполнитель', reviewer: 'Ревьюер', subagent: 'Субагент', solo: 'Агент' }[m.agentMessage?.senderRole ?? sender?.role ?? 'solo']
     const senderName = sender?.title || m.from

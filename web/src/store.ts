@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { loadDraft } from './lib/draft.ts'
 import { isClipboardDirectory } from './lib/attachments.ts'
-import { canKeepWorker, protectWorker } from './lib/finishedSubagents.ts'
+import { canKeepWorker, protectWorker, showFinishedSubagents } from './lib/finishedSubagents.ts'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
 import type { PrObservations } from './lib/prStateModel'
 import type { AgentGitJob } from './lib/agentGit'
@@ -304,6 +304,9 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   const next = typeof patch === 'function' ? patch(state) : patch
   const prev = state
   state = { ...state, ...next }
+  if (state.settings !== prev.settings && showFinishedSubagents(state.settings) !== showFinishedSubagents(prev.settings)) {
+    state = { ...state, sessions: state.sessions.map(s => s.workerAutoClosed ? localSession({ ...s, sidebarHidden: true }) : s) }
+  }
   if (prev.loaded && (prev.worktrees !== state.worktrees || prev.workspaces !== state.workspaces) && Object.keys(state.wt).length) {
     state = { ...state, ...reconcileTabs(state, state.sessions) }
   }
@@ -680,7 +683,8 @@ export function closeSessionTab(id: string) {
 
 // Apply local exceptions once on receipt, not on every sidebar render.
 function localSession(s: Session) {
-  return s.workerAutoClosed && s.sidebarHidden && protectWorker(s, state) ? { ...s, sidebarHidden: false } : s
+  return s.workerAutoClosed && s.sidebarHidden && (showFinishedSubagents(state.settings) || protectWorker(s, state))
+    ? { ...s, sidebarHidden: false } : s
 }
 
 // Only the edge closes a tab. Opening a hidden worker from its team or history is deliberate.

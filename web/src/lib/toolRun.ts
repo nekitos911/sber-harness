@@ -202,6 +202,15 @@ export function reservationOutcome(tool: ToolCall) {
 
 /** GigaCode may echo the whole request before the MCP error, including a large plan. */
 export function mcpFailure(tool: ToolCall): { reason: string; status?: number; code?: string; hint?: string } | null {
+  if (tool.status === 'ok' && harnessMethod(tool) === 'worker_done' && tool.output && !tool.outputTruncated && !tool.unconfirmed) {
+    try {
+      const result = obj(JSON.parse(tool.output))
+      if (result.accepted === false && result.status === 'failed') {
+        return { reason: typeof result.reason === 'string' && result.reason.trim()
+          ? safeToolText(result.reason).slice(0, 900) : 'Ревью завершилось с ошибкой.' }
+      }
+    } catch { return null }
+  }
   const reservation = reservationOutcome(tool)
   if (reservation && reservation !== 'quiet') return reservation
   if (tool.status !== 'error' || !tool.output) return null
@@ -284,7 +293,7 @@ export function toolStatus(tool: ToolCall): ToolCall['status'] | 'unknown' {
     commandStatus.set(tool, { name, status, input, output, exitCode, outputTruncated, unconfirmed, result })
     return result
   }
-  if (kind === 'mcp' && /worktree_claim$/i.test(tool.name) && mcpFailure(tool)) return 'error'
+  if (kind === 'mcp' && (/worktree_claim$/i.test(tool.name) || harnessMethod(tool) === 'worker_done') && mcpFailure(tool)) return 'error'
   if (kind === 'edit' && tool.status === 'ok' && tool.exitCode != null && tool.exitCode !== 0) return 'error'
   return tool.status
 }

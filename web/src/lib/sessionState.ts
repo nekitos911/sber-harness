@@ -102,6 +102,12 @@ const reviewLabels = {
   failed: 'Ревью не завершено',
 }
 
+export function failedReviewReason(s: Pick<Session, 'independentReview' | 'status' | 'report'>) {
+  if (!s.independentReview || s.status !== 'failed' || s.report?.status !== 'failed') return null
+  // Earlier versions stored the reason as the opening paragraph of the report.
+  return s.report.reason || s.report.summary?.split(/\r?\n/, 1)[0].slice(0, 240) || 'Сверьте результат с исполнителем.'
+}
+
 export function changeReviewLabel(s: Partial<Pick<Session, 'turnCount' | 'changeReview'>>) {
   const record = s.changeReview
   return record && record.turn === s.turnCount && Object.hasOwn(reviewLabels, record.state) ? reviewLabels[record.state] : null

@@ -20,7 +20,7 @@ import { pendingDeps, taskKey } from '../lib/tasks'
 import { loadPr } from '../lib/pr'
 import { FolderPicker } from './FolderPicker'
 import { RecoveryDialog } from './RecoveryDialog'
-import { archiveSession, deleteSession, isLive } from '../lib/sessionActions'
+import { archiveSession, deleteSession, deletionPreview, isLive } from '../lib/sessionActions'
 import { runAction, useActionJob } from '../lib/jobs'
 import { Markdown } from './Markdown'
 import { useWhere as useStartWhere } from './board/Rework'
@@ -45,7 +45,7 @@ function DialogSwitch({ d }: { d: DialogRequest }) {
     case 'wt-info': return <WorktreeInfoDialog workspaceId={d.workspaceId} path={d.path} />
     case 'wt-cleanup': return <CleanupDialog workspaceId={d.workspaceId} />
     case 'recovery': return <RecoveryDialog />
-    case 'session-delete': return <SessionDeleteDialog id={d.id} />
+    case 'session-delete': return <SessionDeleteDialog key={d.id} id={d.id} />
     case 'confirm': return <ConfirmDialog request={d} />
     case 'session-archive': return <SessionArchiveDialog id={d.id} />
     case 'session-perms': return <SessionPermsDialog id={d.id} />
@@ -758,13 +758,37 @@ function PrDialog({ cwd, base: initBase }: { cwd: string; base?: string }) {
 /** «Удалить «…»?» — the chat's history goes with it; a running agent is stopped first. */
 function SessionDeleteDialog({ id }: { id: string }) {
   const s = useStore((st) => st.sessions.find((x) => x.id === id))
-  const [busy, run, step] = useBusy()
+  const [busy, run, step, error] = useBusy()
+  const [include, setInclude] = useState(true)
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof deletionPreview>>>()
+  const [failure, setFailure] = useState('')
+  const initial = useRef(s)
+  useEffect(() => {
+    let active = true
+    if (initial.current) void deletionPreview(initial.current).then(
+      result => { if (active) setPreview(result) },
+      e => { if (active) setFailure(errorText(e)) },
+    )
+    return () => { active = false }
+  }, [])
   if (!s) return null
   const running = isLive(s)
+  const count = preview?.children.length ?? 0
+  const remaining = (preview?.remaining ?? 0) + (include ? 0 : count)
+  const label = failure || count && !include ? 'Удалить только этот чат' : 'Удалить'
   return (
-    <Modal title={`Удалить «${s.title || s.id}»?`} submitLabel={running ? 'Остановить и удалить' : 'Удалить'} danger busy={busy} lockWhileBusy progress={step}
-      onClose={closeDialog} onSubmit={() => run(async () => { if (await deleteSession(s)) closeDialog() })}>
-      <p>История чата будет удалена. {running ? 'Агент сейчас работает, он будет остановлен.' : 'Если она ещё понадобится, лучше убрать чат в архив.'}</p>
+    <Modal title={`Удалить «${s.title || s.id}»?`} submitLabel={running ? 'Остановить и ' + label.toLowerCase() : label}
+      danger busy={busy} disabled={!preview && !failure} lockWhileBusy progress={step}
+      onClose={closeDialog} onSubmit={() => run(async () => { if (await deleteSession(s, include ? preview?.children : [])) closeDialog() })}>
+      <p>История удалённых чатов исчезнет навсегда. {running ? 'Работающий агент будет остановлен.' : 'Чтобы сохранить историю, выберите «В архив» в меню чата.'}</p>
+      {!preview && !failure && <p role="status">Проверяем чаты исполнителей…</p>}
+      {failure && <p role="alert">Не удалось проверить чаты исполнителей. Доступно удаление только этого чата. {failure}</p>}
+      {count > 0 && <Checkbox checked={include} disabled={busy} onChange={setInclude}>
+        Удалить также завершённые чаты исполнителей ({count})
+      </Checkbox>}
+      {remaining > 0 && <p>Чатов с сохранённой историей — {remaining}. Завершённые могут перейти в архив, остальные останутся в списке.</p>}
+      {!!preview?.kept && <p>Чаты с черновиками, вложениями или незавершёнными действиями останутся открытыми.</p>}
+      {error && <p className="field-error" role="alert">{error}</p>}
     </Modal>
   )
 }

@@ -195,6 +195,7 @@ export interface Session {
   steerAdmissionVersion?: string
   lastAcpTurn?: AcpTurnResult
   providerCommands?: { turn: number; names: string[] }
+  independentReview?: boolean
   changeReview?: { turn: number; at: number; reviewerId?: string; state: 'assessing' | 'not_needed' | 'running' | 'reported' | 'failed' }
   lastAcpLimit?: AcpTurnResult
   lastAcpPayload?: {

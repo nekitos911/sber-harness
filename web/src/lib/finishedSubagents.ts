@@ -11,13 +11,39 @@ export function canKeepWorker(s: Session) {
 
 export const workerAction = (s: Session) => `worker-keep:${s.id}`
 
+export function hasLocalWork(id: string, local: Pick<State, 'drafts' | 'jobs'>, pending?: ReadonlySet<string>) {
+  return !!(local.drafts[id] || pending?.has(id) || local.jobs.some(job => job.actionKey?.split(':').includes(id)) ||
+    loadDraft('reply:' + id) || loadDraft('chat-queue-draft:' + id) || loadDraft<unknown[]>('chat-attachments:' + id)?.length)
+}
+
+export type ChildTurn = { id: string; turnCount: number }
+
+/** Descendants arrive parent-first. Keep the chain to a draft intact, even after restart. */
+export function selectChildren(chats: Session[], requested: ChildTurn[], local: Pick<State, 'drafts' | 'jobs'>, pending: ReadonlySet<string>) {
+  const turns = new Map(requested.map(child => [child.id, child.turnCount]))
+  const children: ChildTurn[] = []
+  const keep: string[] = []
+  const protectedParents = new Map<string, boolean>()
+  for (let i = chats.length - 1; i >= 0; i--) {
+    const s = chats[i]
+    const turnCount = turns.get(s.id)
+    const preserve = protectedParents.get(s.id) || hasLocalWork(s.id, local, pending)
+    if (preserve) {
+      keep.push(s.id)
+    } else if (turnCount === (s.turnCount ?? 0) && !protectedParents.has(s.id) && !s.archived && !s.virtual && !s.system && !s.pinnedAt && !s.workerKeepOpen &&
+      !activeChat(s) && !s.stopping && !s.pid && !s.queue?.length) {
+      children.push({ id: s.id, turnCount })
+      continue
+    }
+    if (s.parentId && !protectedParents.get(s.parentId)) protectedParents.set(s.parentId, preserve)
+  }
+  return { keep, children }
+}
+
 // An automatic hide is shared. Drafts and the last answer seen in this browser are local.
 export function protectWorker(s: Session, local: Pick<State, 'drafts' | 'messages' | 'jobs'>) {
   if (s.workerKeepOpen || s.pinnedAt || activeChat(s) || s.openQuestionRefs?.length || s.stopping || s.pid ||
-      s.workerLiveness?.state === 'verified_running' || s.startRetryAt || s.queue?.length || local.drafts[s.id] ||
-      local.jobs.some(job => job.actionKey === workerAction(s))) return true
-  if (loadDraft('reply:' + s.id) || loadDraft('chat-queue-draft:' + s.id) ||
-      loadDraft<unknown[]>('chat-attachments:' + s.id)?.length) return true
+      s.workerLiveness?.state === 'verified_running' || s.startRetryAt || s.queue?.length || hasLocalWork(s.id, local)) return true
   const seen = loadDraft<number>('seen:' + s.id)
   const messages = local.messages[s.id]
   const answer = messages?.findLast(m => m.kind === 'assistant')
