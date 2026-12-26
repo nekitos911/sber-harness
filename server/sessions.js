@@ -8334,7 +8334,7 @@ ${note.trim()}` : text });
         }
         return item;
       }
-      if (externalCli(s) || providerReserved(s) || s.acpRecovery || s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation' || s.startRetryNotBefore > Date.now() ||
+      if (externalCli(s) || providerReserved(s) || s.acpRecovery || s.modelBlocked || s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation' || s.startRetryNotBefore > Date.now() ||
           s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
         if (from === 'user' && r.stopRequested && !r.cutAt && !s.acpRecovery && !r.compressing) r.resumeAfterStop = true;
         if (from === 'user' && s.interrupted?.dismissedAt) delete s.interrupted.dismissedAt;

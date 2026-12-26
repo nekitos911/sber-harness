@@ -31,7 +31,7 @@ npm run desktop      # окно приложения (или npm start — то 
 `npm run check` проверяет Node, собранный `web/dist`, лаунчер каждого включённого агента и наличие файла
 пользовательских MCP-настроек GigaCode. Если отсутствует CLI, проверьте соответствующий профиль перед запуском чата. Без подключённого MCP трекера или хостинга кода будут недоступны соответствующие операции. Работу интерфейса и оркестрации можно проверить с агентом `mock`.
 
-Окно без терминала — лаунчер `start-harness.cmd` (Windows) или `start-harness.sh` (Linux, macOS) и ярлык к нему, см.
+Окно без терминала — лаунчер `run-harness.cmd` (Windows) или `start-harness.sh` (Linux, macOS) и ярлык к нему, см.
 следующий раздел.
 
 ## Окно приложения и ярлык
@@ -42,7 +42,7 @@ npm run desktop      # окно приложения (или npm start — то 
 
 Чтобы запустить Runtime без окна, выполните `npm run start:bg` из папки приложения. Команда печатает адрес для браузера. Позже его можно получить через `node scripts/background.js status`. Окно для работающего Runtime открывает `npm run desktop`. Если явно задали `--data-dir`, используйте этот же каталог для всех команд. [Пять вариантов закрытия последнего окна](GUIDE.md#закрытие-окна-и-фоновая-работа)
 
-Ярлык создаётся один раз (повторный запуск обновляет его, например после переноса папки):
+В Windows после перехода на `run-harness.cmd` обновите старый ярлык. Эта же команда создаёт ярлык при первой установке и обновляет его после переноса папки.
 
 ```bash
 npm run shortcut
@@ -50,7 +50,7 @@ npm run shortcut
 
 | ОС | Первый запуск | Ярлык (`npm run shortcut`) | Журнал запуска |
 |---|---|---|---|
-| Windows | двойной щелчок по `start-harness.cmd` (консоль закроется сама); `start-harness.cmd --console` — то же с выводом в консоль | `sber-harness.lnk` на рабочем столе и в меню «Пуск» | `%TEMP%\sber-harness-desktop.log` |
+| Windows | двойной щелчок по `run-harness.cmd` (консоль закроется сама); `run-harness.cmd --console` — то же с выводом в консоль | `sber-harness.lnk` на рабочем столе и в меню «Пуск» | `%TEMP%\sber-harness-desktop.log` |
 | Linux | `./start-harness.sh` в терминале | `~/.local/share/applications/sber-harness.desktop` (меню приложений) и копия на рабочем столе | `${TMPDIR:-/tmp}/sber-harness-desktop.log` |
 | macOS | `./start-harness.sh` в Терминале | `~/Applications/sber-harness.app` (Launchpad, Spotlight, Dock) и копия на рабочем столе | `$TMPDIR/sber-harness-desktop.log` |
 
@@ -59,8 +59,8 @@ npm run shortcut
 
 ### Windows
 
-- Ярлык запускает `start-harness.cmd` → скрытый перезапуск (`scripts/start-hidden.cmd` → `scripts/start-hidden.ps1`) →
-  `start-harness.cmd --run` → `node scripts\desktop.js --ui` → Electron. Пути с пробелами и кириллицей поддерживаются.
+- Ярлык запускает `run-harness.cmd` → скрытый перезапуск (`scripts/start-hidden.cmd` → `scripts/start-hidden.ps1`) →
+  `run-harness.cmd --run` → `node scripts\desktop.js --ui` → Electron. Пути с пробелами и кириллицей поддерживаются.
 - Нужен `node` в `PATH` (обычная установка Node.js с nodejs.org это делает).
 
 ### Linux
@@ -104,7 +104,7 @@ node node_modules/electron/install.js
 
 1. В исходной папке с `harness.config.json` выполните `node scripts/install-runtime.js "<новая папка>" "<путь к release-receipt.json>" <SHA256> --offline`. Выберите новую папку вне Git, рядом с ней должен существовать родительский каталог. Параметр `--offline` копирует установленные зависимости. Без него установите зависимости в новой папке штатным способом.
 2. Установщик сверит хеши и запишет только файлы из квитанции. Файл `harness.profile.local.json` указывает на прежнюю конфигурацию. Исходная папка по-прежнему хранит настройки и данные. Не удаляйте её. Не переносите в новую папку `.git`, чаты, локальный конфиг или файл секретов.
-3. Дождитесь окончания работы в старом окне, сохраните черновики и штатно остановите его Runtime. Запустите `start-harness.cmd` из новой папки. Проверьте версию, путь данных и список чатов. Для одного профиля должен работать один Runtime.
+3. Дождитесь окончания работы в старом окне, сохраните черновики и штатно остановите его Runtime. Запустите `run-harness.cmd` из новой папки. Проверьте версию, путь данных и список чатов. Для одного профиля должен работать один Runtime.
 4. Для следующих обновлений выбирайте **новую папку установки**. Для возврата к прежнему коду остановите новый Runtime и запустите прежний ярлык, предварительно проверив совместимость профиля.
 
 ## Первый запуск в приложении
@@ -171,7 +171,7 @@ node server/index.js --print-config
 в `harness.config.local.json`: `agents.gigacode.command` (исполняемый файл) либо `node` + `cliEntry` (запуск под
 конкретным `node.exe`). Найденное значение подсказывает сам `--print-config`.
 
-**Нет Electron / окно не открывается** — сначала журнал запуска (таблица выше) или `start-harness.cmd --console` /
+**Нет Electron / окно не открывается** — сначала журнал запуска (таблица выше) или `run-harness.cmd --console` /
 `./start-harness.sh` из терминала. Бинарник Electron докачивает `node node_modules/electron/install.js`, сборку под
 текущую ОС принудительно перекачивает `npm i -D electron --force`. Без окна всё работает и в браузере: `npm start`.
 

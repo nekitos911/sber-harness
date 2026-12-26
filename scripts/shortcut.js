@@ -43,7 +43,7 @@ export function makeShortcuts({ root = resolve('.'), env = process.env, platform
 }
 
 function windowsShortcuts({ root, env }) {
-  const target = win32.join(root, 'start-harness.cmd');
+  const target = win32.join(root, 'run-harness.cmd');
   const icon = win32.join(root, 'build', 'app-icon.ico');
   const dirs = shortcutDirs(env);
   const made = [];

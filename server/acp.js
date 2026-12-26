@@ -1298,7 +1298,14 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw conflict('Истёк срок переключения модели');
         try {
-          return await c.rpc.request('session/set_model', { sessionId: c.sessionId, modelId: id }, remaining);
+          const before = c.models;
+          await c.rpc.request('session/set_model', { sessionId: c.sessionId, modelId: id }, remaining);
+          // A current_model_update may arrive before the empty RPC acknowledgement.
+          if (c.models !== before && catalogueHit(ids, c.models.currentModelId) !== id) {
+            throw conflict(`Вместо «${id}» агент сообщил «${c.models.currentModelId}». Выберите модель для отправки.`);
+          }
+          c.models = { ...models, currentModelId: id };
+          return;
         } catch (error) {
           const failure = error.rpcFailure;
           if (delay === 400 || failure?.method !== 'session/set_model' || failure.sessionId !== c.sessionId ||
@@ -1319,6 +1326,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           try {
             await setModel(id);
           } catch (error) {
+            if (error.action === 'pick-model') throw error;
             c.models = { ...models, currentModelId: null };
             o.onEvent({ type: 'model_unconfirmed' });
             const failure = error.rpcFailure;
@@ -1326,7 +1334,6 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
                 /(?:model|модел).*(?:unavailable|not found|not present|недоступ)/i.test(error.message)) continue;
             throw error;
           }
-          c.models = { ...models, currentModelId: id };
         }
         c.fittedModel = id;
         if (!catalogueHit([id], wanted)) o.onEvent({ type: 'model_fallback', model: id,
@@ -1355,10 +1362,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     if (hit !== current) {
       try {
         await setModel(hit);
-        c.models = { ...models, currentModelId: hit };
         // the switch is real, so the bar may say so (a silent agent would otherwise keep the old name)
         o.onEvent({ type: 'init', model: hit });
       } catch (e) {
+        if (e.action === 'pick-model') throw e;
         c.models = { ...models, currentModelId: null };
         c.fittedModel = null;
         o.onEvent({ type: 'model_unconfirmed' });

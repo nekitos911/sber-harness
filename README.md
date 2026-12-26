@@ -50,7 +50,7 @@ npm start            # http://127.0.0.1:4777
 npm run desktop      # то же приложение, но в своём окне — без вкладок, адресной строки и закладок
 ```
 
-Или лаунчер в папке репозитория: `start-harness.cmd` (Windows, двойной щелчок) / `./start-harness.sh` (Linux, macOS, из
+Или лаунчер в папке репозитория: `run-harness.cmd` (Windows, двойной щелчок) / `./start-harness.sh` (Linux, macOS, из
 терминала). Оба при необходимости устанавливают зависимости и собирают интерфейс без повышения номера версии. Ярлык на рабочем столе и в меню (Windows —
 `.lnk`, Linux — `.desktop`, macOS — `~/Applications/sber-harness.app`) создаёт `npm run shortcut`. Подробности по каждой
 ОС, журнал запуска и типичные сбои — в [docs/INSTALL.md](docs/INSTALL.md#окно-приложения-и-ярлык).

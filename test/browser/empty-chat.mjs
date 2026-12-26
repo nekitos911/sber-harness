@@ -1260,14 +1260,23 @@ async function verifyModelChange(server, evaluate) {
       id: 'm-reserve', sessionId: id, at: Date.now(), kind: 'system', turn: 1,
       text: '⚠ Выбрана резервная модель «' + reserve + '» вместо «' + primary + '». Провайдер не нашёл модель (404).',
     }]);
+    const user = { id: 'm-held', sessionId: id, at: Date.now(), kind: 'user', turn: 1, text: 'Проверь модель', queueId: 'q-held' };
+    const error = { id: 'm-pick', sessionId: id, at: Date.now(), kind: 'error', turn: 1, action: 'pick-model', text: 'Выберите модель' };
+    const controls = () => [...document.querySelectorAll('.tabpanel:not([hidden]) .msg-error button')].map(b => b.textContent);
+    await update({ status: 'error', queued: 1, queue: [{ id: user.queueId, from: 'user', text: user.text, at: user.at }] }, [user, error]);
+    const held = controls();
+    await update({ status: 'error', queued: 0, queue: [] }, [user, error]);
+    const failed = controls();
     await update({});
-    return { idle, changing, fallback };
+    return { idle, changing, fallback, held, failed };
   }, id, selector);
   assert.match(states.idle.label, /1214/);
   assert.match(states.changing.label, /Далее.*1214/);
   assert.match(states.changing.description, /Сейчас.*mock-alpha/);
   assert.match(states.fallback.label, /Reserve/);
   assert.match(states.fallback.warning, /резервная модель.*Reserve.*1214.*404/);
+  assert.deepEqual(states.held, ['Выбрать другую модель']);
+  assert.deepEqual(states.failed, ['Выбрать другую модель', 'Повторить']);
 }
 
 async function verifyPreviousMessage(server, evaluate, call) {

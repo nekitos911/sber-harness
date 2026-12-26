@@ -33,7 +33,10 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
       if (snapshot.rejectSelection === params.modelId) fail('Internal error', -32603, { details: '404 Model not found' });
       else if (!snapshot.models.includes(params.modelId)) fail('Model is not present in the current backend catalogue');
       else {
-        sessions.set(params.sessionId, params.modelId);
+        const selected = snapshot.selectedModel ?? params.modelId;
+        sessions.set(params.sessionId, selected);
+        if (snapshot.selectedModel) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,
+          update: { sessionUpdate: 'current_model_update', modelId: selected } } });
         reply({});
       }
     } else if (method === 'session/prompt') {

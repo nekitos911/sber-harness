@@ -21,7 +21,7 @@ after(() => {
 function fixture(files) {
   const dir = mkdtempSync(path.join(tmpdir(), 'cp-check-'));
   trees.push(dir);
-  for (const name of ['start-harness.sh', 'start-harness.cmd']) {
+  for (const name of ['start-harness.sh', 'run-harness.cmd']) {
     writeFileSync(path.join(dir, name), '#!/bin/sh\nnode scripts/desktop.js\n');
   }
   for (const [name, text] of Object.entries(files)) {
@@ -35,7 +35,10 @@ test('the Windows launcher preserves the current PowerShell policy and propagate
   const helper = readFileSync(path.join(ROOT, 'scripts', 'start-hidden.cmd'), 'utf8');
   assert.doesNotMatch(helper, /-ExecutionPolicy\b/i);
   assert.match(helper, /exit \/b %errorlevel%/i);
-  assert.match(readFileSync(path.join(ROOT, 'start-harness.cmd'), 'utf8'), /call "scripts\\start-hidden.cmd"\s+exit \/b %errorlevel%/i);
+  const launcher = readFileSync(path.join(ROOT, 'run-harness.cmd'), 'utf8');
+  assert.match(launcher, /call "scripts\\start-hidden.cmd"\s+exit \/b %errorlevel%/i);
+  assert.match(launcher, /node scripts\\ensure-bin\.js[\s\S]*:install[\s\S]*:build[\s\S]*node scripts\\desktop\.js --ui %\*/);
+  assert.match(helper, /-Launcher "%~dp0\.\.\\run-harness\.cmd"/i);
 });
 
 test('the repository ships without platform assumptions', () => {
@@ -83,7 +86,7 @@ test('a launcher of one platform may not disappear', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'cp-check-'));
   trees.push(dir);
   mkdirSync(path.join(dir, 'server'));
-  writeFileSync(path.join(dir, 'start-harness.cmd'), 'node scripts/desktop.js\r\n');
+  writeFileSync(path.join(dir, 'run-harness.cmd'), 'node scripts/desktop.js\r\n');
   const result = run('--root', dir);
   assert.equal(result.status, 1);
   assert.match(result.stdout, /start-harness\.sh отсутствует/);

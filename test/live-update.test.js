@@ -42,6 +42,27 @@ function setup(t) {
   return { ...scope, put, read, old, next };
 }
 
+test('Windows launcher migration checks both paths and can roll back the rename', async t => {
+  const x = setup(t);
+  const old = 'start-harness.cmd', next = 'run-harness.cmd';
+  x.old.product[old] = x.put(x.root, old, 'previous');
+  assert.throws(() => livePlan(x.old, x.next), /Removal/);
+  x.next.product[next] = x.put(x.stage, next, 'current');
+  x.plan = livePlan(x.old, x.next);
+  snapshotFiles(x);
+  await publishUi(x, async () => {});
+  x.put(x.root, old, 'local');
+  assert.throws(() => replaceProgram(x, () => {}), /Unexpected change/);
+  assert.equal(x.read(old), 'local');
+  x.put(x.root, old, 'previous');
+  replaceProgram(x, () => {});
+  assert.equal(x.read(next), 'current');
+  assert.ok(!fs.existsSync(path.join(x.root, old)));
+  restoreProgram(x, () => {});
+  assert.equal(x.read(old), 'previous');
+  assert.ok(!fs.existsSync(path.join(x.root, next)));
+});
+
 test('live UI is visible only after all assets, while processes, history and older lazy chunks survive', async t => {
   const x = setup(t), calls = [];
   snapshotFiles(x);

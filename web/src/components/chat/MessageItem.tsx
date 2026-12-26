@@ -426,9 +426,13 @@ export function LinkButton({ href, label = 'Открыть ссылку' }: { hr
   return <a className="btn btn-sm link-btn-out" href={href} target="_blank" rel="noreferrer noopener" data-tip={href}><ExternalLink />{label}</a>
 }
 
-/** The chosen model is not in the backend catalogue: pick another (opens the composer picker) or retry. */
+/** Changing the model resumes held messages. Retrying their text would enqueue a second copy. */
 function PickModelError({ m }: { m: Message }) {
-  const lastUser = useStore((s) => s.messages[m.sessionId]?.findLast(x => x.kind === 'user' && (!x.from || x.from === 'user'))?.text)
+  const lastUser = useStore(s => {
+    const chat = s.sessions.find(row => row.id === m.sessionId)
+    if (chat?.status !== 'error' || chat.turnCount !== m.turn || chat.queued || chat.queue?.length) return
+    return s.messages[m.sessionId]?.findLast(x => x.turn === m.turn && x.kind === 'user' && (!x.from || x.from === 'user'))?.text
+  })
   const [busy, setBusy] = useState(false)
   const retry = async () => {
     if (!lastUser) return
@@ -441,7 +445,7 @@ function PickModelError({ m }: { m: Message }) {
       <span>{m.text}</span>
       <div className="row">
         <button type="button" className="btn btn-sm" onClick={() => window.dispatchEvent(new CustomEvent('harness:pick-model', { detail: m.sessionId }))}>Выбрать другую модель</button>
-        <button type="button" className="btn btn-sm" disabled={!lastUser || busy} onClick={() => void retry()}>{busy ? 'Отправляем…' : 'Повторить'}</button>
+        {lastUser && <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void retry()}>{busy ? 'Отправляем…' : 'Повторить'}</button>}
       </div>
     </div>
   )

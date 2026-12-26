@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const index = 'web/dist/index.html';
 const stamp = 'web/dist/build.json';
 const chunk = /^web\/dist\/assets\/[\w.-]+-[a-zA-Z0-9_-]{8,}\.(?:css|js|mjs|woff2?|svg|png|webp)$/;
-const product = /^(?:(?:scripts|server|mcp|test|docs|skills|commands|build|web\/src|web\/public)\/.+|(?:package(?:-lock)?\.json|vite\.config\.js|web\/(?:index\.html|tsconfig\.json)|README\.md|AGENTS\.md|start-harness\.(?:cmd|sh)))$/;
+const product = /^(?:(?:scripts|server|mcp|test|docs|skills|commands|build|web\/src|web\/public)\/.+|(?:package(?:-lock)?\.json|vite\.config\.js|web\/(?:index\.html|tsconfig\.json)|README\.md|AGENTS\.md|start-harness\.(?:cmd|sh)|run-harness\.cmd))$/;
 const digest = value => value == null ? null : createHash('sha256').update(value).digest('hex');
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const version = /^(\d{1,8})\.(\d{1,8})\.(\d{1,8})$/;
@@ -49,7 +49,9 @@ export function livePlan(old, next) {
       assert.ok(!old.dist[name] || old.dist[name] === next.dist[name], 'Asset collision: ' + name);
       assets.push(name);
     } else if (old.product[name] !== next.product[name]) {
-      assert.ok(safeRelative(name) && product.test(name) && Object.hasOwn(next.product, name),
+      const renamed = name === 'start-harness.cmd' && !Object.hasOwn(old.product, 'run-harness.cmd') &&
+        Object.hasOwn(next.product, 'run-harness.cmd');
+      assert.ok(safeRelative(name) && product.test(name) && (Object.hasOwn(next.product, name) || renamed),
         'Removal or out-of-scope change: ' + name);
       program.push(name);
     }
@@ -226,13 +228,20 @@ export function reserveUpdate(data, proof, resume = false) {
 export function replaceProgram({ root, stage, plan }, assertCold) {
   assertCold();
   value(root, index, plan.next.dist[index]);
+  function staged(name) {
+    const hash = expected(plan.next, name);
+    if (hash) return value(stage, name, hash);
+    assert.equal(name, 'start-harness.cmd');
+    assert.equal(read(stage, name), null);
+    return null;
+  }
   for (const name of plan.program) {
-    value(stage, name, expected(plan.next, name));
+    staged(name);
     assert.equal(digest(read(root, name)), expected(plan.old, name), 'Unexpected change: ' + name);
   }
   for (const name of plan.program) {
     assertCold();
-    write(root, name, value(stage, name, expected(plan.next, name)), expected(plan.old, name));
+    write(root, name, staged(name), expected(plan.old, name));
   }
 }
 

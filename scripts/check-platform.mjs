@@ -137,7 +137,7 @@ for (const dir of ['server', 'web/src', 'scripts', 'mcp', 'test']) {
 }
 
 // launcher-independent checks: scripts that ship must be readable and, on POSIX, executable-looking
-const shells = ['start-harness.sh', 'start-harness.cmd'];
+const shells = ['start-harness.sh', 'run-harness.cmd'];
 for (const name of shells) {
   const file = path.join(ROOT, name);
   if (!fs.existsSync(file)) add(file, 0, `${name} отсутствует`, 'the shortcut of one platform must not be dropped by a change for another');

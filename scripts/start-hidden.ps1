@@ -3,7 +3,7 @@
 # letter's «:» turns the whole reference invalid.
 param([Parameter(Mandatory = $true)][string]$Launcher)
 
-# the launcher sits in the repository root (it arrives as scripts\..\start-harness.cmd): its folder is where it runs from
+# the launcher sits in the repository root (it arrives as scripts\..\run-harness.cmd): its folder is where it runs from
 $Launcher = (Resolve-Path -LiteralPath $Launcher).Path
 $root = Split-Path -Parent $Launcher
 # a .cmd is not a process CreateProcess can start on its own: cmd runs it, with its own quoting for a path with spaces

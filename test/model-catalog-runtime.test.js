@@ -67,6 +67,32 @@ test('a provider model switch cannot silently change the next pinned prompt on w
   assert.equal(prompts.at(-1).model, old);
 });
 
+for (const pinned of [true, false]) test('ACP holds the original prompt when set_model confirms a different model, pinned=' + pinned, async t => {
+  const f = await setup(t, 'acp', { defaultId: old });
+  f.set([old, bare, large], large, { selectedModel: large });
+  const { id } = await f.open(pinned ? { model: bare } : {});
+  const sent = await f.prompt(id, 'selection');
+  const prompts = () => f.requests().filter(row => row.method === 'session/prompt');
+  await waitFor(async () => (await f.session(id)).modelBlocked || prompts().length, { what: 'selection outcome' });
+  assert.equal(prompts().length, 0);
+  const held = await f.session(id);
+  assert.equal(held.cliModel, large);
+  assert.equal(held.queue[0].id, sent.receipt.id);
+  const extra = await f.prompt(id, 'follow-up');
+  const waiting = await f.session(id);
+  assert.equal(waiting.queued, 2);
+  assert.deepEqual(waiting.queue.map(q => q.id), [sent.receipt.id, extra.receipt.id]);
+  await f.api('DELETE', '/api/sessions/' + id + '/queue/' + extra.receipt.id);
+
+  f.set([old, bare, large], large, { selectedModel: old });
+  await f.api('PATCH', '/api/sessions/' + id, { model: old });
+  const receipt = async () => (await f.api('GET', '/api/sessions/' + id + '/delivery/message-selection')).receipt;
+  await waitFor(async () => (await receipt()).state === 'completed', { what: 'resumed prompt' });
+  assert.equal((await f.done(id)).cliModel, old);
+  assert.deepEqual(prompts().map(row => row.model), [old]);
+  assert.equal((await receipt()).id, sent.receipt.id);
+});
+
 test('model identity prefers exact context variants and accepts only unambiguous legacy aliases', () => {
   assert.equal(catalogueHit([small, large], large), large);
   assert.equal(catalogueHit([small, large], 'Wide-70B'), null);
