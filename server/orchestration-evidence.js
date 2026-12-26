@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
-import { git, isService } from './git.js';
+import { git, isService, localWorktree } from './git.js';
+import { insidePath, samePath } from './workspace-paths.js';
 import { redactHistory } from './acp-recovery.js';
 import { resolveInside } from './fs.js';
 import { inspectToolResult } from './required-mcp.js';
@@ -47,15 +48,58 @@ export async function candidateEvidence(cwd, exclude = []) {
   append(head);
   append(index.stdout);
   append(worktree.stdout);
-  let bytes = 0;
-  for (const file of untracked.stdout.split('\0').filter(Boolean).sort()) {
-    if (isService(file, exclude)) continue;
-    const absolute = path.join(root, file);
-    const stat = await fs.lstat(absolute);
+  let bytes = 0, entries = 0;
+  async function capture(file, nested = false) {
+    if (isService(file, exclude)) return;
+    const absolute = path.resolve(root, file);
+    if (!insidePath(root, absolute) || samePath(root, absolute)) throw new Error('Путь вне снимка');
+    const stat = await fs.lstat(absolute).catch(error => {
+      if (nested && error.code === 'ENOENT') return null; // a deleted tracked file
+      throw error;
+    });
     append(file);
+    if (!stat) { append('deleted'); return; }
     append(String(stat.mode));
-    if (stat.isSymbolicLink()) append(await fs.readlink(absolute));
+    if (stat.isDirectory() && !nested && file.endsWith('/')) {
+      // Git reports an untracked repository as a single directory. Never run its diff filters.
+      const marker = path.join(absolute, '.git');
+      if (!samePath(absolute, await fs.realpath(absolute))) {
+        throw new Error('Подменён каталог вложенного репозитория');
+      }
+      const markerStat = await fs.lstat(marker);
+      if (!markerStat.isDirectory()) {
+        const pointer = markerStat.isFile() && markerStat.size <= 4096 &&
+          /^gitdir: (.+)$/u.exec((await fs.readFile(marker, 'utf8')).trim());
+        const dir = pointer && path.resolve(absolute, pointer[1]);
+        if (!dir || !insidePath(root, dir) || !samePath(dir, await fs.realpath(dir))) {
+          throw new Error('Не подтверждены границы вложенного репозитория: ' + file);
+        }
+      }
+      const tree = localWorktree(absolute);
+      if (!tree || !samePath(tree.root, absolute) || !insidePath(root, tree.commonDir)) {
+        throw new Error('Не подтверждены границы вложенного репозитория: ' + file);
+      }
+      const run = (...args) => git(absolute, ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args], { maxBuffer: 8 * 1024 * 1024 });
+      const [revision, staged, files] = await Promise.all([
+        run('rev-parse', '--verify', 'HEAD'), run('ls-files', '--stage', '-z'),
+        run('ls-files', '--cached', '--others', '--exclude-standard', '-z'),
+      ]);
+      append('repository');
+      append(tree.commonDir);
+      append(tree.branch ?? '');
+      append(revision.stdout);
+      append(staged.stdout);
+      const names = [...new Set(files.stdout.split('\0').filter(Boolean))].sort();
+      entries += names.length;
+      if (entries > 50000) throw new Error('Снимок вложенных репозиториев превышает 50 000 файлов');
+      for (const name of names) {
+        const parent = path.dirname(path.resolve(absolute, name));
+        if (!insidePath(absolute, parent)) throw new Error('Путь вне вложенного репозитория');
+        await capture(file + name, true);
+      }
+    } else if (stat.isSymbolicLink()) append(await fs.readlink(absolute));
     else if (stat.isFile()) {
+      if (nested && !samePath(absolute, await fs.realpath(absolute))) throw new Error('Подменён путь файла в снимке');
       bytes += stat.size;
       if (bytes > 64 * 1024 * 1024) throw new Error('Снимок непроиндексированных файлов превышает 64 МиБ');
       const content = createHash('sha256');
@@ -68,8 +112,9 @@ export async function candidateEvidence(cwd, exclude = []) {
       const after = await fs.lstat(absolute);
       if (length !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ino !== stat.ino) throw new Error('Файл изменился при снятии снимка');
       append(content.digest('hex'));
-    } else throw new Error('Неподдерживаемый тип файла в снимке');
+    } else throw new Error('Неподдерживаемый тип файла в снимке: ' + file);
   }
+  for (const file of untracked.stdout.split('\0').filter(Boolean).sort()) await capture(file);
   return { head, fingerprint: hash.digest('hex') };
 }
 

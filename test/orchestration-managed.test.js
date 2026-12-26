@@ -41,6 +41,66 @@ test('parent fingerprint detects index, unstaged and untracked changes without r
   } finally { rmrf(root); }
 });
 
+test('a nested repository and its linked checkout participate in the parent review snapshot', async t => {
+  const root = tmpDir();
+  t.after(() => rmrf(root));
+  const repo = makeRepo(path.join(root, 'parent'));
+  const fingerprint = async () => (await candidateEvidence(repo)).fingerprint;
+  const empty = await fingerprint();
+  const nested = makeRepo(path.join(repo, 'nested repo'));
+  const linked = path.join(repo, 'linked copy');
+  await git(nested, ['worktree', 'add', '-q', '-b', 'review', linked]);
+  const clean = await fingerprint();
+  assert.notEqual(clean, empty);
+  assert.equal(await fingerprint(), clean);
+  fs.appendFileSync(path.join(nested, 'README.md'), 'edit');
+  const dirty = await fingerprint();
+  await git(nested, ['add', '--', 'README.md']);
+  const staged = await fingerprint();
+  fs.appendFileSync(path.join(linked, 'README.md'), 'other edit');
+  const changed = await fingerprint();
+  fs.writeFileSync(path.join(linked, 'notes.txt'), 'draft');
+  const added = await fingerprint();
+  fs.writeFileSync(path.join(linked, 'notes.txt'), 'other');
+  const modified = await fingerprint();
+  assert.equal(new Set([clean, dirty, staged, changed, added, modified]).size, 6);
+  assert.equal((await git(repo, ['diff', '--cached', '--name-only'])).stdout, '');
+  assert.equal((await git(nested, ['show', ':README.md'])).stdout.endsWith('edit'), true);
+});
+
+test('a nested worktree whose owner is outside the project cannot extend the snapshot boundary', async t => {
+  const root = tmpDir();
+  t.after(() => rmrf(root));
+  const repo = makeRepo(path.join(root, 'parent'));
+  const outside = makeRepo(path.join(root, 'other'));
+  await git(outside, ['worktree', 'add', '-q', '-b', 'review', path.join(repo, 'linked')]);
+  await assert.rejects(candidateEvidence(repo), /границы вложенного репозитория/);
+});
+
+test('a shared-folder read and dependent review work with an unrelated nested repository', async t => {
+  const root = tmpDir();
+  const repo = makeRepo(path.join(root, 'project'));
+  const nested = makeRepo(path.join(repo, 'nested'));
+  await git(nested, ['worktree', 'add', '-q', '-b', 'other', path.join(repo, 'other')]);
+  const h = await startTestServer({ workspaces: { root, repos: [repo] } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const workspaceId = (await state()).workspaces.find(ws => ws.path === repo).id;
+  const { body: lead } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root,
+    prompt: 'Check the project #hang 60000' });
+  const nodes = ['server', 'ui', 'review'].map(id => ({
+    id, workspaceId, access: 'read', goal: 'Read project\n#done inspected', acceptance: ['inspected'],
+    ...(id === 'review' && { teamRole: 'reviewer', dependencies: ['server', 'ui'] }),
+  }));
+  const response = await h.api('POST', '/api/agent/submit_plan', { nodes }, { 'x-harness-session': lead.id });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const plan = await waitFor(async () => {
+    const p = (await state()).sessions.find(s => s.id === lead.id).orchestrationPlan;
+    return p?.settledAt && p;
+  }, { timeout: 30000, what: 'review in the parent repository' });
+  assert.deepEqual(plan.nodes.map(n => n.state), ['accepted', 'accepted', 'accepted'], JSON.stringify(plan.nodes));
+});
+
 test('HTTP plan: one writer is admitted after its check and review, then the dependent is dispatched', async () => {
   const root = tmpDir();
   const h = await startTestServer({
