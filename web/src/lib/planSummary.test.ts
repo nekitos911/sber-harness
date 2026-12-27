@@ -136,6 +136,15 @@ test('a later answer can put an accepted team first but never completes the pers
   assert.doesNotMatch(view.progress, /Готово|3 из 3|1 из 3/)
   assert.equal(nativePlan({ ...owner, incompleteTurn: 6, incompleteReason: 'plan_review' }, true, log)?.historical, true)
   assert.equal(nativePlan(owner, false, log)?.historical, false)
+  const delayed = { ...owner, planProgress: { ...plan, turn: 1, updatedAt: 205 } }
+  const waiting = { ...question, turn: 1, question: { ...question.question!, source: 'harness' } }
+  const delayedLog = [waiting, { ...answer, turn: 2 }, result]
+  const delayedView = nativePlan(delayed, true, delayedLog)!
+  assert.equal(delayedView.historical, true)
+  assert.equal(delayedView.remaining, 2)
+  assert.equal(nativePlan(delayed, true, [{ ...waiting, turn: 2 }, answer, result])?.historical, false)
+  assert.equal(nativePlan(delayed, true, [waiting, { ...answer, at: 204 }, result])?.historical, false)
+  assert.equal(nativePlan(delayed, true, [waiting, { ...answer, text: 'Уточни срок.' }, result])?.historical, false)
   for (const history of [[], [question, answer], [answer, result], [...log, { ...answer, answerTo: undefined, at: 230 }, result],
     [question, answer, { ...result, text: 'Какие данные уточнить?' }],
     [question, answer, { ...result, text: 'Уточните, нужно ли дополнить итог.' }],

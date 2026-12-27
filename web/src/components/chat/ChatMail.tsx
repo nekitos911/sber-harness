@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Bot, ChevronRight, CircleHelp, ClipboardList, Clock3, MessageCircleQuestion, MessagesSquare, TriangleAlert } from 'lucide-react'
 import { openSession, useStore } from '../../store'
 import type { Message, SessionRole } from '../../types'
@@ -7,7 +7,7 @@ import { useCountdown } from '../../lib/live'
 import { readDelivery } from '../../lib/outbox'
 import { planRole, workerPlan } from '../../lib/workerName'
 import { Markdown } from '../Markdown'
-import { deliveryStatus, hasReply, mailBody, mailPreview, safeMailDetails, sentMail, waitDeadline, type MailStatus } from './mailView'
+import { deliveryStatus, hasReply, mailBody, mailPreview, queuedMailCount, receivedState, resolvedDelivery, safeMailDetails, waitDeadline, type MailStatus } from './mailView'
 import { obj } from '../../lib/toolRun'
 import './ChatMail.css'
 
@@ -42,7 +42,8 @@ export function MailRun({ target, msgs, reveal, children }: {
   const id = useId()
   useLayoutEffect(() => { if (reveal) setOpen(true) }, [reveal])
   const preview = mailPreview(String(obj(msgs.at(-1)?.tool?.input).body ?? ''))
-  const queued = msgs.filter(m => m.tool && sentMail(m.tool, target, false, m.deliveryState).status.priority === 'pending').length
+  const queue = useStore(st => st.sessions.find(s => s.id === target)?.queue)
+  const queued = queuedMailCount(msgs, target, queue)
   const count = 'Сообщений · ' + msgs.length + (queued ? ' · В очереди ' + queued : '')
   return <section className="chat-mail" aria-label="Переписка">
     <div className="chat-mail-head">
@@ -59,13 +60,20 @@ export function MailRun({ target, msgs, reveal, children }: {
   </section>
 }
 
-function MailReceipt({ target, id }: { target: string; id: string }) {
+type ReceiptState = NonNullable<Message['deliveryState']>
+
+async function lookupState(target: string, id: string) {
+  const result = await readDelivery(target, id).catch(() => null)
+  return result?.receipt?.planDelivery === 'not_received' ? 'not_received' : result?.receipt?.state
+}
+
+function MailReceipt({ target, id, onChecked }: { target: string; id: string; onChecked: (state: ReceiptState) => void }) {
   const [checking, setChecking] = useState(false)
   const [resultLabel, setResultLabel] = useState('')
   async function check() {
     setChecking(true)
-    const result = await readDelivery(target, id).catch(() => null)
-    const state = result?.receipt?.planDelivery === 'not_received' ? 'not_received' : result?.receipt?.state
+    const state = await lookupState(target, id)
+    if (state) onChecked(state)
     setResultLabel(state ? deliveryStatus(state).label : 'Квитанция недоступна')
     setChecking(false)
   }
@@ -118,8 +126,33 @@ export function ChatMail({ text, targets, label, incoming, source, at, senderRol
   const deadline = useStore(st => requestId && !answered
     ? waitDeadline(st.sessions.find(s => s.id === source), targets[0], requestId) : undefined, !!requestId)
   const waiting = useCountdown(deadline) > 0
+  const target = targets[0]
+  const track = !incoming && targets.length === 1 && !!receiptId && status?.priority === 'pending'
+  // The tool result is a snapshot. Recheck a reply on display or when the receiver finishes, without polling.
+  const history = useStore(st => track ? st.messages[target] : undefined, track)
+  const observed = history && receiptId ? receivedState(history, source, target, receiptId) : undefined
+  const receiver = useStore(st => {
+    if (!track) return
+    const chat = st.sessions.find(s => s.id === target)
+    if (chat?.queue?.some(item => item.clientMessageId === receiptId && item.from === source)) return 'queued'
+    return chat && chat.status + '/' + chat.turnCount
+  }, track)
+  const [checked, setChecked] = useState<{ target: string; id: string; state: ReceiptState }>()
+  const latest = checked?.target === target && checked.id === receiptId ? checked.state : undefined
+  const resolved = resolvedDelivery(observed) || resolvedDelivery(latest)
+  useEffect(() => {
+    if (!track || !receiptId || resolved || receiver === 'queued' || (!open && label !== 'Ответ')) return
+    let active = true
+    void lookupState(target, receiptId).then(value => {
+      if (active && value && value !== 'queued' && value !== 'dispatching') setChecked({ target, id: receiptId, state: value })
+    })
+    return () => { active = false }
+  }, [track, target, receiptId, observed, receiver, resolved, open, label])
+  const current = resolvedDelivery(observed) ? observed : latest ?? observed
   const delivery: MailStatus | undefined = answered ? { ...status, label: 'Ответ получен' }
     : waiting ? { ...status, label: 'Ждёт ответа', priority: 'pending' }
+    : track && current ? deliveryStatus(current)
+    : track && receiver !== 'queued' ? { label: 'Передано в очередь', detail: 'Это состояние на момент отправки.' }
     : status ?? (state ? deliveryStatus(state) : undefined)
   const kind = label || (answered || waiting || status?.questionId ? 'Вопрос' : subtype === 'requirements_clarification' ? 'Уточнение'
     : subtype === 'critical_error' ? 'Критическая ошибка' : subtype === 'blocking_finding' ? 'Блокер' : 'Сообщение')
@@ -138,7 +171,7 @@ export function ChatMail({ text, targets, label, incoming, source, at, senderRol
         {targets.length > 1 && <span className="num">+{targets.length - 1}</span>}
       </span>
       {!open && <span className="chat-mail-preview ellipsis">{preview}</span>}
-      {!open && (priority || answered || status?.questionId) && <span className="chat-mail-status">{important && !delivery?.priority ? kind : delivery?.label}</span>}
+      {!open && (priority || answered || status?.questionId || track && current) && <span className="chat-mail-status">{important && !delivery?.priority ? kind : delivery?.label}</span>}
       <button className="chat-mail-toggle" type="button" aria-expanded={open} aria-controls={id}
         aria-label={[open ? 'Свернуть' : 'Развернуть', kind, preview, delivery?.label, direction].filter(Boolean).join(' · ')}
         aria-describedby={id + '-peer'} onClick={() => setOpen(!open)}>
@@ -160,7 +193,9 @@ export function ChatMail({ text, targets, label, incoming, source, at, senderRol
           {targets.map(target => <Peer key={target} id={target} source={source} />)}
         </div>}
         {!incoming && targets.length === 1 && receiptId &&
-          <MailReceipt key={receiptId} target={targets[0]} id={receiptId} />}
+          <MailReceipt key={receiptId} target={target} id={receiptId} onChecked={value => {
+            if (value !== 'queued' && value !== 'dispatching') setChecked({ target, id: receiptId, state: value })
+          }} />}
         {!!receipt && <MailDetails title={details ? 'Ответ инструмента' : undefined} value={receipt} />}
       </>}
     </div>

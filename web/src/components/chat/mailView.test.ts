@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { deliveryStatus, hasReply, mailBody, mailPreview, safeMailDetails, sentMail, waitDeadline } from './mailView.ts'
+import { deliveryStatus, hasReply, mailBody, mailPreview, queuedMailCount, receivedState, resolvedDelivery, safeMailDetails, sentMail, waitDeadline } from './mailView.ts'
 
 const target = 's_aaaaaaaa'
 const id = 'agent-' + 'b'.repeat(40)
@@ -53,6 +53,33 @@ test('queued, delivered, cancelled and unknown are not interchangeable, valid ma
     assert.equal(mail.status.priority, 'unknown')
     assert.equal(mail.receiptId, undefined)
   }
+})
+
+test('a folded group counts only distinct messages still queued from this sender to this recipient', () => {
+  const row = { sessionId: 'sender', tool: { output: JSON.stringify(receipt('queued')) } }
+  const pending = { clientMessageId: id, from: 'sender' }
+  assert.equal(queuedMailCount([row, row], target, [pending]), 1)
+  assert.equal(queuedMailCount([row], target, []), 0)
+  assert.equal(queuedMailCount([row], 's_other', [pending]), 0)
+  assert.equal(queuedMailCount([row], target, [{ ...pending, from: 'another' }]), 0)
+  assert.equal(queuedMailCount([row], target, [{ ...pending, clientMessageId: 'other' }]), 0)
+})
+
+test('outgoing receipts follow only a matching incoming delivery in the recipient chat', () => {
+  const row = { kind: 'user', sessionId: target, clientMessageId: id, from: 'sender',
+    agentMessage: { senderSessionId: 'sender' }, deliveryState: 'completed' }
+  const observed = (patch: object) => receivedState([{ ...row, ...patch }], 'sender', target, id)
+  assert.equal(observed({}), 'completed')
+  assert.equal(observed({ planDelivery: 'not_received' }), 'not_received')
+  for (const patch of [{ sessionId: 'else' }, { clientMessageId: 'else' }, { from: 'else' },
+    { agentMessage: { senderSessionId: 'else' } }, { kind: 'assistant' }]) assert.equal(observed(patch), undefined)
+})
+
+test('only final receipts can stop checking when the recipient finishes', () => {
+  for (const state of ['queued', 'dispatching', 'cli_activity', 'unknown_delivery', undefined] as const) {
+    assert.equal(resolvedDelivery(state), false)
+  }
+  for (const state of ['completed', 'not_received', 'cancelled'] as const) assert.equal(resolvedDelivery(state), true)
 })
 
 test('an accepted question, an exact repeat and a blocked second question preserve different outcomes', () => {

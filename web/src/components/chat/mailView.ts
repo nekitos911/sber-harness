@@ -105,6 +105,30 @@ export function sentMail(tool: ToolCall, to: string, missing: boolean, state?: M
   return { target, receiptId, status: outcome(), response: Object.keys(data).length ? data : tool.output }
 }
 
+// Count messages still in the recipient's queue, not those initially sent via the queue.
+export function queuedMailCount(messages: Message[], target: string, queue: Session['queue']) {
+  if (!queue?.length || !messages.length) return 0
+  const pending = new Set(queue.filter(item => item.from === messages[0].sessionId).map(item => item.clientMessageId))
+  const ids = new Set<string>()
+  for (const m of messages) {
+    if (!m.tool || m.sessionId !== messages[0].sessionId) continue
+    const { receiptId } = mailDestination(target, m.tool.output)
+    if (receiptId && pending.has(receiptId)) ids.add(receiptId)
+  }
+  return ids.size
+}
+
+// Only the matching receiver's event can supersede an outgoing queue snapshot.
+export function receivedState(messages: Message[] | undefined, source: string, target: string, receiptId: string) {
+  const row = messages?.findLast(m => m.sessionId === target && m.kind === 'user' && m.from === source &&
+    m.agentMessage?.senderSessionId === source && m.clientMessageId === receiptId)
+  return row?.planDelivery === 'not_received' ? 'not_received' : row?.deliveryState
+}
+
+export function resolvedDelivery(state: Message['deliveryState']) {
+  return state === 'completed' || state === 'cancelled' || state === 'not_received'
+}
+
 // A receipt describes the moment of sending. Only a delivered reply in this
 // transcript, or the live wait for this exact question, changes its summary.
 const answers = new WeakMap<Message[], Set<string>>()

@@ -25,7 +25,7 @@ function requestsClarification(text: string) {
 // but put the accepted team result first if the lead replied after the answer.
 function repliedAfterTeam(owner: Session, team: SessionPlan, messages: Message[]) {
   const { planProgress: plan, lastAcpTurn: acp, turnCount } = owner
-  if (!plan?.needsReview || plan.legacy || !team.settledAt || plan.updatedAt > team.settledAt ||
+  if (!plan?.needsReview || plan.legacy || !team.settledAt ||
       team.owner !== owner.id || owner.parentId || owner.plan || owner.status !== 'idle' || owner.queued ||
       owner.waitingFor || owner.openQuestionCount || owner.deferredQuestionCount || owner.turnClosing || owner.stopping ||
       owner.executionQueued || owner.startWait || owner.interrupted || owner.acpRecovery || owner.startBlocked || owner.errorKind ||
@@ -38,7 +38,13 @@ function repliedAfterTeam(owner: Session, team: SessionPlan, messages: Message[]
       messages.some(m => m.turn === turnCount && m.kind === 'error')) return false
   const answer = messages.findLast(m => m.kind === 'user' && m.from === 'user')
   if (!answer?.answerTo || answer.agentMessage || answer.at > reply.at || answer.at < plan.updatedAt) return false
-  const question = messages.find(m => m.kind === 'question' && m.id === answer.answerTo && m.at >= plan.updatedAt)?.question
+  const prompt = messages.find(m => m.kind === 'question' && m.id === answer.answerTo)
+  if (!prompt || prompt.at > answer.at) return false
+  // ACP can publish the last checklist while its own question is waiting for an answer.
+  const duringWait = prompt.turn === plan.turn && prompt.at <= team.settledAt && plan.turn < answer.turn &&
+    prompt.question?.source === 'harness' && prompt.question.answerDelivery === 'completed'
+  if (!duringWait && (plan.updatedAt > team.settledAt || prompt.at < plan.updatedAt)) return false
+  const question = prompt.question
   return !!question?.answered && question.answeredBy === 'user' && !question.originSessionId && question.source !== 'routing' &&
     question.resolved !== 'skipped' && (!question.answerDelivery || question.answerDelivery === 'completed') &&
     !requestsClarification(question.answer ?? answer.text)
