@@ -35,6 +35,9 @@ const shell: BackgroundShell = {
 test('a live process and an empty log are independent observations', () => {
   const live = commandOutput(shell, true, now)
   assert.match(live.check, /подтверждён/)
+  const observed = commandOutput({ ...shell, canStop: false }, true, now)
+  assert.match(observed.check, /Процесс активен/)
+  assert.doesNotMatch(observed.check, /подтверждён/)
   assert.match(live.note, /Вывода пока нет/)
   assert.equal(live.lines, '')
   const redirected = commandOutput({ ...shell, command: 'mvn -o clean verify > .mvn-verify.log 2>&1' }, true, now)

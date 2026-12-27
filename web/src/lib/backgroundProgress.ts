@@ -23,7 +23,8 @@ export function commandOutput(shell: BackgroundShell, connected: boolean, now: n
   const live = connected && !shell.goneAt && backgroundActivityRunning({ verifiedAt }, now)
   const since = (time: number) => clock(now - time) + ' назад'
   const check = !active ? '' : !connected ? 'Нет связи с Harness'
-    : live && verifiedAt ? 'Процесс подтверждён ' + since(verifiedAt) : 'Выполнение не подтверждено'
+    : live && verifiedAt ? (shell.canStop === false ? 'Процесс активен · проверено ' : 'Процесс подтверждён ') + since(verifiedAt)
+      : 'Выполнение не подтверждено'
   const build = shell.buildProgress
   const lines = [build?.lines?.join('\n'), shell.tail?.trim()].filter(Boolean).join('\n').slice(-4000)
   const at = Math.max(build?.lines?.length ? build.updatedAt : 0, shell.outputAt ?? 0)

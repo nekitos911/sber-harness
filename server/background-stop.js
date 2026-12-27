@@ -354,7 +354,7 @@ $born = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds()
 if ($born -lt $x.earliest -or $born -gt $x.latest -or ($x.stamp -and $stamp -cne $x.stamp)) { deny 'identity' }
 $bridgeStamp = ''
 if ($info.ParentProcessId -ne $x.parent) {
-  if (!$x.maven -or !$x.bridge) { deny 'identity' }
+  if (!$x.bridge -or !($x.maven -or $x.native -or $x.test)) { deny 'identity' }
   # Pin both ancestors, but never include either agent in the termination chain.
   $entryInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$($x.parent)"
   $entry = pin $entryInfo $null
@@ -367,7 +367,7 @@ if ($info.ParentProcessId -ne $x.parent) {
   if ($entryArgs -cne $cliArgs -or $entry.HasExited -or $cli.HasExited) { deny 'identity' }
   $bridgeStamp = ",$($entry.Id),$($entry.StartTime.ToUniversalTime().Ticks),$($cli.Id),$($cli.StartTime.ToUniversalTime().Ticks)"
 }
-if ((!$x.stamp -or $x.maven) -and $p.StartTime -lt [Diagnostics.Process]::GetProcessById($x.parent).StartTime) { deny 'identity' }
+if ((!$x.stamp -or $x.maven -or $bridgeStamp) -and $p.StartTime -lt [Diagnostics.Process]::GetProcessById($x.parent).StartTime) { deny 'identity' }
 $runner = $p
 $workers = @()
 if ($x.demo) {
@@ -449,7 +449,9 @@ if ($x.batch -or $x.maven -or $x.native) {
   exit 0
 }
 
-$identity = "$stamp,$born,$($runner.Id),$($runner.StartTime.ToUniversalTime().Ticks)"
+# Keep worker PID pairs separate from the fixed-width ACP identity.
+if ($x.test -and $x.bridge -and !$bridgeStamp) { $bridgeStamp = ',0,0,0,0' }
+$identity = "$stamp,$born,$($runner.Id),$($runner.StartTime.ToUniversalTime().Ticks)$bridgeStamp"
 if ($x.identity -and $x.identity -cne $identity) { deny 'identity' }
 $seen = ''
 foreach ($child in (children $runner)) {
@@ -574,7 +576,6 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, temp, sent
         input.commandDigest = fingerprint(command);
         delete input.command;
       }
-      if (nativeLaunch === true && bridge) input.bridge = bridge;
     }
     else if (nativeMaven === true && mavenInvocation(command)) {
       rejected?.(reasons.mavenCommand);
@@ -593,14 +594,16 @@ export async function proveShellChild({ parent, shell, at, mock, cwd, temp, sent
       rejected?.(reasons.command);
       return null;
     }
+    if (nativeLaunch === true && bridge && (input.test || input.maven || input.native)) input.bridge = bridge;
   }
   const receipt = await inspect(input, rejected);
   if (!receipt || parent.exitCode !== null || parent.signalCode !== null) return null;
   const fields = receipt.split(',');
   const [stamp, born] = fields;
-  const identity = input.batch || input.maven || input.native ? receipt : fields.slice(0, 4).join(',');
+  const identityLength = input.test && input.bridge ? 8 : 4;
+  const identity = input.batch || input.maven || input.native ? receipt : fields.slice(0, identityLength).join(',');
   const workers = {};
-  for (let i = 4; i < fields.length; i += 2) workers[fields[i]] = fields[i + 1];
+  if (input.test) for (let i = identityLength; i < fields.length; i += 2) workers[fields[i]] = fields[i + 1];
   return { pid, pidStartedAt: Number(born),
     ...(input.maven && { buildCommand: mavenSetup(command).command }),
     stop: async stopRejected => await inspect({ ...input, stamp, identity, workers }, stopRejected) === identity };

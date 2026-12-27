@@ -3221,7 +3221,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       let reason = defaultReason;
       let unavailable = true;
       const measure = () => proveShellChild({ parent, shell, at: m.at, cwd, mock: s.launcherId === 'mock',
-        approvedBatch, nativeMaven, nativeLaunch, bridge: nativeMaven ? gigaAcpBridge(parent) : undefined,
+        approvedBatch, nativeMaven, nativeLaunch, bridge: nativeLaunch ? gigaAcpBridge(parent) : undefined,
         temp, sentDir, rejected: (text, detail) => { reason = text; unavailable = !!detail?.unavailable; } })
         .catch(() => { reason = measurementError; return null; });
       let proof = await measure();

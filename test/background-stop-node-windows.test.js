@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { proveShellChild } from '../server/background-stop.js';
+import { gigaAcpBridge } from '../server/launchers.js';
 import { rmrf, startTestServer, tmpDir, waitFor, waitPidGone } from './helpers.js';
 
 const windows = { skip: process.platform !== 'win32', timeout: 45000 };
@@ -475,6 +476,47 @@ async function start(t, mode) {
   const worker = await waitFor(() => fs.existsSync(path.join(cwd, 'worker')) && Number(fs.readFileSync(path.join(cwd, 'worker'))));
   return { parent, at, shell, cwd, worker };
 }
+
+test('Windows verifies a native ACP bridge again before stopping only its Node test', windows, async t => {
+  const cwd = fixture();
+  const entry = path.join(cwd, 'cli-entry.js');
+  const cli = path.join(cwd, 'cli.js');
+  fs.writeFileSync(entry, [
+    'const {spawn}=require("node:child_process");',
+    'const cli=spawn(process.execPath,[require.resolve("./cli.js"),"--acp"],{stdio:"inherit",windowsHide:true});',
+    'cli.once("exit",()=>process.exit(0));',
+  ].join('\n'));
+  fs.writeFileSync(cli, [
+    'delete process.env.NODE_TEST_CONTEXT;',
+    'const {spawn}=require("node:child_process");',
+    'const p=spawn(process.env.ComSpec,["/d","/s","/c",'+JSON.stringify('"'+command+'"')+'],{windowsVerbatimArguments:true,stdio:"ignore",windowsHide:true});',
+    'console.log(p.pid);',
+    'process.stdin.once("data",()=>process.exit(0));',
+  ].join('\n'));
+  const at = Date.now();
+  const parent = spawn(process.execPath, [entry, '--acp'], { cwd, windowsHide: true });
+  const done = once(parent, 'exit');
+  t.after(async () => {
+    fs.writeFileSync(path.join(cwd, 'finish'), '');
+    parent.stdin.end('end');
+    await done;
+    rmrf(cwd);
+  });
+  const [line] = await once(parent.stdout, 'data');
+  const shell = { pid: Number(line), command, id: 'bg_test', startedAt: Date.now() };
+  const worker = await waitFor(() => fs.existsSync(path.join(cwd, 'worker')) && Number(fs.readFileSync(path.join(cwd, 'worker'))));
+  const bridge = gigaAcpBridge(parent);
+  const run = { parent, at, shell, cwd, nativeLaunch: true, bridge };
+  assert.equal(await proveShellChild({ ...run, nativeLaunch: false }), null);
+  assert.equal(await proveShellChild({ ...run, bridge: { ...bridge, cli: entry } }), null);
+  const proof = await proveShellChild(run);
+  assert.ok(proof?.pidStartedAt > 0);
+  assert.equal(await proof.stop(), true);
+  await waitPidGone(worker);
+  await waitPidGone(shell.pid);
+  assert.equal(parent.exitCode, null, 'the ACP process stays available');
+  assert.equal(await proof.stop(), false);
+});
 
 test('Windows accepts only the quoted package test glob and stops both verified workers', windows, async t => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
