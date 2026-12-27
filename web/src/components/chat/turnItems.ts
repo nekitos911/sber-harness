@@ -1,10 +1,12 @@
 import type { Message, Session } from '../../types'
 import type { ChatMode } from './ToolSteps'
+import { projectToolDiagnostics, stepDiagnostic } from '../../lib/toolDiagnostics.ts'
+import { sentMail } from './mailView.ts'
 import type { TurnEditRow } from '../../../../server/turn-edits.js'
 import { chatEditSummary, confirmedEditor, pathOf } from '../../../../server/chat-diff.js'
 import { SERVICE_FILE } from '../../../../server/turn-edit-paths.js'
 import { toPerson } from '../../lib/toolcall.ts'
-import { harnessMethod, isChatTechnicalNote, isSubagentTool, mcpFailure, missingToolResult, obj, reservationOutcome, safeToolText, stoppedToolDetails, toolFileKey, toolKind } from '../../lib/toolRun.ts'
+import { harnessMethod, isChatTechnicalNote, isSubagentTool, mcpFailure, missingToolResult, obj, reservationOutcome, safeToolText, skillIssue, skillKind, skillName, stoppedToolDetails, toolFileKey, toolKind } from '../../lib/toolRun.ts'
 import { compactionView, compactionModelNote, isContextCompacting, quietCompactionTurns, type ContextCommandResult } from './contextCompaction.ts'
 
 export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnClosing' | 'turnCount' | 'phase' | 'compression'>): number | null {
@@ -15,6 +17,7 @@ export function transcriptRunningTurn(session?: Pick<Session, 'status' | 'turnCl
 
 /** What the transcript renders: messages, runs of tool calls folded into one line, turn headers and footers, «НОВОЕ». */
 export type Item =
+  | { kind: 'mail'; key: string; target: string; msgs: Message[] }
   | { kind: 'recovery'; key: string; m: Message }
   | { kind: 'msg'; key: string; m: Message; until?: number | null; count?: number; stopDetails?: string } // until: when a thought ended; count: a repeated ⚠
   | { kind: 'technical'; key: string; msgs: Message[] }
@@ -25,6 +28,18 @@ export type Item =
   | { kind: 'recorded-files'; key: string; turn: number; rows: TurnEditRow[] }
   | { kind: 'new'; key: string }
   | { kind: 'compacted'; key: string; id: string; result: ContextCommandResult }
+
+// Only successful one-to-one notes can share a row. A question, answer or failure stays visible.
+function noteTarget(m: Message) {
+  const tool = m.tool
+  if (m.kind !== 'tool' || !tool || tool.status !== 'ok' || tool.execution || tool.inputDeferred ||
+      m.action || m.permission || m.question || m.link || m.options?.length || harnessMethod(tool) !== 'send_message') return
+  const input = obj(tool.input)
+  if (typeof input.to !== 'string' || !input.to.startsWith('s_') || typeof input.body !== 'string' ||
+      input.expect_reply || input.reply_to || input.subtype != null && input.subtype !== 'info' && input.subtype !== 'requirements_clarification') return
+  const mail = sentMail(tool, input.to, false, m.deliveryState)
+  if (mail.receiptId && mail.target === input.to && (!mail.status.priority || mail.status.priority === 'pending')) return input.to
+}
 
 const isGroupable = (m: Message) => m.kind === 'tool' && !!m.tool && !isSubagentTool(m.tool)
   && !/^(?:mcp__harness__|harness\.)?send_message$/i.test(m.tool.name)
@@ -45,6 +60,7 @@ export function diagnosticPoll(m: Message, live: boolean) {
   if (m.kind !== 'tool' || !t || m.permission || m.question || m.action || m.outgoingMessage || m.link || m.options?.length ||
       m.deliveryState || missingToolResult(t, live) || t.bgShell || t.subSessionId || t.execution || t.exitCode != null && t.exitCode !== 0) return false
   const name = harnessMethod(t)
+  if (name === 'plan_status' && t.status === 'error') return false
   if (name !== 'workspace_ops') return routineTools.has(name)
   const action = obj(t.input ?? t.displayInput).action
   // A missing action in older history cannot establish that a failed write was harmless.
@@ -100,7 +116,8 @@ export function pendingActivity(messages: Message[], sessionId: string, turn: nu
 }
 
 // Keep actionable notices visible even when the provider tagged them as routine metadata.
-const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' && m.systemInfo !== 'operation-review' &&
+const routineNote = (m: Message) => !m.outgoingMessage && m.recoveryInfo?.status !== 'completed' &&
+  m.systemInfo !== 'operation-review' && m.systemInfo !== 'tool-stop' &&
   isChatTechnicalNote(m) && !m.action && !m.link && !m.options?.length &&
   m.deliveryState !== 'unknown_delivery' && !/[⚠✗×]|ошибк|не подтвержд|неизвест|недоступ|fail(?:ed|ure)?|unknown|unavailable|timeout/i.test(m.text)
 
@@ -146,11 +163,29 @@ function recoveredAttempts(messages: Message[]) {
   return resolved
 }
 
+// Filter before assigning anchors, unread markers and totals. Only an actual
+// named native call gets a row, once per turn. Keep failed attempts separate.
+function quietSkill(m: Message, live: boolean, seen: Set<string>) {
+  const t = m.tool
+  if (m.kind !== 'tool' || !t || m.permission || m.question || m.action || m.link || m.options?.length ||
+      m.outgoingMessage || m.deliveryState || t.stillRunning || t.outputTruncated || missingToolResult(t, live) ||
+      (t.status !== 'ok' && t.status !== 'running')) return false
+  const kind = skillKind(t)
+  if (!kind || skillIssue(t)) return false
+  if (kind === 'delivery' || t.status === 'running') return true
+  const name = skillName(t)
+  if (!name || name === 'harness-orchestration') return true
+  const key = JSON.stringify([m.sessionId, m.turn, name])
+  if (seen.has(key)) return true
+  seen.add(key)
+  return false
+}
+
 function repeatedSkill(m: Message, seen: Set<string>) {
   const tool = m.tool
   if (m.kind !== 'tool' || !tool?.output || tool.status !== 'ok' || tool.unconfirmed || tool.inputDeferred || tool.outputTruncated ||
       m.permission || m.question || m.action || m.link || m.options?.length ||
-      !/^(?:mcp__harness__|harness\.)workflow_skill$/.test(tool.name)) return false
+      skillKind(tool) !== 'delivery' || skillIssue(tool)) return false
   try {
     const result = obj(JSON.parse(tool.output))
     const input = obj(tool.input)
@@ -277,9 +312,13 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
   const list: Message[] = []
   const recovered = mode === 'diagnostic' ? null : recoveredAttempts(messages)
   const seenSkills = new Set<string>()
-  for (const m of messages) {
+  const inRun = (m: Message) => isGroupable(m) && !(mode === 'normal' && skillKind(m.tool!))
+  const steps = projectToolDiagnostics(messages, mode === 'normal')
+  for (const m of steps) {
     if (recovered?.has(m)) continue
-    if (mode !== 'diagnostic' && (diagnosticPoll(m, runningTurn === m.turn) || repeatedSkill(m, seenSkills))) continue
+    if (mode !== 'diagnostic' && diagnosticPoll(m, runningTurn === m.turn)) continue
+    if (mode === 'normal' && quietSkill(m, runningTurn === m.turn, seenSkills)) continue
+    if (mode === 'detailed' && repeatedSkill(m, seenSkills)) continue
     if (m.kind === 'assistant' && m.toolSyntaxError && mode !== 'diagnostic') {
       list.push({ ...m, kind: 'system', text: 'Агент вывел служебную разметку. Инструмент не запускался.' })
       continue
@@ -408,17 +447,24 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
       out.push(...head(list, i - 1, runningTurn, lastActivity))
     }
     const notice = notices.get(m)
-    if (notice) {
+    const target = mode === 'normal' && noteTarget(m)
+    if (target) {
+      const start = i
+      while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn &&
+        (newDone || list[i + 1].at <= newSince!) && noteTarget(list[i + 1]) === target) i++
+      out.push(start === i ? { kind: 'msg', key: m.id, m }
+        : { kind: 'mail', key: 'mail-' + m.id, target, msgs: list.slice(start, i + 1) })
+    } else if (notice) {
       out.push({ kind: 'compacted', key: `compacted-${m.id}`, id: m.id, result: notice })
     } else if (routineNote(m)) {
       const first = i
       while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn && !notices.has(list[i + 1]) && routineNote(list[i + 1])) i++
       out.push({ kind: 'technical', key: m.id, msgs: list.slice(first, i + 1) })
-    } else if (isGroupable(m) || autoNote(m)) {
+    } else if (inRun(m) || autoNote(m)) {
       // Only consecutive tool calls share a row. Provider thought events keep their place in the transcript.
       const start = i
       while (i + 1 < list.length && list[i + 1].sessionId === m.sessionId && list[i + 1].turn === m.turn &&
-        (isGroupable(list[i + 1]) || autoNote(list[i + 1]))) i++
+        (inRun(list[i + 1]) || autoNote(list[i + 1]))) i++
       const run = list.slice(start, i + 1)
       // A late approval or poll can disappear without taking the group's key and scroll anchor with it.
       const call = (mode === 'normal' && run.find(row => isGroupable(row) && !routinePoll(row, true))) || run.find(isGroupable)
@@ -439,8 +485,8 @@ export function buildItems(messages: Message[], runningTurn: number | null, newS
         m.text === 'После ошибки инструмента нет итогового ответа. Проверьте последние действия перед продолжением.' ||
         m.text === 'Нет итогового ответа. Инструмент чтения файла отклонил параметры. Проверьте обязательный path и лишние поля.'
       ))) {
-        // Use the unfiltered transcript. The failed tool may be a diagnostic-only call.
-        item.stopDetails = stoppedToolDetails(messages, m)
+        // Include diagnostic-only failures, with the same safe summary as the tool row.
+        item.stopDetails = stoppedToolDetails(steps, m, stepDiagnostic)
       }
       if (!m.outgoingMessage && m.kind === 'system' && m.text.trim().startsWith('⚠')) warnings.set(`${m.turn}|${m.text.trim()}`, item)
       out.push(item)

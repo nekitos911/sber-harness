@@ -151,6 +151,12 @@ async function request(method, route, body, { idempotent, until, scope, signal, 
         'not_executed', 'after_connection', 'Дождитесь подключения к Runtime.');
     }
     if (!res.ok) {
+      if (route === '/api/agent/send_message' && res.status === 409 && data?.code === 'STATE_CONFLICT' &&
+          data.execution === 'not_executed' && ['peer_reply_pending', 'stale_turn'].includes(data.reason)) {
+        const error = failure(data.error, data.code, data.execution, 'no', data.hint);
+        error.details.reason = data.reason;
+        throw error;
+      }
       if (['INVALID_ARGUMENTS', 'UNKNOWN_TOOL', 'ACCESS_DENIED', 'ADMISSION_REJECTED'].includes(data?.code) && data.execution === 'not_executed') {
         const { code, tool, execution, missing, invalid, retry, hint, planAdmission } = data;
         throw Object.assign(new Error(code === 'INVALID_ARGUMENTS' ? 'Неверные аргументы' : data.error), { details: {
@@ -225,16 +231,16 @@ export async function runAndWait(name, args, progressToken, notify = () => {}, s
 }
 
 /**
- * ask: the question goes out at once; then this call waits (long-poll, progress so it does not time out) for the
- * answer, which the agent gets as the result. Models do not reliably «end the turn» after a question — they went on
- * without the answer. The server persists the unanswered question and its deadline separately from the active call.
+ * A pending receipt ends the MCP call. Its deadline belongs to the stored question.
+ * Only a server holding an answer for this call requests long polling via waitMs.
+ * Progress notifications alone cannot extend a provider's tool timeout.
  */
 export async function askAndWait(args, progressToken, notify = () => {}, scope = {}) {
   const sent = await api('POST', '/api/agent/ask', args, { scope });
   if (!sent || typeof sent !== 'object' || Array.isArray(sent)) throw unknownResult();
-  if (args.blocking === false) return sent;
-  if (!sent.waitMs) return sent;
+  if (args.blocking === false || !sent.waitMs && sent.state !== 'pending') return sent;
   if (typeof sent.questionId !== 'string' || !sent.questionId.trim()) throw unknownResult();
+  if (sent.state === 'pending') return sent;
   const deadline = sent.deadlineAt ?? Date.now() + sent.waitMs;
   for (let tick = 1; Date.now() < deadline; tick++) {
     if (progressToken !== undefined) notify({ method: 'notifications/progress', params: { progressToken, progress: tick, message: 'waiting for the answer' } });

@@ -38,6 +38,7 @@ import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { ActiveToolTurnContext, CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
 import { confirmedEdit, indexTurnEdits, liveTurnEdits, localEdit, pendingActivity, supplementEdits, transcriptRunningTurn } from '../components/chat/turnItems'
 import { MessageItem, PlanDeliveryStatus, SystemNote } from '../components/chat/MessageItem'
+import { MailRun } from '../components/chat/ChatMail'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { readTurnEditPages } from '../lib/turnEditPages'
@@ -939,6 +940,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
           )}
           {renderTranscript && items.map((it) => {
             switch (it.kind) {
+              case 'mail': return <MailRun key={it.key} target={it.target} msgs={it.msgs}
+                reveal={it.msgs.some(m => m.id === jumpTarget?.id) ? jumpTarget?.id : undefined}>
+                {it.msgs.map(m => <MessageItem key={m.id} m={m} fresh={m.at > shownAt.current} reply={canReply ? changeReply : undefined} />)}
+              </MailRun>
               case 'msg': return dockedError?.id === it.m.id || dockedQuestions.has(it.m.id) ? null :
                 <MessageItem key={it.key} m={it.m} stopDetails={it.stopDetails}
                   reply={canReply ? changeReply : undefined} until={it.until} count={it.count}

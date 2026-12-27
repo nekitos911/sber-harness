@@ -14,7 +14,7 @@ let next = 0;
 let replacement;
 let guardedPrompt;
 
-async function chooseTeam(bridge, update, localEdit = false) {
+async function callHarness(bridge, update, { localEdit = false, readPlan = false } = {}) {
   if (!bridge) throw new Error('Harness MCP bridge unavailable');
   const env = { ...process.env, ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) };
   const proc = spawn(bridge.command, bridge.args, { env, windowsHide: true });
@@ -41,6 +41,10 @@ async function chooseTeam(bridge, update, localEdit = false) {
     await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'synthetic', version: '1' } });
     proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     const names = async () => (await rpc('tools/list', {})).tools.map(tool => tool.name);
+    if (readPlan) {
+      if (!(await names()).includes('plan_status')) throw new Error('plan_status unavailable');
+      return await call('plan_status', {});
+    }
     if (!(await names()).includes('assess_work')) throw new Error('assess_work missing before team selection');
     const source = (await call('inspect_context', { include_work: true })).workAssessment?.sourceMessageId;
     if (!source) throw new Error('Missing current user source for assess_work');
@@ -235,6 +239,39 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const attempt = 1 + (attempts.get(sessionId) ?? 0);
   attempts.set(sessionId, attempt);
+  const deferred = process.env.MOCK_DEFERRED_PLAN;
+  if (deferred && (attempt === 1 || deferred === 'repeat' || ['lookup', 'search-only'].includes(deferred) && attempt === 2)) {
+    // Only the diagnostic is transcribed from the screenshot. The ACP envelope is synthetic.
+    const refusal = fs.readFileSync(new URL('./gigacode.deferred-plan.txt', import.meta.url), 'utf8').trim();
+    const error = deferred === 'other' ? refusal.replace('plan_status', 'send_message') : refusal;
+    const begin = (toolCallId, toolName, rawInput = {}) => update({ sessionUpdate: 'tool_call', toolCallId,
+      status: 'pending', title: toolName === 'tool_call' ? 'ToolCall' : toolName, rawInput, _meta: { toolName, provenance: 'builtin' } });
+    const finish = (toolCallId, text, status = 'completed', rawOutput) => update({ sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput,
+      content: [{ type: 'content', content: { type: 'text', text } }] });
+    if (deferred === 'lookup' || deferred === 'search-only') {
+      begin('search-' + attempt, 'tool_search', { query: attempt === 1 ? 'harness' : 'select:mcp__harness__plan_status' });
+      finish('search-' + attempt, attempt === 1 ? 'No tools found matching harness.' : 'mcp__harness__plan_status');
+      if (attempt === 2) {
+        if (deferred === 'search-only') return send({ id, result: { stopReason: 'end_turn' } });
+        await callHarness(bridges.get(sessionId), update, { readPlan: true });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Получен ответ plan_status.' } });
+        return send({ id, result: { stopReason: 'end_turn' } });
+      }
+    }
+    if (deferred === 'write') {
+      begin('write', 'write_file', { path: 'report.md' });
+      finish('write', 'saved');
+    }
+    begin('bridge', deferred === 'file' ? 'read_file' : 'tool_call');
+    if (deferred === 'raw') update({ sessionUpdate: 'tool_call_update', toolCallId: 'bridge', status: 'in_progress',
+      rawInput: { name: 'mcp__harness__plan_status', arguments: {} }, _meta: { toolName: 'tool_call', provenance: 'builtin' } });
+    if (deferred === 'raw') update({ sessionUpdate: 'tool_call_update', toolCallId: 'bridge', status: 'failed', rawOutput: error });
+    else finish('bridge', deferred === 'extra' ? error + ' More text' : error, deferred === 'success' ? 'completed' : 'failed',
+      deferred === 'unknown' ? { execution: 'unknown' } : undefined);
+    if (deferred === 'late') finish('bridge', 'conflicting result');
+    if (deferred === 'answered') update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Нет данных.' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   const partial = process.env.MOCK_PARTIAL_READ;
   if (partial) {
     if (attempt === 1) {
@@ -364,7 +401,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     return send({ id, result: { stopReason: 'end_turn' } });
   }
   if (/^#fixture-choose-(team|local)\s*$/m.test(text)) {
-    try { await chooseTeam(bridges.get(sessionId), update, /^#fixture-choose-local\s*$/m.test(text)); }
+    try { await callHarness(bridges.get(sessionId), update, { localEdit: /^#fixture-choose-local\s*$/m.test(text) }); }
     catch (error) { return send({ id, error: { code: -32603, message: error.message } }); }
   }
   if (attempt === 1 && text.includes('#survey-only')) {

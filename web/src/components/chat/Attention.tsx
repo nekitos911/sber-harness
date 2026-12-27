@@ -303,8 +303,10 @@ export function QuestionDock({ sessionId, questions, ref, compact }: { sessionId
 export function MessageQuestion({ m }: { m: Message }) {
   const q = m.question
   const [expanded, setExpanded] = useState(false)
-  const author = useStore((s) => q?.answeredBy && s.sessions.find((session) => session.id === q.answeredBy)?.title)
-  const origin = useStore((s) => q?.originSessionId && s.sessions.find((session) => session.id === q.originSessionId)?.id)
+  const author = useStore((s) => q?.answeredBy && q.answeredBy !== 'user'
+    ? s.sessions.find(session => session.id === q.answeredBy && session.kind === 'chat') : undefined)
+  const origin = useStore((s) => q?.originSessionId
+    ? s.sessions.find(session => session.id === q.originSessionId && session.kind === 'chat') : undefined)
   if (!q) return <div className="msg">{m.text}</div>
   const { parts, introduction } = questionLayout(q)
   const batch = parts.length > 1
@@ -318,12 +320,12 @@ export function MessageQuestion({ m }: { m: Message }) {
         : q.answer ? 'Отвечено' : q.answered ? 'Закрыто · ответ не подтверждён' : q.authority?.kind === 'coordination' ? 'Ждёт координатора' : 'Ждёт ответа')
   const savedAnswer = !['skipped', 'cancelled', 'expired'].includes(q.resolved ?? '') ? q.answer : null
   const answers = savedAnswer ? readQuestionAnswers(parts, savedAnswer) : null
-  const answeredBy = q.answeredBy === 'user' ? 'Пользователь' : author || q.answeredBy
+  const answeredBy = q.answeredBy === 'user' ? 'Пользователь' : author?.title || (q.answeredBy ? 'Агент' : '')
   const answerLabel = q.answeredBy === 'user' ? 'Ваш ответ' : 'Ответ'
   const openOrigin = () => {
     if (!origin) return
-    openSession(origin)
-    if (q.originQuestionId) requestAnimationFrame(() => gotoMessage(origin, q.originQuestionId!))
+    openSession(origin.id)
+    if (q.originQuestionId) requestAnimationFrame(() => gotoMessage(origin.id, q.originQuestionId!))
   }
   return <Disclosure className="ask-history" chevron="end" open={expanded} onToggle={setExpanded} summary={<>
     <CircleHelp className="ask-history-icon" aria-hidden />
@@ -359,8 +361,15 @@ export function MessageQuestion({ m }: { m: Message }) {
       {savedAnswer && !answers && <div className="ask-history-reply">
         <div className="ask-history-label">{answerLabel}</div><div className="ask-answer-text">{safeToolText(savedAnswer)}</div>
       </div>}
-      {(answeredBy || q.answeredAt) && <div className="ask-history-meta">{[answeredBy, q.answeredAt && fullTime(q.answeredAt)].filter(Boolean).join(' · ')}</div>}
-      {origin && <Button size="sm" variant="ghost" onClick={openOrigin}>Открыть исходный вопрос</Button>}
+      {(answeredBy || q.answeredAt) && <div className="ask-history-meta">
+        {author && author.id !== m.sessionId
+          ? <button className="link" type="button" aria-label={'Открыть чат автора ответа · ' + answeredBy}
+            onClick={() => openSession(author.id)}>{answeredBy}</button>
+          : answeredBy}
+        {answeredBy && q.answeredAt ? ' · ' : ''}{q.answeredAt ? fullTime(q.answeredAt) : null}
+      </div>}
+      {origin && origin.id !== m.sessionId && <Button size="sm" variant="ghost" onClick={openOrigin}
+        title={origin.title}>Открыть исходный вопрос</Button>}
     </div>
   </Disclosure>
 }

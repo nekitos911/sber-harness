@@ -60,7 +60,7 @@ function transcript(t, agent = {}) {
   };
   begin();
   return {
-    begin, observed, session: s, runtime: r, hooks: api.hooks, messages: store.messages,
+    begin, observed, session: s, runtime: r, hooks: api.hooks, messages: store.messages, api, db,
     idleUpdate: update => api.selfTurn(s.id, acpEvents(update)),
     shellDone: bgShell => api.shellDone(s, { turn: r.turn, tool: { bgShell } }),
     emit: event => api.applyEvent(s, event),
@@ -330,6 +330,65 @@ test('only explicit provider contradictions invalidate an existing MCP identity 
   assert.equal(native.session.interrupted?.reason, 'unknown_result');
 });
 
+test('a lead can reconcile a stale checklist once after a delivered answer or current team summary, without more commands', t => {
+  for (const mode of ['answer', 'partial', 'summary', 'old summary', 'new question', 'decision', 'open card', 'unknown',
+    'failed check', 'unsettled', 'updated', 'new request', 'clarification', 'unconfirmed answer', 'limit']) {
+    const tr = transcript(t);
+    const { session: s, runtime: r, api } = tr;
+    s.turnCount = r.turn = 1;
+    r.running = true;
+    r.lastItems = [];
+    const entries = [
+      { content: 'Запустить чтение', status: 'completed' },
+      { content: 'Дождаться отчётов', status: 'in_progress' },
+      { content: 'Показать два вывода', status: 'pending' },
+    ];
+    tr.emit({ type: 'plan', entries });
+    const q = api.openQuestion(s.id, 'Ждать оба отчёта?', []);
+    const team = s.orchestrationPlan = { owner: s.id, id: 'team', revision: 2, settledAt: Date.now(),
+      nodes: ['a', 'b'].map(id => ({ id, state: 'accepted' })) };
+    tr.hooks.takeAnswer = () => true;
+    api.answerQuestion(s.id, { questionId: q.id, expectedTurn: 1, answer: mode === 'clarification'
+      ? 'Уточни, какой отчёт не получен.' : 'Заверши по двум отчётам, подведи итоги.' });
+    assert.equal(s.planProgress.needsReview, true);
+    if (mode === 'unconfirmed answer') q.question.answerDelivery = 'unknown_delivery';
+    if (mode === 'open card') api.openQuestion(s.id, 'Какой проект выбрать?', []);
+    if (mode === 'unknown') team.nodes[1].unknown = true;
+    if (mode === 'failed check') team.nodes[0].mcpRequirements = [{ verdict: 'failed' }];
+    if (mode === 'unsettled') team.settledAt = null;
+    if (mode === 'updated') tr.emit({ type: 'plan', entries: entries.map(step => ({ ...step, status: 'completed' })) });
+    if (mode.includes('summary') || mode === 'new request') {
+      s.turnCount = r.turn = 2;
+      r.lastItems = [mode === 'new request' ? { from: 'user', text: 'Уточни срок' }
+        : { from: 'harness', report: true, clientMessageId: 'plan-summary-team-' + (mode === 'summary' ? 2 : 1) }];
+    }
+    tr.emit({ type: 'text', text: mode === 'new question' ? 'Нужны подробности?' :
+      mode === 'decision' ? 'Жду вашего подтверждения.' : 'Итоги по обоим отчётам.', delta: true });
+    tr.emit({ type: 'result', deliveryCompleted: true, turnLimit: mode === 'limit' });
+    const eligible = mode === 'answer' || mode === 'summary' || mode === 'partial';
+    assert.equal(s.queue.length, eligible ? 1 : 0, mode);
+    assert.deepEqual(s.planOpen, mode === 'updated' ? [] : entries.slice(1).map(entry => entry.content), mode);
+    if (!eligible) continue;
+    const reminder = s.queue.shift();
+    assert.equal(reminder.followThrough.review, true);
+    assert.match(reminder.text, /todo_write/);
+    assert.doesNotMatch(reminder.text, /Запустить чтение|Дождаться отчётов|Показать два вывода/);
+    tr.begin();
+    r.closedEarly = false;
+    s.turnClosing = false;
+    s.turnCount = r.turn;
+    r.lastItems = [reminder];
+    if (mode === 'summary') tr.emit({ type: 'plan', entries: entries.map(step => ({ ...step, status: 'completed' })) });
+    if (mode === 'partial') tr.emit({ type: 'plan', entries: entries.map((step, i) => i === 1 ? { ...step, status: 'completed' } : step) });
+    tr.emit({ type: 'text', text: 'Сверил.', delta: true });
+    tr.emit({ type: 'result', deliveryCompleted: true });
+    assert.equal(s.queue.length, 0);
+    assert.equal(!!s.planProgress.needsReview, mode === 'answer');
+    assert.equal(s.incompleteReason, { answer: 'plan_review', partial: 'plan_incomplete' }[mode]);
+    assert.equal(s.planOpen.length, { answer: 2, partial: 1, summary: 0 }[mode]);
+  }
+});
+
 test('a clean ACP answer can leave personal steps open without replaying the follow-up', t => {
   for (const mode of ['answer', 'tool failure', 'limit', 'error', 'no answer', 'missing report']) {
     const tr = transcript(t);
@@ -401,6 +460,51 @@ test('identity metadata alone cannot wake a chat or postpone the idle deadline',
   tr.idleUpdate(update);
   assert.equal(tr.runtime.selfTimer, timer);
   assert.equal(tr.tools()[0].mcpIdentityConflict, true);
+});
+
+test('only the confirmed plan lookup in the same owner, revision and attempts links the earlier refusal', t => {
+  const refusal = fs.readFileSync(new URL('./fixtures/gigacode.deferred-plan.txt', import.meta.url), 'utf8').trim();
+  for (const mode of ['confirmed', 'no bridge', 'other owner', 'other plan', 'other attempt', 'new revision',
+    'new attempt', 'new lease', 'unknown', 'conflict', 'late failure', 'unconfirmed', 'tool error', 'unrelated', 'other chat']) {
+    const tr = transcript(t, { launcher: 'gigacode', transport: 'acp' });
+    const { session: s, runtime: r, api } = tr;
+    const node = { id: 'one', attemptId: 'original', attemptRevision: 1, sessionId: 'worker', state: 'accepted' };
+    const plan = { id: 'plan', owner: s.id, revision: 1, settledAt: 123, nodes: [node] };
+    tr.db.orchestrationPlans = { plan };
+    s.orchestrationPlan = { ...plan };
+    tr.hooks.workspaceToolAllowed = (_, name) => name === 'plan_status';
+    tr.push(call('bridge', { title: 'ToolCall', kind: 'other', rawInput: {}, _meta: { toolName: 'tool_call', provenance: 'builtin' } }));
+    tr.push(change('bridge', { status: 'failed', content: [{ type: 'text', text: refusal }] }));
+    const refused = tr.messages().find(m => m.tool?.id === 'bridge');
+    const planLookup = r.cur.deferredPlan;
+    tr.begin();
+    s.turnCount = r.turn;
+    s.mcpLease = { id: 'lease', expiresAt: Date.now() + 60000 };
+    Object.assign(r, { running: true, mcpActive: true, lastItems: [{ from: 'harness',
+      afterRefusal: { sessionId: s.externalSessionId, planLookup } }] });
+    const toolName = 'mcp__harness__plan_status';
+    tr.push(call('read', { title: toolName, kind: 'other', rawInput: {}, _meta: { toolName, provenance: 'mcp', serverId: 'harness' } }));
+    if (mode !== 'no bridge') api.reserveSteerReply(s.id, 'plan_status', {}, true);
+    if (mode === 'new lease') s.mcpLease.id = 'replacement';
+    const receipt = structuredClone({ ...plan, hasPlan: true });
+    if (mode === 'other owner') receipt.owner = 'other';
+    if (mode === 'other plan') receipt.id = 'unrelated';
+    if (mode === 'other attempt') receipt.nodes[0].attemptId = 'previous';
+    if (mode === 'unknown') receipt.nodes[0].unknown = true;
+    if (mode === 'tool error') receipt.error = 'denied';
+    tr.push(change('read', { status: 'completed', content: [{ type: 'text', text: JSON.stringify(receipt) }],
+      ...(mode === 'conflict' && { _meta: { serverId: 'other' } }),
+      ...(mode === 'unconfirmed' && { rawOutput: { execution: 'unknown' } }) }));
+    if (mode === 'late failure') tr.push(change('read', { status: 'failed', rawOutput: 'late' }));
+    if (mode === 'new revision') plan.revision = s.orchestrationPlan.revision = 2;
+    if (mode === 'new attempt') node.attemptId = 'next';
+    if (mode === 'unrelated') r.lastItems = [{ from: 'user' }];
+    if (mode === 'other chat') refused.sessionId = 'other';
+    api.finishTurn(s, { turn: r.turn, eventCount: 2, stderrTail: '', promptSent: true, sawResult: true,
+      stopReason: 'end_turn', sessionId: s.externalSessionId });
+    assert.equal(tr.tools()[1].planLookupFor, mode === 'confirmed' ? refused.id : undefined, mode);
+    assert.equal(refused.tool.status, 'error');
+  }
 });
 
 test('a wrapper title cannot suppress a failed call or override an earlier foreign server', t => {

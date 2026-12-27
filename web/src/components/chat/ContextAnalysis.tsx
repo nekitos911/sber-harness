@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from '../../api'
 import { getState, useStore, useThrottledStore } from '../../store'
 import { contextBlocked, contextBusy, contextPresentation, estimateChatContext, profileBusy, type ContextRow } from '../../lib/chatContextEstimate'
+import { useNow } from '../../lib/useNow'
+import { usagePercent } from './contextRingUsage'
 import { RefreshCw, Search, X } from 'lucide-react'
 import { Button } from '../ui'
 import '../model-context.css'
@@ -20,7 +22,6 @@ interface Report {
 
 const savedReportTimeoutMs = 3000
 const num = new Intl.NumberFormat('ru-RU')
-const percent = new Intl.NumberFormat('ru-RU', { style: 'percent', maximumFractionDigits: 1 })
 const sorted = (rows: ContextRow[]) => [...rows].sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
 
 const colors = ['#9d90be', '#739bbb', '#c39d64', '#76aa97', '#bb8d9f', '#91a5a9']
@@ -59,7 +60,7 @@ function Category({ row, total, searching, color, approximate }: { color?: strin
     {color && <span className="ctx-key" style={{ backgroundColor: color }} aria-hidden />}
     <span className="ctx-category-name" title={row.label}>{labelOf(row.label)}</span>
     <span className="num">{approximate && '≈ '}{row.display ?? num.format(row.tokens)}</span>
-    {total != null && total > 0 && <span className="ctx-share num">{percent.format(row.tokens / total)}</span>}
+    {total != null && total > 0 && <span className="ctx-share num">{usagePercent(100 * row.tokens / total)}</span>}
   </>
   if (!hasChildren) return <li className="ctx-category"><div>{header}</div></li>
   return <li className="ctx-category">
@@ -101,7 +102,7 @@ export function ContextAnalysis({ sessionId, model, running, profileRunning, blo
   const [query, setQuery] = useState('')
   const request = useRef<AbortController | null>(null)
   const url = '/sessions/' + encodeURIComponent(sessionId) + '/context'
-  const { local, stale } = contextPresentation(report, liveAt, running)
+  const { local, stale } = contextPresentation(report, liveAt, running, Math.max(useNow(), Date.now()))
   // A separate CLI process can only estimate the startup cost. It cannot update a live chat snapshot.
   const supportsRefresh = canReport && !!model && !!report?.model && (stale || report.scope !== 'active' || !report.items.length)
   const refreshBlock = profileRunning ? 'Профиль занят. Дождитесь завершения активного хода.'
@@ -157,8 +158,10 @@ export function ContextAnalysis({ sessionId, model, running, profileRunning, blo
   }, [url, model, onRefreshing])
 
   const rows = sorted(report?.items ?? [])
-  const total = stale ? report?.effective ?? report?.nominal ?? null : limit ?? report?.nominal ?? null
   const estimate = report?.scope === 'estimate'
+  // A helper's categories describe its own process. Never divide them by this chat's compaction threshold.
+  const total = stale ? null : estimate ? report.effective ?? report.nominal : limit ?? report?.nominal ?? null
+  const denominator = estimate && report.effective ? 'Эффективное окно' : estimate || !limit ? 'Полное окно' : basis
   const source = report?.source === 'cli-helper' ? 'Оценка CLI в отдельной сессии' :
     report?.source === 'cli-session' ? estimate ? 'Оценка CLI при запуске' : 'Снимок чата' : 'Каталог модели'
   const filter = local ? '' : query.trim().toLocaleLowerCase()
@@ -171,20 +174,23 @@ export function ContextAnalysis({ sessionId, model, running, profileRunning, blo
     {total != null && total > 0 && <UsageGrid rows={rows} total={total} used={amount} />}
     {!local && search && <input className="input" type="search" autoFocus aria-label="Поиск по разбивке контекста" placeholder="Инструмент, навык или файл" value={query} onChange={e => setQuery(e.target.value)} />}
     {filtered.length ? <ul className="ctx-categories">{filtered.map((row, i) => <Category key={row.label + i}
-      row={row} color={colors[rows.findIndex(r => r.label === row.label) % colors.length]} total={total} searching={!!filter} />)}</ul> : <p role="status">Совпадений нет.</p>}
+      row={row} color={colors[rows.findIndex(r => r.label === row.label) % colors.length]} total={total} searching={!!filter} approximate={estimate} />)}</ul> : <p role="status">Совпадений нет.</p>}
   </>
   const caption = <>{stale ? estimate ? 'Прошлая оценка CLI' : 'Прошлый снимок CLI' : source}
     {report?.at ? ' · ' + new Date(report.at).toLocaleTimeString('ru-RU') : ''}{report?.partial && ' · неполные данные'}</>
   return <section className="ctx-analysis" aria-busy={busy}>
-    <div className="ctx-analysis-head">
-      <strong>{local ? 'Локальная оценка переписки' : 'Расход по категориям'}</strong>
+    {local && <details className="ctx-cached">
+      <summary>Оценка текста переписки</summary>
+      <LocalContext sessionId={sessionId} compressedThrough={compressedThrough} />
+    </details>}
+    {(!local || supportsRefresh && !error) && <div className="ctx-analysis-head">
+      <strong>{local || estimate ? 'Начальный контекст CLI' : 'Расход по категориям'}</strong>
       {!local && <button className="icon-btn icon-btn-sm" type="button" aria-label="Поиск по категориям"
         aria-expanded={search} onClick={() => { setSearch(!search); setQuery('') }}>{search ? <X /> : <Search />}</button>}
       {supportsRefresh && !error && <Button size="sm" icon={<RefreshCw />} busy={busy} disabled={!canRefresh}
         tip="Оценить начальный контекст в отдельном процессе CLI без сообщения в чат"
         onClick={() => void load(true)}>Обновить оценку</Button>}
-    </div>
-    {local && <LocalContext sessionId={sessionId} compressedThrough={compressedThrough} />}
+    </div>}
     {supportsRefresh && !error && refreshBlock && <small className="muted">{refreshBlock}</small>}
     {error && <div className="ctx-window-action">
       <small className="muted" role="status">{error}</small>
@@ -194,7 +200,7 @@ export function ContextAnalysis({ sessionId, model, running, profileRunning, blo
       : <><small className="muted">{caption}</small>{breakdown}</>}
     {report && !stale && (rows.length > 0 || report.effective != null || report.reserve != null || limits.some(([, n]) => n != null)) && <details className="ctx-thresholds">
       <summary>Пороги и резерв</summary>
-      {!!rows.length && !!total && <p className="muted">{limit ? basis : 'Полное окно'} · одна ячейка ≈ 1% ({num.format(Math.round(total / 100))} токенов)</p>}
+      {!!rows.length && !!total && <p className="muted">{denominator} · одна ячейка ≈ 1% ({num.format(Math.round(total / 100))} токенов)</p>}
       <dl className="ctx-rows">{([
       [estimate ? 'Занято по оценке CLI' : 'Занято', amount, null],
       ['Эффективное окно', report?.effective, report?.displays?.effective],

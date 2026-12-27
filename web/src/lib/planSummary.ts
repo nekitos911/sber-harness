@@ -1,4 +1,4 @@
-import type { Session, SessionPlan } from '../types'
+import type { Message, Session, SessionPlan } from '../types'
 import { groupPlanNodes } from './planProgress.ts'
 import { incompleteState, isSettledTeamPlan, sessionVisualState } from './sessionState.ts'
 import { plural } from './format.ts'
@@ -16,8 +16,36 @@ export function openPlanItems(entries?: string[]) {
 
 type NativeStatus = NonNullable<Session['planProgress']>['steps'][number]['status'] | 'open'
 
+function requestsClarification(text: string) {
+  return text.trimEnd().endsWith('?') ||
+    /(?:^|[.!?\n]\s*)(?:пожалуйста,?\s+)?(?:уточни(?:те)?|подтверди(?:те)?|(?:жду|ожидаю) (?:(?:вашего|твоего) )?(?:уточнения|подтверждения|решения|ответа))(?!\p{L})/iu.test(text)
+}
+
+// Older sessions have no reconciliation turn. Preserve the recorded steps,
+// but put the accepted team result first if the lead replied after the answer.
+function repliedAfterTeam(owner: Session, team: SessionPlan, messages: Message[]) {
+  const { planProgress: plan, lastAcpTurn: acp, turnCount } = owner
+  if (!plan?.needsReview || plan.legacy || !team.settledAt || plan.updatedAt > team.settledAt ||
+      team.owner !== owner.id || owner.parentId || owner.plan || owner.status !== 'idle' || owner.queued ||
+      owner.waitingFor || owner.openQuestionCount || owner.deferredQuestionCount || owner.turnClosing || owner.stopping ||
+      owner.executionQueued || owner.startWait || owner.interrupted || owner.acpRecovery || owner.startBlocked || owner.errorKind ||
+      owner.incompleteTurn === turnCount && owner.incompleteReason !== 'plan_review' ||
+      !acp || acp.turn !== turnCount || acp.stopReason !== 'end_turn' || acp.httpStatus ||
+      team.nodes.some(n => n.recovery || n.mcpRequirements?.some(f => f.verdict === 'failed') ||
+        n.integrationOutcome?.kind === 'checks_failed' || n.integrationOutcome?.kind === 'text_conflict')) return false
+  const reply = messages.findLast(m => m.turn === turnCount && m.kind !== 'system' && m.kind !== 'thought')
+  if (reply?.kind !== 'assistant' || !reply.text.trim() || requestsClarification(reply.text) || reply.at < team.settledAt ||
+      messages.some(m => m.turn === turnCount && m.kind === 'error')) return false
+  const answer = messages.findLast(m => m.kind === 'user' && m.from === 'user')
+  if (!answer?.answerTo || answer.agentMessage || answer.at > reply.at || answer.at < plan.updatedAt) return false
+  const question = messages.find(m => m.kind === 'question' && m.id === answer.answerTo && m.at >= plan.updatedAt)?.question
+  return !!question?.answered && question.answeredBy === 'user' && !question.originSessionId && question.source !== 'routing' &&
+    question.resolved !== 'skipped' && (!question.answerDelivery || question.answerDelivery === 'completed') &&
+    !requestsClarification(question.answer ?? answer.text)
+}
+
 /** Counts come from one snapshot. The legacy remainder is neither a denominator nor a list of active steps. */
-export function nativePlan(owner: Session | undefined, connected: boolean) {
+export function nativePlan(owner: Session | undefined, connected: boolean, messages: Message[] = []) {
   const plan = owner?.planProgress
   const full = plan && !plan.legacy
   const live = connected && !plan?.needsReview && owner?.status === 'running' && !owner.turnClosing &&
@@ -32,17 +60,19 @@ export function nativePlan(owner: Session | undefined, connected: boolean) {
   if (!remaining) return null
   const active = items.filter(item => item.status === 'in_progress')
   const team = owner?.orchestrationPlan
-  const alongsideTeam = !!team && isSettledTeamPlan(team) && team.nodes.every(n => n.state === 'accepted') &&
-    incompleteState(sessionVisualState(owner))
+  const accepted = !!team && isSettledTeamPlan(team) && team.nodes.every(n => n.state === 'accepted')
+  const historical = accepted && connected && repliedAfterTeam(owner, team, messages)
+  const alongsideTeam = accepted && (historical || incompleteState(sessionVisualState(owner)))
   const count = full && !alongsideTeam ? `${completed} из ${items.length}` : `Осталось ${remaining}`
   const review = full && plan.needsReview
   const previous = review && owner?.incompleteReason === 'plan_review' && owner.incompleteTurn === owner.turnCount
   return {
-    items, remaining, alongsideTeam, count: previous ? count : review ? 'Нужна сверка' : count,
-    progress: review ? `Было готово ${count}` : full && !alongsideTeam ? `Готово ${count}` : count,
+    items, remaining, alongsideTeam, historical, count: historical ? 'Нет обновления' : previous ? count : review ? 'Нужна сверка' : count,
+    progress: historical ? 'Последние отметки' : review && !alongsideTeam ? `Было готово ${count}` : full && !alongsideTeam ? `Готово ${count}` : count,
     current: active.length === 1 ? active[0].text : undefined,
     revision: full && plan.revision > 1 ? plan.revision : undefined,
-    notice: plan?.needsReview ? 'План ещё не обновлён после уточнения' : !connected ? 'Нет связи' : '',
+    notice: historical ? `После ответа GigaCode не обновил план. Без подтверждения ${remaining} ${plural(remaining, 'шаг', 'шага', 'шагов')}.`
+      : plan?.needsReview ? 'План ещё не обновлён после уточнения' : !connected ? 'Нет связи' : '',
   }
 }
 

@@ -1458,6 +1458,56 @@ export function gigaMissingToolName(tool, output) {
     String(output ?? '').trim() === "[tool_call bridge refused] params must have required property 'name'";
 }
 
+const PLAN_TOOL = 'mcp__harness__plan_status';
+export const GIGA_PLAN_SEARCH = `tool_search(query="select:${PLAN_TOOL}")`;
+const PLAN_REFUSAL = `[tool_call bridge refused] Deferred tool "${PLAN_TOOL}" is not registered in this session. Run tool_search again to inspect the available tools.`;
+
+export function gigaDeferredPlanError(output) {
+  return typeof output === 'string' && output.trim() === PLAN_REFUSAL;
+}
+
+// A diagnostic can still be useful after a write. Only a separate, complete
+// ACP trace of discovery followed by a local refusal permits a correction.
+export function gigaDeferredPlanRefusal(tool, event, announcement) {
+  const start = updateIdentity.get(announcement);
+  const end = updateIdentity.get(event);
+  return !tool.mcpCall && !tool.mcpIdentityConflict && !tool.execution && !event.resultBlocks &&
+    ['tool', 'tool_call', 'ToolCall', PLAN_TOOL].includes(tool.name) &&
+    (!start || start.toolName === 'tool_call' && start.provenance === 'builtin' && start.serverId === undefined) &&
+    !end?.serverId && (!end?.toolName || end.toolName === 'tool_call') && (!end?.provenance || end.provenance === 'builtin') &&
+    gigaDeferredPlanError(event.rawBridgeError ?? event.output);
+}
+
+// Keep only the active ID. Any other operation, permission, overlapping call,
+// contradictory or late frame permanently disqualifies this prompt.
+export function gigaPlanDiscovery() {
+  let active, name, done = false;
+  return update => {
+    if (done) return null;
+    done = true;
+    const { toolCallId: id, sessionUpdate, status, _meta: meta, rawInput, rawOutput } = update ?? {};
+    if (typeof id !== 'string' || !id || meta?.serverId !== undefined ||
+        meta?.provenance !== undefined && meta.provenance !== 'builtin') return null;
+    if (sessionUpdate === 'tool_call') {
+      if (active || meta?.provenance !== 'builtin' || !['tool_call', 'tool_search'].includes(meta.toolName)) return null;
+      active = id;
+      name = meta.toolName;
+    } else if (sessionUpdate !== 'tool_call_update' || active !== id ||
+        meta?.toolName !== undefined && meta.toolName !== name) return null;
+    if (name === 'tool_call') {
+      if (!isEmptyInput(rawInput) && !(rawInput.name === PLAN_TOOL && isEmptyInput(rawInput.arguments) &&
+          Object.keys(rawInput).every(key => key === 'name' || key === 'arguments'))) return null;
+      if (status === 'failed') return rawOutput == null || gigaDeferredPlanError(rawOutput) ? id : null;
+      if (rawOutput != null || update.content?.length) return null;
+    }
+    if (name === 'tool_search' && rawOutput != null && typeof rawOutput !== 'string') return null;
+    if (name === 'tool_search' && status === 'completed') active = null;
+    else if (status !== 'pending' && status !== 'in_progress') return null;
+    done = false;
+    return null;
+  };
+}
+
 // GigaCode can reject the arguments locally, without including their names.
 // Only the exact workspace tool error is eligible for a correction prompt.
 export function gigaWorkspaceArgsRejected(tool, output) {
@@ -1848,7 +1898,7 @@ const gigacodeLauncher = () => {
     // an outside env may carry the agent's store of the harness itself (a test run, an agent terminal): the launcher's
     // own choice has to win over that leftover
     // its MCP tools are deferred: a call by a guessed name («harness_worker_done») is refused until tool_search registers them
-    toolsHint: 'Инструменты harness здесь отложенные: перед первым вызовом найди их через tool_search по слову «harness»; точные имена — mcp__harness__worker_done, mcp__harness__ask, mcp__harness__agent, mcp__harness__send_message.', commandHint,
+    toolsHint: `Инструменты harness отложены. Перед первым вызовом найди нужную схему через tool_search. Для plan_status используй ${GIGA_PLAN_SEARCH}. Вызывай только найденные инструменты. Точные имена других инструментов: mcp__harness__worker_done, mcp__harness__ask, mcp__harness__agent, mcp__harness__send_message.`, commandHint,
     peerReplyTool: 'mcp__harness__send_message',
     commandsHome: '.gigacode',
   }, (cfg) => resolveGigacode(cfg));

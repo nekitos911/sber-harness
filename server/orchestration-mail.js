@@ -58,6 +58,17 @@ export function createAgentMail({
   const recentMail = new Map();
   const replyTimers = new Map();
 
+  function mailConflict(reason, hint) {
+    throw Object.assign(new Error(hint), { status: 409, details: {
+      code: 'STATE_CONFLICT', tool: 'send_message', execution: 'not_executed', reason, retry: 'no', hint,
+    } });
+  }
+
+  function pendingQuestion(wait) {
+    return { requestId: wait.requestId, state: 'awaiting_reply', deadlineAt: wait.deadlineAt,
+      next: 'Вопрос уже передан Harness. Не повторяй его и не опрашивай коллегу. Если независимых дел нет, закончи ход без worker_done. Ответ продолжит эту попытку.' };
+  }
+
   function peerWait(s) {
     const wait = s?.peerWait;
     if (!wait || s.plan?.attemptId !== wait.attemptId || s.report || mailClosed(s)) return;
@@ -735,7 +746,7 @@ export function createAgentMail({
       if (a.expected_turn != null && (!c || a.to.startsWith('@') || ['user', 'parent', 'affected'].includes(a.to) ||
           !['info', 'requirements_clarification'].includes(subtype))) fail(400, 'Для expected_turn укажите исполнителя и тип info или requirements_clarification.');
       const record = (result, key) => {
-        if (c && result.accepted) {
+        if (c && result.accepted && !result.duplicate) {
           const targets = result.targets ? result.targets.filter(t => t.accepted || t.receipt).map(t => t.target) : [result.target];
           if (targets.length) {
             const id = mailId('outgoing', c.id, key).replace(/^agent-/, 'm_');
@@ -794,15 +805,18 @@ export function createAgentMail({
         if (subtype !== 'info' && !relatedMail(c, target)) fail(403, 'Служебное сообщение должно относиться к общей работе');
         const id = idFor(target.id);
         const previous = sessions.readDelivery(target.id, id);
+        const current = peerWait(c);
         if (previous) {
           if (!sessions.readDelivery(target.id, id, routeKey)) fail(409, 'client_op_id уже занят другим сообщением');
           return { accepted: true, target: target.id, receipt: previous.receipt, queued: previous.queued,
-            ...(peerWait(c)?.requestId === id && (a.expect_reply || subtype === 'read_request') && { requestId: id }) };
+            ...(current?.requestId === id && (a.expect_reply || subtype === 'read_request') && { requestId: id }),
+            ...(a.expect_reply && current?.requestId === id && !replyBlocker(current) &&
+              { duplicate: true, ...pendingQuestion(current) }) };
         }
         if (a.expected_turn != null && (c.id !== target.parentId || target.role !== 'worker' || !sharesActivity(target) ||
             target.turnCount !== a.expected_turn || target.status !== 'running' || target.turnClosing || target.report ||
             target.interrupted || target.acpRecovery || a.plan_revision !== recipient?.plan.revision)) {
-          fail(409, 'Поручение изменилось. Вызови plan_status и возьми clarification нужного узла целиком, добавив только body. Если clarification нет, не повторяй сообщение.');
+          mailConflict('stale_turn', 'Ход исполнителя изменился. Уточнение не отправлено. Сверь plan_status. Не повторяй прежнее уточнение.');
         }
         const retask = !group && c?.id === target.parentId && target.report && !target.plan && !nativeWork(target) && target.role !== 'reviewer';
         const chat = c && canConverse(target, recipient);
@@ -811,7 +825,6 @@ export function createAgentMail({
         if (retask && target.askedParent && target.report.handoff?.scope === reportScope(target, c) && !reportToAsker(target)) {
           fail(409, 'Сначала нужна квитанция сохранённого итога исполнителя');
         }
-        if (c && target.queue?.filter((item) => item.from === sender && item.agentMessage?.kind === 'message').length >= 12) fail(429, 'Очередь сообщений адресату заполнена');
         const direct = !group && !chat && member && recipient?.node?.state === 'running' &&
           (a.expected_turn == null || subtype !== 'info');
         const peers = direct && member.node?.state === 'running';
@@ -822,8 +835,18 @@ export function createAgentMail({
           (!pending.required || a.reply_to === pending.requestId);
         if (a.reply_to != null && (!answering || a.reply_to !== pending.requestId)) fail(409, 'Запрос коллеги уже закрыт или принадлежит другой попытке');
         if (a.expect_reply && !peers) fail(409, 'Для ожидания нужен активный коллега из текущего плана');
-        const current = peers && peerWait(c);
-        if (question && current?.required) fail(409, 'Сначала дождитесь ответа на предыдущий вопрос');
+        if (question && current?.required) {
+          // A separate model call can carry a fresh operation ID for the same still-open question.
+          const samePeer = a.expect_reply && current.peerId === target.id &&
+            current.peerAttemptId === recipient.node.attemptId && !replyBlocker(current);
+          const saved = samePeer && sessions.readDelivery(target.id, current.requestId, routeKey);
+          if (saved && !['not_received', 'cancelled', 'unknown_delivery'].includes(saved.receipt.state)) {
+            return { accepted: true, target: target.id, receipt: saved.receipt, queued: saved.queued,
+              duplicate: true, ...pendingQuestion(current) };
+          }
+          mailConflict('peer_reply_pending', 'Сначала дождитесь ответа на предыдущий вопрос. Заверши ход без повторной отправки и без worker_done.');
+        }
+        if (c && target.queue?.filter((item) => item.from === sender && item.agentMessage?.kind === 'message').length >= 12) fail(429, 'Очередь сообщений адресату заполнена');
         if (c) countMail(sender);
         const meta = direct ? { ...metadata, direct: true, ...(question && { requestId: id }),
           ...(answering && { replyTo: pending.requestId }) } : metadata;
@@ -848,7 +871,8 @@ export function createAgentMail({
         if (retask) sessions.update(target.id, { report: null, askedParent: true, ...freshMcpAttempt(target) });
         if (metadata?.priority === 'important' && target.awaitedBy === c?.id) releaseCall(c, target.id);
         return { accepted: true, target: target.id, receipt: result.receipt, queued: result.queued,
-          ...(question && { requestId: id, next: 'Заверши независимые действия. Пока ждёшь ответ, закончи ход без worker_done и без опроса.' }) };
+          ...(question && (a.expect_reply ? pendingQuestion(c.peerWait) :
+            { requestId: id, next: 'Заверши независимые действия. Пока ждёшь ответ, закончи ход без worker_done и без опроса.' })) };
       };
       if (a.to.startsWith('@')) {
         if (c?.plan || c?.role === 'reviewer' || c?.readOnly && !member) fail(403, 'групповые сообщения запрещены в этой роли');

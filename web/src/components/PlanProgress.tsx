@@ -138,8 +138,11 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
     const meta = st.transcripts[owner.id]
     return meta?.first ?? (!meta?.before && !meta?.offset ? firstTask(st.messages[owner.id] ?? []) : null)
   })
-  const groups = useMemo(() => plan ? groupPlanNodes(plan, sessions, waits, connected) : [], [plan, sessions, waits, connected])
-  const native = useMemo(() => nativePlan(owner, connected), [owner, connected])
+  // The server expires peer waits. Also recheck the deadline when reopening the plan.
+  const groups = useMemo(() => plan ? groupPlanNodes(plan, sessions, waits, connected) : [], [plan, sessions, waits, connected, open])
+  const history = useStore(st => owner?.planProgress?.needsReview && owner.status === 'idle' && plan?.settledAt
+    ? st.messages[owner.id] : undefined)
+  const native = useMemo(() => nativePlan(owner, connected, history), [owner, connected, history])
   const team = groups.length > 0
   const settled = !!plan && isSettledTeamPlan(plan)
   const primaryTeam = team && (!settled || !native || native.alongsideTeam)
@@ -158,11 +161,11 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
   const alert = settled ? undefined
     : alerts.includes('error') ? 'error' : alerts.includes('ask') ? 'ask' : alerts.includes('unknown') ? 'unknown' : undefined
   const Icon = alert === 'error' ? TriangleAlert : alert === 'ask' ? MessageCircle : alert === 'unknown' ? Clock : primaryTeam ? ListTree : ListChecks
-  const teamLabel = settled ? 'Прошлый план команды' : 'План команды'
+  const teamLabel = settled && !native?.historical ? 'Прошлый план команды' : 'План команды'
   const label = primaryTeam ? teamLabel : 'План GigaCode'
   const pastCaption = groups.some(group => group.key === 'failed') || findings ? 'Прошлый план с ошибками'
     : native?.alongsideTeam ? 'Команда · ' + summary.progress : 'Прошлый план'
-  const preview = [status, current].filter(Boolean).join(' · ')
+  const preview = [status, current, native?.historical && native.notice].filter(Boolean).join(' · ')
   const goal = team && live && open ? safeToolText(task || (request && taskText(splitAttachments(request.displayText || request.text).text)) || owner?.title || '') : ''
   const goalHeadline = planHeadline(plainInline(goal))
   const displayGoal = displayPlanText(goalHeadline)
@@ -204,7 +207,7 @@ export function PlanProgress({ plan, owner, live = false }: { plan?: SessionPlan
       aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}
       tip={open ? undefined : preview || undefined}>
       <Icon aria-hidden /><span>{native?.alongsideTeam && plan && !findings
-        ? `Команда ${accepted}/${plan.nodes.length} · У ведущего осталось ${native.remaining}`
+        ? `Команда ${accepted}/${plan.nodes.length} · ` + (native.historical ? 'Личный план устарел' : `У ведущего осталось ${native.remaining}`)
         : primaryTeam && settled ? pastCaption : 'План'}</span>
       {!(primaryTeam && settled) && <span className="plan-count num">{primaryTeam && plan ? `${accepted} из ${plan.nodes.length}` : native?.count}</span>}
       <ChevronUp aria-hidden className="chat-activity-chevron" />

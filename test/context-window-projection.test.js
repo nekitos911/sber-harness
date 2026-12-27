@@ -65,3 +65,89 @@ test('a confirmed window survives an unambiguous catalogue spelling change on th
   assert.equal(changed.contextWindow.source, 'catalogue-label');
   assert.equal(changed.contextGauge.limit, null);
 });
+
+function measuredChat() {
+  const agent = 'fixture';
+  const cliModel = 'Sample-7';
+  const config = { agents: { fixture: { launcher: 'mock', contextCommand: '/context' } } };
+  const chat = { id: 's', agent, cliModel, turnCount: 1, status: 'idle' };
+  const store = { db: { agentMeta: {}, sessions: [chat] }, save() {} };
+  const catalog = createModelCatalog({ config, store });
+  const context = createSessionContext({ config, store, catalog, followupScope: () => 'fixture' });
+  const profile = catalog.windowProfile(agent);
+  const step = tokens => {
+    chat.context = { model: cliModel, profile, tokens, at: Date.now(), turn: 1, stepMeasured: true };
+  };
+  const window = () => catalog.rememberWindow(agent, cliModel, { limit: 100000, precision: 'exact' }, profile);
+  return { chat, context, step, window };
+}
+
+test('после перевода часов назад замер будущего окна, разбивки или шага не управляет сжатием', t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { chat, context, step, window } = measuredChat();
+  context.prepareMeasurement(chat, true, '/context').accept('Model: Sample-7\nContext window: 100000\nEffective window: 90000\nUsed: 19000');
+  assert.equal(context.contextReport(chat, true).gauge.used, 19000);
+  now -= 2000;
+  const report = context.contextReport(chat, true);
+  assert.equal(report.stale, true);
+  assert.equal(report.gauge.used, null);
+  step(90000);
+  assert.equal(context.contextView(chat).contextWindow.stale, true);
+  assert.equal(context.compactionContext(chat, true).high, false);
+  window();
+  assert.equal(context.compactionContext(chat, true).high, true);
+  now += 1000;
+  step(90000);
+  now -= 1000;
+  assert.equal(context.contextView(chat).contextMatchesWindow, false);
+  assert.equal(context.compactionContext(chat, true).high, false);
+});
+
+test('новое номинальное окно не делает будущую политику сжатия актуальной', t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { chat, context, step, window } = measuredChat();
+  const text = 'Model: Sample-7\nContext window: 100000\nEffective window: 50000\nAuto-compaction: off';
+  context.captureNativeContext(chat, {
+    turn: 1, lastItems: [{ from: 'user', text: '/context' }], cur: { assistant: { text } },
+  }, { sawResult: true });
+  now -= 2000;
+  window();
+  step(60000);
+  const view = context.contextView(chat);
+  assert.equal(view.contextLimit, 100000);
+  assert.equal(view.contextGauge.limit, null);
+  assert.equal(context.compactionContext(chat, true).high, false);
+  now += 2000;
+  assert.equal(context.compactionContext(chat, true).high, true);
+});
+
+test('нечисловой или неполный счётчик шага не разрешает сжатие', () => {
+  const { chat, context, step, window } = measuredChat();
+  window();
+  for (const tokens of ['90000', -1, 90000.5, Number.MAX_SAFE_INTEGER + 1, null]) {
+    step(tokens);
+    assert.equal(context.contextView(chat).contextMatchesWindow, false);
+    assert.equal(context.compactionContext(chat, true).high, false);
+  }
+});
+
+test('порог помощника виден в кольце и защищает от двойного сжатия, но не запускает раннее сохранение', () => {
+  const { chat, context, step, window } = measuredChat();
+  window();
+  step(60000);
+  const text = 'Model: Sample-7\nContext window: 100000\nEffective window: 90000\nAuto threshold: 75000';
+  context.prepareMeasurement(chat, true, '/context').accept(text);
+  assert.equal(context.contextView(chat).contextGauge.limit, 75000);
+  assert.equal(context.compactionContext(chat, true).checkpoint, false);
+  step(90000);
+  const guard = context.compactionContext(chat, true);
+  assert.equal(guard.high && !guard.nativeAuto, false);
+  step(60000);
+  context.captureNativeContext(chat, {
+    turn: 2, lastItems: [{ from: 'user', text: '/context' }], cur: { assistant: { text } },
+  }, { sawResult: true });
+  assert.equal(context.compactionContext(chat, true).checkpoint, true);
+  assert.equal(context.compactionContext(chat, true).nativeAuto, true);
+});

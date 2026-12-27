@@ -1,16 +1,18 @@
 import { StopCommand } from './StopActivity'
 import { shellResultNotice } from '../../../../server/command-tools.js'
 import { commandPreview } from '../../lib/commandPreview'
+import { stepDiagnostic } from '../../lib/toolDiagnostics'
 import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
+import { sentMail } from './mailView'
 import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
 import { basename, fullTime } from '../../lib/format'
-import { backgroundStatus, harnessActionLabel, harnessMethod, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, toolKind, toolStatus, webQuery } from '../../lib/toolRun'
-import { emptyInput, mailDestination, summarizeInput } from '../../lib/toolcall'
+import { backgroundStatus, harnessActionLabel, harnessMethod, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, skillKind, skillName, toolKind, toolResolution, toolStatus, webQuery, type ToolStepMessage } from '../../lib/toolRun'
+import { emptyInput, summarizeInput } from '../../lib/toolcall'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import type { Message, ToolCall } from '../../types'
@@ -58,7 +60,14 @@ function stepLine(t: ToolCall, diagnostic: boolean): { icon: ReactNode; text: Re
     const what = [input.description, input.title].find((x) => typeof x === 'string' && x.trim()) as string | undefined
     return { icon: <Bot />, text: <>Субагент{type ? ` ${type}` : ''}{what && <span className="muted">: {what.split('\n')[0].slice(0, 160)}</span>}</> }
   }
-  if (/^(skill|activate_skill|use_skill)$/i.test(t.name)) return { icon: <Sparkles />, text: <>Навык {String(input.skill ?? input.name ?? '')}</> }
+  const skill = skillKind(t)
+  if (skill) {
+    const name = skillName(t)
+    const offset = input.offset ?? input.nextOffset
+    const label = diagnostic ? safeToolText(t.name) : skill === 'delivery' ? harnessActionLabel('workflow_skill') : 'Вызов навыка'
+    return { icon: <Sparkles />, text: <>{label}{name && ' · ' + safeToolText(name)}
+      {skill === 'delivery' && typeof offset === 'number' && offset > 0 && ' · продолжение'}</> }
+  }
   const file = pathOf(t.input)
   const now = t.status === 'running' // «Читает» while it runs, «Прочитано» once done
   switch (toolKind(t)) {
@@ -81,10 +90,6 @@ function stepLine(t: ToolCall, diagnostic: boolean): { icon: ReactNode; text: Re
       const [server, tool] = mcpParts(t.name)
       const method = harnessMethod(t)
       if (method === 'ask') return { icon: <CircleHelp />, text: 'Вопрос пользователю' }
-      if (method === 'workflow_skill' && typeof input.name === 'string') {
-        const offset = input.offset ?? input.nextOffset
-        return { icon: <Sparkles />, text: <>Навык · {safeToolText(input.name)}{typeof offset === 'number' && offset > 0 && ' · продолжение'}</> }
-      }
       if (server === 'onework' && tool === 'sbertrack_getIssue') return { icon: <Plug />, text: 'OneWork · Получение задачи' }
       const target = [input.key, input.path, input.file_path].find((v) => typeof v === 'string') as string | undefined
       if (!diagnostic && method) {
@@ -244,7 +249,7 @@ const StepDetails = memo(function StepDetails({ message, status }: { message: Me
 
 export const ActiveToolTurnContext = createContext<{ sessionId: string; turn: number } | null>(null)
 
-export const ToolStep = memo(function ToolStep({ m, standalone = false, live: runLive, open, onToggle, defaultOpen }: { m: Message; standalone?: boolean; live?: boolean; open?: boolean; onToggle?: (value: boolean) => void; defaultOpen?: boolean }) {
+export const ToolStep = memo(function ToolStep({ m, standalone = false, live: runLive, open, onToggle, defaultOpen }: { m: ToolStepMessage; standalone?: boolean; live?: boolean; open?: boolean; onToggle?: (value: boolean) => void; defaultOpen?: boolean }) {
   const t = m.tool!
   const activeTurn = useContext(ActiveToolTurnContext)
   const live = runLive ?? (activeTurn?.sessionId === m.sessionId && activeTurn.turn === m.turn)
@@ -258,7 +263,8 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const mode = useContext(ChatModeContext)
   const { icon, text } = useMemo(() => stepLine(t.status === status ? t : { ...t, status }, mode === 'diagnostic'), [t, status, mode])
   const mcp = toolKind(t) === 'mcp'
-  const failure = mcp ? mcpFailure(t) : null
+  const diagnostic = useMemo(() => stepDiagnostic(m), [m])
+  const failure = mcp && !diagnostic ? mcpFailure(t) : null
   const notice = mcp ? keepNotice(t) : null
   const question = mcp && /^mcp__harness__ask$|^harness\.ask$/i.test(t.name) && obj(t.input).question
   const running = live && status === 'running'
@@ -270,30 +276,31 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
   const elapsed = useElapsed(m.at, running)
   const sub = subChat(t)
   const input = obj(t.input)
-  if (/^(?:mcp__harness__|harness\.)?send_message$/i.test(t.name) && typeof input.body === 'string' && typeof input.to === 'string' && mode !== 'diagnostic') {
-    const { target, receiptId, problem } = mailDestination(input.to, t.output)
-    const rejected = problem === 'rejected' || m.deliveryState === 'cancelled' || m.deliveryState === 'not_received'
-    const uncertain = unknown || problem === 'unknown' || failure?.code === 'UNKNOWN_OUTCOME' ||
-      m.deliveryState === 'unknown_delivery' || t.outputTruncated
-    if (mode === 'detailed' || target !== 'user' || rejected || uncertain) return <ChatMail text={input.body} targets={[target]} source={m.sessionId}
-      label={rejected ? 'Не отправлено' : uncertain ? 'Отправка не подтверждена' : running ? 'Отправка' : status === 'ok' ? 'Исходящее сообщение' : 'Не отправлено'}
-      receipt={detail.output} receiptId={status === 'ok' ? receiptId : undefined} />
+  if (!t.execution && !t.mcpIdentityConflict && (harnessMethod(t) === 'send_message' ||
+      !t.mcpCall && /^(?:mcp__harness__|harness\.)?send_message$/i.test(t.name))) {
+    const mail = sentMail(t, typeof input.to === 'string' ? input.to : '', unknown, m.deliveryState)
+    return <ChatMail text={typeof input.body === 'string' ? input.body : ''} targets={[mail.target]} source={m.sessionId} at={m.at}
+      subtype={typeof input.subtype === 'string' ? input.subtype : undefined}
+      label={input.expect_reply === true ? 'Вопрос' : input.reply_to ? 'Ответ' : undefined}
+      status={mail.status} receipt={mail.response} receiptId={mail.receiptId} />
   }
   const duration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0
     ? durationMs < 1000 ? `${Math.round(durationMs)} мс` : longDur(durationMs)
     : null
   return (
     <div className={standalone ? 'msg step step-standalone' : 'step'} data-mid={standalone ? undefined : m.id}
-      data-current={running || undefined} data-error={(!unknown && status === 'error') || undefined}>
+      data-current={running || undefined} data-error={(!unknown && status === 'error' && !m[toolResolution]) || undefined}>
       <Disclosure
         chevron="end" open={expanded} onToggle={onToggle ?? setLocalOpen}
         actions={editedFile && <CopyTextButton text={editedFile} label="Скопировать путь к файлу" what="путь к файлу" />}
         summary={<>
-          <span className="step-icon" aria-hidden>{icon}</span>
-          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{pendingFile ? <>Правка <span className="mono">{basename(pendingFile)}</span></> : unknown && !shell && (mode === 'diagnostic' || !harnessMethod(t)) ? safeToolText(t.name) : text}</span>
+          <span className="step-icon" aria-hidden>{diagnostic?.question ? <CircleHelp /> : icon}</span>
+          <span className={shell ? 'step-text step-command' : 'step-text ellipsis'}>{diagnostic ? diagnostic.title : pendingFile ? <>Правка <span className="mono">{basename(pendingFile)}</span></> : unknown && !shell && (mode === 'diagnostic' || !harnessMethod(t)) ? safeToolText(t.name) : text}</span>
           <span className="step-meta">
             {t.autoApproved && <AutoApproval />}
-            {grouped && shell && status === 'error' && !unknown && exitCode != null && exitCode !== 0
+            {diagnostic && !unknown
+              ? <OperationStatus state={diagnostic.waiting || m[toolResolution] === 'open' ? 'unknown' : m[toolResolution] ? 'ok' : status} label={diagnostic.label} />
+              : grouped && shell && status === 'error' && !unknown && exitCode != null && exitCode !== 0
               ? <span className="sr-only">Ошибка команды</span>
               : shellResult?.noMatches ? <span className="muted">Совпадений нет</span>
               : !unknown && harnessMethod(t) === 'worker_done' && t.status === 'ok'
@@ -307,7 +314,16 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
           </span>
         </>}
       >
-        {mcp ? <div className="step-details">
+        {diagnostic ? <div className="step-details">
+          <p>{diagnostic.description}</p>
+          {diagnostic.details && <Disclosure className="mcp-receipt" chevron="end" summary={m[toolResolution] ? 'Отклонённая попытка' : 'Подробности'}>
+            <p>{safeToolText(diagnostic.details)}</p>
+          </Disclosure>}
+          {diagnostic.receipt && !!detail.output && <Disclosure className="mcp-receipt" chevron="end" summary="Ответ инструмента">
+            <McpOutput message={m} failed={false} />
+          </Disclosure>}
+          {mode === 'diagnostic' && <div className="step-detail-meta">{fullTime(m.at)}</div>}
+        </div> : mcp ? <div className="step-details">
           {typeof question === 'string' && <p className="step-question">{safeToolText(question)}</p>}
           {failure && <strong>{failure.reason}</strong>}
           {failure?.hint && <p>{failure.hint}</p>}

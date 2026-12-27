@@ -8,6 +8,7 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
   const db = store.db;
   const contextReports = new Map();
   const contextReportMaxAge = 5 * 60000;
+  const freshReport = (at, now = Date.now()) => at <= now && now - at < contextReportMaxAge;
 
   /** The model's context size: the model the CLI reported runs the chat; else, before the first word from the agent,
    *  the one it starts on (the chat's choice or the configured default). */
@@ -27,7 +28,9 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
   }
   function contextLimit(s) { return compatibleContextLimit(contextWindow(s)); }
   function matchingContextUsage(s, profile) {
-    return !!s.cliModel && s.context?.model === s.cliModel && !!s.context.profile && s.context.profile === profile;
+    const usage = s.context;
+    return !!s.cliModel && usage?.model === s.cliModel && !!usage.profile && usage.profile === profile &&
+      Number.isSafeInteger(usage.tokens) && usage.tokens >= 0 && (usage.at == null || usage.at <= Date.now());
   }
 
   function contextReportScope(s, model, profile) {
@@ -53,7 +56,7 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     // Previous-turn rows are display-only. Never feed their usage back into the live gauge.
     const cached = matching.find(item => item.state === scope.state)
       ?? (running ? matching.find(item => item.turn === scope.turn - 1) : null);
-    return { cached, stale: !!sameModel.length && (!cached || cached.state !== scope.state || Date.now() - cached.at >= contextReportMaxAge) };
+    return { cached, stale: !!sameModel.length && (!cached || cached.state !== scope.state || !freshReport(cached.at)) };
   }
 
   function nativePolicyKey(s, profile) {
@@ -62,7 +65,8 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
 
   function nativeContextPolicy(s, profile) {
     const key = nativePolicyKey(s, profile);
-    return key ? db.agentMeta[s.agent]?.nativeContextPolicies?.[key] ?? null : null;
+    const policy = key ? db.agentMeta[s.agent]?.nativeContextPolicies?.[key] ?? null : null;
+    return policy && policy.policyAt > Date.now() ? { ...policy, policyStale: true } : policy;
   }
 
   function rememberNativeContextPolicy(s, report, profile) {
@@ -72,7 +76,8 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     if (!key) return;
     const actor = db.agentMeta[s.agent] ??= {};
     const policies = new Map(Object.entries(actor.nativeContextPolicies ?? {}));
-    const previous = policies.get(key);
+    const saved = policies.get(key);
+    const previous = saved?.policyAt > Date.now() ? null : saved;
     const effectiveChanged = effective != null && previous?.effective != null && effective !== previous.effective;
     const next = {
       effective: effective ?? previous?.effective ?? null,
@@ -127,8 +132,8 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     if (live && !native && records && !policy.nativeAuto) {
       // Reuse only the threshold for this session and tool configuration, never the helper's usage.
       const detail = records.get(true);
-      if (detail?.identity === scope.identity && detail.environment === scope.environment && detail.report.nativeAuto && Date.now() >= detail.at &&
-          Date.now() - detail.at < contextReportMaxAge && policy.nativeAuto !== false) {
+      if (detail?.identity === scope.identity && detail.environment === scope.environment && detail.report.nativeAuto &&
+          freshReport(detail.at) && policy.nativeAuto !== false) {
         policy = contextPolicy(null, { cached: detail });
       }
     }
@@ -243,9 +248,11 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     const measured = !!live && (!acp || live.stepMeasured === true) && window?.precision === 'exact' &&
       limit > 0 && ['catalogue', 'context-command'].includes(window.source) &&
       (!s.model || catalogueHit([s.cliModel], s.model));
+    // A helper's auto signal guards against duplicate compression. Only the active CLI sets numeric thresholds.
     const nativeAuto = policy.nativeAuto === true;
-    const usable = policy.policyScope === 'active' && policy.effective > 0 ? Math.min(limit, policy.effective) : limit;
-    const boundary = nativeAuto && policy.thresholds?.auto > 0 ? Math.min(usable, policy.thresholds.auto) : usable;
+    const active = policy.policyScope === 'active' && !policy.policyStale;
+    const usable = active && policy.effective > 0 ? Math.min(limit, policy.effective) : limit;
+    const boundary = active && nativeAuto && policy.thresholds?.auto > 0 ? Math.min(usable, policy.thresholds.auto) : usable;
     return { limit, nativeAuto, checkpoint: !!measured && live.tokens >= 0.75 * boundary,
       high: !!measured && live.tokens >= 0.85 * usable };
   }

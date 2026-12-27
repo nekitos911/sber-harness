@@ -27,6 +27,12 @@ test('a real MCP send survives a lost HTTP reply while a new identical call has 
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = chunks.length ? Buffer.concat(chunks).toString() : undefined;
+      if (req.url.endsWith('/send_message') && JSON.parse(body).body === 'stale') {
+        res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({
+          code: 'STATE_CONFLICT', reason: 'stale_turn', execution: 'not_executed', error: 'Ход завершён', hint: 'Сверь план',
+        }));
+        return;
+      }
       const result = await fetch(h.srv.url + req.url, { method: req.method, headers: {
         'x-harness-token': req.headers['x-harness-token'], 'x-harness-session': req.headers['x-harness-session'],
         'content-type': 'application/json',
@@ -81,6 +87,11 @@ test('a real MCP send survives a lost HTTP reply while a new identical call has 
   const invalid = await invoke(3, { name: 'send_message', arguments: { to: 'parent', body: 'Wrong arguments', recipient: 'extra' } });
   assert.equal(invalid.result.isError, true);
   assert.match(invalid.result.content[0].text, /«recipient»/);
+  const stale = await invoke(4, { name: 'send_message', arguments: { to: 'parent', body: 'stale' } });
+  assert.equal(stale.result.isError, true);
+  assert.deepEqual(JSON.parse(stale.result.content[0].text), {
+    code: 'STATE_CONFLICT', reason: 'stale_turn', execution: 'not_executed', retry: 'no', error: 'Ход завершён', hint: 'Сверь план',
+  });
   const received = await waitFor(async () => {
     const rows = (await messages(h, parent.id)).filter((m) => m.from === child.id && m.text === 'Same text');
     return rows.length >= 2 && rows;

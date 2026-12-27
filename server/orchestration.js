@@ -18,7 +18,7 @@ import { listedPlanPulls } from './integrations/pr.js';
 import { createAgentGit } from './agent-git.js';
 import { jobStep } from './jobs.js';
 import { newId, peerReplyFields, pendingShell, subagentTitle } from './sessions.js';
-import { canRequestMcp, FULL_ACCESS_MODES, launchers, mcpSessionRole, resolveMcpAccess, routedCoordinator } from './launchers.js';
+import { canRequestMcp, FULL_ACCESS_MODES, GIGA_PLAN_SEARCH, launchers, mcpSessionRole, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createToolGuidance } from './tool-guidance.js';
@@ -86,6 +86,9 @@ const workScopeSchema = { type: 'array', minItems: 1, maxItems: 50,
     readCriteria: strArr('Subset of criteria assigned to read-only checks in a project with writers. Preserve on revision.'),
     reason: str('why this project and these changes are necessary, citing task or contract facts', { maxLength: 1000 }) },
   ['workspaceId', 'access', 'criteria', 'reason']) };
+const planMcpGuide = 'Only external servers belong in requiredMcp and optionalMcp. Keep harness calls such as send_message in goal and acceptance.';
+const planMcpSchema = { ...requiredMcpSchema, type: ['array', 'null'],
+  description: 'Omit this list when no external MCP tools are needed.' };
 const planNodes = { type: 'array', minItems: 1, items: obj({
   id: str('unique node ID', { pattern: '^[a-zA-Z0-9_-]{1,48}$' }), goal: str('assignment', { maxLength: 12000 }),
   workspaceId: str('admitted workspace ID'), access: str('Project file ownership. Reviews check the unchanged snapshot with read access.', { enum: ['read', 'write'] }),
@@ -103,7 +106,7 @@ const planNodes = { type: 'array', minItems: 1, items: obj({
   writePaths: strArr('Exact relative files. Required on each writer when workScope applies. Use only a subset of its workspace row writePaths.'), checkpointPaths: strArr('inherited files'), hypotheses: strArr('hypotheses'),
   sourceRefs: { type: 'array', maxItems: 12, items: obj({ messageId: str('source message ID'),
     fromLine: { type: 'integer', minimum: 1 }, toLine: { type: 'integer', minimum: 1 }, digest: str('source digest') },
-    ['messageId', 'fromLine', 'toLine']) }, requiredMcp: requiredMcpSchema, optionalMcp: requiredMcpSchema,
+    ['messageId', 'fromLine', 'toLine']) }, requiredMcp: planMcpSchema, optionalMcp: planMcpSchema,
 }, ['id', 'goal', 'workspaceId', 'access', 'acceptance']) };
 const verificationItems = { type: 'array', items: obj({
   id: str('current requirement ID'), evidence: strArr('fresh tool message IDs or matching workflow_expect IDs after the tool ran'), projectCheck: { type: 'boolean' },
@@ -2309,7 +2312,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   function clarificationFor(ownerId, worker) {
     if (!worker || worker.parentId !== ownerId || worker.role !== 'worker' || !sharesActivity(worker) ||
-        worker.status !== 'running' || worker.turnClosing || worker.interrupted || worker.stopping || !worker.turnCount) return;
+        worker.status !== 'running' || worker.turnClosing || worker.interrupted || worker.stopping || !worker.turnCount ||
+        peerWait(worker)?.required) return;
     const member = teamMembership(worker);
     if (!member?.node || !teamMayMessage(worker, member)) return;
     return { to: worker.id, subtype: 'requirements_clarification', expected_turn: worker.turnCount, plan_revision: member.plan.revision };
@@ -2365,6 +2369,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       };
     });
     return { id, revision, owner, settledAt, ...(!forChat && { hasPlan: true }), ...(targets && { targets }), ...(!forChat && plan.workScope && { workScope: plan.workScope }),
+      ...(!forChat && !settledAt && waitingForWorkers(sessions.find(owner)) && {
+        hint: 'Команда работает. Вопросы между коллегами доставляются напрямую. Не пересылай их, не спрашивай пользователя об ожидании. Если независимых дел нет, закончи ход. Итог команды придёт автоматически.',
+      }),
       ...(plan.goalConditions?.length && { goalConditions: plan.goalConditions }), nodes };
   }
 
@@ -3946,6 +3953,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       autonomyProposal: toolAllowed('autonomy_propose', s),
       brief: routed && s.workRoute?.strategy === 'delegate' && inspectBrief(s, sessions.messages(s.id)),
       toolsHint: launchers[s.launcherId]?.defaults.toolsHint,
+      planSearch: s.launcherId === 'gigacode' && toolAllowed('plan_status', s) && GIGA_PLAN_SEARCH,
       role: routed || s.workflowVerifier || s.targetRepair || documentationOnly(s) ? null : rolePreamble(s, plainProject),
       peers: !routed && !s.blindReview && peerContext(s), hints: s.atRoot ? hintsLine(s.repoHints) : null,
       links: s.taskId ? linksLine(tasks.find(s.taskId)) : null,
@@ -4331,9 +4339,37 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     }
     store.save();
   };
-  // ---- ask: the call itself waits for the answer (harness-mcp polls askWait), so the agent cannot go on without it ----
+  // Only a live, synchronous ask may consume an answer instead of queuing the next turn.
   const asking = new Map(); // questionId -> current MCP call
   const askWaitMs = () => Math.max(Number(config.orchestration?.askWaitMin ?? 30), 0) * 60000;
+
+  // Used by plan_status and explicit technical waits. Never infer consent from question text.
+  function waitingForWorkers(c) {
+    const plan = c && scheduler.ownerPlan(c.id);
+    if (!plan || plan.settledAt || c.waitingFor || c.openQuestionCount || c.pendingQuestion) return false;
+    let active = false;
+    for (const node of plan.nodes) {
+      if (node.unknown || node.recovery || node.clarification) return false;
+      if (node.state === 'accepted' || node.state === 'pending') continue;
+      if (node.state !== 'running' && node.state !== 'verifying') return false;
+      const worker = node.sessionId && sessions.find(node.sessionId);
+      const member = worker && teamMembership(worker);
+      if (member?.node !== node || !teamMayMessage(worker, member) || worker.waitingFor ||
+          worker.pendingQuestion || worker.interrupted || worker.startBlocked) return false;
+      if (worker.status === 'running' && !worker.turnClosing) active = true;
+    }
+    return active;
+  }
+
+  // A fast reply can already be queued for the next turn when MCP retries.
+  function pendingQuestionForTurn(c, a, userDecision) {
+    if (!c.openQuestionCount && !c.queue?.some(item => item.answerTo)) return;
+    return sessions.messages(c.id).findLast(({ turn, question: q }) =>
+      turn === c.turnCount && q?.source === 'harness' && !q.originSessionId && !q.optional && !q.deferredUser &&
+      q.attemptId === c.plan?.attemptId && q.authority?.kind === (userDecision ? 'user' : undefined) &&
+      (!q.answered || q.answerDelivery === 'queued') && q.text.trim() === a.question.trim() &&
+      isDeepStrictEqual(q.options?.map(o => o.label) ?? [], a.options ?? []));
+  }
 
   function dropAsk(sid, questionId) {
     for (const [id, ask] of asking) {
@@ -5554,7 +5590,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'submit_plan',
-      description: 'Submit one DAG for complex work before dispatch. Nodes: id, goal, acceptance[], dependencies[], workspaceId, access read|write, optional profile and taskId. Without Git, order writers through dependencies in the same folder. Only Git supports integration nodes (write, at least two accepted writers in the same project). The scheduler assembles and checks the result. For prepared managed coverage, assign requirementIds to the relevant nodes and include those exact criteria in acceptance. Optional requiredMcp: [{server,tool?}] requires an observed successful MCP call by that worker in this attempt; server alone permits any tool of that server. For a required structured result, use expect with the exact field path, op equals and expected value. For an audit of existing findings only, use requiredMcp:[{server,tool,purpose:"report"}] without expect or artifactPath. A negative verdict stays negative. Never use report to replace a required positive check. optionalMcp uses the same shape and never gates completion. Put generation in its own node and external validation in a dependent requiredMcp node so its generated snapshot remains available. Optional writePaths lists exact repository-relative files. Isolated scoped writers can run in parallel when they feed one checked integration node, including when paths overlap. Tasks with explicitly disjoint verified release targets can run independently. A dependent writer can declare checkpointPaths as the exact files allowed from its one same-repository prerequisite. For a multi-node WorkRun with briefSources, add sourceRefs: [{messageId, fromLine, toLine}] per worker node and optional hypotheses: [string]. Lines are one-based and inclusive.',
+      description: 'Submit one DAG for complex work before dispatch. Nodes: id, goal, acceptance[], dependencies[], workspaceId, access read|write, optional profile and taskId. Without Git, order writers through dependencies in the same folder. Only Git supports integration nodes (write, at least two accepted writers in the same project). The scheduler assembles and checks the result. For prepared managed coverage, assign requirementIds to the relevant nodes and include those exact criteria in acceptance. ' + planMcpGuide + ' Optional requiredMcp: [{server,tool?}] requires an observed successful MCP call by that worker in this attempt; server alone permits any tool of that server. For a required structured result, use expect with the exact field path, op equals and expected value. For an audit of existing findings only, use requiredMcp:[{server,tool,purpose:"report"}] without expect or artifactPath. A negative verdict stays negative. Never use report to replace a required positive check. optionalMcp uses the same shape and never gates completion. Put generation in its own node and external validation in a dependent requiredMcp node so its generated snapshot remains available. Optional writePaths lists exact repository-relative files. Isolated scoped writers can run in parallel when they feed one checked integration node, including when paths overlap. Tasks with explicitly disjoint verified release targets can run independently. A dependent writer can declare checkpointPaths as the exact files allowed from its one same-repository prerequisite. For a multi-node WorkRun with briefSources, add sourceRefs: [{messageId, fromLine, toLine}] per worker node and optional hypotheses: [string]. Lines are one-based and inclusive.',
       inputSchema: obj({ nodes: planNodes, workScope: workScopeSchema,
         pullExclusions: { type: 'array', maxItems: 200, items: obj({ workspaceId: str('Workspace outside the requested PR scope'),
           index: { type: 'integer', minimum: 1, description: 'Omit only to exclude a whole unrelated repository' },
@@ -5588,7 +5624,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'revise_plan',
-      description: 'Submit a revised DAG by exact revision. Accepted unaffected nodes stay accepted. Stop affected active nodes before updating. For a settled node missing required MCP evidence, retryMcp names the node to repeat with its descendants after the fact changes.',
+      description: 'Submit a revised DAG by exact revision. ' + planMcpGuide + ' Accepted unaffected nodes stay accepted. Stop affected active nodes before updating. For a settled node missing required MCP evidence, retryMcp names the node to repeat with its descendants after the fact changes.',
       inputSchema: obj({ revision: { type: 'integer', minimum: 1 }, retryMcp: str('ID of a settled node missing required MCP evidence'), nodes: planNodes, workScope: workScopeSchema }, ['revision', 'nodes']),
       run: async (a, c) => {
         if (!c || !scheduler.ownerPlan(c.id)) fail(403, 'план принадлежит ведущему чату');
@@ -6133,9 +6169,9 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'ask',
-      description: 'Choose execution methods yourself. For a user decision about actual requirements set answer_authority="user". For coordination ask the parent with answer_authority="coordination". For an optional question use blocking:false. A managed requirements conflict needs subtype=requirements_conflict and expected_revision.',
+      description: 'Choose execution methods yourself. Never ask whether to wait for active workers or their replies. End the turn and Harness will wake you. For requirements or consent to an external action set answer_authority="user". A pending receipt is not approval. End the turn without repeating the question. For coordination ask the parent with answer_authority="coordination". For optional input use blocking:false. A managed requirements conflict needs subtype=requirements_conflict and expected_revision.',
       inputSchema: obj({ question: str('the question'), options: strArr('suggested answers'), blocking: { type: 'boolean', description: 'false sends an optional question and returns immediately' },
-        subtype: str('requirements conflict, requires the owner decision', { enum: ['requirements_conflict'] }),
+        subtype: str('requirements_conflict requires the owner decision. wait_workers is a technical wait only, never asks a person or grants approval.', { enum: ['requirements_conflict', 'wait_workers'] }),
         expected_revision: { type: 'number', description: 'current native work revision of the coordinator or this chat' },
         answer_authority: str('execution: ordinary choice of commands, folders or file handling, coordination: allocation, technical: verified evidence, user: a decision on requirements', { enum: ['user', 'technical', 'coordination', 'execution'] }),
         fact_key: str('literal report key; each source reports one line key: value'), source_nodes: strArr('DAG IDs of independent evidence sources') }, ['question']),
@@ -6167,11 +6203,20 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           return { accepted: true, target: 'user', delivered: 'user', originSessionId: owner.id, questionId: msg.id,
             expectedTurn: msg.turn, waitMs: 0, note: 'Дождись адресного решения пользователя. Управляемые записи и приёмка приостановлены.' };
         }
+        if (a.subtype === 'wait_workers') {
+          if (optional || a.options?.length || a.answer_authority && a.answer_authority !== 'execution') {
+            fail(400, 'Для решения пользователя убери wait_workers и укажи answer_authority="user"');
+          }
+          if (!waitingForWorkers(c)) return { state: 'not_waiting', waitMs: 0,
+            note: 'Автоматическое ожидание не подтверждено. Сверь план и открытые вопросы. Не повторяй запрос ожидания.' };
+          return { state: 'waiting_workers', waitMs: 0,
+            note: 'Исполнители ещё работают. Закончи ход без worker_done и опроса. Итог придёт в этот чат. Это не разрешение на действие.' };
+        }
         if (c && sessions.fullTeamAccess?.(c) && (a.answer_authority === 'execution' ||
             !a.answer_authority && (c.plan || c.orchestrationPlan || c.workRoute?.executionMode === 'team') &&
             sessions.isRunning(c.id) && sessions.autonomy(c) !== 'consult')) {
           return { state: 'continue', waitMs: 0,
-            note: 'Полный доступ уже выбран. Способ выполнения выбери самостоятельно. Используй доступные команды, файлы и MCP. Если нужно решение о самих требованиях, укажи answer_authority="user".' };
+            note: 'Полный доступ уже выбран. Способ выполнения выбери самостоятельно. Используй доступные команды, файлы и MCP. Для решения по требованиям или разрешения на внешнее действие укажи answer_authority="user".' };
         }
         if (a.answer_authority === 'coordination') {
           if (!c?.parentId || optional || c.blindReview || c.role === 'reviewer' || c.workflowVerifier || c.report || mailClosed(c)) {
@@ -6210,14 +6255,19 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
           sessions.note(c.id, `Ожидание пользователя пропущено по политике «Без вопросов»: ${redactHistory(a.question).slice(0, 1000)}`);
           return { state: 'blocked', waitMs: 0, note: 'Используй доступные доказательства и продолжай независимую работу. Без необходимого решения оставь зависимый шаг заблокированным.' };
         }
-        if (!optional && routedCoordinator(c) && c.launcherId === 'gigacode' && !scheduler.ownerPlan(c.id)) {
+        // GigaCode can time out the MCP call independently of ACP progress.
+        // Persist a blocking question, but never register a consumer for a call that has returned.
+        const pending = !optional && c?.launcherId === 'gigacode' && a.answer_authority !== 'technical';
+        const userDecision = a.answer_authority === 'user' || !!c?.plan;
+        const prior = pending ? pendingQuestionForTurn(c, a, userDecision) : undefined;
+        if (!prior && !optional && routedCoordinator(c) && c.launcherId === 'gigacode' && !scheduler.ownerPlan(c.id)) {
           const messages = sessions.messages(c.id);
           if (inspectBrief(c, messages) && messages.some((m) => m.kind === 'question' && m.question?.source === 'harness' &&
               !m.question.optional && !m.question.originSessionId && !m.question.answered && !m.question.answer)) {
             fail(409, 'Уточнение уже задано. Дождись ответа или зафиксируй блокировку');
           }
         }
-        const note = optional ? 'Continue independent work. The response or skip arrives as an addressed message.' : 'End your turn now; the answer will arrive as your next message.';
+        const note = optional ? 'Continue independent work. The response or skip arrives as an addressed message.' : 'End your turn now without worker_done. Do not repeat this question or infer approval. The addressed answer will arrive in a later turn.';
         const options = a.options?.length ? a.options : undefined;
         if (c) sessions.flag(c.id, 'communicated');
         if (!c) {
@@ -6237,17 +6287,17 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
             fail(400, 'Укажите ключ факта и независимые узлы чтения этого плана');
           }
           authority = { kind: 'technical', key, sourceNodes, revision: plan.revision };
-        } else if (a.answer_authority === 'user' || c.plan) authority = { kind: 'user' };
-        countMail(c.id);
-        const msg = sessions.openQuestion(c.id, a.question, options, { optional, authority });
+        } else if (userDecision) authority = { kind: 'user' };
+        if (!prior) countMail(c.id);
+        const msg = prior ?? sessions.openQuestion(c.id, a.question, options, { optional, authority });
         const deadlineAt = msg.questionDeadlineAt;
         const pendingSource = authority?.kind === 'technical' && authority.sourceNodes.some((id) =>
           scheduler.get(c.plan.planId, id)?.node.state === 'pending');
-        const waitMs = optional || pendingSource || !askWaitMs() ? 0 : Math.max(0, deadlineAt - Date.now());
+        const waitMs = optional || pending || pendingSource || !askWaitMs() ? 0 : Math.max(0, deadlineAt - Date.now());
         if (waitMs) rememberAsk(c, msg, deadlineAt);
-        const delivered = forwardQuestion(c, msg) ? c.parentId : 'user';
+        const delivered = msg.question.answered ? msg.question.answeredBy : forwardQuestion(c, msg) ? c.parentId : 'user';
         return { delivered, note, waitMs, ...(deadlineAt ? { deadlineAt } : {}), questionId: msg.id, expectedTurn: msg.turn,
-          ...(optional ? { blocking: false } : {}) };
+          ...(pending && { state: 'pending' }), ...(optional ? { blocking: false } : {}) };
 
       },
     },

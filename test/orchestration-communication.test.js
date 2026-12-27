@@ -214,6 +214,37 @@ test('peer question survives the end of the turn and matches only the addressed 
   assert.equal((await h.report('reply still queued')).state, 'input_pending');
 });
 
+test('a repeated open peer question returns the original receipt across restart without a new delivery or deadline', async t => {
+  const h = fixture(t);
+  const author = h.member('author', { status: 'running' });
+  const peer = h.member('peer');
+  h.member('other');
+  const ask = extra => h.call(author.id, 'send_message', { to: peer.id, body: 'Which field?', expect_reply: true, ...extra });
+  const sent = await ask({ client_op_id: 'first' });
+  assert.equal(sent.state, 'awaiting_reply');
+  assert.equal(sent.deadlineAt, author.peerWait.deadlineAt);
+  assert.equal((await h.call('lead', 'plan_status')).nodes[0].clarification, undefined);
+  const conflict = e => e.status === 409 && e.details?.execution === 'not_executed' && e.details.reason === 'peer_reply_pending';
+  await assert.rejects(ask({ to: 'other' }), conflict);
+  await assert.rejects(ask({ body: 'Which other field?' }), conflict);
+  await assert.rejects(ask({ subtype: 'read_request', plan_revision: 1 }), conflict);
+  assert.equal(h.get('other').queue.length, 0);
+  author.status = 'idle';
+  await h.restart();
+  for (const client_op_id of ['first', 'second']) {
+    const repeated = await ask({ client_op_id });
+    assert.equal(repeated.duplicate, true);
+    assert.equal(repeated.requestId, sent.requestId);
+    assert.equal(repeated.deadlineAt, sent.deadlineAt);
+    assert.deepEqual(repeated.receipt, sent.receipt);
+  }
+  assert.equal(h.get('peer').queue.length, 1);
+  assert.equal(h.sessions.messages(author.id).filter(m => m.outgoingMessage).length, 1);
+  await h.call('peer', 'send_message', { to: author.id, reply_to: sent.requestId, body: 'items' });
+  assert.equal(h.get('author').peerWait, undefined);
+  assert.notEqual((await ask({ client_op_id: 'third' })).requestId, sent.requestId);
+});
+
 test('a plan question provides an executable Harness reply shape on both delivery paths', async t => {
   const h = await reportFixture(t);
   const peer = h.member('peer', { launcherId: 'gigacode' });
@@ -517,7 +548,8 @@ test('a live clarification can omit its revision only for a matching initial att
   const h = fixture(t);
   const w = h.member('worker', { status: 'running' });
   const message = { to: w.id, expected_turn: 1, subtype: 'requirements_clarification', body: 'Check the assigned path' };
-  await assert.rejects(h.call('lead', 'send_message', { ...message, expected_turn: 0 }), { status: 409 });
+  await assert.rejects(h.call('lead', 'send_message', { ...message, expected_turn: 0 }),
+    e => e.status === 409 && e.details?.reason === 'stale_turn' && e.details.execution === 'not_executed');
   assert.equal((await h.call('lead', 'send_message', message)).accepted, true);
   assert.equal(w.queue.length, 1);
   h.plan.revision = 2;
@@ -849,6 +881,91 @@ test('a follow-up suggests the live owner in this revision only and never broadc
   assert.equal((await h.call('lead', 'send_message', message)).receipt.id, result.receipt.id);
   assert.equal(right.queue.length, 1);
   assert.equal(h.get('other').queue.length, 0);
+});
+
+test('GigaCode ask returns a durable receipt and queues even a twelve-minute reply exactly once', async t => {
+  const h = fixture(t, { plain: true });
+  h.config.orchestration.askWaitMin = 30;
+  Object.assign(h.owner, { launcherId: 'gigacode', transport: 'acp', status: 'running' });
+  const input = { question: 'Создать PR?', options: ['Нет', 'Да'], answer_authority: 'user' };
+  const ask = args => h.call('lead', 'ask', args);
+  const sent = await ask(input);
+  assert.equal(sent.waitMs, 0);
+  assert.equal(sent.state, 'pending');
+  assert.equal(sent.delivered, 'user');
+  assert.ok(sent.questionId && sent.deadlineAt > Date.now() + 12 * 60000);
+  assert.equal(sent.answer, undefined);
+  assert.equal((await ask(input)).questionId, sent.questionId);
+  assert.equal(h.sessions.messages('lead').filter(m => m.question).length, 1);
+  assert.equal(h.store.db.notifications.filter(n => n.kind === 'question').length, 1);
+  assert.equal(h.owner.waitingFor, 'answer');
+  const later = Date.now() + 12 * 60000;
+  t.mock.method(Date, 'now', () => later);
+  const reply = { questionId: sent.questionId, expectedTurn: sent.expectedTurn, answer: 'Нет' };
+  h.sessions.answerQuestion('lead', reply);
+  h.sessions.answerQuestion('lead', reply);
+  const replay = await ask(input);
+  assert.equal(replay.questionId, sent.questionId);
+  assert.equal(replay.answer, undefined);
+  assert.equal(h.sessions.messages('lead').filter(m => m.question).length, 1);
+  assert.equal(h.store.db.notifications.filter(n => n.kind === 'question' && !n.answered).length, 0);
+  assert.equal(h.owner.waitingFor, null);
+  assert.deepEqual(h.owner.queue.map(m => m.answerTo), [sent.questionId]);
+  assert.equal(h.sessions.messages('lead').find(m => m.id === sent.questionId).question.answerDelivery, 'queued');
+});
+
+test('ordinary GigaCode question survives restart without merging other choices or authorizing anything', async t => {
+  const h = fixture(t, { plain: true });
+  h.config.orchestration.askWaitMin = 30;
+  Object.assign(h.owner, { launcherId: 'gigacode', transport: 'acp' });
+  const input = { question: 'Отправить отчёт?', options: ['Сохранить', 'Отправить'] };
+  const ask = args => h.call('lead', 'ask', args);
+  const sent = await ask(input);
+  assert.equal(sent.state, 'pending');
+  assert.equal(sent.waitMs, 0);
+  await h.restart();
+  assert.deepEqual(await ask(input), sent);
+  assert.notEqual((await ask({ ...input, options: ['Черновик', 'Опубликовать'] })).questionId, sent.questionId);
+  const optional = await ask({ ...input, blocking: false });
+  assert.equal(optional.blocking, false);
+  assert.notEqual(optional.questionId, sent.questionId);
+  assert.equal(h.sessions.messages('lead').filter(m => m.question).length, 3);
+  assert.equal(h.store.db.notifications.filter(n => n.kind === 'question').length, 3);
+  assert.equal(h.get('lead').queue.length, 0);
+});
+
+test('a live team waits for its own replies without asking the user or deciding on publication', async t => {
+  const h = await reportFixture(t);
+  const peer = h.member('peer', { status: 'running' });
+  const sent = await h.call('worker', 'send_message', { to: peer.id, body: 'Which field?', expect_reply: true });
+  h.sessions.hooks.turnEnded(h.worker, { turn: 1, queueEmpty: true });
+  const ask = args => h.call('lead', 'ask', args);
+  const wait = { subtype: 'wait_workers', question: 'Ждать ответа исполнителей?' };
+  assert.match((await h.call('lead', 'plan_status')).hint, /автоматически/);
+  for (const question of [wait.question, 'Wait for both reports?']) {
+    const result = await ask({ ...wait, question });
+    assert.equal(result.state, 'waiting_workers');
+    assert.equal(result.waitMs, 0);
+    assert.equal(result.answer, undefined);
+    assert.equal(result.questionId, undefined);
+  }
+  assert.equal(h.worker.peerWait.requestId, sent.requestId);
+  assert.equal(h.sessions.messages('lead').filter(m => m.question).length, 0);
+  assert.equal(h.store.db.notifications.filter(n => n.kind === 'question').length, 0);
+  await assert.rejects(ask({ ...wait, answer_authority: 'user' }), { status: 400 });
+  await assert.rejects(ask({ ...wait, options: ['Сразу создать PR'] }), { status: 400 });
+  peer.waitingFor = 'permission';
+  assert.equal((await ask(wait)).state, 'not_waiting');
+  assert.doesNotMatch((await h.call('lead', 'plan_status')).hint ?? '', /автоматически/);
+  peer.waitingFor = null;
+  peer.status = 'stopped';
+  assert.equal((await ask(wait)).state, 'not_waiting');
+  peer.status = 'running';
+  assert.ok((await ask({ question: wait.question })).questionId);
+  assert.equal((await ask(wait)).state, 'not_waiting');
+  const choice = await ask({ question: 'Ждать ответа исполнителей или отправить отчёт клиенту?', answer_authority: 'user' });
+  assert.ok(choice.questionId);
+  assert.equal(h.owner.waitingFor, 'answer');
 });
 
 test('no_questions preserves one addressed decision, independent steps can proceed but done cannot', async t => {

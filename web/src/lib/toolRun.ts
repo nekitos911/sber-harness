@@ -9,6 +9,7 @@ const plural = (n: number, [one, few, many]: [string, string, string]) =>
   n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many
 
 export type ToolKind = 'edit' | 'shell' | 'agent' | 'mcp' | 'read' | 'search' | 'web' | 'other'
+type RunKind = ToolKind | 'harness'
 
 const KIND: [ToolKind, RegExp][] = [
   ['edit', EDIT_TOOL],
@@ -26,7 +27,8 @@ export function toolKind(tool: string | ToolCall): ToolKind {
   return kind ?? 'other'
 }
 
-const WORDS: Record<ToolKind, { now: string; past: string; noun: [string, string, string] }> = {
+const WORDS: Record<RunKind, { now: string; past: string; noun: [string, string, string] }> = {
+  harness: { now: 'выполняет', past: 'выполнил', noun: ['действие', 'действия', 'действий'] },
   edit: { now: 'редактирует', past: 'отредактировал', noun: ['файл', 'файла', 'файлов'] },
   shell: { now: 'выполняет', past: 'выполнил', noun: ['команду', 'команды', 'команд'] },
   agent: { now: 'запускает', past: 'запустил', noun: ['субагента', 'субагента', 'субагентов'] },
@@ -244,14 +246,18 @@ export function mcpFailure(tool: ToolCall): { reason: string; status?: number; c
   } catch { return null }
 }
 
-export function stoppedToolDetails(messages: Message[], notice: Pick<Message, 'sessionId' | 'turn' | 'stoppedToolMessageId'>) {
+export function stoppedToolDetails(messages: Message[], notice: Pick<Message, 'sessionId' | 'turn' | 'stoppedToolMessageId'>,
+  describe?: (m: Message) => { title: string; description: string } | undefined) {
   const { sessionId, turn, stoppedToolMessageId: messageId } = notice
   const errors = messages.filter(m => m.sessionId === sessionId && m.turn === turn && m.kind === 'tool' && m.tool?.status === 'error')
   // Old sessions did not record which parallel call completed last.
-  const tool = (messageId === undefined && errors.length === 1 ? errors[0] : errors.find(m => m.id === messageId))?.tool
-  if (!tool) return !messageId && errors.length > 1
+  const message = messageId === undefined && errors.length === 1 ? errors[0] : errors.find(m => m.id === messageId)
+  if (!message?.tool) return !messageId && errors.length > 1
     ? 'В этом ходе было несколько ошибок. Какая из них остановила работу, не записано.'
     : 'В истории нет подробностей этой ошибки.'
+  const diagnostic = describe?.(message)
+  if (diagnostic) return diagnostic.title + '\n' + diagnostic.description
+  const tool = message.tool
   const failure = mcpFailure(tool)
   const shell = commandTool(tool) ? shellDetails(tool) : null
   const code = shell?.exitCode ?? tool.exitCode
@@ -293,6 +299,7 @@ export function toolStatus(tool: ToolCall): ToolCall['status'] | 'unknown' {
     commandStatus.set(tool, { name, status, input, output, exitCode, outputTruncated, unconfirmed, result })
     return result
   }
+  if (tool.status === 'ok' && skillKind(tool) && skillIssue(tool) === 'error') return 'error'
   if (kind === 'mcp' && (/worktree_claim$/i.test(tool.name) || harnessMethod(tool) === 'worker_done') && mcpFailure(tool)) return 'error'
   if (kind === 'edit' && tool.status === 'ok' && tool.exitCode != null && tool.exitCode !== 0) return 'error'
   return tool.status
@@ -331,18 +338,23 @@ function toolFiles(input: unknown) {
 }
 
 // Group explicit workspace writes by file without qualifying them as native editor events.
-function summaryKind(t: ToolCall): ToolKind {
+function summaryKind(t: ToolCall, normal: boolean): RunKind {
   const kind = toolKind(t)
-  if (kind !== 'mcp' || harnessMethod(t) !== 'workspace_ops' || !pathOf(t.input)) return kind
-  const action = obj(t.input).action
-  return action === 'write' || action === 'replace' ? 'edit' : kind
+  if (kind !== 'mcp') return kind
+  const method = harnessMethod(t)
+  if (method === 'workspace_ops' && pathOf(t.input)) {
+    const action = obj(t.input).action
+    if (action === 'write' || action === 'replace') return 'edit'
+  }
+  // The detailed view counts MCP calls, including the local orchestration server.
+  return normal && method && method !== 'mcp_call' && method !== 'mcp_enable' ? 'harness' : kind
 }
 
-function toolGroups(msgs: Message[], cwd: string) {
-  const count = new Map<ToolKind, Set<string>>()
+function toolGroups(msgs: Message[], cwd: string, normal = false) {
+  const count = new Map<RunKind, Set<string>>()
   for (const m of msgs) {
     if (!m.tool) continue
-    const k = summaryKind(m.tool)
+    const k = summaryKind(m.tool, normal)
     const files = k === 'edit' || k === 'read' ? toolFiles(m.tool.input) : []
     const group = !files.length && (k === 'edit' || k === 'read') ? 'other' : k
     const bucket = count.get(group) ?? new Set<string>()
@@ -360,7 +372,7 @@ function joinSummary(parts: string[], countsOnly = false) {
 
 export function toolRunSummary(msgs: Message[], running: boolean, cwd = '', countsOnly = false): string {
   const count = toolGroups(msgs, cwd)
-  const order: ToolKind[] = countsOnly ? ['web', 'shell', 'read', 'edit', 'mcp', 'search', 'agent', 'other'] : Object.keys(WORDS) as ToolKind[]
+  const order: RunKind[] = countsOnly ? ['web', 'shell', 'read', 'edit', 'mcp', 'search', 'agent', 'other'] : Object.keys(WORDS) as RunKind[]
   const parts = order.filter((k) => count.has(k)).map((k) => {
     const n = count.get(k)!.size
     if (countsOnly) return k === 'mcp' ? `${n} ${plural(n, WORDS[k].noun)}` : runPhrase(k, n, false, true)
@@ -385,6 +397,37 @@ export function harnessMethod(tool: Pick<ToolCall, 'name' | 'mcpCall' | 'mcpIden
   return tool.mcpCall && tool.name !== 'tool' && harnessDisplayMethod(tool.name) !== method ? '' : method
 }
 
+// workflow_skill delivers instructions or proposes a native call. A receipt on
+// the user turn cannot identify a particular call or prove the method was used.
+export function skillKind(t: ToolCall) {
+  if (t.execution || t.mcpIdentityConflict || t.bgShell || t.subSessionId) return
+  if (harnessMethod(t) === 'workflow_skill' ||
+      t.name === 'workflow_skill' && (!t.mcpCall || harnessDisplayMethod(t.mcpCall) === 'workflow_skill')) return 'delivery'
+  if (!t.mcpCall && /^(skill|activate_skill|use_skill)$/i.test(t.name)) return 'native'
+}
+
+export function skillName(t: ToolCall) {
+  if (t.inputDeferred) return ''
+  const input = obj(t.input)
+  const name = input.skill ?? input.name
+  return typeof name === 'string' && /^[a-z0-9][\w.-]{0,79}(?::[a-z0-9][\w.-]{0,79})?$/i.test(name) ? name : ''
+}
+
+// Avoid re-parsing pages of instructions on every streaming update.
+const quietSkillOutput = new WeakMap<ToolCall, string>()
+
+// A completed transport can still carry an explicit refusal.
+export function skillIssue(t: ToolCall) {
+  if (t.exitCode != null && t.exitCode !== 0) return 'error'
+  if (!t.output?.trimStart().startsWith('{') || quietSkillOutput.get(t) === t.output) return
+  try {
+    const result = obj(JSON.parse(t.output))
+    if (result.available === false || result.ok === false || result.success === false || result.isError || result.error) return 'error'
+    if (result.warning || result.warnings && (!Array.isArray(result.warnings) || result.warnings.length)) return 'warning'
+    quietSkillOutput.set(t, t.output)
+  } catch { return 'unknown' }
+}
+
 const workspaceActions = new Map([
   ['write', 'Запись файла'], ['replace', 'Правка файла'], ['mkdir', 'Создание папки'], ['remove', 'Удаление файла'],
   ['copy', 'Копирование файла'], ['artifact_copy', 'Копирование результата'], ['export', 'Экспорт файла'],
@@ -398,7 +441,7 @@ const harnessActions = new Map([
   ['submit_plan', 'Передача плана'], ['revise_plan', 'Уточнение плана'], ['retry_plan_nodes', 'Повтор шагов плана'],
   ['task_create', 'Создание задачи'], ['task_update', 'Обновление задачи'], ['set_test_policy', 'Настройка проверок'],
   ['assess_work', 'Оценка задачи'], ['worktree_claim', 'Резервирование файлов'], ['worktree_peers', 'Проверка резервов'],
-  ['mcp_call', 'Обращение к интеграции'], ['mcp_enable', 'Подключение интеграции'], ['workflow_skill', 'Выбор навыка'],
+  ['mcp_call', 'Обращение к интеграции'], ['mcp_enable', 'Подключение интеграции'], ['workflow_skill', 'Загрузка навыка'],
   ['workflow_procedure', 'Выбор процедуры'], ['workflow_read_source', 'Чтение источника'], ['workflow_prepare', 'Подготовка работы'],
   ['workflow_begin_verify', 'Начало проверки'], ['workflow_verify', 'Проверка результата'], ['workflow_verify_report', 'Отчёт о проверке'],
 ])
@@ -408,14 +451,15 @@ export function harnessActionLabel(method: string, input?: unknown) {
   return harnessActions.get(method) ?? 'Действие агента'
 }
 
-const finished: Record<ToolKind, [string, string]> = {
+const finished: Record<RunKind, [string, string]> = {
+  harness: ['выполнено', 'выполнено'],
   edit: ['изменён', 'изменено'], read: ['прочитан', 'прочитано'],
   shell: ['выполнена', 'выполнено'], mcp: ['использована', 'использовано'],
   agent: ['запущен', 'запущено'], search: ['выполнен', 'выполнено'],
   web: ['выполнен', 'выполнено'], other: ['использован', 'использовано'],
 }
 
-function runPhrase(kind: ToolKind, n: number, active: boolean, neutral: boolean) {
+function runPhrase(kind: RunKind, n: number, active: boolean, neutral: boolean) {
   const [one, many] = finished[kind]
   const verb = active ? kind === 'mcp' ? 'использует' : WORDS[kind].now : plural(n, [one, many, many])
   const action = active && !neutral
@@ -439,14 +483,18 @@ function runPreview(tool: ToolCall | undefined) {
   return safeToolText(server + ' / ' + method).slice(0, 100)
 }
 
+// Display evidence belongs to this transcript projection only. Never alter the stored receipt.
+export const toolResolution = Symbol('toolResolution')
+export type ToolStepMessage = Message & { [toolResolution]?: 'planAccepted' | 'planLater' | 'planChecked' | 'answered' | 'open' }
+
 /** The last visible group stays in the present tense between calls. No output is used as a preview. */
-export function toolRunHeader(msgs: Message[], live: boolean, growing: boolean, cwd = '') {
-  const groups = toolGroups(msgs, cwd)
-  const neutral = new Set<ToolKind>()
+export function toolRunHeader(msgs: ToolStepMessage[], live: boolean, growing: boolean, cwd = '') {
+  const groups = toolGroups(msgs, cwd, true)
+  const neutral = new Set<RunKind>()
   const pendingShells: BackgroundShell[] = []
   let liveCalls = 0, failed = 0, uncertain = 0, skipped = 0, cancelled = 0
   let current: ToolCall | undefined, last: ToolCall | undefined
-  for (const { tool } of msgs) {
+  for (const { tool, [toolResolution]: resolution } of msgs) {
     if (!tool) continue
     last = tool
     const bg = tool.bgShell
@@ -464,11 +512,11 @@ export function toolRunHeader(msgs: Message[], live: boolean, growing: boolean, 
       const state = toolStatus(tool)
       if (state === 'unknown') uncertain++
       else if (state === 'error') {
-        failed++
+        if (!resolution) failed++
         if (toolKind(tool) === 'shell') continue
       } else continue
     }
-    neutral.add(summaryKind(tool))
+    neutral.add(summaryKind(tool, true))
   }
   const kind = groups.size === 1 ? groups.keys().next().value : undefined
   const active = growing || liveCalls > 0

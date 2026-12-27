@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { redactHistory } from './acp-recovery.js';
 import { portableKey } from './write-scope.js';
 
-const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+const invalidMcp = (field, hint) => { throw Object.assign(new Error(`Ошибка в ${field}. ${hint}`), { status: 400 }); };
 const sensitive = /^(?:id_(?:rsa|ed25519)|private[-_]?key|secrets?|credentials?|passwords?|tokens?|kubeconfig)(?:[._-]|$)|\.(?:pem|pfx|p12|key|kdbx)~?$/i;
 export function validArtifactPath(file) {
   if (typeof file !== 'string' || !file.length || file.length > 500 ||
@@ -58,47 +58,74 @@ export function validationArtifact(cwd, file) {
 }
 
 const expectSchema = { type: 'object', additionalProperties: false, required: ['path', 'op', 'value'], properties: {
-  path: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,80}$' } },
-  op: { type: 'string', enum: ['equals'] }, value: { type: ['boolean', 'string', 'number', 'null'] },
+  path: { type: 'array', minItems: 1, maxItems: 8, description: 'Public result fields only. Exclude credentials and prototype keys.',
+    items: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,80}$' } },
+  op: { type: 'string', enum: ['equals'] }, value: { type: ['boolean', 'string', 'number', 'null'], maxLength: 300 },
 } };
 
-function validExpectation(test) {
-  return test && test.op === 'equals' && Object.keys(test).every((key) => ['path', 'op', 'value'].includes(key)) &&
-    Array.isArray(test.path) && test.path.length >= 1 && test.path.length <= 8 &&
-    test.path.every((key) => typeof key === 'string' && /^[\w-]{1,80}$/.test(key) &&
-      !/^(?:constructor|prototype|__proto__)$|password|credential|secret|authorization|token|api[_-]?key|cookies?/i.test(key)) &&
-    (test.value === null || typeof test.value === 'boolean' || Number.isFinite(test.value) || typeof test.value === 'string' && test.value.length <= 300);
+function checkExpectation(test, field, reject) {
+  if (!test || typeof test !== 'object' || Array.isArray(test) || Object.keys(test).some(key => !Object.hasOwn(expectSchema.properties, key))) {
+    reject(field, 'Укажите объект с полями path, op и value.');
+  }
+  if (test.op !== 'equals') reject(field + '.op', 'Для сравнения укажите equals.');
+  if (!Array.isArray(test.path) || !test.path.length || test.path.length > 8 ||
+      !test.path.every(key => typeof key === 'string' && /^[\w-]{1,80}$/.test(key) &&
+        !/^(?:constructor|prototype|__proto__)$|password|credential|secret|authorization|token|api[_-]?key|cookies?/i.test(key))) {
+    reject(field + '.path', 'Укажите от 1 до 8 имён открытых полей результата без ключей прототипа и секретов.');
+  }
+  if (!(test.value === null || typeof test.value === 'boolean' || Number.isFinite(test.value) ||
+      typeof test.value === 'string' && test.value.length <= 300)) {
+    reject(field + '.value', 'Укажите число, логическое значение, null или строку до 300 символов.');
+  }
 }
 
 export const requiredMcpSchema = { type: 'array', maxItems: 16, items: { type: 'object', additionalProperties: false,
-  properties: { server: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,96}$' }, tool: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,231}$',
-    description: 'Tool name on this server. A qualified mcp__server__tool must name the same server.' },
+  dependentRequired: { purpose: ['tool'], artifactPath: ['tool'], operation: ['artifactPath'] },
+  not: { required: ['purpose'], anyOf: [{ required: ['expect'] }, { required: ['artifactPath'] }] },
+  properties: { server: { type: 'string', pattern: '^(?!.*__)[a-zA-Z0-9_.-]{1,96}$', not: { const: 'harness' },
+    description: 'External MCP server only. Excludes harness.' },
+    tool: { type: 'string', pattern: '^(?:mcp__(?:(?!__)[a-zA-Z0-9_.-]){1,96}__)?(?!.*__)[a-zA-Z0-9_.-]{1,128}$',
+      description: 'Tool on this server. A qualified mcp__server__tool must name the same server.' },
     purpose: { type: 'string', enum: ['report'],
       description: 'For audits of the current state only. Requires a complete result from the exact tool. Findings remain visible and do not establish a pass. Omit for a required positive verdict.' },
-    expect: expectSchema, artifactPath: { type: 'string', maxLength: 500 }, operation: { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,64}$' } }, required: ['server'] } };
+    expect: expectSchema, artifactPath: { type: 'string', minLength: 1, maxLength: 500, description: 'Non-sensitive relative file path. Requires tool.' },
+    operation: { type: 'string', pattern: '^(?!.*__)[a-zA-Z0-9_.-]{1,64}$', description: 'Validation operation for artifactPath only.' } }, required: ['server'] } };
 
-export function planMcp(value, field = 'requiredMcp') {
+export function planMcp(value, field = 'requiredMcp', reject = invalidMcp) {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 16) fail(400, 'Неверный ' + field);
-  value = value.map(row => {
-    if (typeof row?.tool !== 'string' || !row.tool.startsWith('mcp__')) return row;
-    const parts = row.tool.split('__');
-    if (parts.length !== 3 || parts[1] !== row.server || !parts[2]) {
-      fail(400, 'В ' + field + ' укажите сервер в server и короткое имя его инструмента в tool.');
-    }
-    return { ...row, tool: parts[2] };
-  });
+  if (!Array.isArray(value) || value.length > requiredMcpSchema.maxItems) reject(field, 'Укажите массив подключений, максимум 16 записей.');
   const valid = (name, max) => typeof name === 'string' && name.length <= max && /^[\w.-]+$/.test(name) && !name.includes('__');
-  if (value.some((row) => !row || !valid(row.server, 96) ||
-    row.server === 'harness' || Object.keys(row).some((key) => !['server', 'tool', 'expect', 'artifactPath', 'operation', 'purpose'].includes(key)) ||
-    Object.hasOwn(row, 'purpose') && (row.purpose !== 'report' || !row.tool || row.expect || row.artifactPath) ||
-    Object.hasOwn(row, 'artifactPath') && (!validArtifactPath(row.artifactPath) || !valid(row.tool, 128)) ||
-    Object.hasOwn(row, 'operation') && (!row.artifactPath || !valid(row.operation, 64)) ||
-    Object.hasOwn(row, 'expect') && !validExpectation(row.expect) ||
-    Object.hasOwn(row, 'tool') && !valid(row.tool, 128))) fail(400, 'Неверный ' + field);
-  const requirements = value.map(({ server, tool, expect, artifactPath, operation, purpose }) => ({ server, ...(tool && { tool }), ...(purpose && { purpose }),
-    ...(artifactPath && { artifactPath }), ...(operation && { operation }),
-    ...(expect && { expect: { path: expect.path, op: 'equals', value: expect.value } }) }));
+  const requirements = value.map((row, i) => {
+    const at = `${field}[${i}]`;
+    if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).some(key => !Object.hasOwn(requiredMcpSchema.items.properties, key))) {
+      reject(at, 'Укажите объект с server. Допустимы также tool, purpose, expect, artifactPath и operation.');
+    }
+    const { server, purpose, expect, artifactPath, operation } = row;
+    if (server === 'harness') reject(at + '.server',
+      'Уберите внутренний сервер harness из списка MCP. Переписку укажите в goal и acceptance. Сохраните все внешние проверки.');
+    if (!valid(server, 96)) reject(at + '.server', 'Укажите точное имя внешнего сервера без двойного подчёркивания.');
+    let { tool } = row;
+    if (typeof tool === 'string' && tool.startsWith('mcp__')) {
+      const parts = tool.split('__');
+      if (parts.length !== 3 || parts[1] !== server) reject(at + '.tool', 'Укажите короткое имя инструмента с сервера из поля server.');
+      tool = parts[2];
+    }
+    if ((Object.hasOwn(row, 'tool') || Object.hasOwn(row, 'purpose') || Object.hasOwn(row, 'artifactPath')) && !valid(tool, 128)) {
+      reject(at + '.tool', 'Укажите точное имя инструмента на этом сервере до 128 символов.');
+    }
+    if (Object.hasOwn(row, 'purpose') && (purpose !== 'report' || Object.hasOwn(row, 'expect') || Object.hasOwn(row, 'artifactPath'))) {
+      reject(at + '.purpose', 'Для проверки с expect или artifactPath уберите purpose. Режим report допускается только для аудита.');
+    }
+    if (Object.hasOwn(row, 'artifactPath') && !validArtifactPath(artifactPath)) {
+      reject(at + '.artifactPath', 'Укажите относительный путь к проверяемому файлу без скрытых и секретных файлов.');
+    }
+    if (Object.hasOwn(row, 'operation') && (!artifactPath || !valid(operation, 64))) {
+      reject(at + '.operation', 'Укажите имя операции проверки до 64 символов вместе с artifactPath и tool.');
+    }
+    if (Object.hasOwn(row, 'expect')) checkExpectation(expect, at + '.expect', reject);
+    return { server, ...(tool && { tool }), ...(purpose && { purpose }), ...(artifactPath && { artifactPath }),
+      ...(operation && { operation }), ...(expect && { expect: { path: expect.path, op: 'equals', value: expect.value } }) };
+  });
   return [...new Map(requirements.map((r) => [JSON.stringify(r), r])).values()].sort((a, b) =>
     a.server.localeCompare(b.server) || (a.tool ?? '').localeCompare(b.tool ?? ''));
 }

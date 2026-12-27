@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { Session, SessionPlan } from '../types'
+import type { Message, Session, SessionPlan } from '../types'
 import { groupPlanNodes } from './planProgress.ts'
 import { nativePlan, openPlanItems, planAlert, planSummary } from './planSummary.ts'
 
@@ -112,6 +112,47 @@ test('completed team results and an unfinished personal checklist keep separate 
   assert.equal(personal.progress, 'Осталось 3')
   assert.equal(personal.items.length, 3)
   assert.equal(planSummary(groupPlanNodes(team, [], undefined, true), personal.remaining, true, team.settledAt).progress, 'Принято 3 из 3')
+})
+
+test('a later answer can put an accepted team first but never completes the personal checklist', () => {
+  const team: SessionPlan = { owner: 'lead', id: 'team', revision: 1, settledAt: 200, nodes: ['a', 'b'].map(id =>
+    ({ id, goal: id, state: 'accepted' })) }
+  const plan = { ...published, steps: published.steps.slice(0, 3), needsReview: true }
+  const owner = { ...chat, id: team.owner, turnCount: 6, status: 'idle', orchestrationPlan: team, planProgress: plan,
+    lastAcpTurn: { turn: 6, stopReason: 'end_turn', toolCalls: 0 } } as Session
+  const question = { kind: 'question', id: 'q', at: 150, turn: 5, question: {
+    text: 'Ждать оба отчёта?', answered: true, answeredBy: 'user', answerDelivery: 'completed',
+  } } as Message
+  const answer = { kind: 'user', from: 'user', answerTo: 'q', turn: 6, at: 210, text: 'Подведи итоги.' } as Message
+  const result = { kind: 'assistant', turn: 6, at: 220, text: 'Два вывода по отчётам.' } as Message
+  const log = [question, answer, result]
+  const view = nativePlan(owner, true, log)!
+  assert.equal(view.alongsideTeam, true)
+  assert.equal(view.historical, true)
+  assert.equal(view.remaining, 2)
+  assert.equal(view.current, undefined)
+  assert.deepEqual(view.items.map(item => item.status), ['completed', 'pending', 'open'])
+  assert.match(view.notice, /Без подтверждения 2 шага/)
+  assert.doesNotMatch(view.progress, /Готово|3 из 3|1 из 3/)
+  assert.equal(nativePlan({ ...owner, incompleteTurn: 6, incompleteReason: 'plan_review' }, true, log)?.historical, true)
+  assert.equal(nativePlan(owner, false, log)?.historical, false)
+  for (const history of [[], [question, answer], [answer, result], [...log, { ...answer, answerTo: undefined, at: 230 }, result],
+    [question, answer, { ...result, text: 'Какие данные уточнить?' }],
+    [question, answer, { ...result, text: 'Уточните, нужно ли дополнить итог.' }],
+    [question, answer, { ...result, text: 'Жду вашего подтверждения.' }],
+    [question, { ...answer, text: 'Уточни дату второго отчёта.' }, result],
+    [question, answer, { ...result, at: 190 }],
+    [{ ...question, question: { ...question.question!, resolved: 'skipped' } }, answer, result],
+    [{ ...question, question: { ...question.question!, answerDelivery: 'unknown_delivery' as const } }, answer, result]]) {
+    assert.equal(nativePlan(owner, true, history)?.count, 'Нужна сверка')
+  }
+  for (const patch of [
+    { queued: 1 }, { openQuestionCount: 1 }, { waitingFor: 'answer' }, { turnClosing: true }, { status: 'running' },
+    { planProgress: { ...plan, updatedAt: 201 } }, { lastAcpTurn: { ...owner.lastAcpTurn, stopReason: 'max_tokens' } },
+    { orchestrationPlan: { ...team, nodes: [{ ...team.nodes[0], unknown: true }] } },
+    { orchestrationPlan: { ...team, nodes: [{ ...team.nodes[0], waitReason: 'clarification' }] } },
+    { orchestrationPlan: { ...team, nodes: [{ ...team.nodes[0], mcpRequirements: [{ verdict: 'failed' }] }] } },
+  ]) assert.equal(nativePlan({ ...owner, ...patch } as Session, true, log)?.historical, false)
 })
 
 test('unconfirmed plans retain their entries without claiming work in progress', () => {

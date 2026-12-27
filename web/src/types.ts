@@ -160,6 +160,7 @@ export interface SessionPlan {
     waitReason?: 'slot' | 'dependency' | 'writer' | 'clarification' | 'admission' | 'required_mcp'
     mcpRequirements?: { server: string; tool?: string; state: string; permissionReason?: string; verdict?: 'passed' | 'failed' }[]
     attemptRevision?: number
+    recovery?: string
     evidence?: { summary?: string }
     unknown?: boolean
     reason?: string
@@ -254,6 +255,7 @@ export interface Session {
     items: { id: string; title: string; kind: 'worker' | 'chat'; archived: boolean; blocked?: string; nodeId?: string; taskId?: string; lastActivityAt?: number }[]
   } | { id: string; state: 'applying' | 'applied' | 'partial' | 'cancelled' }
   orchestrationPlan?: SessionPlan
+  peerWait?: { requestId?: string; required: boolean; deadlineAt: number; planId: string; revision: number; attemptId: string; peerId: string; peerAttemptId: string }
   plan?: { planId: string; nodeId: string; attemptId: string; revision: number; access: 'read' | 'write' }
   waitingForCoordinator?: boolean
   pendingPlanQuestions?: string[]
@@ -412,6 +414,7 @@ export type MessageKind = 'user' | 'assistant' | 'thought' | 'tool' | 'error' | 
 export interface PermissionOption { id: string; label?: string; name?: string; kind?: string }
 
 export interface ToolCall {
+  planLookupFor?: string
   autoApproved?: boolean
   id: string
   name: string
@@ -463,6 +466,9 @@ export interface BackgroundShell {
 }
 
 export interface AgentMessage {
+  direct?: boolean
+  requestId?: string
+  replyTo?: string
   kind: 'message' | 'question' | 'answer' | 'report' | 'escalation'
   priority: 'normal' | 'important'
   senderSessionId: string

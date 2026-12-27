@@ -212,6 +212,26 @@ test('worker wait aborts the HTTP poll at its deadline and releases the result t
   assert.equal(pollClosed, true);
 });
 
+test('ask returns the pending card without polling and still supports a held answer from an older server', async t => {
+  bridgeFixture(t, 'http://127.0.0.1:1');
+  const pending = { state: 'pending', delivered: 'user', questionId: 'm_1', expectedTurn: 1,
+    deadlineAt: Date.now() + 1800000, waitMs: 0 };
+  const input = { question: 'Отправить отчёт?', answer_authority: 'user' };
+  const routes = [];
+  let receipt = pending;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const route = new URL(url).pathname;
+    routes.push(route);
+    return Response.json(route === '/api/agent/ask' ? receipt : { done: true, answer: 'Нет' });
+  });
+  assert.deepEqual(await askAndWait(input), pending);
+  receipt = { state: 'pending', waitMs: 0 };
+  await assert.rejects(askAndWait(input), e => e.details?.code === 'UNKNOWN_OUTCOME');
+  receipt = { questionId: 'm_2', waitMs: 10000 };
+  assert.equal((await askAndWait(input)).answer, 'Нет');
+  assert.deepEqual(routes, ['/api/agent/ask', '/api/agent/ask', '/api/agent/ask', '/api/agent/ask_wait']);
+});
+
 test('ask wait bounds response headers and credential exchange bounds the response body', async t => {
   const routes = [];
   const server = createServer((req, res) => {

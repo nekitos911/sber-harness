@@ -10,9 +10,16 @@ interface CachedBreakdown {
   items: ContextRow[]
 }
 
-export function contextPresentation(report: CachedBreakdown | null, liveAt: number | undefined, waiting: boolean) {
+// Same lifetime as the server's cached breakdown. An open popover does not refetch in the background.
+const reportLifetimeMs = 5 * 60_000
+export function expiredContextReport(at: number, now: number) {
+  return at > now || now - at >= reportLifetimeMs
+}
+
+export function contextPresentation(report: CachedBreakdown | null, liveAt: number | undefined, waiting: boolean, now?: number) {
   const rows = !!report?.items.length
-  const stale = !!report?.stale || (rows && report?.at != null && liveAt != null && liveAt > report.at)
+  const stale = !!report?.stale || (rows && report?.at != null &&
+    (liveAt != null && liveAt > report.at || now != null && expiredContextReport(report.at, now)))
   const active = rows && report?.scope === 'active'
   return {
     stale,
@@ -39,13 +46,14 @@ export function profileBusy(sessions: Session[], agent: string) {
 // This fallback is for display only. It never feeds the server's compaction policy.
 export function displayWindow(session: ContextWindow | null, catalog: ContextWindow | null | undefined,
   fallback: number | null | undefined): ContextWindow | null {
-  const windows = [session, catalog]
+  const windows = [session, catalog].filter(w => w && Number.isSafeInteger(w.limit) && w.limit > 0)
   const confirmed = windows.find(w => w && !w.stale && w.source !== 'global-fallback' && w.source !== 'catalogue-label')
   if (confirmed) return confirmed
   if (fallback != null && Number.isSafeInteger(fallback) && fallback > 0) {
     return { limit: fallback, source: 'global-fallback', precision: 'approximate' }
   }
-  return windows.find(w => w && (w.source !== 'global-fallback' || fallback === undefined)) ?? null
+  const others = windows.filter(w => w?.source !== 'global-fallback' || fallback === undefined)
+  return others.find(w => !w?.stale) ?? others[0] ?? null
 }
 
 export function contextWindowRequest(window: Pick<ContextWindow, 'source' | 'stale'> | null | undefined, limit: number | null | undefined) {

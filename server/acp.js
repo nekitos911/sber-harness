@@ -14,7 +14,7 @@ import { createMemoryPressure } from './execution-admission.js';
 import { acpLookup, ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, processIdentity, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
-import { acpCacheRead, editorTargets, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed, withProviderIdentity } from './launchers.js';
+import { acpCacheRead, editorTargets, gigaDeferredPlanError, gigaPlanDiscovery, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed, withProviderIdentity } from './launchers.js';
 import { isDeepStrictEqual } from 'node:util';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
@@ -491,6 +491,8 @@ export function acpEvents(update) {
       }
       if (settled) {
         out.push({ type: 'tool_result', id: update.toolCallId, output, isError: update.status === 'failed',
+          ...(update.status === 'failed' && !update.content?.length && gigaDeferredPlanError(update.rawOutput) &&
+            { rawBridgeError: update.rawOutput }),
           ...(Array.isArray(update.content) && update.content.length > 1 && { resultBlocks: update.content }),
           ...(update.rawOutput && typeof update.rawOutput === 'object' ? { observation: update.rawOutput } : {}) });
       }
@@ -1418,6 +1420,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     let compressionController;
     const connectionController = new AbortController();
     const tools = o.compressionRetry || o.inspectOnDisconnect ? compressionTools() : null;
+    const planDiscovery = o.ctx.agentCfg?.launcher === 'gigacode' && gigaPlanDiscovery();
     let settle;
     const usage = o.tokenUsage ?? turnTokenUsage();
     const inspections = new Set();
@@ -1479,10 +1482,12 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (!['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) return;
             if (this.compressionOnly) this.compressionConflict = true;
             if (prompting) tools?.observeUpdate(update);
+            if (prompting && planDiscovery) res.deferredPlanId = planDiscovery(update);
             if (nativeShells && prompting && !this.compressionOnly) gigaShellInput(nativeShells, update);
           },
           observeToolPermission(toolCall) {
             if (prompting) tools?.observePermission(toolCall);
+            if (prompting && planDiscovery) res.deferredPlanId = planDiscovery(null);
           },
           emit(ev, update) {
             if (ev.type === 'tool_identity') return o.onEvent(ev); // not progress or a new operation

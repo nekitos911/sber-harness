@@ -231,3 +231,23 @@ test('текстовая колонка загрузки и противореч
   assert.equal(model.available, true);
   assert.deepEqual(model.load, { level: 'unknown', source: null, at: null, expiresAt: null });
 });
+
+test('противоречие сбрасывает прошлую загрузку только у затронутого ID, смена регистра её не переносит', async () => {
+  const fixture = { launcher: 'mock', modelsDiscovery: { prompt: '/models' } };
+  const catalog = createModelCatalog({ config: { agents: { fixture } }, store: { db: { agentMeta: {} }, save() {} } });
+  const models = ['First', 'Second', 'Third', 'Fourth'].map(id => ({ id }));
+  const update = async metrics => {
+    catalog.useAcp(async () => ({ current: 'First', models, metrics }));
+    await catalog.discover('fixture');
+  };
+  await update(models.map(({ id }) => ({ id, status: 'GREEN' })));
+  const previous = catalog.merged('fixture')[2].load;
+  await update([{ id: 'First', status: 'GREEN' }, { id: 'First', status: 'RED' },
+    { id: 'Second', status: null }, { id: 'Fourth', status: 'YELLOW' }]);
+  const list = catalog.merged('fixture');
+  assert.deepEqual(list.map(m => m.load.level), ['unknown', 'unknown', 'low', 'elevated']);
+  assert.deepEqual(list[2].load, previous);
+  assert.ok(list.every(m => m.available));
+  catalog.observe('fixture', 'new')({ currentModelId: 'third', availableModels: [{ modelId: 'third' }] });
+  assert.equal(catalog.merged('fixture').find(m => m.id === 'third').load.level, 'unknown');
+});

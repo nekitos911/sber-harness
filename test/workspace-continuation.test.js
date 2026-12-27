@@ -65,6 +65,11 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
   else assert.ok(state.routingId && state.readOnly && state.atRoot);
   const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   const messages = (await h.api('GET', route + '/messages')).body;
+  if (env.MOCK_DEFERRED_PLAN === 'lookup') {
+    const page = (await h.api('GET', route + '/messages?view=page&preview=1')).body;
+    const read = page.items.find(m => m.tool?.name === 'mcp__harness__plan_status');
+    assert.equal(read?.tool.planLookupFor, messages.find(m => m.tool?.id === 'bridge').id);
+  }
   if (env.MOCK_PARTIAL_READ === 'stop') {
     assert.equal(state.status, 'stopped');
     return { prompts, messages, state };
@@ -87,6 +92,58 @@ async function exercise(t, directive, env = {}, { enabled = false, queue = false
 }
 
 const fileTurn = (t, mode, opts) => exercise(t, '#read-required', { MOCK_FILE_ARGUMENTS: mode }, { project: true, ...opts });
+
+const deferredTurn = (t, mode, opts) => exercise(t, '#plan-lookup', { MOCK_DEFERRED_PLAN: mode }, opts);
+const exactLookup = 'tool_search(query="select:mcp__harness__plan_status")';
+const deferredError = fs.readFileSync(new URL('./fixtures/gigacode.deferred-plan.txt', import.meta.url), 'utf8').trim();
+
+test('deferred plan discovery asks once in the same ACP session and reads the real Harness tool', async t => {
+  const { prompts, messages } = await deferredTurn(t, 'lookup');
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[0].text.includes(exactLookup), 'the coordinator gets the exact selector before its first call');
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.ok(prompts[1].text.includes(exactLookup));
+  assert.doesNotMatch(prompts[1].text, /#plan-lookup|work\.zip|Собери контракты|Продолжай доступную часть|workspace_ops|retry_plan_nodes/);
+  const refused = messages.find(m => m.tool?.id === 'bridge');
+  assert.equal(refused.tool.status, 'error');
+  assert.equal(refused.tool.output, deferredError);
+  const reads = messages.filter(m => m.tool?.name === 'mcp__harness__plan_status');
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].tool.status, 'ok');
+  assert.equal(reads[0].turn, refused.turn + 1);
+  assert.equal(reads[0].sessionId, refused.sessionId);
+  assert.equal(reads[0].tool.planLookupFor, refused.id);
+  assert.equal(messages.filter(m => m.tool?.planLookupFor).length, 1);
+  assert.equal(JSON.parse(reads[0].tool.output).hasPlan, false);
+  assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Получен ответ plan_status.'));
+});
+
+test('a successful search alone is not confirmation of plan_status', async t => {
+  const { prompts, messages, state } = await deferredTurn(t, 'search-only');
+  assert.equal(prompts.length, 2);
+  assert.equal(state.incompleteReason, 'tool_error');
+  assert.ok(messages.some(m => m.systemInfo === 'tool-stop' && m.text.includes('plan_status')));
+  assert.ok(!messages.some(m => m.tool?.name === 'mcp__harness__plan_status'));
+  assert.ok(!messages.some(m => m.tool?.planLookupFor));
+});
+
+for (const mode of ['repeat', 'raw', 'write', 'unknown', 'late', 'answered', 'off', 'file', 'extra', 'success', 'other']) {
+  test('deferred plan correction boundaries: ' + mode, async t => {
+    const { prompts, messages } = await deferredTurn(t, mode, { followThrough: mode !== 'off', project: mode === 'success' });
+    assert.equal(prompts.length, ['repeat', 'raw'].includes(mode) ? 2 : 1);
+    const calls = messages.filter(m => m.tool?.id === 'bridge');
+    assert.equal(calls.length, mode === 'repeat' ? 2 : 1);
+    for (const { tool } of calls) {
+      assert.equal(tool.status, mode === 'success' ? 'ok' : 'error');
+      assert.equal(tool.output, mode === 'extra' ? deferredError + ' More text'
+        : mode === 'other' ? deferredError.replace('plan_status', 'send_message') : deferredError);
+    }
+    if (mode === 'write') assert.equal(messages.filter(m => m.tool?.name === 'write_file').length, 1);
+    const notice = messages.find(m => m.systemInfo === 'tool-stop' && m.text.includes(exactLookup));
+    if (['repeat', 'off', 'write', 'unknown', 'late'].includes(mode)) assert.equal(notice?.stoppedToolMessageId, calls.at(-1).id);
+    else assert.equal(notice, undefined);
+  });
+}
 
 for (const mode of ['opsx', 'git', 'pair', 'mixed', 'shell', 'answered', 'queued', 'stop']) test('silent access failure after reads: ' + mode, async t => {
   const { prompts, messages, state } = await exercise(t, mode === 'opsx' ? '/opsx-verify demo' : 'Проверь проект',

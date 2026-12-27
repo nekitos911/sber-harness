@@ -22,12 +22,12 @@ import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry, recordedPushRetry } from './turn-mutations.js';
 import { contradictsReadRefusal, pullReadField, pullRequestKeys, pullReviewScope, sourceReadKind } from './integrations/pr.js';
 import { taskLookup } from './integrations/tasks.js';
-import { conflictingMcpIdentity, GIGA_CHECK_DETAILS, GIGA_LONG_CHECK, gigaAcpBridge, gigaBackgroundFlag, gigaShellInput, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
+import { conflictingMcpIdentity, GIGA_CHECK_DETAILS, GIGA_LONG_CHECK, GIGA_PLAN_SEARCH, gigaAcpBridge, gigaBackgroundFlag, gigaDeferredPlanRefusal, gigaShellInput, gigaShellReceipt, hasExternalMcpServer, implementationWorkflow } from './launchers.js';
 import { nativeLead, nativeWork } from './native-workflow.js';
 import { discoverSddWorkflows, readSddWorkflow, selectedSkills, startupSkillPrompt } from './sdd-workflows.js';
 import { authorizesInvestigationEdit, documentationOnly, investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, workControlIntent, workflowContext } from './workflow-intent.js';
 import { briefMessages, turnWorkBrief } from './work-brief.js';
-import { asksForDecision, notePlan, markPlanForReview, planReviewHint } from './agent-plan.js';
+import { acceptedTeamPlan, asksForDecision, notePlan, markPlanForReview, planReviewHint } from './agent-plan.js';
 import { NO_TESTS, TESTS_SKIPPED, TEST_POLICY_HINT, archiveTarget, directPolicyEvidence, testCommand } from './check-policy.js';
 import { batchAssignment, batchGuidance, projectBatchHint, recordProjectAction } from './project-batch.js';
 import { smartEnabled } from './smart-features.js';
@@ -2044,6 +2044,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (ev.turn != null && ev.turn !== r.turn) return;
     if (r.closedEarly) return;
     const c = r.cur;
+    // A second frame for the settled lookup makes the receipt ambiguous.
+    if (c.planLookupResult && ev.id === c.planLookupResult.tool.id) c.planLookupResult = null;
     // A provider contradiction disqualifies a display label. It cannot certify a receipt.
     if (!ev.parentToolId && ev.id && hasExternalMcpServer(ev)) {
       (c.externalMcpIds ??= new Set()).add(ev.id);
@@ -2592,6 +2594,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           c.refusal = nativeDenial;
           if (s.plan) c.reportCorrection = hint + (shared ? reportAfterDenial : ' Сверь результат и сдай отчёт через worker_done.');
           ev = { ...ev, output: hint + '\n' + ev.output };
+        } else if (wasRunning && ev.isError && s.launcherId === 'gigacode' &&
+            gigaDeferredPlanRefusal(m.tool, ev, c.acpAnnouncements?.get(ev.id)?.[0])) {
+          // Keep the original error and wrapper identity. Discovery is not a plan_status receipt.
+          c.deferredPlan = { refusedMessageId: m.id, turn: r.turn, scope: followupScope(s), role: s.role,
+            owner: s.id, attemptId: s.mcpAttemptId, target: planLookupTarget(s) };
+          if (ev.rawBridgeError) ev = { ...ev, output: ev.rawBridgeError };
         } else if (wasRunning && ev.isError && s.launcherId === 'gigacode' && gigaMissingToolName(m.tool, ev.output)) {
           c.refusal = 'name';
           ev = { ...ev, output: 'GigaCode не получил имя инструмента. Вызов не выполнялся.' };
@@ -2658,6 +2666,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           const worker = id && find(id);
           const owned = worker && worker.kind === 'chat' && !worker.virtual && worker.parentId === s.id;
           if (!owned) projectBackground(s, c, s, m, ev);
+          if (c.planLookupCall?.call === m.tool && c.planLookupCall.lease === api.mcpAttempt(s.id)?.id &&
+              wasRunning && status === 'ok' && !denied && !protectedCall && !ev.unconfirmed && !ev.resultBlocks &&
+              matchesPlanLookup(r.lastItems?.[0]?.afterRefusal?.planLookup?.target, ev)) c.planLookupResult = m;
           delete m.tool.liveOutput;
           m.tool = { ...m.tool, ...(protectedCall ? {} : shellResultMetrics(m, ev)), output: protectedCall ? null : ev.output, status,
             ...(ev.unconfirmed && { unconfirmed: true }),
@@ -3920,12 +3931,31 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return `[harness] Заверши текущее ревью через worker_done с reviewAttempt: "${attempt}". Передай вердикт, замечания и проверенные критерии. Не повторяй команды. Если доказательств недостаточно, передай status: "failed" и причину.`;
   }
 
+  // A lead can finish with prose alone. Require a receipt from this plan or
+  // an actual answer to this chat's question, not just another user turn.
+  function teamPlanReply(s, r, res, actions) {
+    if (s.pendingQuestion || r.cur?.refusal || r.cur?.turnLimit || r.cur?.acpConflicts?.size || r.cur?.acpOrphans?.size ||
+        res.untrackedSideEffect || res.error || res.permissionRejected || res.workspaceDenied || res.cancelUnsettled ||
+        actions.some(t => t.status !== 'ok' || t.unconfirmed || t.bgShell || t.stillRunning || t.mcpIdentityConflict || t.exitCode || t.timedOut)) return false;
+    const messages = store.messages(s.id);
+    const last = messages.findLast(m => m.turn === s.turnCount && m.kind !== 'system' && m.kind !== 'thought');
+    if (last?.kind !== 'assistant' || !last.text?.trim() || last.at < s.orchestrationPlan.settledAt ||
+        messages.some(m => m.turn === s.turnCount && m.kind === 'error')) return false;
+    const user = messages.findLast(m => m.turn === s.turnCount && m.kind === 'user' && m.from === 'user');
+    if (!user) return r.lastItems?.some(item => currentPlanReceipt(s, item));
+    if (!user.answerTo || user.agentMessage) return false;
+    const question = messages.find(m => m.id === user.answerTo && m.kind === 'question' && m.at >= s.planProgress.updatedAt)?.question;
+    return question?.answered && question.answeredBy === 'user' && !question.originSessionId &&
+      !asksForDecision(question.answer) && !question.answer?.trimEnd().endsWith('?') &&
+      question.source !== 'routing' && question.resolved !== 'skipped' && ['cli_activity', 'completed'].includes(question.answerDelivery);
+  }
+
   // Only a completed turn can receive a reminder. Another one requires
   // confirmed, strictly decreasing work in the same revision.
   function planCheck(s, { res, status, stopped, reviving, tools, r, cleanWorkflowResult }) {
     // A read-only recovery has its own completion receipt. It cannot
     // continue a previous plan or request a worker report on its behalf.
-    if (r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly || item.afterRefusal?.pull) || isPeerQuestion(r.lastItems?.[0])) return false;
+    if (r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly || item.afterRefusal?.pull || item.afterRefusal?.planLookup) || isPeerQuestion(r.lastItems?.[0])) return false;
     if (stopped || reviving || s.incompleteTurn === s.turnCount || status !== 'idle' || !res.sawResult || s.waitingFor || s.queue.length || r.flags.reported ||
         s.virtual || s.kind !== 'chat' || s.archived || s.continuedTo || s.startBlocked || s.interrupted || s.acpRecovery ||
         s.workflowVerifier || s.sddParticipant || s.targetRepair || s.investigationOnly ||
@@ -3970,8 +4000,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       (item.answerTo || !simpleWorkQuestion(item.requestText ?? item.text) && workControlIntent(item.requestText ?? item.text) !== 'status'));
     const review = s.planProgress?.needsReview && !db.runtimePaused && !planning() &&
       !r.stopRequested && !s.stopping && !r.cur?.unsettledStep && !s.shellWakes?.length &&
-      (prior?.review || (userTurn || r.cur?.clarifiedPlan) && actions.some(tool => tool?.status === 'ok' &&
-        !tool.bgShell && !TODO_TOOL.test(tool.name) && !/(?:^|__|\.)(?:check_in|whoami|ask|inspect_context)$/.test(tool.name))) &&
+      (prior?.review || (s.orchestrationPlan
+        ? cleanWorkflowResult && teamPlanReply(s, r, res, actions)
+        : (userTurn || r.cur?.clarifiedPlan) && actions.some(tool => tool?.status === 'ok' &&
+          !tool.bgShell && !TODO_TOOL.test(tool.name) && !/(?:^|__|\.)(?:check_in|whoami|ask|inspect_context)$/.test(tool.name)))) &&
       planReviewHint(s);
     const open = s.planProgress?.needsReview ? [] : s.planOpen || [];
     const sig = review ? 'review:' + s.planProgress.revision + ':' + s.planProgress.updatedAt : open.join('\n');
@@ -4037,7 +4069,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!s.parentId && !s.plan) {
       const last = store.messages(s.id).findLast(m => m.turn === s.turnCount &&
         (m.kind === 'assistant' || m.tool && !TODO_TOOL.test(m.tool.name)));
-      if (last?.kind === 'assistant' && (asksForDecision(last.text) || workflowStep && last.text?.trimEnd().endsWith('?'))) return false;
+      if (last?.kind === 'assistant' && (asksForDecision(last.text) || (workflowStep || review || open.length) && last.text?.trimEnd().endsWith('?'))) return false;
     }
     if (workflowStep && remained) {
       s.incompleteTurn = s.turnCount;
@@ -4052,7 +4084,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       revision: s.planProgress.revision, completed: s.planProgress.steps.filter(step => step.status === 'completed').length,
       remaining: s.planOpen.length,
     } : undefined;
-    const stepAdvanced = prior?.progress && progress && !review && !checks.length && !db.runtimePaused &&
+    const stepAdvanced = prior?.progress && progress && !review && !(prior.review && s.orchestrationPlan) && !checks.length && !db.runtimePaused &&
       s.planProgress.turn === s.turnCount && prior.progress.revision === progress.revision &&
       progress.completed > prior.progress.completed && progress.remaining < prior.progress.remaining;
     // A worker can span several provider turns. Count only new destinations
@@ -4085,8 +4117,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           return false;
         }
         const team = s.orchestrationPlan;
-        const accepted = team?.settledAt && team.nodes.length && team.nodes.every(n => n.state === 'accepted' &&
-          !n.unknown && !n.waitReason && n.integrationOutcome?.kind !== 'unknown' && !n.mcpRequirements?.some(f => f.verdict === 'failed'));
+        const accepted = acceptedTeamPlan(team);
         // A failed inspection remains visible. Its name alone cannot certify a successful operation.
         const inspection = accepted && s.planProgress.turn < s.turnCount && s.planNudged === sig && actions.every(t =>
           t.status === 'ok' || t.status === 'error' && t.name === 'mcp__harness__worker_inspect' && !t.mcpCall && !t.execution);
@@ -4126,7 +4157,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       report && (r.cur?.reportCorrection || (resumedByReply
         ? 'Ответ коллеги доставлен. Учти его в результате текущей попытки. Не задавай тот же вопрос повторно. Сверь plan_status и сдай отчёт через worker_done с точными attemptId и criteria.'
         : 'Нет принятого отчёта. Сверь критерии и фактический этап. После проверки заверши через worker_done.')),
-      'Служебное напоминание не даёт согласия на предложенные действия. Если ожидаешь выбора пользователя, задай вопрос через ask. Продолжи только разрешённые шаги. Не повторяй внешние действия. Если заблокирован, укажи причину и остаток.'].filter(Boolean).join(' ');
+      review && s.orchestrationPlan ? 'Сверь только отметки. Не продолжай работу и не принимай решения за пользователя.'
+        : 'Служебное напоминание не даёт согласия на предложенные действия. Если ожидаешь выбора пользователя, задай вопрос через ask. Продолжи только разрешённые шаги. Не повторяй внешние действия. Если заблокирован, укажи причину и остаток.'].filter(Boolean).join(' ');
     const source = (workflowStep || dispatch || s.workRoute?.assessmentPending) && s.externalSessionId &&
       store.messages(s.id).findLast(m => m.kind === 'user' && m.from === 'user' && !m.answerTo);
     const continuingSource = workflowStep && prior?.continuation && prior.continuation.sessionId === s.externalSessionId &&
@@ -4302,6 +4334,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       candidate.mcpIdentityConflict || candidate !== call && (candidate.input == null ||
         typeof candidate.input !== 'object' || Array.isArray(candidate.input))) ||
       r.cur.guard?.flight?.id === call.id) return null;
+    // The local MCP bridge probes for steering after a successful call, before
+    // returning its result to ACP. Pin that exact running call and lease.
+    if (tool === 'plan_status' && noArguments && r.lastItems?.[0]?.afterRefusal?.planLookup) {
+      r.cur.planLookupCall = r.cur.planLookupCall === undefined ? { call, lease } : null;
+    }
     let remaining = STEER_REPLY_BYTES;
     const items = [];
     let earlierAnswerWaiting = false;
@@ -4657,6 +4694,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     const continuation = r.retryItems?.[0]?.afterRefusal;
     if (continuation && (continuation.pull && !currentPullCheck(s, continuation.pull, r.turn) ||
+        continuation.planLookup && !currentPlanLookup(s, continuation.planLookup, r.turn) ||
         s.queue.length || s.archived || s.status === 'stopped' || s.startBlocked ||
         continuation.sessionId !== s.externalSessionId || s.investigationOnly || admission.isPaused())) r.retryItems = null;
     if (s.plan && hooks.frozenPlanAttempt?.(s)) {
@@ -5209,6 +5247,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (isAcp && agentCfg.launcher === 'gigacode') turnSession.includeDirs = launchDirectories(turnSession);
       checkWriter();
       const pullCheck = retry?.[0]?.afterRefusal?.pull;
+      const planLookup = retry?.[0]?.afterRefusal?.planLookup;
       const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access, pullCheck);
       if (s.plan?.access === 'write' && isAcp && (ctx.rootShell || ctx.rootEditors?.length)) {
         r.cur.writerTools = { attemptId: s.plan.attemptId,
@@ -5247,7 +5286,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const hint = hooks.peerHint?.(s, request.requestText, !s.externalSessionId || isAcp && !r.mcpRevision);
         if (hint) ctx.prompt = prompt = '[harness] ' + hint + '\n\n' + prompt;
       }
-      if (!peerQuestion && checkPlan && !cmd && !prompt.startsWith('/') && !r.compressing && !r.recoveringAcp &&
+      const planReceipt = s.planOpen?.length && items.some(item => currentPlanReceipt(s, item));
+      if (!peerQuestion && (checkPlan || planReceipt) && !cmd && !prompt.startsWith('/') && !r.compressing && !r.recoveringAcp &&
           smartEnabled(config, 'followThrough') && config.orchestration?.planCheck !== false) {
         const review = planReviewHint(s);
         if (review) ctx.prompt = prompt = '[harness] ' + review + '\n\n' + prompt;
@@ -5538,7 +5578,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           idleMs: (agentCfg.acpIdleMin ?? agentCfg.acpIdleTimeoutMin ?? 30) * 60000, fullAccess: fullAccess(turnSession), clientFs: !!agentCfg.acpClientFs,
           expectedReload: s.acpEvicted?.sessionId === s.externalSessionId ? s.acpEvicted : undefined,
           providerKey: r.connection.key,
-          externalSessionId: s.externalSessionId, prompt, restoreHints: skipped.length ? restoreHints : undefined,
+          // A plan lookup must not inherit instructions to start work or retry plan nodes.
+          externalSessionId: s.externalSessionId, prompt: planLookup ? retry[0].text : prompt,
+          restoreHints: !planLookup && skipped.length ? restoreHints : undefined,
           initTimeoutMs: firstEventTimeoutMs, readOnly: planning() || recoveryReadOnly || !!r.recoveringAcp,
           inspectOnDisconnect: config.recovery?.autoResume && !r.recoveringAcp,
           recoveryReference: r.recoveringAcp || referenceTurn != null
@@ -5568,6 +5610,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
             }
             if (pullCheck && !currentPullCheck(s, pullCheck, deliveryTurn - 1)) {
               throw Object.assign(new Error('Проверка PR устарела'), { stopped: true });
+            }
+            if (planLookup && !currentPlanLookup(s, planLookup, deliveryTurn - 1)) {
+              throw Object.assign(new Error('Условия проверки плана изменились'), { stopped: true });
             }
             if (retry?.[0]?.afterRefusal && providerId !== retry[0].afterRefusal.sessionId) {
               throw new Error('Сессия агента сменилась. Автоматическое продолжение не отправлено.');
@@ -6555,7 +6600,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!r.lastItems?.some(item => item.from === 'user' && !item.agentMessage && !item.recoveryReadOnly ||
         item.afterRefusal || item.followThrough)) return false;
     const calls = [...r.cur.tools.values()];
-    return (r.cur.lastCompletedTool?.tool.status === 'error' || r.lastItems[0].afterRefusal?.fileRead) &&
+    return (r.cur.lastCompletedTool?.tool.status === 'error' || r.lastItems[0].afterRefusal?.fileRead || r.lastItems[0].afterRefusal?.planLookup) &&
       !calls.some(m => m.tool.subSessionId || m.tool.status === 'running');
   }
 
@@ -6611,12 +6656,62 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         .permission(check.tool.split('__')[1]).available;
   }
 
-  function readCorrection(s, r, res, pullField) {
+  function planLookupIdentity(plan) {
+    if (!plan.id || !Number.isInteger(plan.revision) || !Array.isArray(plan.nodes) || !plan.nodes.length ||
+        plan.nodes.some(node => !node?.id || node.unknown || node.recovery || node.sessionId && !node.attemptId ||
+          node.integration?.outcome?.kind === 'unknown' || node.integrationOutcome?.kind === 'unknown')) return null;
+    return { id: plan.id, owner: plan.owner, revision: plan.revision, nodes: plan.nodes.map(node =>
+      [node.id, node.state, node.sessionId, node.attemptId, node.attemptRevision]) };
+  }
+
+  function planLookupTarget(s) {
+    const plan = Object.values(db.orchestrationPlans ?? {}).find(item => item.owner === s.id);
+    if (!plan) return !s.orchestrationPlan && !s.workRoute?.planId ? { hasPlan: false } : null;
+    if (!plan.settledAt || !s.orchestrationPlan || plan.id !== s.orchestrationPlan.id || plan.revision !== s.orchestrationPlan.revision ||
+        s.orchestrationPlan.owner !== s.id || s.workRoute?.planId && s.workRoute.planId !== plan.id) return null;
+    return planLookupIdentity(plan);
+  }
+
+  function matchesPlanLookup(target, ev) {
+    if (!target || typeof ev.output !== 'string') return false;
+    let data;
+    try { data = JSON.parse(ev.output); } catch { return false; }
+    if (!data || data.error || data.isError || data.ok === false || data.accepted === false || data.unknown ||
+        data.unconfirmed || data.timedOut || data.status || data.code || data.execution || data.assignment ||
+        ev.observation && !isDeepStrictEqual(ev.observation, data)) return false;
+    if (target.hasPlan === false) return data.hasPlan === false && data.id == null && data.owner == null &&
+      data.revision == null && data.nodes == null;
+    return data.hasPlan === true && isDeepStrictEqual(planLookupIdentity(data), target);
+  }
+
+  function currentPlanLookup(s, check, turn) {
+    const profile = config.agents[s.agent];
+    return check.owner === s.id && check.attemptId === s.mcpAttemptId && check.target &&
+      isDeepStrictEqual(check.target, planLookupTarget(s)) &&
+      check.turn === turn && check.scope === followupScope(s) && check.role === s.role &&
+      profile?.launcher === 'gigacode' && profile.enabled !== false && !s.archived && !s.continuedTo && !s.startBlocked &&
+      sessionTransport(s) === 'acp' && !s.plan && !s.parentId && !s.reconciliation && !s.acpRecovery &&
+      !s.interrupted && !s.stopping && !s.queue.length && !s.waitingFor && !s.pendingQuestion &&
+      !s.openQuestionCount && !s.deferredQuestionCount && !s.bgShells?.length && !s.shellWakes?.length &&
+      (!s.orchestrationPlan || s.orchestrationPlan.settledAt) &&
+      !admission.isPaused() && chatAccess(s).trusted && smartEnabled(config, 'followThrough') &&
+      config.orchestration?.planCheck !== false && hooks.workspaceToolAllowed?.(s, 'plan_status');
+  }
+
+  function readCorrection(s, r, res, pullField, planLookup) {
     if (s.launcherId !== 'gigacode' || res.stopReason !== 'end_turn' || r.cur.unsettledStep || res.untrackedSideEffect ||
         !smartEnabled(config, 'followThrough') || config.orchestration?.planCheck === false || admission.isPaused() ||
         r.lastItems?.length !== 1 || r.lastItems[0].from !== 'user' || r.lastItems[0].answerTo ||
         r.cur.acpConflicts?.size || r.cur.acpOrphans?.size || r.cur.receivedCorrection || !missingToolReply(s, r)) return false;
     const calls = [...r.cur.tools.values()];
+    if (planLookup) {
+      const last = r.cur.lastCompletedTool.tool;
+      return res.deferredPlanId === last.id && !res.workspaceDenied && !res.testSkipped && !last.autoApproved &&
+        !r.lastItems[0].afterUnconfirmed &&
+        calls.every(({ tool }) => !tool.mcpCall && !tool.mcpIdentityConflict && !tool.mcpArtifact &&
+          !tool.unconfirmed && !tool.bgShell && !tool.stillRunning &&
+          (tool === last || tool.name === 'tool_search' && tool.status === 'ok'));
+    }
     const tracker = config.integrations?.tasks;
     if (!pullField && sourceReadKind(r.cur.lastCompletedTool?.tool, config.integrations?.pr) !== 'file') return false;
     const published = pullField && calls.some(({ tool }) => r.cur.completedShell?.get(tool) === 'push');
@@ -6652,7 +6747,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         !s.externalSessionId || res.sessionId !== s.externalSessionId) return;
     const last = r.cur.lastCompletedTool?.tool;
     const pullField = r.cur.refusal === 'missing_reply' && r.cur.pullRefusals?.get(last);
-    if (r.lastItems?.[0]?.afterRefusal?.pull || r.cur.refusal === 'missing_reply' && !readCorrection(s, r, res, pullField)) return;
+    const prior = r.lastItems?.[0]?.afterRefusal;
+    if (prior?.pull || prior?.planLookup) return;
+    const planLookup = r.cur.refusal === 'missing_reply' && last &&
+      r.cur.deferredPlan?.refusedMessageId === r.cur.lastCompletedTool.id && r.cur.deferredPlan;
+    if (r.cur.refusal === 'missing_reply' && !readCorrection(s, r, res, pullField, planLookup)) return;
     if (r.cur.refusal === 'tool_markup' && (res.untrackedSideEffect || res.stopReason !== 'end_turn' ||
         r.cur.acpConflicts?.size || r.cur.acpOrphans?.size || !smartEnabled(config, 'followThrough') ||
         config.orchestration?.planCheck === false || r.flags.communicated || s.deferredQuestionCount || s.orchestrationPlan)) return;
@@ -6683,7 +6782,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return;
     }
     const workspaceRefusal = ['editor', 'workspace'].includes(r.cur.refusal);
-    const hint = pullField
+    const hint = planLookup
+      ? `Только проверка плана. Выполни ${GIGA_PLAN_SEARCH}. Только если получишь схему mcp__harness__plan_status, вызови его один раз с {}. Сообщи подтверждённое состояние или причину, по которой его не удалось проверить. Не выполняй другие действия и не повторяй записи.`
+      : pullField
       ? `Только чтение PR. Сверь схему ${last.mcpCall} и укажи обязательное поле ${pullField} по подтверждённым данным. Не угадывай значения. Не выполняй push, команды или записи. Если проверка недоступна, сообщи причину и что осталось непроверенным.`
       : workspaceRefusal && needsSharedPlan(s) ? dispatchHint
       : workspaceRefusal && !hooks.workspaceToolAllowed?.(s, 'workspace_ops')
@@ -6720,13 +6821,14 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const assess = sourceMessageId && smartEnabled(config, 'context') && s.workRoute?.assessmentPending &&
       hooks.workspaceToolAllowed?.(s, 'assess_work') ? '\n\n' + ASSESS(sourceMessageId) + '\n\n' : ' ';
     const pull = pullField && { tool: last.mcpCall, turn: r.turn, scope: followupScope(s), role: s.role };
+    if (planLookup && (!sourceMessageId || source.queueId !== r.lastItems[0].id || !currentPlanLookup(s, planLookup, r.turn))) return;
     if (pull && (source?.turn !== r.turn || source.queueId !== r.lastItems[0].id ||
         source.deliveryState && !sourceMessageId || !currentPullCheck(s, pull, r.turn))) return;
     r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(),
-      afterRefusal: { sessionId: s.externalSessionId, count: count + 1, sourceMessageId,
-        ...(r.cur.refusal === 'missing_reply' && { fileRead: true }),
+      afterRefusal: { sessionId: s.externalSessionId, count: count + 1, sourceMessageId: planLookup ? null : sourceMessageId,
+        ...(planLookup ? { planLookup } : r.cur.refusal === 'missing_reply' && { fileRead: true }),
         ...(pull && { pull }) },
-      text: '[harness] ' + hint + (pullField ? '' : assess + 'Продолжай доступную часть текущего задания, сохраняя исходные требования. Не повторяй выполненные или неподтверждённые операции. Сообщи, что осталось непроверенным.') }];
+      text: '[harness] ' + hint + (pullField || planLookup ? '' : assess + 'Продолжай доступную часть текущего задания, сохраняя исходные требования. Не повторяй выполненные или неподтверждённые операции. Сообщи, что осталось непроверенным.') }];
   }
 
   function assessmentPrompt(s, request, userMsgs, pinnedTask) {
@@ -6776,10 +6878,30 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         !/^(?:read_file|read_text_file|list_directory|glob|grep_search|tool_search)$/i.test(tool.name));
   }
 
+  function linkPlanLookup(s, r, res) {
+    const c = r.cur, message = c.planLookupResult, tool = message.tool;
+    const prior = r.lastItems?.[0]?.afterRefusal, lookup = prior?.planLookup;
+    if (!lookup || !lookup.refusedMessageId || r.lastItems.length !== 1 || r.lastItems[0].from !== 'harness' ||
+        prior.sessionId !== s.externalSessionId || res.sessionId !== prior.sessionId || !res.promptSent || !res.sawResult ||
+        res.stopReason !== 'end_turn' || res.error || res.stopped || res.untrackedSideEffect || res.permissionRejected ||
+        r.stopRequested || c.receivedCorrection || c.unsettledStep || c.acpConflicts?.size || c.acpOrphans?.size ||
+        message.sessionId !== s.id || message.turn !== r.turn || r.turn !== s.turnCount ||
+        !currentPlanLookup(s, lookup, r.turn - 1) || c.tools.get(tool.id) !== message ||
+        harnessDisplayMethod(tool.name) !== 'plan_status' || tool.mcpCall || tool.mcpIdentityConflict || tool.unconfirmed ||
+        tool.execution || tool.bgShell || tool.subSessionId || tool.status !== 'ok' || tool.inputDeferred || tool.outputTruncated ||
+        [...c.tools.values()].some(m => m !== message && (m.tool.name !== 'tool_search' || m.tool.status !== 'ok'))) return;
+    const refused = store.messages(s.id)[store.messageIndex(s.id, lookup.refusedMessageId)];
+    if (refused?.sessionId !== s.id || refused.turn !== lookup.turn || refused.tool?.status !== 'error' ||
+        refused.tool.unconfirmed || refused.tool.mcpIdentityConflict) return;
+    message.tool = { ...tool, planLookupFor: lookup.refusedMessageId };
+    updateMessage(s, message);
+  }
+
   function finishTurn(s, res) {
     const r = runtime(s.id);
     // the process of a turn that is already over (followed to its end) exits while the next turn runs: not its business
     if (!r.running || (res.turn != null && res.turn !== r.turn)) return;
+    if (r.cur?.planLookupResult) linkPlanLookup(s, r, res);
     if (r.cur?.usage?.reported && !r.cur.acpUsage) settleUsage(s, r.cur, r.cur.usage.total(null, true));
     if (s.role === 'worker' && !r.unadopted) {
       const result = res.sawResult || workerReported(s);
@@ -6997,7 +7119,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const args = s.launcherId === 'gigacode' && last?.status === 'error' &&
         sourceReadKind(last, config.integrations?.pr) === 'file' && gigaFileArgumentsRejected(last.output);
       s.incompleteReason = args ? 'file_arguments' : 'tool_error';
-      const text = pullNotice
+      const text = last && r.cur.deferredPlan?.refusedMessageId === r.cur.lastCompletedTool.id
+        ? 'Состояние плана не подтверждено. Агенту нужна схема plan_status.\n' + GIGA_PLAN_SEARCH
+        : r.lastItems[0].afterRefusal?.planLookup ? 'Агент не сообщил состояние плана. Проверьте, вернул ли plan_status результат.'
+        : pullNotice
         ? `Нет итогового ответа. Проверьте схему чтения PR и обязательное поле ${field}. ` +
           (!last.mcpCall ? 'Источник вызова не подтвержден. ' : '') +
           'Продолжайте только проверку. Не повторяйте push и другие операции записи.'

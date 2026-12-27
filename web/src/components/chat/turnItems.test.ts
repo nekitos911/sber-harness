@@ -47,7 +47,7 @@ test('два запроса рабочей области и три ошибки
   unknown.tool!.output = 'Ход закончился без результата этого вызова.'
   const keep = [other, mismatch, conflict, call('10', 'harness.workspace_ops', 'error', { action: 'write' }),
     call('11', 'mcp__harness_test__worker_inspect', 'ok'), call('12', 'mcp__harness__worker_inspect_more', 'error'),
-    call('13', 'run_shell_command', 'error'), call('14', 'mcp__harness__workflow_skill', 'ok'),
+    call('13', 'run_shell_command', 'error'), call('14', 'mcp__other__workflow_skill', 'ok'),
     externalCase, unknown, call('case2', 'Harness.workspace_ops', 'ok'), call('case3', 'harness.WORKER_INSPECT', 'error')]
   for (const mode of ['normal', 'detailed'] as const) {
     assert.deepEqual(rows(batch, mode), [])
@@ -68,7 +68,7 @@ test('два запроса рабочей области и три ошибки
   assert.ok(rows([approval], 'diagnostic').length)
 })
 
-test('служебные опросы видны в диагностике, внешние вызовы и навыки во всех режимах', () => {
+test('служебные опросы видны в диагностике, загрузки навыка в деталях, внешние вызовы во всех режимах', () => {
   const entries = [
     ['mcp__harness__check_in', 'ok'], ['harness.plan_status', 'ok'], ['mcp__harness__inspect_context', 'ok'],
     ['mcp__harness__check_in', 'error'], ['harness.plan_status', 'running'], ['mcp__other__plan_status', 'ok'],
@@ -77,7 +77,7 @@ test('служебные опросы видны в диагностике, вн
     tool: { id: String(i), name, status } } as Message))
   const list = (mode: 'normal' | 'detailed' | 'diagnostic') => buildItems(entries, 1, null, 0, undefined, undefined, mode)
     .flatMap(row => row.kind === 'tools' ? row.msgs : []).map(m => m.id)
-  assert.deepEqual(list('normal'), ['5', '6'])
+  assert.deepEqual(list('normal'), ['5'])
   assert.deepEqual(list('detailed'), ['5', '6'])
   assert.deepEqual(list('diagnostic'), entries.map(m => m.id))
 })
@@ -405,6 +405,29 @@ test('a trailing technical group without turn stops at the end of the page', () 
   assert.deepEqual(row.msgs, [note])
 })
 
+test('only consecutive confirmed notes to the same worker fold together, with every original retained', () => {
+  const note = (id: string, to = 's_reader', extra = {}): Message => ({
+    id, sessionId: 'owner', turn: 1, at: Number(id), kind: 'tool', text: '',
+    tool: { id, name: 'mcp__harness__send_message', status: 'ok', input: { to, body: 'Note ' + id, ...extra },
+      output: JSON.stringify({ accepted: true, target: to, receipt: { state: 'completed', clientMessageId: 'agent-' + id.repeat(40) } }) },
+  })
+  const pair = [note('1'), note('2')]
+  const [group] = buildItems(pair, null, null)
+  assert.ok(group.kind === 'mail')
+  assert.deepEqual(group.msgs, pair)
+  assert.equal(group.target, 's_reader')
+  const third = note('3')
+  for (const boundary of [note('3', 's_other'), { ...third, turn: 2 }, { ...third, sessionId: 'other' },
+    note('3', 's_reader', { expect_reply: true }), note('3', 's_reader', { reply_to: 'id' }),
+    note('3', 's_reader', { subtype: 'blocking_finding' }),
+    { ...third, tool: { ...third.tool!, status: 'error' as const } },
+    { ...third, tool: { ...third.tool!, unconfirmed: true } }]) {
+    assert.deepEqual(buildItems([...pair, boundary], null, null).map(row => row.kind), ['mail', 'msg'])
+  }
+  assert.deepEqual(buildItems(pair, null, null, 0, undefined, undefined, 'detailed').map(row => row.key), ['1', '2'])
+  assert.deepEqual(buildItems(pair, null, 1).map(row => row.kind), ['msg', 'new', 'msg'])
+});
+
 test('a parent receipt addressed to the user becomes ordinary chat text once per turn', () => {
   const text = 'Проверка завершена'
   const sent: Message = { id: 'm1', sessionId: 'lead', turn: 1, at: 1, kind: 'tool', text: '',
@@ -477,7 +500,7 @@ test('настройка и поиск остаются в подробной л
   }
 })
 
-test('skill receipts and identical pages are folded only after a matching page in this chat', () => {
+test('страницы навыка и квитанции видны в деталях, отказ остаётся в обычной ленте', () => {
   const skill = (id: string, patch: object, phase = 'implementation'): Message => ({
     id, sessionId: 'owner', turn: 1, at: 5, text: '', kind: 'tool',
     tool: { id, name: 'mcp__harness__workflow_skill', input: { name: 'tdd', phase }, status: 'ok',
@@ -489,12 +512,79 @@ test('skill receipts and identical pages are folded only after a matching page i
   const different = skill('different', { alreadyDelivered: true, state: 'full', digest: 'b'.repeat(64) })
   const list = [start, { ...start, id: 'repeat' }, end, duplicate, different, skill('missing', { available: false })]
   const shown = (rows: Message[], mode: 'diagnostic' | 'normal' | 'detailed') =>
-    buildItems(rows, null, null, 0, undefined, undefined, mode).flatMap(row => row.kind === 'tools' ? row.msgs.map(m => m.id) : [])
-  assert.deepEqual(shown(list, 'normal'), ['start', 'end', 'different', 'missing'])
+    buildItems(rows, null, null, 0, undefined, undefined, mode).flatMap(row => row.kind === 'tools' ? row.msgs.map(m => m.id) : row.kind === 'msg' ? [row.m.id] : [])
+  assert.deepEqual(shown(list, 'normal'), ['missing'])
   assert.deepEqual(shown(list, 'detailed'), ['start', 'end', 'different', 'missing'])
   assert.deepEqual(shown(list, 'diagnostic'), list.map(m => m.id))
-  assert.deepEqual(shown([duplicate], 'normal'), ['again'])
-  assert.deepEqual(shown([end, { ...duplicate, turn: 2 }], 'normal'), ['end', 'again'])
+  assert.deepEqual(shown([duplicate], 'detailed'), ['again'])
+  assert.deepEqual(shown([end, { ...duplicate, turn: 2 }], 'detailed'), ['end', 'again'])
+})
+
+test('загрузки не образуют пустую группу и не увеличивают число интеграций рядом с ошибкой плана', () => {
+  const call = (id: string, name: string, status: 'ok' | 'error' | 'running' = 'ok'): Message => ({
+    id, sessionId: 'owner', turn: 2, at: 5, text: '', kind: 'tool', tool: { id, name, input: null, status, output: null },
+  })
+  const pages = Array.from({ length: 12 }, (_, i) => call(String(i), 'mcp__harness__workflow_skill'))
+  const approval: Message = { ...pages[0], kind: 'system', id: 'notice', tool: null, autoPermissionToolId: '0',
+    systemInfo: 'auto-permission', text: 'Разрешено автоматически: mcp__harness__workflow_skill' }
+  const pending = call('pending', 'tool', 'running')
+  pending.tool!.mcpCall = 'mcp__harness__workflow_skill'
+  assert.deepEqual(buildItems([approval, ...pages, pending], 2, 0), [])
+  const plan = [call('fail', 'harness.submit_plan', 'error'), call('retry', 'harness.submit_plan')]
+  const [group] = buildItems([...pages.slice(0, 3), ...plan, ...pages.slice(3)], null, null)
+  assert.ok(group.kind === 'tools')
+  assert.deepEqual(group.msgs, plan)
+  assert.equal(group.anchor, 'fail')
+  const header = toolRunHeader(group.msgs, false, false)
+  assert.equal(header.failed, 1)
+  assert.doesNotMatch(header.summary, /интеграц/)
+  const external = call('lookup', 'mcp__docs__workflow_skill')
+  assert.match(toolRunHeader([...group.msgs, external], false, false).summary, /1 интеграция/)
+})
+
+test('нативный вызов навыка отделён от предложений, загрузок и технической оркестрации', () => {
+  const [use, result] = readFileSync(new URL('../../../../test/fixtures/gigacode.slash.ndjson', import.meta.url), 'utf8')
+    .split('\n').slice(1, 3).map(line => JSON.parse(line).message.content[0])
+  const native: Message = { sessionId: 'owner', turn: 1, at: 1, id: use.id, text: '', kind: 'tool',
+    tool: { id: use.id, name: use.name, input: use.input, output: result.content, status: 'ok' } }
+  const skill = (id: string, patch: Partial<NonNullable<Message['tool']>>): Message =>
+    ({ ...native, id, tool: { ...native.tool!, id, ...patch } })
+  const hidden = [
+    skill('offer', { name: 'harness.workflow_skill', input: { name: 'full-task' },
+      output: JSON.stringify({ available: true, invocation: { tool: 'skill', args: use.input } }) }),
+    skill('technical', { input: { skill: 'harness-orchestration' }, output: 'Skill harness-orchestration loaded' }),
+    skill('invalid', { input: { skill: 'C:/secret' } }),
+    skill('early', { input: null, displayInput: use.input }),
+    skill('deferred', { inputDeferred: true }),
+    skill('legacy', { name: 'workflow_skill', input: { name: 'full-task' } }),
+  ]
+  const failures = [
+    skill('error', { name: 'harness.workflow_skill', status: 'error' }),
+    skill('denied', { name: 'harness.workflow_skill', output: '{"available":false}' }),
+    skill('warning', { name: 'harness.workflow_skill', output: '{"warnings":["check"]}' }),
+    skill('technical-error', { input: { skill: 'harness-orchestration' }, status: 'error' }),
+    skill('lost', { name: 'harness.workflow_skill', unconfirmed: true }),
+    skill('truncated', { name: 'harness.workflow_skill', outputTruncated: true }),
+    skill('interrupted', { name: 'harness.workflow_skill', status: 'running' }),
+    skill('skipped', { status: 'skipped' }),
+  ]
+  const namesakes = [
+    skill('foreign', { name: 'skill', mcpCall: 'mcp__other__skill' }),
+    skill('ambiguous', { name: 'harness.workflow_skill', mcpIdentityConflict: true }),
+    skill('mismatch', { name: 'harness.workflow_skill', mcpCall: 'mcp__other__workflow_skill' }),
+    skill('shell', { name: 'run_shell_command', input: { command: 'echo workflow_skill' } }),
+  ]
+  const ids = (rows: Message[]) => buildItems(rows, null, null).flatMap(r => r.kind === 'tools' ? r.msgs.map(m => m.id) : r.kind === 'msg' ? [r.m.id] : [])
+  assert.deepEqual(ids(hidden), [])
+  assert.deepEqual(ids([...hidden, native, skill('again', {}), ...failures, ...namesakes]),
+    [native.id, ...failures.map(m => m.id), ...namesakes.map(m => m.id)])
+  assert.deepEqual(ids([native, { ...native, id: 'next', turn: 2 }, { ...native, id: 'peer', sessionId: 'other' }]),
+    [native.id, 'next', 'peer'])
+  assert.equal(toolStatus(failures[1].tool!), 'error')
+  const changed = skill('changed', { name: 'harness.workflow_skill', output: '{"available":true}' })
+  assert.deepEqual(ids([changed]), [])
+  changed.tool!.output = '{"available":false}'
+  assert.deepEqual(ids([changed]), ['changed'])
 })
 
 test('only proven recovered protocol errors disappear outside diagnostics', () => {

@@ -86,12 +86,15 @@ test('a verifier receives the evidence protocol and a researcher gets no write i
 
 test('routed coordinators and planned workers see their actual orchestration entry points', () => {
   const route = { id: 'r', strategy: 'inspect' };
-  const owner = buildAgentInstructions({ readOnly: true, role: 'coordinator' }, { route, sourceAccess: true, toolsHint: 'mcp__harness__agent' });
+  const planSearch = 'tool_search(query="select:mcp__harness__plan_status")';
+  const owner = buildAgentInstructions({ readOnly: true, role: 'coordinator' }, { route, planSearch, sourceAccess: true, toolsHint: 'mcp__harness__agent' });
+  assert.ok(owner.includes(planSearch));
   assert.match(owner, /submit_plan.*revise_plan/s);
   assert.match(owner, /Разработчик сам пишет и запускает тесты/);
   assert.match(owner, /workflow_read_source.*operations/);
   assert.doesNotMatch(owner, /worker_run|worker_start|mcp__harness__agent/);
-  const worker = buildAgentInstructions({ plan: { access: 'read' }, readOnly: true }, { managed: true });
+  const worker = buildAgentInstructions({ plan: { access: 'read' }, readOnly: true }, { managed: true, planSearch });
+  assert.ok(worker.includes(planSearch));
   assert.match(worker, /inspect_context\.team/);
   assert.match(worker, /send_message/);
   assert.match(worker, /expect_reply.*replyTool.*reply.*body.*reply_to/);
@@ -126,6 +129,7 @@ test('routed instructions distinguish direct tools from deciding whether indepen
   const lead = { role: 'coordinator', readOnly: true, atRoot: true };
   const route = { id: 'r', strategy: 'inspect', reason: 'scope', assessmentPending: true };
   const context = { strategy: 'adaptive', managed: true, canPlan: true, route, assess: true,
+    planSearch: 'tool_search(query="select:mcp__harness__plan_status")',
     sourceAccess: true, procedures: true, skillSelection: true, autonomy: 'independent', autonomyProposal: true };
   for (const grants of [{}, { rootShell: true }, { rootEditors: ['edit'] }, { rootShell: true, rootEditors: ['edit'] }]) {
     const text = buildAgentInstructions(lead, { ...context, ...grants });

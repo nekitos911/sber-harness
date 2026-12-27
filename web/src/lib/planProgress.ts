@@ -7,7 +7,7 @@ export { isSettledTeamPlan }
 type Node = SessionPlan['nodes'][number]
 const GROUPS = {
   attention: 'Ждут решения', blocked: 'Заблокированы', failed: 'Ошибки', unknown: 'Без подтверждения',
-  running: 'Работают', starting: 'Запускаются', verifying: 'На проверке', reported: 'Отчёт получен',
+  running: 'Работают', peer: 'Ждут ответа коллеги', starting: 'Запускаются', verifying: 'На проверке', reported: 'Отчёт получен',
   dependency: 'Ожидают зависимостей', slot: 'Ожидают слота', resource: 'Ожидают ресурса', pending: 'Ожидают запуска',
   recovering: 'Восстанавливаются', interrupted: 'Прерваны', stopped: 'Остановлены', cancelled: 'Отменены', accepted: 'Приняты',
 } as const
@@ -36,7 +36,7 @@ function confirmedRunning(s: Session) {
     (s.workerLiveness ? s.workerLiveness.state === 'verified_running' : !!s.pid)
 }
 
-export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitReasons'][string], connected = true) {
+export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitReasons'][string], connected = true, awaitingPeer = false) {
   if (node.unknown) return fact('unknown', 'unknown', 'результат не подтверждён')
   if (node.waitReason === 'clarification') return fact('attention', 'waiting_answer', 'требуется уточнение')
   if (node.state === 'accepted' && node.mcpRequirements?.some(item => item.state === 'reported' && item.verdict === 'failed')) {
@@ -76,6 +76,7 @@ export function nodeFacts(node: Node, s?: Session, wait?: ExecutionBudget['waitR
       if (s.nativeWorkflow?.phase === 'verifying') return fact('verifying', 'verifying', 'проверка требований')
       if (s.nativeWorkflow?.phase === 'blocked') return fact('blocked', 'blocked', 'требует внимания')
     }
+    if (connected && awaitingPeer) return fact('peer', 'dependency', 'Ждёт ответа коллеги')
     if (connected && confirmedRunning(s)) return fact('running', 'running', 'в работе')
   }
   return fact('unknown', 'unknown', 'процесс не подтверждён')
@@ -87,11 +88,25 @@ export function nodeStatus(node: Node, session?: Session, wait?: ExecutionBudget
 
 export function groupPlanNodes(plan: SessionPlan, sessions: Session[], waits: ExecutionBudget['waitReasons'] | undefined, connected: boolean) {
   const members = new Map(sessions.map(s => [s.id, s]))
+  const bySession = new Map(plan.nodes.map(n => [n.sessionId, n]))
+  const now = Date.now()
+  function currentAttempt(session: Session | undefined, node: Node | undefined, attempt: string) {
+    return !!session?.plan && !!plan.owner && session.parentId === plan.owner && !session.archived && !session.stopping &&
+      !session.report && !session.interrupted && !session.acpRecovery && (session.status === 'idle' || session.status === 'running') &&
+      node?.state === 'running' && !node.unknown && !node.recovery && node.sessionId === session.id &&
+      session.plan.nodeId === node.id && session.plan.planId === plan.id && session.plan.revision === node.attemptRevision &&
+      !!attempt && session.plan.attemptId === attempt
+  }
   const buckets = new Map<Group, { node: Node; status: ReturnType<typeof nodeFacts> }[]>()
   for (const node of plan.nodes) {
     const session = node.sessionId ? members.get(node.sessionId) : undefined
     const wait = (node.sessionId && waits?.[node.sessionId]) || waits?.[`plan:${plan.id}:${node.id}`]
-    const status = nodeFacts(node, session, wait, connected)
+    const peer = session?.peerWait
+    const awaitingPeer = !!peer?.required && peer.deadlineAt > now && !plan.settledAt && peer.planId === plan.id &&
+      peer.revision === node.attemptRevision && peer.peerId !== node.sessionId &&
+      currentAttempt(session, node, peer.attemptId) &&
+      currentAttempt(members.get(peer.peerId), bySession.get(peer.peerId), peer.peerAttemptId)
+    const status = nodeFacts(node, session, wait, connected, awaitingPeer)
     const rows = buckets.get(status.group) ?? []
     rows.push({ node, status })
     buckets.set(status.group, rows)

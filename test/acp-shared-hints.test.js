@@ -4,6 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../server/config.js';
+import { notePlan } from '../server/agent-plan.js';
 import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
 import { rmrf, tmpDir, waitFor } from './helpers.js';
@@ -38,6 +39,26 @@ async function fixture(t) {
     workRoute: { state: 'ready', executionMode: 'solo' } });
   return { chat, store, sessions, log, setWorkspaceOps: allowed => { workspaceOps = allowed; } };
 }
+
+test('a queued answer reaches the lead with checklist advice, and plain prose never closes the plan', async t => {
+  const { chat, sessions, log } = await fixture(t);
+  sessions.deliver(chat.id, { from: 'user', text: 'Сверь два отчёта' });
+  await waitFor(() => chat.turnCount === 1 && !sessions.isRunning(chat.id));
+  notePlan(chat, [{ content: 'Дождаться обоих отчётов', status: 'in_progress' }, { content: 'Подвести итоги', status: 'pending' }]);
+  const q = sessions.openQuestion(chat.id, 'Ждать оба отчёта?', []);
+  chat.orchestrationPlan = { id: 'team', revision: 1, owner: chat.id, settledAt: Date.now(),
+    nodes: ['a', 'b'].map(id => ({ id, state: 'accepted' })) };
+  sessions.answerQuestion(chat.id, { questionId: q.id, expectedTurn: 1, answer: 'Заверши по двум отчётам.' });
+  await waitFor(() => chat.turnCount >= 2 && !sessions.isRunning(chat.id) && !chat.queue.length);
+  const prompts = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line).text);
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1], /todo_write[\s\S]*Заверши по двум отчётам/);
+  assert.match(prompts[2], /todo_write/);
+  assert.doesNotMatch(prompts[2], /Дождаться обоих отчётов|Подвести итоги/);
+  assert.equal(chat.incompleteReason, 'plan_review');
+  assert.equal(chat.planProgress.needsReview, true);
+  assert.equal(chat.planOpen.length, 2);
+});
 
 test('a warm peer list is reused only while its content, access and provider context match', async t => {
   const { chat, sessions, log } = await fixture(t);

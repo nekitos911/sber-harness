@@ -6,11 +6,83 @@ import { test } from 'node:test';
 import { normalize } from '../server/launchers.js';
 import { acpEvents } from '../server/acp.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
+import { validatePlan } from '../server/orchestration-plan.js';
 import { mcpResultReceipt, planMcp, requiredMcpFacts, validationArtifact } from '../server/required-mcp.js';
 import { makeRepo, tmpDir, rmrf, waitFor, startTestServer } from './helpers.js';
 
 const requirement = [{ server: 'fixture', tool: 'validate' }];
 const expected = [{ ...requirement[0], expect: { path: ['valid'], op: 'equals', value: true } }];
+
+test('plan MCP validation identifies a bad row without echoing any argument values', () => {
+  const node = { id: 'peer', workspaceId: 'ws', goal: 'PRIVATE', access: 'read', acceptance: ['PRIVATE'] };
+  const parse = properties => validatePlan([{ ...node, id: 'first' }, { ...node, ...properties }], () => true);
+  assert.deepEqual(parse({ requiredMcp: null, optionalMcp: [] }), parse({}));
+  assert.deepEqual(parse({ optionalMcp: null, requiredMcp: expected })[1].requiredMcp, expected);
+  assert.throws(() => parse({ requiredMcp: null, agent: 'alternate' }), { status: 400 });
+  for (const [row, suffix] of [
+    [null, ''], [{}, '.server'], [{ server: 'harness', tool: 'send_message' }, '.server'],
+    [{ server: 'PRIVATE__bad' }, '.server'], [{ server: 'PRIVATE', tool: 'mcp__other__foo' }, '.tool'],
+    [{ server: 'PRIVATE', tool: '' }, '.tool'], [{ server: 'PRIVATE', purpose: 'report' }, '.tool'],
+    [{ ...expected[0], purpose: 'report' }, '.purpose'], [{ ...requirement[0], operation: 'PRIVATE' }, '.operation'],
+    [{ ...requirement[0], artifactPath: '../PRIVATE' }, '.artifactPath'],
+    [{ ...requirement[0], expect: { ...expected[0].expect, path: ['PRIVATEtoken'] } }, '.expect.path'],
+    [{ ...requirement[0], expect: { ...expected[0].expect, value: 'PRIVATE'.repeat(50) } }, '.expect.value'],
+    [{ ...requirement[0], PRIVATE: true }, ''],
+  ]) {
+    assert.throws(() => parse({ optionalMcp: [...requirement, row] }), error => {
+      assert.equal(error.status, 400);
+      assert.ok(error.message.includes('nodes[1].optionalMcp[1]' + suffix), error.message);
+      assert.equal(error.details.execution, 'not_executed');
+      assert.equal(error.details.retry, 'after_correction');
+      assert.ok(error.details.hint);
+      assert.doesNotMatch(error.message + JSON.stringify(error.details), /PRIVATE/);
+      return true;
+    });
+  }
+});
+
+test('submit_plan and revise_plan distinguish external requirements from Harness peer messages', async t => {
+  const root = tmpDir();
+  const cwd = path.join(root, 'project');
+  fs.mkdirSync(cwd);
+  const h = await startTestServer({ workspaces: { root, repos: [] } });
+  t.after(async () => { await h.close(); rmrf(root); });
+  const workspaceId = (await h.api('POST', '/api/workspaces', { path: cwd })).body.id;
+  const owner = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd })).body.id;
+  const call = (name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': owner });
+  const tools = (await h.api('GET', '/api/agent/tools')).body;
+  const node = { id: 'peer', workspaceId, access: 'read', read_only: true, teamRole: 'researcher',
+    goal: 'PRIVATE #hang 9000', acceptance: ['PRIVATE'] };
+  const nodes = [{ ...node, id: 'first' }, node];
+  for (const name of ['submit_plan', 'revise_plan']) {
+    const planTool = tools.find(t => t.name === name);
+    assert.match(planTool.description, /external.*harness.*send_message.*goal and acceptance/);
+    const schema = planTool.inputSchema.properties.nodes.items.properties;
+    for (const field of ['requiredMcp', 'optionalMcp']) {
+      assert.deepEqual(schema[field].type, ['array', 'null']);
+      const { server, tool, expect } = schema[field].items.properties;
+      assert.equal(server.not.const, 'harness');
+      assert.equal(expect.properties.value.maxLength, 300);
+      assert.match('mcp__fixture__validate', new RegExp(tool.pattern, 'u'));
+      assert.doesNotMatch('v'.repeat(129), new RegExp(tool.pattern, 'u'));
+    }
+    const revision = name === 'revise_plan' ? { revision: 1 } : {};
+    const bad = await call(name, { ...revision, nodes: [nodes[0], { ...node,
+      requiredMcp: [{ server: 'harness', tool: 'send_message' }] }] });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.execution, 'not_executed');
+    assert.equal(bad.body.retry, 'after_correction');
+    assert.match(bad.body.error + bad.body.hint, /nodes\[1\]\.requiredMcp\[0\]\.server/);
+    assert.match(bad.body.hint, /harness/i);
+    assert.doesNotMatch(JSON.stringify(bad.body), /PRIVATE/);
+    const status = (await call('plan_status', {})).body;
+    if (name === 'submit_plan') {
+      assert.equal(status.hasPlan, false);
+      const submitted = await call(name, { nodes: [{ ...nodes[0], requiredMcp: null }, { ...node, optionalMcp: null }] });
+      assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    } else assert.equal(status.revision, 1);
+  }
+});
 
 test('a provider-qualified tool name must agree with the declared server and normalizes before deduplication', () => {
   const full = { ...expected[0], tool: 'mcp__fixture__validate' };

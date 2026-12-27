@@ -1,7 +1,62 @@
 // Run: node --test web/src/lib/models.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { catalogModel, compactModelName, pickerModels, pickerSelection, teamModelHint } from './models.ts'
+import { catalogModel, compactModelName, modelChoices, modelWindowLabel, pickerModels, pickerSelection, teamModelHint } from './models.ts'
+
+test('при свежем каталоге в меню попадают только доступные ID, история и ручной ввод не обходят фильтр', () => {
+  const catalog = pickerModels([{ id: 'Active-1214-262k', available: true }, { id: 'Gone-1017', available: false }], [
+    { id: 'Active-1214', label: 'Текущая' }, 'SettingsOnly',
+  ])
+  const choices = modelChoices(catalog, ['gone-1017-262K', 'History', 'active-1214'])
+  assert.deepEqual(choices.models.map(m => m.label), ['Текущая'])
+  assert.deepEqual(choices.history, [])
+  assert.equal(choices.unavailable('ACTIVE-1214'), false)
+  for (const id of ['Gone-1017', 'gone-1017-262k', 'History', 'SettingsOnly', 'Unlisted']) {
+    assert.equal(choices.unavailable(id), true)
+    assert.equal(choices.canEnter(id), false)
+  }
+  assert.equal(catalogModel('Gone-1017', catalog)?.available, false)
+})
+
+test('при неизвестной доступности остаются настройки, история без повторов и ручной ввод', () => {
+  const choices = modelChoices(pickerModels([{ id: 'Legacy', available: null }, { id: 'Gone', available: false }], ['Local']),
+    ['Legacy-262K', 'Gone-262k', 'LOCAL', 'History', 'history', 'History-262k'])
+  assert.deepEqual(choices.models.map(m => m.id), ['Legacy', 'Local'])
+  assert.deepEqual(choices.history.map(m => m.id), ['History'])
+  assert.equal(choices.canEnter('Custom'), true)
+  assert.equal(choices.canEnter('Legacy-262k'), true)
+  assert.equal(choices.unavailable('Custom'), false)
+  assert.equal(choices.canEnter('Gone'), false)
+  assert.equal(choices.canEnter('Gone-262k'), false)
+  assert.equal(choices.canEnter('HISTORY'), false)
+  assert.equal(modelChoices([]).canEnter('Manual'), true)
+})
+
+test('исчезновение из каталога не подменяет сделанный выбор или модель работающего хода', () => {
+  const catalog = [{ id: 'New', available: true }, { id: 'Old', available: false, label: 'Прежняя' }]
+  const idle = pickerSelection(catalog, 'New', 'Old', null, { running: false, confirmed: false })
+  assert.equal(idle.id, 'Old')
+  assert.equal(idle.entry?.label, 'Прежняя')
+  const active = pickerSelection(catalog, 'Old', 'New', null, { running: true, confirmed: true, requested: 'Old' })
+  assert.equal(active.id, 'New')
+  assert.match(active.hint, /Сейчас работает Old/)
+  assert.deepEqual(modelChoices(catalog).models, [catalog[0]])
+})
+
+test('окно в меню различает округление, источник, прежний замер и отсутствие данных', () => {
+  const exact = modelWindowLabel({ id: 'Known', contextWindow: { limit: 262144, precision: 'exact', source: 'context-command', detail: true } })
+  assert.equal(exact.label, '≈262K')
+  assert.match(exact.details, /262\s144 токенов.*\/context detail/)
+  assert.doesNotMatch(exact.details, /≈/)
+  const approx = modelWindowLabel({ id: 'Estimated', contextWindow: { limit: 262000, precision: 'approximate', source: 'catalogue-label', stale: true } })
+  assert.equal(approx.label, '≈262K')
+  assert.match(approx.details, /≈262\s000.*названия.*устарел/)
+  assert.equal(modelWindowLabel({ id: 'Round', contextWindow: { limit: 200000, precision: 'exact', source: 'catalogue' } }).label, '200K')
+  assert.match(modelWindowLabel({ id: 'Local', contextWindow: { limit: 128000, precision: 'exact', source: 'configured' } }).details, /настроек модели/)
+  assert.match(modelWindowLabel({ id: 'Global', contextWindow: { limit: 128000, precision: 'approximate', source: 'global-fallback' } }).details, /общих настроек/)
+  assert.match(modelWindowLabel({ id: 'Old', context: '128k' }).details, /источник неизвестен/)
+  assert.equal(modelWindowLabel({ id: 'Unmeasured' }).label, 'Нет данных')
+})
 
 test('модель чата не подменяет разрешённые модели исполнителей', () => {
   const catalog = [{ id: 'Active', available: true }, { id: 'Gone', available: false }]

@@ -8,7 +8,7 @@ import { newChat, newTerminal, sessionActionKey, workspaceFor } from '../lib/act
 import { useSettings } from '../lib/agents'
 import { basename } from '../lib/format'
 import { useActionJob } from '../lib/jobs'
-import { catalogModel, pickerModels } from '../lib/models'
+import { catalogModel, modelChoices, pickerModels } from '../lib/models'
 import { listedChat } from '../lib/pending'
 import type { AgentInfo, ModelEntry } from '../types'
 import { REQUEST_PLACEHOLDER, useComposerSuggest } from './chat/Suggest'
@@ -117,7 +117,7 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown, drafts }: Props
       <h3 className="ellipsis" data-tip={cwd}>Новый чат · {root ? 'Общая папка' : basename(cwd)}</h3>
 
       {enabled.map(agent => {
-        const catalog = pickerModels(agent.models, settings?.agents[agent.id]?.models)
+        const { models: catalog } = modelChoices(pickerModels(agent.models, settings?.agents[agent.id]?.models))
         return <AgentRow key={agent.id} agent={agent} catalog={catalog} where={where} close={close}
           drafts={drafts} open={panel === agent.id} setPanel={setPanel}
           chatBusy={!!chatJob} terminalBusy={!!termJob} />
@@ -224,14 +224,14 @@ function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, bac
   useEffect(() => { if (focusOnOpen) (search.current ?? input.current)?.focus({ preventScroll: true }) }, [focusOnOpen])
   const id = useId()
   const standard = catalogModel(agent.defaultModel, catalog)
-  const chosen = choice ? catalog.find(m => m.id === choice) : standard?.available === false ? undefined : standard
-  const invalid = !!choice && (!chosen || chosen.available === false)
+  const chosen = choice ? catalog.find(m => m.id === choice) : standard
+  const invalid = !!choice && !chosen
   const match = filter.trim().toLowerCase()
-  const options = standard && standard.available !== false ? [standard, ...catalog.filter(m => m !== standard)]
+  const options = standard ? [standard, ...catalog.filter(m => m !== standard)]
     : [{ id: '', label: 'Настройки агента' }, ...catalog]
   const models = options.filter(m => !match || (m.id + ' ' + (m.label || '')).toLowerCase().includes(match))
   const pick = (m: ModelEntry) => setChoice(m === standard ? '' : m.id)
-  const nav = useListNav(models.map(m => m.label || m.id), i => models[i].available === false, i => pick(models[i]))
+  const nav = useListNav(models.map(m => m.label || m.id), () => false, i => pick(models[i]))
   useActiveRow(id, nav.revealIndex)
   const suggest = useComposerSuggest({ input, text, caret, cwd: where.cwd, agentId: agent.id, onInsert: (start, end, value) => {
     const position = start + value.length
@@ -250,7 +250,7 @@ function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, bac
       <strong className="ellipsis grow">{agent.label}</strong>
       <span className="ellipsis muted" data-tip={where.cwd}>{basename(where.cwd)}</span>
     </div>
-    {!!catalog.length && <>
+    {(!!catalog.length || invalid) && <>
       <div className="search">
         <Search aria-hidden />
         <input ref={search} type="search" className="input" placeholder="Поиск модели" aria-label="Поиск модели" role="combobox"
@@ -259,13 +259,13 @@ function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, bac
           onKeyDown={e => nav.onKeyDown(e, { typeahead: false })} />
       </div>
       <div role="listbox" aria-label="Модели" id={id} className="quick-agent-models">
-        {models.map((m, i) => <button key={m.id} role="option" type="button" disabled={m.available === false}
-          aria-selected={m.id === (chosen?.id ?? '')} data-active={nav.active === i || undefined} id={id + '-' + i}
-          data-tip={m.available === false ? 'Модель недоступна' : m.description || m.id}
+        {models.map((m, i) => <button key={m.id} role="option" type="button"
+          aria-selected={!invalid && m.id === (chosen?.id ?? '')} data-active={nav.active === i || undefined} id={id + '-' + i}
+          data-tip={m.description || m.id}
           onClick={() => pick(m)} onPointerMove={() => nav.hover(i)}>
           <span className="ellipsis grow">{m.label || m.id}</span>
           {options[0] === m && <small className="muted">По умолчанию</small>}
-          {m.id === (chosen?.id ?? '') && <Check aria-hidden />}
+          {!invalid && m.id === (chosen?.id ?? '') && <Check aria-hidden />}
         </button>)}
         {!models.length && <p>Нет подходящих моделей</p>}
       </div>
@@ -282,7 +282,7 @@ function AgentLaunch({ agent, catalog, where, chatBusy, terminalBusy, close, bac
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); start() }
       }} />
     {suggest.popover}
-    {invalid && <span role="alert">Выберите доступную модель</span>}
+    {invalid && <span role="alert">Модели <bdi>{choice}</bdi> нет в каталоге. Выберите другую.</span>}
     <div className="row">
       {agent.launcher !== 'mock' && <Button size="sm" variant="ghost" icon={<SquareTerminal />}
         disabled={terminalBusy || !!text.trim() || !!choice}

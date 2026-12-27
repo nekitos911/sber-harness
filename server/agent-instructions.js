@@ -35,14 +35,15 @@ export function scopeHint(ctx, planning = false) {
 }
 const SEARCH = 'Инструменты Harness ищи через tool_search «harness».';
 const DISCOVERY = SEARCH + ' Свой MCP сверь через inspect_context(mcp_query) без workspace_id и role. Проверь observedTools, при повторе передай known_fact из factId. Не повторяй неизвестный исход. Отказ HTTP не доказывает отказ MCP. Не извлекай секреты и не проси их раскрыть.';
-const PREVIEW = 'Сверь facilities(workspace_id,role,profile,read_only), схему и ошибки. В requiredMcp для аудита добавь purpose:"report", для условия — expect. Подключение через mcp_enable, шлюз через mcp_search → mcp_describe → mcp_call.';
-const REUSE = 'В worker_inspect передавай только inspect из plan_status или worker_list. Уточни через send_message, сверь квитанцию. Критерии меняет revise_plan.';
+const planDiscovery = ctx => ctx.planSearch && `До plan_status дождись схемы через ${ctx.planSearch}.`;
+const PREVIEW = 'Сверь facilities(workspace_id,role,profile,read_only), схему и ошибки. requiredMcp только для внешних MCP. Для аудита — purpose:"report", для условия — expect. Подключение mcp_enable, шлюз mcp_search → mcp_describe → mcp_call.';
+const REUSE = 'Для worker_inspect бери inspect из plan_status или worker_list. Критерии меняет revise_plan.';
 export const PLAN_DIALOGUE = 'План принят. Отвечай в этом чате без повторного запуска задания и worker_done. Для связи с коллегой используй worker_list(scope="contacts") и send_message по ID. Передай полученный ответ, не путай его с квитанцией отправки.';
 const TEAM = 'Сверь inspect_context.team и contracts. Коллеги — worker_list(scope="contacts"), не list_agents. Факты — send_message по ID. В плане сверяй worktree_peers(scope="team",session_id), для чтения — read_request с ID и plan_revision. Изменения контракта предложи через send_message(contract_proposal) координатору, он подтверждает contract_confirmation. Порядок работ решай через ask(answer_authority:"coordination") и answer_question с ID, ходом и ревизией.';
 const PEER_REPLY = 'Для личного вопроса вызови worker_list(scope="contacts"). Бери только canAskPeer=true. В send_message передай to=sessionId нужного nodeId, body и expect_reply:true. Если коллега ещё запускается, продолжи свою часть. Для ответа выбери инструмент replyTool из сообщения Harness. Скопируй reply, заполни body, сохрани to и reply_to. Если ждёшь ответ и других дел нет, закончи ход без worker_done и опроса.';
 const SOURCE_ACCESS = 'Доверенные READ и VALIDATE найди через workflow_read_source(kind:"operations"). Для чтения передай ID операции и точный привязанный адрес, для verify — ID без собственных аргументов. Проверь passed в результате verified. При отказе проверь alternatives и next из discovery; недоступную проверку передай как блокер.';
 export const SUBAGENT_CONTEXT = `[harness] Ты работаешь внутри harness. ${DISCOVERY} Для делегирования используй mcp__harness__agent или управляемый план. Встроенные agent/fork не запускай. ${COMMON}`;
-const SUPERVISE = 'При worker_checkpoint сверь worker_inspect с поручением и снимком. Для send_message возьми clarification из plan_status, добавь body. Без него не повторяй. При продолжающемся ущербе — worker_stop с теми же ограничениями. Повтор или тишина не основание для остановки. Учитывай фоновые процессы.';
+const SUPERVISE = 'При worker_checkpoint сверь worker_inspect. Для нового уточнения добавь body к clarification из plan_status. Не пересылай вопросы коллег и не спрашивай, ждать ли. Закончи ход, отчёты придут сами. При ущербе — worker_stop. Учитывай фоновые процессы.';
 const TEAM_START = 'Простое выполни сам. Сверь plan_status и сделанное. Независимые шаги с teamRole передай в submit_plan. Вопросы решай через question_list и answer_question.';
 const PLAIN_FOLDER = 'Проект без Git. Работай прямо в папке, не создавай репозиторий. Запись в одной папке планируй последовательно через зависимости. Проверь результат по файлам и назначенным проверкам.';
 export const DELEGATION = TEAM_START + ' В Git-проекте используй inspect_context(include_checks:true), для коммита, push или PR добавь include_git:true. После правок в обычном чате до коммита вызови worker_run(review_changes:true,spec) с целью и критериями для текущей копии. Сообщай о запуске ревью только после создания исполнителя. При background дождись отчёта, не останавливай ревьюера ради ответа. Самопроверка не заменяет независимый вердикт. Разбери замечания. После сбоя или таймаута не публикуй. По просьбе пользователя пропусти тесты, сохрани остальные действия и отметь пропуск.';
@@ -91,7 +92,7 @@ export const TEAM_PLAN = 'Распределение уже выбрано. Св
   'Разные PR одного проекта независимы. В plan_status проверь sourcePull и baseRevision. isolated=true означает отдельную копию. ' +
   'Укажи workspaceId, acceptance и зависимости. Для briefSources добавь sourceRefs. ' +
   'Используй scopeFromNodes:true или явный workScope с criteria из acceptance. Для записи укажи writePaths. Для проверки добавь зависимый шаг чтения. ' +
-  'В requiredMcp задай server и tool. Только для аудита текущего состояния добавь purpose:"report". ' +
+  'В requiredMcp — только внешние server и tool. Связь между агентами укажи в goal и acceptance. ' +
   'В send_message нужны to и body. Действуй без повторного согласования. После ошибки сверь plan_status.';
 
 export const PREPARE_TEAM = 'Сначала вызови workflow_prepare. Передай workspaceIds, источники, критерии, workScope при необходимости и coverage для нескольких узлов даже в одном проекте. После перехода к реализации вызови submit_plan с requirementIds и дословными критериями acceptance. Явно заданный пользователем стартовый SHA кода передай писателю в baseRevision. Версия SDD задаётся отдельно. Сверь запуск через plan_status.';
@@ -154,7 +155,7 @@ export function buildAgentInstructions(s, ctx) {
   ].filter(Boolean).join('\n\n');
   if (ctx.route) return [
     `[harness] Координатор WorkRun ${ctx.route.id}. Сервер выбрал ${ctx.route.strategy}: ${ctx.route.reason}.`,
-    COMMON, DISCOVERY, PREVIEW, ctx.sourceAccess && SOURCE_ACCESS, ctx.hints,
+    COMMON, DISCOVERY, planDiscovery(ctx), PREVIEW, ctx.sourceAccess && SOURCE_ACCESS, ctx.hints,
     scopeHint(ctx), ASSIGN, ctx.procedures && PROCEDURES,
     ctx.suggestChecks && CHECKS, ctx.canPrepareGit && GIT, ctx.skillSelection && SKILLS,
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
@@ -170,7 +171,7 @@ export function buildAgentInstructions(s, ctx) {
   if (s.planConversation && s.planConversation.attemptId === s.plan?.attemptId) return [
     PLAN_DIALOGUE, readonly ? 'Только чтение.' : WORKTREE_RULE, ctx.mcpOff, TEMP_FILES, COMMON,
   ].filter(Boolean).join('\n\n');
-  let protocol = s.plan ? [DISCOVERY, ctx.sourceAccess && SOURCE_ACCESS, TEAM, PEER_REPLY, readonly && 'Исследуй назначенную область только на чтение.', COMMON].filter(Boolean).join(' ')
+  let protocol = s.plan ? [DISCOVERY, planDiscovery(ctx), ctx.sourceAccess && SOURCE_ACCESS, TEAM, PEER_REPLY, readonly && 'Исследуй назначенную область только на чтение.', COMMON].filter(Boolean).join(' ')
     : ctx.managed || ctx.native ? SUBAGENT_CONTEXT : '';
   if (s.plan) return [protocol, ctx.skillSelection && 'Ты назначенный исполнитель. Не загружай повторно вводные навыки, исключающие субагентов. Выбирай применимые методы для своей части. Если получен nextOffset, дочитай следующую часть. После full или alreadyDelivered не запрашивай ту же версию снова.', autonomyPreference[ctx.autonomy], ctx.native && nativeStageInstructions(s.nativeWorkflow?.phase), ctx.mcpOff, TEMP_FILES,
     !readonly && ctx.plainProject && PLAIN_FOLDER, !readonly && WORKTREE_RULE, !readonly && ctx.suggestChecks && CHECKS, ctx.skillSelection && SKILLS, ctx.hints, ctx.links].filter(Boolean).join('\n\n');

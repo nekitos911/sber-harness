@@ -28,15 +28,11 @@ function catalogueMetrics(rows, ids) {
   const readings = new Map();
   if (!Array.isArray(rows) || rows.length > 256) return readings;
   const listed = new Set(ids);
-  const conflicts = new Set();
   for (const row of rows) {
-    if (!listed.has(row?.id) || conflicts.has(row.id)) continue;
-    if (readings.has(row.id) || typeof row.status !== 'string') {
-      readings.delete(row.id);
-      conflicts.add(row.id);
-      continue;
-    }
-    readings.set(row.id, METRIC_LEVELS.get(row.status) ?? 'unknown');
+    if (!listed.has(row?.id)) continue;
+    // Missing rows leave their TTL alone. An invalid or duplicate row revokes that ID's previous reading.
+    const invalid = readings.has(row.id) || typeof row.status !== 'string';
+    readings.set(row.id, invalid ? null : METRIC_LEVELS.get(row.status) ?? 'unknown');
   }
   return readings;
 }
@@ -381,9 +377,8 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
         }
       }
       for (const [id, level] of catalogueMetrics(metrics, list)) {
-        const key = id.toLowerCase();
-        loads.delete(key);
-        loads.set(key, { level, source: 'catalogue', at, expiresAt: at + Math.min(maxAgeMs(agent), LOAD_TTL_MS), profile });
+        loads.delete(id);
+        if (level) loads.set(id, { level, source: 'catalogue', at, expiresAt: at + Math.min(maxAgeMs(agent), LOAD_TTL_MS), profile });
       }
       const previousWindows = new Map((previous?.profile === profile ? old : [])
         .filter(m => m.contextSource === 'known').map(m => [m.id, m.context]));
@@ -572,11 +567,11 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
     }
     const now = Date.now();
     const ttl = maxAgeMs(agent);
-    const isCurrent = (observation) => now - observation.at < ttl;
+    const isCurrent = (observation) => observation.at > 0 && observation.at <= now && now - observation.at < ttl;
     const rank = (observation) => !isCurrent(observation) ? 3 : observation.source === 'catalogue' ? 0 : observation.detail ? 1 : 2;
     for (const model of entries.values()) {
       const id = model.id.toLowerCase();
-      const reading = loads && Object.hasOwn(loads, id) ? loads[id] : null;
+      const reading = loads && Object.hasOwn(loads, model.id) ? loads[model.id] : null;
       const scoped = reading && reading.profile === profile && Number.isFinite(reading.at) && Number.isFinite(reading.expiresAt);
       model.load = scoped ? { level: reading.at <= now && now < reading.expiresAt && LOAD_LEVELS.has(reading.level) ? reading.level : 'unknown',
         source: reading.source, at: reading.at, expiresAt: reading.expiresAt } : { level: 'unknown', source: null, at: null, expiresAt: null };

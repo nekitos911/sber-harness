@@ -23,7 +23,7 @@ import { CopyTextButton } from './MessageActions'
 import { diagnosticPoll, groupRecordedTurnFiles, localEdit, routinePoll } from './turnItems'
 export { buildItems, type Item } from './turnItems'
 import { AutoApproval, BackgroundShellStep, ChatModeContext, longDur, OperationStatus, RunImages, StepList, ToolStep } from './ToolSteps'
-import { safeToolText, toolFileKey, toolKind, toolRunHeader, toolRunSummary } from '../../lib/toolRun'
+import { safeToolText, skillKind, toolFileKey, toolKind, toolRunHeader, toolRunSummary } from '../../lib/toolRun'
 import { compressionActivity, isContextCompacting } from './contextCompaction'
 
 export function TechnicalEvents({ msgs, diagnostic, reveal }: { msgs: Message[]; diagnostic: boolean; reveal?: string }) {
@@ -47,7 +47,7 @@ function TurnHeadView({ start, end }: { start: number; end: number | null }) {
 
 // ---------- tool runs ----------
 
-const runIcons = { agent: Bot, shell: SquareTerminal, mcp: Plug, edit: Pencil, read: Eye, search: Search, web: Globe, other: Wrench }
+const runIcons = { agent: Bot, shell: SquareTerminal, mcp: Plug, harness: Wrench, edit: Pencil, read: Eye, search: Search, web: Globe, other: Wrench }
 
 /** A collapsed group keeps every consecutive tool call accessible in its original order. */
 function ToolRunView({ msgs, cwd, live, anchor, growing = false, fresh, reveal }: {
@@ -420,7 +420,7 @@ export function activityOf(list: Message[], lastEventKind?: string | null, quiet
   for (let i = list.length - 1; i >= 0 && list[i].turn === turn; i--) {
     const t = list[i].tool
     if (list[i].kind === 'tool' && t?.status === 'running') {
-      if (diagnosticPoll(list[i], true) || normal && routinePoll(list[i], true)) { polling = true; continue }
+      if (diagnosticPoll(list[i], true) || normal && (skillKind(t) || routinePoll(list[i], true))) { polling = true; continue }
       const kind = toolKind(t)
       const labels = { shell: 'Выполняет команду', mcp: 'Ожидает результат MCP', read: 'Читает', search: 'Ищет в проекте', web: 'Ищет в интернете', edit: 'Редактирует', agent: 'Ожидает исполнителя', other: 'Выполняет вызов' }
       return { text: labels[kind], tool: true, shell: kind === 'shell' }

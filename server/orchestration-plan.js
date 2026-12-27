@@ -184,7 +184,7 @@ export function validatePlan(nodes, workspaceExists, baselines) {
   if (!Array.isArray(nodes) || !nodes.length) fail(400, 'План должен содержать хотя бы один узел');
   if (nodes.length > 50 && !nodes.every(node => node?.taskId)) fail(400, 'Для плана свыше 50 узлов привяжите существующие карточки');
   const ids = new Set();
-  const cleaned = nodes.map((node) => {
+  const cleaned = nodes.map((node, index) => {
     if (!node || !/^[a-zA-Z0-9_-]{1,48}$/.test(node.id ?? '') || ids.has(node.id)) fail(400, 'Нужен уникальный ID узла');
     if (typeof node.goal !== 'string' || !node.goal.trim() || node.goal.length > 12000) fail(400, `Нет задания для ${node.id}`);
     if (typeof node.workspaceId !== 'string' || !workspaceExists(node.workspaceId)) rejectPlan(400, `Неизвестный workspace для ${node.id}`,
@@ -220,7 +220,12 @@ export function validatePlan(nodes, workspaceExists, baselines) {
     const deps = node.dependencies ?? [];
     if (!Array.isArray(deps) || !deps.every((id) => typeof id === 'string') || new Set(deps).size !== deps.length) fail(400, `Неверные зависимости ${node.id}`);
     if (node.profile != null && (typeof node.profile !== 'string' || !/^[a-zA-Z0-9_.-]{1,80}$/.test(node.profile))) fail(400, `Неверный профиль ${node.id}`);
-    if (node.agent != null && (node.kind || typeof node.agent !== 'string' || !/^[\w.-]{1,80}$/.test(node.agent) || !node.requiredMcp?.length)) fail(400, 'Выбор альтернативного агента требует узла с requiredMcp');
+    const rejectMcp = (field, hint) => rejectPlan(400, `Ошибка в nodes[${index}].${field}.`, hint);
+    const requiredMcp = planMcp(node.requiredMcp ?? undefined, 'requiredMcp', rejectMcp);
+    const optionalMcp = planMcp(node.optionalMcp ?? undefined, 'optionalMcp', rejectMcp);
+    if (node.kind && (requiredMcp.length || optionalMcp.length)) rejectMcp(requiredMcp.length ? 'requiredMcp' : 'optionalMcp',
+      'Назначьте MCP узлу исполнителя, который вызывает инструмент.');
+    if (node.agent != null && (node.kind || typeof node.agent !== 'string' || !/^[\w.-]{1,80}$/.test(node.agent) || !requiredMcp.length)) fail(400, 'Выбор альтернативного агента требует узла с requiredMcp');
     if (node.taskId != null && (typeof node.taskId !== 'string' || !node.taskId.trim())) fail(400, `Неверная карточка узла ${node.id}`);
     if (node.sourceRefs != null && (!Array.isArray(node.sourceRefs) || node.sourceRefs.length > 12 || !node.sourceRefs.every((ref) =>
       ref && typeof ref.messageId === 'string' && /^m_[a-z0-9]{1,48}$/i.test(ref.messageId) &&
@@ -228,9 +233,6 @@ export function validatePlan(nodes, workspaceExists, baselines) {
       (ref.digest == null || /^[a-f0-9]{64}$/.test(ref.digest))))) fail(400, 'Неверные sourceRefs');
     if (node.hypotheses != null && (!Array.isArray(node.hypotheses) || node.hypotheses.length > 8 ||
       !node.hypotheses.every((item) => typeof item === 'string' && item.trim() && item.length <= 500))) fail(400, 'Неверные hypotheses');
-    const requiredMcp = planMcp(node.requiredMcp);
-    const optionalMcp = planMcp(node.optionalMcp, 'optionalMcp');
-    if (node.kind && (requiredMcp.length || optionalMcp.length)) fail(400, 'Назначьте MCP узлу исполнителя, который вызывает инструмент');
     const writePaths = planPaths(node.writePaths, 'writePaths', node);
     const checkpointPaths = planPaths(node.checkpointPaths, 'checkpointPaths', node);
     ids.add(node.id);

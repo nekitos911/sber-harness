@@ -59,6 +59,30 @@ test('only the worker with a coordination question waits for its coordinator', (
   assert.equal(nodeStatus(running, sibling), 'в работе')
 })
 
+test('only an active required peer question between current attempts explains an idle worker', () => {
+  const first = node('running', { sessionId: 'one', attemptRevision: 1 })
+  const second = node('running', { id: 'check', sessionId: 'two', attemptRevision: 2 })
+  const team = { ...plan(first, second), owner: 'lead', revision: 2 }
+  const peerWait = { required: true, deadlineAt: Date.now() + 60000, planId: 'p', revision: 1, attemptId: 'a', peerId: 'two', peerAttemptId: 'b' }
+  const sender = { id: 'one', parentId: 'lead', status: 'idle', peerWait,
+    plan: { planId: 'p', nodeId: 'api', revision: 1, attemptId: 'a', access: 'read' } } as Session
+  const peer = { ...sender, id: 'two', peerWait: undefined, status: 'running', pid: 1,
+    plan: { ...sender.plan!, nodeId: 'check', revision: 2, attemptId: 'b' } } as Session
+  const status = (worker = sender, other = peer, connected = true, p: SessionPlan = team) =>
+    groupPlanNodes(p, [worker, other], {}, connected).flatMap(g => g.rows).find(r => r.node.id === 'api')!.status
+  assert.deepEqual(status(), { group: 'peer', icon: 'dependency', label: 'Ждёт ответа коллеги' })
+  assert.equal(status({ ...sender, waitingFor: 'answer' }).group, 'attention')
+  assert.equal(status({ ...sender, status: 'stopped' }).group, 'stopped')
+  for (const patch of [{ required: false }, { deadlineAt: Date.now() }, { attemptId: 'old' }, { revision: 2 },
+    { planId: 'other' }, { peerId: 'one' }, { peerAttemptId: 'old' }]) {
+    assert.equal(status({ ...sender, peerWait: { ...peerWait, ...patch } }).group, 'unknown')
+  }
+  assert.equal(status({ ...sender, parentId: 'other' }).group, 'unknown')
+  assert.equal(status(sender, { ...peer, status: 'failed' }).group, 'unknown')
+  assert.equal(status(sender, peer, false).group, 'unknown')
+  assert.equal(status(sender, peer, true, { ...team, nodes: [{ ...first, recovery: 'resume' }, second] }).group, 'unknown')
+})
+
 test('only observed workers of running nodes in this plan contribute to the live count', () => {
   const members = new Set(['active', 'starting', 'lost', 'answer', 'reported'])
   const sessions = [

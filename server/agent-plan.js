@@ -18,17 +18,31 @@ export function asksForDecision(text) {
     .map(line => line.trim().replace(/^(?:\d+[.)]|[-•])\s+/, ''));
   return lines.some(line =>
     /^(?:жду|ожидаю|дождусь) (?:от (?:тебя|вас) |(?:вашего|твоего) )?(?:подтверждения|разрешения|решения|выбора)(?!\p{L})/iu.test(line) ||
-    /^(?:жду|ожидаю) (?:вашего|твоего) ответа(?!\p{L})/iu.test(line) ||
+    /^(?:жду|ожидаю) (?:(?:вашего|твоего) ответа|(?:вашего |твоего )?уточнения)(?!\p{L})/iu.test(line) ||
+    /^(?:пожалуйста,?\s+)?(?:уточни(?:те)?|подтверди(?:те)?)(?!\p{L})/iu.test(line) ||
     /^(?:скажи(?:те)?|напиши(?:те)?|ответь(?:те)?)\s+[«"“'](?:делай|да|продолжай|ок|подтверждаю)[»"”']/iu.test(line) ||
-    /^(?:что выбирае(?:шь|те)|какой вариант выбирае(?:шь|те)|подтверди(?:те)?[, ]+(?:что |можно|ли |отправку|создание|публикацию))/iu.test(line) ||
+    /^(?:что выбирае(?:шь|те)|какой вариант выбирае(?:шь|те))/iu.test(line) ||
     /^(?:please confirm (?:before|whether|that)|(?:i(?:'m| am) )?waiting for your (?:approval|confirmation|decision))/i.test(line));
+}
+
+export function acceptedTeamPlan(team) {
+  return !!team?.settledAt && team.nodes.length > 0 && team.nodes.every(n => n.state === 'accepted' &&
+    !n.unknown && !n.waitReason && !n.recovery && !['unknown', 'text_conflict', 'checks_failed'].includes(n.integrationOutcome?.kind) &&
+    !n.mcpRequirements?.some(f => f.verdict === 'failed'));
 }
 
 // Advice cannot change a checkbox. Only a provider receipt can settle it.
 export function planReviewHint(session) {
   const left = session.planOpen?.length;
-  if (!left || session.orchestrationPlan || session.plan || session.parentId || session.investigationOnly ||
+  if (!left || session.plan || session.parentId || session.investigationOnly ||
       session.workflowVerifier || session.blindReview || session.sddParticipant || session.acpRecovery) return '';
+  const team = session.orchestrationPlan;
+  if (team) {
+    if (team.owner !== session.id || !acceptedTeamPlan(team) || session.planProgress?.updatedAt > team.settledAt) return '';
+    return 'Сверь личный план с ответом пользователя и принятыми отчётами. Обнови весь список через todo_write со стабильными id до итогового ответа. ' +
+      'Приёмка команды не закрывает личные шаги. Отметь completed только подтверждённые пункты. Уточнение не означает согласия. ' +
+      'Для сверки не запускай исполнителей, не повторяй команды, внешние действия и уже отправленный итог.';
+  }
   return 'В прежнем плане осталось шагов — ' + left + '. После уточнения обнови весь список через todo_write со стабильными id до итогового ответа. ' +
     'Если работа уже сделана, используй подтверждённые результаты, не повторяй команды. Отметь выполненные пункты completed, отменённые cancelled. ' +
     'При нехватке контекста сверь поручение и ответы через read_chat_history(scope="requirements"). ' +

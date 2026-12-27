@@ -39,8 +39,8 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
   const launcher = useStore((s) => m.kind === 'error' || m.kind === 'system' ? s.sessions.find((session) => session.id === m.sessionId)?.launcherId : null)
   const hook = !m.action && !m.link ? hookDiagnostic(m, launcher) : null
   // An `ask` with options (from this agent or a worker) is a question card like the CLI's own question tool.
-  const body = m.outgoingMessage ? <ChatMail source={m.sessionId} text={m.text} targets={m.outgoingMessage.targets}
-    receiptId={m.outgoingMessage.receiptId} label={m.outgoingMessage.targets.includes('user') ? 'Опубликовано' : 'Исходящее сообщение'} />
+  const body = m.outgoingMessage ? <ChatMail source={m.sessionId} at={m.at} text={m.text} targets={m.outgoingMessage.targets}
+    receiptId={m.outgoingMessage.receiptId} state={m.deliveryState} subtype={m.outgoingMessage.subtype} />
     : hook ? <HookFailure diagnostic={hook} /> : m.kind === 'thought' ? <ThoughtBlock m={m} until={until === undefined ? m.at : until} />
     : m.options?.length && m.kind !== 'permission' ? <MessageQuestion m={m} />
       : stopDetails ? <div className="msg msg-warn">
@@ -255,34 +255,39 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     const notice = coordinationNotice(m.agentMessage?.subtype, text)
     const intent = m.teamIntent ?? (sender && parentId === sender.id && m.turn === 1 ? 'assignment' : 'message')
     const label = notice ? notice.label : m.agentMessage?.kind === 'report' && m.agentMessage.status === 'failed' ? 'Отчёт об ошибке' :
-      m.agentMessage?.kind === 'escalation' ? 'Блокер' : m.agentMessage?.kind === 'answer' ? 'Ответ' :
+      m.agentMessage?.kind === 'escalation' ? 'Блокер' : m.agentMessage?.kind === 'answer' || m.agentMessage?.replyTo ? 'Ответ' :
+      m.agentMessage?.kind === 'question' || m.agentMessage?.requestId ? 'Вопрос' :
       { assignment: 'Поручение', message: 'Сообщение', report: 'Отчёт', question: 'Вопрос' }[intent]
     const role = { coordinator: 'Координатор', worker: 'Исполнитель', reviewer: 'Ревьюер', subagent: 'Субагент', solo: 'Агент' }[m.agentMessage?.senderRole ?? sender?.role ?? 'solo']
-    const senderName = sender?.title || m.from
-    if (!notice && !paths.length && !pasted.refs.length && !m.command && text.trim()) return <>
-      <ChatMail incoming source={m.sessionId} text={text} targets={[m.from!]} label={m.agentMessage?.priority === 'important' ? 'Важно · ' + label : label} />
-      <MessageDelivery message={m} text={text} attachments={false} />
+    const senderName = sender?.title || role
+    const attachments = <>
+      {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
+      {paths.map((path, i) => <ChatAttachment key={path} cwd={cwd} path={path} number={i + 1} message={text} />)}
+      {m.command && <Disclosure summary={`Команда /${m.command.name}`}><Markdown text={safeToolText(m.command.text)} /></Disclosure>}
     </>
-    const preview = notice?.summary ?? (text.match(/^## Задание\s*\n([^\n]+)/m)?.[1] || text.replace(/^\[harness\] Message from [^\n]*?:\s*/, '')).trim().split(/\r?\n/, 1)[0]
+    const delivery = <MessageDelivery message={m} text={text} paths={paths} attachments={!!(paths.length || pasted.refs.length)} />
+    if (!notice) return <>
+      <ChatMail incoming source={m.sessionId} at={m.at} text={text} targets={[m.from!]} senderRole={m.agentMessage?.senderRole}
+        subtype={m.agentMessage?.subtype} label={m.agentMessage?.priority === 'important' ? 'Важно · ' + label : label}>
+        {attachments}
+      </ChatMail>
+      {delivery}
+    </>
     return <><Disclosure className="team-message" label={`${label} от ${senderName}`}
-      summary={<><Bot aria-hidden /><strong>{m.agentMessage?.priority === 'important' ? 'Важно · ' : ''}{label}</strong><span className="ellipsis">{safeToolText(preview)}</span></>}
+      summary={<><Bot aria-hidden /><strong>{m.agentMessage?.priority === 'important' ? 'Важно · ' : ''}{label}</strong><span className="ellipsis">{safeToolText(notice.summary)}</span></>}
       actions={sender ? <button type="button" className="team-sender" title={role + " · открыть чат отправителя"} onClick={() => openSession(sender.id)}>
         {senderName}
       </button> : <span className="muted">{senderName}</span>}>
       <div className="team-message-body">
         <p className="muted">{role} · {senderName}</p>
-        {notice ? <>
-          <p>{notice.summary}</p>{notice.detail && <p>{notice.detail}</p>}
-          {plan?.revision === notice.revision && plan.nodes.filter(n => n.sessionId && notice.nodeIds.includes(n.id)).map(n =>
-            <button type="button" className="link-btn" key={n.id} onClick={() => openSession(n.sessionId!)}>{n.goal}</button>)}
-          <details><summary>Технические подробности</summary><pre>{text}</pre></details>
-        </> : <Markdown text={text} />}
-        {pasted.refs.map((clip) => <PastedTextChip key={clip.owner + ':' + clip.id} clip={clip} />)}
-        {paths.map((path, i) => <ChatAttachment key={path} cwd={cwd} path={path} number={i + 1} message={text} />)}
-        {m.command && <Disclosure summary={`Команда /${m.command.name}`}><Markdown text={m.command.text} /></Disclosure>}
+        <p>{notice.summary}</p>{notice.detail && <p>{notice.detail}</p>}
+        {plan?.revision === notice.revision && plan.nodes.filter(n => n.sessionId && notice.nodeIds.includes(n.id)).map(n =>
+          <button type="button" className="link-btn" key={n.id} onClick={() => openSession(n.sessionId!)}>{n.goal}</button>)}
+        <details><summary>Технические подробности</summary><pre>{safeToolText(text)}</pre></details>
+        {attachments}
       </div>
     </Disclosure>
-    <MessageDelivery message={m} text={text} paths={paths} attachments={!!(paths.length || pasted.refs.length)} /></>
+    {delivery}</>
   }
   return (
     <><div className={fromHarness ? 'msg msg-harness' : 'msg msg-user'}>

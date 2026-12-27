@@ -352,7 +352,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
         disabled={!!pendingModel}
         onChange={(model) => void setModel(model)}
       />
-      <ContextRing session={session} running={running} />
+      <ContextRing session={session} running={running} pendingModel={pendingModel} />
     </>
   }, [session, agentSettings, agent, lastLaunch, running, modePending, modeError, pendingModel])
 

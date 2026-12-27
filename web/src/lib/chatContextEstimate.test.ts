@@ -17,6 +17,10 @@ test('an open chat reads the profile fallback without waiting for another turn o
   assert.equal(displayWindow(null, null, -1), null)
   assert.equal(displayWindow(null, fallback, undefined), fallback)
   assert.equal(displayWindow(old, undefined, null), old)
+  const named = { ...fallback, source: 'catalogue-label' } as const
+  assert.equal(displayWindow(old, named, null), named)
+  assert.equal(displayWindow({ ...exact, limit: 0 }, named, null), named)
+  assert.equal(displayWindow({ ...exact, limit: NaN }, undefined, null), null)
 })
 
 const message = (id: string, extra: Partial<Message> = {}): Message => ({
@@ -28,6 +32,8 @@ test('fresh session rows take precedence, previous or helper rows stay separate 
   assert.deepEqual(contextPresentation(active, 100, true), { stale: false, local: false, reuse: true })
   assert.deepEqual(contextPresentation(active, 101, true), { stale: true, local: true, reuse: false })
   assert.equal(contextPresentation({ ...active, stale: true }, 99, false).local, true)
+  assert.equal(contextPresentation(active, 99, false, 300099).stale, false)
+  assert.equal(contextPresentation(active, 99, false, 300100).stale, true)
   const helper = { ...active, scope: 'estimate' as const }
   assert.equal(contextPresentation(helper, 99, true).local, true)
   assert.equal(contextPresentation(helper, 99, false).local, false)

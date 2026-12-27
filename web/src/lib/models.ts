@@ -85,3 +85,51 @@ export function pickerModels(catalogue: (ModelEntry | string)[] | null | undefin
     .sort((a, b) => Number(a.m.available === false) - Number(b.m.available === false) || a.i - b.i)
     .map((x) => x.m)
 }
+
+/** The server marks members true only for a fresh non-empty listing. Keep the
+ * full catalogue for labels, existing selections and the settings inventory. */
+export function modelChoices(catalog: readonly ModelEntry[], seen: readonly string[] = []) {
+  const confirmed = catalog.some(m => m.available === true)
+  const models = catalog.filter(m => confirmed ? m.available === true : m.available !== false)
+  // An old server can still mark individual IDs unavailable. Check their bare
+  // and context-suffixed aliases even when the rest of the list is unverified.
+  const blocked = confirmed ? [] : catalog.filter(m => m.available === false).map(m => ({ id: m.id }))
+  const unavailable = (id?: string | null) => !!id && !catalogModel(id, models) && (confirmed || !!catalogModel(id, blocked))
+  const history: ModelEntry[] = []
+  if (!confirmed) {
+    for (const id of seen) {
+      if (id && !catalogModel(id, catalog) && !catalogModel(id, blocked) && !catalogModel(id, history)) history.push({ id })
+    }
+  }
+  // An unverified catalogue may only know the bare ID. Allow a person to
+  // enter an explicit context suffix while suppressing duplicate exact IDs.
+  const canEnter = (id: string) => !confirmed && !!id && !catalogModel(id, blocked) &&
+    ![...models, ...history].some(m => m.id.toLowerCase() === id.toLowerCase())
+  return { models, history, unavailable, canEnter }
+}
+
+/** K and M use the CLI's decimal units. Rounding the menu caption must not
+ * change the actual observation or turn an estimate into an exact count. */
+export function modelWindowLabel(model: ModelEntry) {
+  const info = model.contextWindow
+  const size = info?.nominal ?? info?.limit
+  if (!info || !size || size < 1 || !Number.isSafeInteger(size)) {
+    return model.context
+      ? { label: model.context, details: `Окно контекста ${model.context} · источник неизвестен` }
+      : { label: 'Нет данных', details: 'Размер окна контекста неизвестен' }
+  }
+  const source = {
+    catalogue: 'из каталога CLI', 'catalogue-label': 'из названия модели',
+    'context-command': info.detail ? 'замер /context detail' : 'замер /context',
+    configured: 'из настроек модели', 'global-fallback': 'из общих настроек',
+  }[info.source]
+  const unit = size >= 1_000_000 ? 1_000_000 : size >= 1_000 ? 1_000 : 1
+  const scaled = Number((size / unit).toPrecision(3))
+  const approximate = info.precision === 'approximate'
+  const label = (approximate || scaled * unit !== size ? '≈' : '') + scaled.toLocaleString('ru-RU') +
+    (unit === 1_000_000 ? 'M' : unit === 1_000 ? 'K' : '')
+  const details = [`Окно контекста ${approximate ? '≈' : ''}${size.toLocaleString('ru-RU')} токенов`, source,
+    info.displays?.nominal, info.stale && 'данные устарели']
+    .filter(Boolean).join(' · ')
+  return { label, details }
+}

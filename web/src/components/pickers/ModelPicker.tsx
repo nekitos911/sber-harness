@@ -4,12 +4,12 @@ import { openScreen, useFeature, useStore } from '../../store'
 import { ago } from '../../lib/format'
 import { GRADES, gradeLabel, modelLabel, modelRefreshKey, refreshModels, useAgentMeta, useSettings } from '../../lib/agents'
 import { useActionJob } from '../../lib/jobs'
-import { catalogModel, compactModelName, pickerModels, pickerSelection, type ChatModelTurn } from '../../lib/models'
+import { catalogModel, compactModelName, modelChoices, modelWindowLabel, pickerModels, pickerSelection, type ChatModelTurn } from '../../lib/models'
 import { useElapsed } from '../../lib/live'
 import { ComboList, Popover, type ComboItem, type Placement } from '../ui'
-import { ModelLoadDot } from './ModelLoadDot'
+import { ModelLoadDot, useModelLoadTime } from './ModelLoadDot'
 import { modelLoad, modelLoadNotice } from '../../lib/modelLoad'
-import { useNow } from '../../lib/useNow'
+import type { ModelEntry } from '../../types'
 import '../model-context.css'
 
 interface Props {
@@ -32,14 +32,9 @@ interface Props {
   disabled?: boolean
 }
 
-/**
- * Orca-style model picker: search, every model of the agent's catalogue (label, context, grade, availability),
- * models seen in past sessions, «Использовать "…"» when nothing matches, and the catalogue refresh. The approval mode
- * has its own chip in the composer.
- */
+/** Keep the accepted selection visible even if a refresh removed it from the menu. */
 export function ModelPicker({ agentId, value, current: live, turn, onChange, variant = 'inline', label, placement = 'top-end', grade = false, emptyText = 'Модель не определена', disabled, openKey }: Props) {
   const [open, setOpen] = useState(false)
-  const now = useNow()
   useEffect(() => {
     if (!openKey) return
     const on = (e: Event) => { if ((e as CustomEvent<string>).detail === openKey) setOpen(true) }
@@ -51,17 +46,28 @@ export function ModelPicker({ agentId, value, current: live, turn, onChange, var
   const settings = useSettings()
   const meta = useAgentMeta(open ? agentId : null)
   const conf = settings?.agents[agentId]
-  // The live catalogue (/api/state) is the list; settings only add labels. A short settings list must not hide models.
   const catalog = useMemo(() => pickerModels(agent?.models, conf?.models), [conf?.models, agent?.models])
+  const choices = useMemo(() => modelChoices(catalog, meta?.seen?.models), [catalog, meta?.seen?.models])
   const grades = conf?.modelGrades ?? {}
   // a grade («default») is the harness's own name, not a model id: it names the default only if it is a real model
-  const configured = catalogModel(conf?.model || grades.default, catalog)
-  const fallback = configured && configured.available !== false ? configured.id : null
-  const selected = catalogModel(value, catalog)
+  const fallback = catalogModel(conf?.model || grades.default, choices.models)?.id
+  const selected = catalogModel(value, choices.models)
   // what the chat really runs: the CLI reported it. Guessing from the settings would name a model the chat may not run.
   const providerDefault = agent?.defaultModel?.trim()
   const nextDefault = turn && conf?.model && fallback ? fallback
-    : providerDefault && catalogModel(providerDefault, catalog)?.available !== false ? providerDefault : fallback
+    : providerDefault && !choices.unavailable(providerDefault) ? providerDefault : fallback
+
+  const actual = variant !== 'field' ? live?.trim() : null
+  const { id, entry: shownEntry, hint, next } = pickerSelection(catalog, actual, value, grade ? null : nextDefault, turn)
+  const missingChoice = choices.unavailable(value)
+  const missingLive = turn?.running && turn.confirmed && choices.unavailable(actual)
+  const warning = [
+    missingLive && `Сейчас работает ${actual}. Этой модели нет в каталоге.`,
+    missingChoice && (!missingLive || value !== actual) && `Выбранной модели ${value} нет в каталоге.`,
+    missingChoice && 'Выберите другую модель.',
+  ].filter(Boolean).join(' ')
+
+  const observedAt = useModelLoadTime(shownEntry, open ? choices.models : [])
 
   const pick = (id: string | null) => {
     setOpen(false)
@@ -74,11 +80,12 @@ export function ModelPicker({ agentId, value, current: live, turn, onChange, var
     const gradeOf = (id: string) => GRADES.filter((g) => catalogModel(grades[g], catalog)?.id === id)
     const row = (title: string, sub: string, selected: boolean, mono = false, entry?: typeof catalog[number]) => (
       <>
+        {entry && <ModelLoadDot entry={entry} now={observedAt} />}
         <span className="option-main">
           <span className="option-label model-name" data-mono={mono || undefined}>{title}</span>
           {sub && <span className="option-hint">{sub}</span>}
         </span>
-        {entry && <ModelLoadDot entry={entry} showLabel />}
+        {entry && <ModelWindow entry={entry} />}
         {selected && <><span className="sr-only">Выбрано</span><Check className="option-check" aria-hidden /></>}
       </>
     )
@@ -88,49 +95,42 @@ export function ModelPicker({ agentId, value, current: live, turn, onChange, var
       node: row(reset, grade ? '' : nextDefault ? modelLabel(nextDefault, catalog) : 'Выбирает CLI', value === null),
       onSelect: () => pick(null),
     }]
-    // Keep retired entries visible so an existing explicit choice can be identified and replaced.
-    for (const m of catalog) {
+    for (const m of choices.models) {
       const g = gradeOf(m.id)
-      const off = m.available === false
-      const window = m.contextWindow
-      const size = window ? window.displays?.nominal ?? window.limit.toLocaleString('ru-RU') : m.context
       const sub = [
         m.label && m.label !== m.id && m.id,
-        off ? 'нет в последнем списке CLI' : m.available == null && 'доступность не проверена',
-        size && `окно ${window?.precision === 'approximate' ? '≈' : ''}${size}${window?.stale ? ' (устарело)' : ''}`,
+        m.available == null && 'доступность не проверена',
         g.map(key => gradeLabel[key]).join(', '), m.description,
       ].filter(Boolean).join(' · ')
-      out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: off ? 'Нет в последнем каталоге' : 'Модели', disabled: off,
-        node: <span className="model-row" data-off={off || undefined}>
+      out.push({ key: m.id, text: `${m.label ?? ''} ${m.id}`, group: 'Модели',
+        node: <span className="model-row">
           {row(m.label ?? m.id, sub, selected?.id === m.id, false, m)}
         </span>, onSelect: () => pick(m.id) })
     }
-    for (const id of meta?.seen?.models ?? []) {
-      if (catalogModel(id, catalog)) continue
-      out.push({ key: `seen:${id}`, text: id, group: 'Встречались в сессиях', node: row(id, '', value === id, true), onSelect: () => pick(id) })
+    const remembered = catalogModel(value, choices.history)
+    for (const { id } of choices.history) {
+      out.push({ key: `seen:${id}`, text: id, group: 'Встречались в сессиях', node: row(id, '', remembered?.id === id, true), onSelect: () => pick(id) })
     }
-    if (value && !selected && !out.some((i) => i.key === `seen:${value}`)) {
+    if (value && !selected && !remembered && choices.canEnter(value)) {
       out.push({ key: `cur:${value}`, text: value, group: 'Сейчас', node: row(value, 'указана вручную', true, true), onSelect: () => pick(value) })
     }
     return out
-  }, [catalog, conf, meta, value, selected, grade, nextDefault, open])
+  }, [catalog, conf, choices, value, selected, grade, nextDefault, open, observedAt])
 
   const extra = (q: string, matched: ComboItem[]): ComboItem[] =>
-    q && !matched.some((m) => m.text.toLowerCase().split(' ').includes(q.toLowerCase()))
+    choices.canEnter(q) && !matched.some((m) => m.text.toLowerCase().split(' ').includes(q.toLowerCase()))
       ? [{ key: `use:${q}`, text: q, node: <span className="option-main"><span className="option-label">Использовать «<span className="mono">{q}</span>»</span></span>, onSelect: () => pick(q) }]
       : []
 
-  const actual = variant !== 'field' ? live?.trim() : null
-  const { id, entry: shownEntry, hint, next } = pickerSelection(catalog, actual, value, grade ? null : nextDefault, turn)
   const current = shownEntry?.label ?? id ?? emptyText
   const caption = variant !== 'field' && !shownEntry?.label && id ? compactModelName(current, catalog) : current
   const revision = turn && id?.match(/[-_](\d{4,8})(?:-\d+[km])?$/i)?.[1]
   const visibleName = revision && !caption.includes(revision) ? `${caption} ${revision}` : caption
   const isDefault = !value
-  const observedAt = Math.max(now, Date.now())
   const load = modelLoad(shownEntry, observedAt)
   const hasLoad = load.stale || load.level !== 'unknown'
-  const details = [turn?.saving && 'Сохраняем выбор', hint || (id && id !== visibleName && id), hasLoad && load.text].filter(Boolean).join(' · ')
+  const details = [turn?.saving && 'Сохраняем выбор', warning, hint || (id && id !== visibleName && id),
+    shownEntry && modelWindowLabel(shownEntry).details, shownEntry && load.text].filter(Boolean).join(' · ')
 
   return (
     <>
@@ -147,9 +147,9 @@ export function ModelPicker({ agentId, value, current: live, turn, onChange, var
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
-        {turn?.saving ? <LoaderCircle className="spinner" aria-hidden /> : hasLoad && <ModelLoadDot entry={shownEntry} />}
+        {turn?.saving ? <LoaderCircle className="spinner" aria-hidden /> : hasLoad && <ModelLoadDot entry={shownEntry} now={observedAt} />}
         <span className="select-value" data-default={isDefault || undefined}>
-          {next && 'Далее '}{visibleName}
+          {next && 'Далее '}{choices.unavailable(id) && 'Вне каталога · '}{visibleName}
         </span>
         <ChevronDown className="select-chev" aria-hidden />
       </button>
@@ -159,13 +159,44 @@ export function ModelPicker({ agentId, value, current: live, turn, onChange, var
           extra={extra}
           placeholder="Найти модель…"
           label="Модели"
-          empty="Нет моделей в каталоге агента"
-          notice={open && catalog.length > 0 && <div className="model-load-heading">{modelLoadNotice(catalog, observedAt)}</div>}
+          empty="Совпадений нет. Измените запрос или обновите список."
+          notice={<>
+            {warning && <div className="model-unlisted" role="status">{warning}</div>}
+            {!!choices.models.length && <ModelKey models={choices.models} now={observedAt} />}
+          </>}
           footer={<CatalogRefresh agentId={agentId} />}
         />
       </Popover>
     </>
   )
+}
+
+const loadLabels = [
+  ['low', 'Низкая'], ['elevated', 'Повышенная'], ['high', 'Высокая'], ['unknown', 'Нет данных'], ['stale', 'Устарело'],
+] as const
+function ModelKey({ models, now }: { models: ModelEntry[]; now: number }) {
+  const levels = new Set(models.map(m => {
+    const reading = modelLoad(m, now)
+    return reading.stale ? 'stale' : reading.level
+  }))
+  return <div className="model-load-heading">
+    <span>{modelLoadNotice(models, now)}</span>
+    <span>Окно в токенах</span>
+    {(levels.size > 1 || !levels.has('unknown') && !levels.has('stale')) && <div className="model-load-key">
+      {loadLabels.map(([level, label]) => levels.has(level) && <span key={level}>
+        <span className="model-load-hit" aria-hidden><i data-load={level === 'stale' ? 'unknown' : level} data-stale={level === 'stale' || undefined} /></span>
+        {label}
+      </span>)}
+    </div>}
+  </div>
+}
+
+function ModelWindow({ entry }: { entry: ModelEntry }) {
+  const { label, details } = modelWindowLabel(entry)
+  return <span className="model-window num" data-tip={details}>
+    <span aria-hidden>{label}{entry.contextWindow?.stale && ' (ранее)'}</span>
+    <span className="sr-only">{details}</span>
+  </span>
 }
 
 /**
