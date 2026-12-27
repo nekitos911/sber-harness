@@ -1237,6 +1237,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     tasks: db.tasks.filter(t => !t.planAssignment),
     workspaces: db.workspaces,
     sessions: sessions.views(),
+    deletedTokenUsage: db.deletedTokenUsage ?? [],
     notifications: db.notifications,
     agents: Object.entries(config.agents).map(([id, a]) => {
       return {
@@ -1727,14 +1728,27 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   if (opts.demo) seedDemoTasks({ db, tasks, store });
   port ??= config.port ?? 4777;
   await new Promise((resolve, reject) => {
-    server.once('error', (e) => {
+    let candidate = port;
+    const ready = () => {
+      server.off('error', failed);
+      resolve();
+    };
+    const failed = (e) => {
+      server.off('listening', ready);
+      if (opts.desktopAutoPort && candidate && ['EADDRINUSE', 'EACCES'].includes(e.code)) {
+        candidate = candidate < Math.min(port + 49, 65535) ? candidate + 1 : 0;
+        server.listen(candidate, config.host, ready);
+        return;
+      }
+      server.off('error', failed);
       void sessions.close();
       store.discard();
       if (e.code !== 'EADDRINUSE') return reject(e);
       const hint = process.platform === 'win32' ? `netstat -ano | findstr :${port}` : `lsof -i :${port}`;
       reject(Object.assign(new Error(`Порт ${port} уже занят (старый harness?). Найдите процесс: ${hint} — или задайте "port" в harness.config.local.json.`), { code: 'EADDRINUSE' }));
-    });
-    server.listen(port, config.host, () => resolve());
+    };
+    server.on('error', failed);
+    server.listen(candidate, config.host, ready);
   });
   const actualPort = server.address().port;
   url = `http://${config.host.includes(':') ? `[${config.host}]` : config.host}:${actualPort}`;
@@ -1923,7 +1937,8 @@ if (isMain && process.argv.includes('--print-config')) {
     process.exit(2);
   }
   const recordExit = monitorRuntimeExit();
-  startServer({ dev, demo, port, dataDir: arg('--data-dir'), onRuntimeShutdown: () => {
+  startServer({ dev, demo, port, desktopAutoPort: port === undefined && process.argv.includes('--desktop-auto-port'),
+    dataDir: arg('--data-dir'), onRuntimeShutdown: () => {
     recordExit('shutdown');
     process.exit(0);
   } }).then((srv) => {

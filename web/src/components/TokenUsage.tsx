@@ -34,7 +34,7 @@ function Breakdown({ usage, data, period, scope, range }: {
   const chat = active && !active.virtual ? tokenTotals([active], range) : null
   const pct = total && usage.input.value && usage.output.value ? 100 * usage.input.value / total : null
   return <>
-    <small>{range ? <>{dates.formatRange(range.start, range.now)} · {starts[period]} · местное время</> : 'Вся сохранённая история'}
+    <small>{range ? <>{dates.formatRange(range.start, range.now)} · {starts[period]} · местное время</> : 'За всё время'}
       {scope !== 'chat' && ' · включая архив'}</small>
     <div className="token-total" aria-live="polite">
       {total != null ? <>
@@ -45,6 +45,7 @@ function Breakdown({ usage, data, period, scope, range }: {
           <span>Выход <b className="num">{usage.output.value == null ? 'Нет данных' : display(usage.output)}</b></span>
         </div>
         <div className="token-accounting">
+          {!!usage.deleted && <div>В том числе в удалённых чатах <span className="num">{number.format(usage.deleted)}</span></div>}
           {usage.cache ? <>
             <div>Вход из кэша <span className="num">{number.format(usage.cache.read)}</span></div>
             <div>Вход без кэша <span className="num">{number.format(usage.cache.uncached)}</span></div>
@@ -77,7 +78,10 @@ function readThreshold(storageKey: string) {
 }
 
 export function TokenUsage() {
-  const sessions = useThrottledStore(s => s.sessions, 500)
+  // Read live sessions and retained totals together so a deletion never counts twice.
+  const { sessions, deletedTokenUsage } = useThrottledStore(s => ({
+    sessions: s.sessions, deletedTokenUsage: s.deletedTokenUsage,
+  }), 500)
   const connected = useStore(s => s.conn === 'open')
   const spaces = useStore(s => s.workspaces)
   const trees = useStore(s => s.worktrees)
@@ -101,15 +105,16 @@ export function TokenUsage() {
   }, [period, tick])
   const range = useMemo(() => tokenRange(period), [period, tick, sessions])
   const data = useMemo(() => open || scope !== 'all'
-    ? tokenBreakdown(sessions, tab?.startsWith('s:') ? tab.slice(2) : null, cwd, spaces, trees, range) : null,
-  [open, scope, sessions, tab, cwd, spaces, trees, range])
+    ? tokenBreakdown(sessions, tab?.startsWith('s:') ? tab.slice(2) : null, cwd, spaces, trees, range, deletedTokenUsage) : null,
+  [open, scope, sessions, tab, cwd, spaces, trees, range, deletedTokenUsage])
   const chat = data?.active && !data.active.virtual ? data.active : undefined
   const project = data?.project
   const selected: TokenScope = scope === 'project' && project ? 'project' : scope === 'chat' && chat ? 'chat' : 'all'
   const target = selected === 'chat' ? chat : selected === 'project' ? project : null
   const name = selected === 'project' ? project!.name : selected === 'chat' ? chat!.title || chat!.agent : 'Все чаты'
   const usage = useMemo(() => selected === 'project' ? project!.usage
-    : tokenTotals(selected === 'chat' ? [chat!] : sessions, range), [selected, project, chat, sessions, range])
+    : selected === 'chat' ? tokenTotals([chat!], range)
+    : tokenTotals(sessions, range, deletedTokenUsage), [selected, project, chat, sessions, range, deletedTokenUsage])
   const storageKey = tokenWarningKey(period, selected, target?.id)!
   const [overrides, setOverrides] = useState<Record<string, number | null>>({})
   const [revision, refreshLimits] = useState(0)

@@ -5,7 +5,6 @@
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { desktopConfig } from './desktop-config.js';
@@ -130,20 +129,11 @@ export async function prepareDesktopFiles(root) {
 
 export async function prepareDesktopRuntime(root, argv, env = process.env) {
   const { ensureRuntime, inspectRuntime } = await import('./background.js');
-  const { dataDir, port = 4777, host } = desktopConfig(root, argv, env);
+  const { dataDir } = desktopConfig(root, argv, env);
   const live = await inspectRuntime(dataDir);
   if (live?.ready) return live;
-  if (!live && port && !argv.includes('--port')) {
-    let selected = 0;
-    for (let candidate = port; candidate <= Math.min(port + 49, 65535); candidate++) {
-      const free = await new Promise(resolve => {
-        const probe = createServer().once('error', () => resolve(false));
-        probe.listen(candidate, host, () => probe.close(() => resolve(true)));
-      });
-      if (free) { selected = candidate; break; }
-    }
-    argv = [...argv, '--port', String(selected)];
-  }
+  // Only the Runtime can reserve a port without a gap between probing and binding.
+  if (!argv.includes('--port')) argv = [...argv, '--desktop-auto-port'];
   return ensureRuntime({ dataDir, root, argv, env, node: process.execPath });
 }
 

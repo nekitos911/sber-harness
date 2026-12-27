@@ -1,11 +1,11 @@
-import type { Session, Workspace, Worktree } from '../types.ts'
+import type { DeletedTokenUsage, Session, Workspace, Worktree } from '../types.ts'
 import { loadDraft, saveDraft } from './draft.ts'
 import { sidebarFamily } from './sidebarAgents.ts'
 import { containingWorktree, wtKey } from './workContext.ts'
 
 export type TokenPeriod = 'day' | 'week' | 'all'
 export type TokenScope = 'all' | 'project' | 'chat'
-type TokenRange = { start: number; now: number; days: string[] }
+type TokenRange = { period: 'day' | 'week'; start: number; now: number; days: string[] }
 
 const periodKey = 'tokens:period'
 const scopeKey = 'tokens:scope'
@@ -48,13 +48,13 @@ export function tokenRange(period: TokenPeriod, now = Date.now()): TokenRange | 
     const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i)
     days.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)
   }
-  return { start: start.getTime(), now, days }
+  return { period, start: start.getTime(), now, days }
 }
 
 // Providers can omit a counter, in which case the server also writes zero.
 const reported = (n: number) => Number.isSafeInteger(n) && n > 0
 
-export function tokenTotals(sessions: Session[], range?: TokenRange) {
+export function tokenTotals(sessions: Session[], range?: TokenRange, removed: DeletedTokenUsage[] = []) {
   let input = 0, output = 0, count = 0, knownIn = 0, knownOut = 0, complete = 0
   let liveIn = 0, liveOut = 0, waiting = false
   let incompleteHistory = false
@@ -121,11 +121,23 @@ export function tokenTotals(sessions: Session[], range?: TokenRange) {
     if (hasOut) knownOut++
     if (hasIn && hasOut) complete++
   }
+  let deleted = 0
+  for (const row of removed) {
+    const bucket = range ? row[range.period] : row.all
+    if (!bucket || range && (!('start' in bucket) || bucket.start !== range.days[0])) continue
+    const received = reported(bucket.input) ? bucket.input : 0
+    const sent = reported(bucket.output) ? bucket.output : 0
+    if (bucket.partial) incompleteHistory = true
+    input += received
+    output += sent
+    deleted += received + sent
+    includeCache(received, bucket.cacheInput, bucket.cacheRead)
+  }
   const amount = (value: number, known: number, live: number) => ({
     value: value || null, partial: value > 0 && (known < count || incompleteHistory), ...(live && { live }),
   })
   return { count, input: amount(input, knownIn, liveIn), output: amount(output, knownOut, liveOut),
-    total: amount(input + output, complete, liveIn + liveOut), ...(waiting && { waiting }),
+    total: amount(input + output, complete, liveIn + liveOut), ...(waiting && { waiting }), ...(deleted && { deleted }),
     ...(cacheInput > 0 && { cache: { read: cacheRead, uncached: cacheInput - cacheRead, unknown: input - cacheInput } }),
     ...(incompleteHistory && { incompleteHistory }) }
 }
@@ -133,7 +145,7 @@ export function tokenTotals(sessions: Session[], range?: TokenRange) {
 export type TokenTotals = ReturnType<typeof tokenTotals>
 
 export function tokenBreakdown(sessions: Session[], activeId: string | null, cwd: string | null,
-  workspaces: Workspace[], trees: Record<string, Worktree[]>, range?: TokenRange) {
+  workspaces: Workspace[], trees: Record<string, Worktree[]>, range?: TokenRange, removed: DeletedTokenUsage[] = []) {
   const chats = sessions.filter(s => s.kind === 'chat')
   const active = chats.find(s => s.id === activeId)
   const { kids } = sidebarFamily(chats, [], true)
@@ -168,8 +180,16 @@ export function tokenBreakdown(sessions: Session[], activeId: string | null, cwd
     if (group) group.push(s)
     else byProject.set(id, [s])
   }
+  const deletedByProject = new Map<string | null, DeletedTokenUsage[]>()
+  for (const row of removed) {
+    const id = row.workspaceId && names.has(row.workspaceId) ? row.workspaceId : null
+    if (!byProject.has(id)) byProject.set(id, [])
+    const group = deletedByProject.get(id)
+    if (group) group.push(row)
+    else deletedByProject.set(id, [row])
+  }
   const projects = Array.from(byProject, ([id, rows]) => ({
-    id, name: id ? names.get(id) ?? id : 'Без проекта', usage: tokenTotals(rows, range),
+    id, name: id ? names.get(id) ?? id : 'Без проекта', usage: tokenTotals(rows, range, deletedByProject.get(id)),
   })).sort((a, b) => (b.usage.total.value ?? 0) - (a.usage.total.value ?? 0))
   return { active, team, projects, project: current ? projects.find(p => p.id === current) : undefined }
 }

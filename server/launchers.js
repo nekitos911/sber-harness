@@ -798,7 +798,10 @@ export function rootNativeTools(session, agentCfg) {
   if (session?.fullReview && session.role === 'reviewer' && session.reviewAttempt && session.parentId &&
       !session.readOnly && !session.workflowVerifier && !session.stopping && !session.acpRecovery &&
       !session.investigationOnly && agentCfg?.launcher === 'gigacode' && agentCfg.enabled !== false &&
-      (session.transport ?? agentCfg.transport) === 'acp') return nativeFileTools(session, agentCfg);
+      (session.transport ?? agentCfg.transport) === 'acp') {
+    // Independent task reviews use the same check-only tool set as review nodes.
+    return nativeFileTools(session, agentCfg).filter(name => name === 'run_shell_command');
+  }
   const implementation = implementationWorkflow(session);
   if (session?.workflow && !implementation) return [];
   // A shell at the common root cannot be confined to an explicit subset of projects.

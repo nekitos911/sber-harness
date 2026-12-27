@@ -5,6 +5,47 @@ function localDay(date) {
 const tokens = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 const hasCache = (input, read) => input > 0 && Number.isSafeInteger(read) && read >= 0 && read <= input;
 
+// Keep only settled counters. Neither the chat nor its identity is needed after removal.
+export function retainDeletedUsage(db, session, now = Date.now()) {
+  if (session.kind !== 'chat' || session.virtual || !(tokens(session.tokensIn) || tokens(session.tokensOut))) return;
+  const workspaceId = session.workspaceId || null;
+  const rows = db.deletedTokenUsage ??= [];
+  const index = rows.findIndex(row => row.workspaceId === workspaceId);
+  const old = rows[index];
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const monday = new Date(today);
+  monday.setDate(today.getDate() - (today.getDay() + 6) % 7);
+  function accumulate(previous, start) {
+    const key = start && localDay(start);
+    const result = previous && previous.start === key ? { ...previous }
+      : { input: 0, output: 0, ...(key && { start: key }) };
+    function add(input, output, covered, read, partial) {
+      result.input += tokens(input);
+      result.output += tokens(output);
+      if (tokens(covered) && covered <= input && hasCache(covered, read)) {
+        Object.assign(result, cacheFields(result, covered, read));
+      }
+      if (partial || !tokens(input) || !tokens(output)) result.partial = true;
+    }
+    // Same calendar boundaries and legacy fallback as tokenTotals in the client.
+    if (!start || session.createdAt >= start.getTime() && session.createdAt <= now) {
+      add(session.tokensIn, session.tokensOut, session.tokensCacheInput, session.tokensCacheRead, session.tokenUsagePartial);
+    } else {
+      const tracked = session.tokenTrackingSince > 0 && session.tokenTrackingSince <= start.getTime();
+      for (const [date, day] of Object.entries(session.tokenDays ?? {})) {
+        if (date >= key && date <= localDay(today)) add(day.input, day.output, day.cacheInput, day.cacheRead, day.partial || !tracked);
+      }
+      if (!tracked && session.lastActivityAt >= start.getTime() && session.lastActivityAt <= now) result.partial = true;
+    }
+    return result;
+  }
+  const row = { workspaceId, all: accumulate(old?.all), day: accumulate(old?.day, today), week: accumulate(old?.week, monday) };
+  if (index < 0) rows.push(row);
+  else rows[index] = row;
+  return row;
+}
+
 function cacheFields(day, input, read) {
   return hasCache(input, read) ? {
     cacheInput: (day?.cacheInput ?? 0) + input,

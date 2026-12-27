@@ -178,6 +178,7 @@ async function refreshState(ws: WebSocket): Promise<number> {
         loaded: true, executionBudget: withMemorySampleWaitReasons(st.executionBudget),
         defaultProjectsDir: st.defaultProjectsDir,
         tasks: arr(st.tasks), sessions, workspaces, notifications: arr(st.notifications),
+        deletedTokenUsage: arr(st.deletedTokenUsage),
         agents, agentMeta, defaultAgent: st.defaultAgent ?? null,
         shell: st.shell?.command ?? '', shellProfiles: st.shell?.profiles ?? [], integrations: st.integrations ?? { tasks: false, pr: false },
         demo: st.demo === true,
@@ -480,7 +481,12 @@ function apply(ev: Frame | UiAvailable) {
         delete messages[ev.id]
         delete subagents[ev.id]
         delete drafts[ev.id]
-        return { sessions: without(s.sessions, ev.id), messages, transcripts, subagents, drafts }
+        // Absolute totals replace this project's previous snapshot, even after reconnect.
+        const usage = ev.deletedUsage
+        const deletedTokenUsage = usage
+          ? [...(s.deletedTokenUsage ?? []).filter(row => row.workspaceId !== usage.workspaceId), usage]
+          : s.deletedTokenUsage
+        return { sessions: without(s.sessions, ev.id), deletedTokenUsage, messages, transcripts, subagents, drafts }
       })
       break
     case 'msg': {

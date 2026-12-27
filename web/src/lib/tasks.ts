@@ -34,3 +34,20 @@ export const trackerDiffers = (t: Task) =>
   !!t.externalStatus && !(COLUMN_NAMES[t.status] ?? []).includes(norm(t.externalStatus))
 
 export const isImported = (t: Task) => !!(t.source || t.externalId)
+
+export type BoardScope = 'tracker' | 'mine' | 'local' | 'all'
+export function boardScope(saved: unknown, connected: boolean): BoardScope {
+  if (saved === 'mine' || saved === 'tracker' || saved === 'local' || saved === 'all') return saved
+  return connected ? 'tracker' : 'all'
+}
+
+// An external reference alone can be a placeholder made from a pasted link.
+export function inBoardScope(task: Task, scope: BoardScope) {
+  if (scope === 'all') return true
+  if (scope === 'mine') return task.trackerMine === true
+  const imported = !!task.source || task.trackerMine === true
+  return scope === 'tracker' ? imported : !imported
+}
+
+/** Navigation uses each card's own number. Branches keep the root key. */
+export const cardKey = (task: Task) => task.externalId || task.id

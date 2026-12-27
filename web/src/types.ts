@@ -725,6 +725,14 @@ export interface ExecutionBudget {
 
 export type ShellProfile = { id: string; label: string }
 
+type TokenCounter = { input: number; output: number; cacheInput?: number; cacheRead?: number; partial?: boolean }
+export interface DeletedTokenUsage {
+  workspaceId: string | null
+  all: TokenCounter
+  day: TokenCounter & { start: string }
+  week: TokenCounter & { start: string }
+}
+
 export interface AppState {
   demo?: boolean
   executionBudget?: ExecutionBudget
@@ -733,6 +741,7 @@ export interface AppState {
   tasks: Task[]
   workspaces: Workspace[]
   sessions: Session[]
+  deletedTokenUsage?: DeletedTokenUsage[]
   notifications: Notification[]
   agents: AgentInfo[]
   defaultAgent?: string
@@ -940,7 +949,7 @@ export type ServerEvent =
   | { t: 'task.del'; id: string }
   | { t: 'execution.budget'; budget: ExecutionBudget }
   | { t: 'session'; session: Session }
-  | { t: 'session.del'; id: string }
+  | { t: 'session.del'; id: string; deletedUsage?: DeletedTokenUsage }
   | { t: 'msg'; sessionId: string; msg: Message }
   | { t: 'notify'; n: Notification }
   | { t: 'workspaces'; workspaces: Workspace[] }

@@ -5,7 +5,7 @@ import { canKeepWorker, protectWorker, showFinishedSubagents } from './lib/finis
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
 import type { PrObservations } from './lib/prStateModel'
 import type { AgentGitJob } from './lib/agentGit'
-import type { ResourceUsage, ResourceProcess, ExecutionBudget, AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPlan, Settings, Integrations, Message, Notification, Session, SubAgent, Task, Workspace, Worktree } from './types'
+import type { ResourceUsage, ResourceProcess, ExecutionBudget, AgentInfo, AgentMeta, HistoryItem, RecoveryState, GitStatus, SddPlan, Settings, Integrations, Message, Notification, Session, SubAgent, Task, Workspace, Worktree, DeletedTokenUsage } from './types'
 import type { TranscriptMeta } from './lib/transcriptPages'
 import type { DiffFile } from './lib/diff'
 import type { PrState } from './lib/pr'
@@ -95,6 +95,7 @@ export interface State extends Prefs {
   tasks: Task[]
   executionBudget?: ExecutionBudget
   sessions: Session[]
+  deletedTokenUsage?: DeletedTokenUsage[]
   workspaces: Workspace[]
   notifications: Notification[]
   closedEscalations: Record<string, number>

@@ -13,7 +13,7 @@ import { Columns3, GripVertical, ListFilter, RefreshCw, Search } from 'lucide-re
 import { api, errorText } from '../api'
 import { openScreen, openTask, setState, toast, upsert, useFeature, useStore } from '../store'
 import { COLUMNS, statusLabel } from '../lib/format'
-import { byOrder } from '../lib/tasks'
+import { boardScope, byOrder, inBoardScope, type BoardScope } from '../lib/tasks'
 import type { Task, TaskStatus } from '../types'
 import { TaskCard, type BoardCtx } from '../components/board/TaskCard'
 import { batchOwners } from '../lib/taskBatch'
@@ -59,10 +59,18 @@ export function BoardView() {
   const doneLane = allStatuses || !board?.columns?.length || board.columns.some(c => c.status === 'done')
   const hiddenStatuses = (board?.columns?.length ?? 5) < 5
 
-  const [onlyMine, setOnlyMine] = useState(() => !!loadDraft<boolean>('board:mine'))
+  const [savedScope, setSavedScope] = useState<BoardScope | null>(() => loadDraft<BoardScope>('board:scope') ??
+    (loadDraft<boolean>('board:mine') ? 'mine' : null))
+  const scope = boardScope(savedScope, syncEnabled)
+  const onlyMine = scope === 'mine'
+  const scopeChanged = scope !== boardScope(null, syncEnabled)
+  const scoped = useMemo(() => tasks.filter(task => inBoardScope(task, scope)), [tasks, scope])
   const [sort, setSort] = useState<'order' | 'priority'>(() => loadDraft<'order' | 'priority'>('board:sort') ?? 'order')
-  const mine = tasks.filter((task) => task.trackerMine === true).length
-  const filterMine = (value: boolean) => { setOnlyMine(value); saveDraft('board:mine', value || null) }
+  const filterScope = (value: BoardScope | null) => {
+    setSavedScope(value)
+    saveDraft('board:scope', value)
+    saveDraft('board:mine', null)
+  }
 
   const [query, setQueryState] = useState(() => loadDraft<string>('board:query') ?? '')
   const setQuery = (value: string) => { setQueryState(value); saveDraft('board:query', value || null) }
@@ -145,8 +153,7 @@ export function BoardView() {
   const { cols, earlier } = useMemo(() => {
     const out = Object.fromEntries(COLUMNS.map((c) => [c.id, [] as string[]])) as Cols
     let earlier = 0
-    for (const t of [...tasks].sort(byOrder)) {
-      if (onlyMine && t.trackerMine !== true) continue
+    for (const t of [...scoped].sort(byOrder)) {
       if (repo && t.workspaceId !== repo) continue
       if (q && ![t.id, t.title, t.externalId ?? '', ...t.labels, t.description ?? ''].some((v) => v.toLowerCase().includes(q))) continue
       // Hidden tasks stay findable by their key.
@@ -158,7 +165,7 @@ export function BoardView() {
       out[t.status]?.push(t.id)
     }
     return { cols: out, earlier }
-  }, [tasks, q, repo, showHidden, onlyMine, cutoff, showEarlier, doneLane])
+  }, [scoped, q, repo, showHidden, cutoff, showEarlier, doneLane])
 
   // Search and local history can reveal a column omitted from the team's board.
   const lanes = useMemo(() => {
@@ -271,7 +278,7 @@ export function BoardView() {
     setShowHidden(false)
     setShowEarlier(false)
     setAllStatuses(false)
-    filterMine(false)
+    filterScope(null)
   }
   const activeFilters = Number(!!repo) + Number(hiddenStatuses && allStatuses) + Number(showHidden)
   const filters = (
@@ -281,7 +288,7 @@ export function BoardView() {
       )}
       {hiddenStatuses && <Checkbox checked={allStatuses} onChange={setAllStatuses}>Все статусы</Checkbox>}
       <Checkbox checked={showHidden} onChange={setShowHidden}>Показать скрытые задачи</Checkbox>
-      <Button size="sm" variant="ghost" disabled={!activeFilters && !query && !onlyMine} onClick={resetFilters}>Сбросить фильтры и поиск</Button>
+      <Button size="sm" variant="ghost" disabled={!activeFilters && !query && !scopeChanged} onClick={resetFilters}>Сбросить фильтры и поиск</Button>
     </>
   )
   const listIds = lanes.flatMap((c) => shown[c.status] ?? [])
@@ -302,7 +309,7 @@ export function BoardView() {
     }}>
       <header className="view-head board-head">
         <h1>Задачи</h1>
-        <span className="count" role="status" aria-atomic="true"><span className="sr-only">Показано задач </span>{listIds.length === tasks.length ? tasks.length : `${listIds.length} из ${tasks.length}`}</span>
+        <span className="count" role="status" aria-atomic="true"><span className="sr-only">Показано задач </span>{listIds.length === scoped.length ? scoped.length : `${listIds.length} из ${scoped.length}`}</span>
         <div className="board-head-actions">
           {batchOn && listIds.length > 0 && <Button size="sm" variant="ghost" onClick={() => setBatchOpen(true)}>Выбрать задачи</Button>}
           {importOn && trackerOff && tasks.length > 0 && !trackerProblem && !syncError &&
@@ -338,8 +345,10 @@ export function BoardView() {
         </>
         <Segmented size="sm" label="Вид" value={layout} onChange={setLayout}
           options={[{ value: 'list', label: 'Список' }, { value: 'board', label: 'Доска' }]} />
-        {(syncEnabled || mine > 0 || onlyMine) && <Segmented size="sm" label="Назначение в трекере" value={onlyMine ? 'mine' : 'all'} onChange={(v) => filterMine(v === 'mine')}
-          options={[{ value: 'all', label: 'Все задачи' }, { value: 'mine', label: 'На мне в трекере' }]} />}
+        {(syncEnabled || savedScope || tasks.some(t => inBoardScope(t, 'tracker'))) &&
+          <Select<BoardScope> size="sm" label="Источник задач" value={scope} onChange={filterScope}
+            options={[{ value: 'tracker', label: 'Из трекера' }, { value: 'mine', label: 'На мне в трекере' },
+              { value: 'local', label: 'Локальные' }, { value: 'all', label: 'Все задачи' }]} />}
         {layout === 'list' && <Select size="sm" label="Порядок задач" value={sort} onChange={(value) => { setSort(value); saveDraft('board:sort', value === 'order' ? null : value) }}
           options={[{ value: 'order', label: 'В порядке доски' }, { value: 'priority', label: 'По приоритету' }]} />}
         {earlier > 0 && <button type="button" className="link" onClick={() => setShowEarlier(true)}>
@@ -359,17 +368,22 @@ export function BoardView() {
             : <><p>Подключите трекер, чтобы видеть назначенные вам задачи.</p>
               <Button size="sm" onClick={() => { setState({ settingsCategory: 'tasks-connection' }); openScreen('settings') }}>Настроить трекер</Button></>}
         </div>
+      ) : !scoped.length ? (
+        <div className="board-empty">
+          <h2>{onlyMine ? 'Нет назначенных вам задач' : scope === 'tracker' ? 'Нет задач из трекера' : 'Нет локальных задач'}</h2>
+          {syncEnabled && scope !== 'local' && <Button size="sm" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Загрузить из трекера</Button>}
+          <Button size="sm" variant="ghost" onClick={() => filterScope('all')}>Показать все задачи</Button>
+        </div>
       ) : !listIds.length && earlier ? (
         <div className="board-empty"><p>{doneLane ? 'За выбранный период задач нет.' : 'В выбранных колонках задач нет.'}</p></div>
       ) : !listIds.length ? (
         <div className="board-empty">
           <Search aria-hidden />
-          <h2>{onlyMine && !mine ? 'Нет назначенных вам задач' : 'Ничего не найдено'}</h2>
+          <h2>Ничего не найдено</h2>
           <p>{query.trim() ? `Нет задач по запросу «${query.trim()}» с текущими фильтрами.` : 'Текущие фильтры скрывают все задачи.'}</p>
-          {query.trim() || repo || onlyMine
+          {query.trim() || repo || scopeChanged
             ? <Button size="sm" onClick={() => { resetFilters(); searchRef.current?.focus() }}>Сбросить фильтры и поиск</Button>
-            : <Button size="sm" onClick={() => { setShowHidden(true); setAllStatuses(hiddenStatuses); searchRef.current?.focus() }}>Показать все задачи</Button>}
-          {onlyMine && !mine && syncEnabled && <Button size="sm" icon={<RefreshCw />} busy={syncing} onClick={() => void sync()}>Загрузить из трекера</Button>}
+            : <Button size="sm" onClick={() => { setShowHidden(true); setAllStatuses(hiddenStatuses); searchRef.current?.focus() }}>Показать скрытые задачи</Button>}
         </div>
       ) : layout === 'list' ? (
         <TaskList ids={listIds} ctx={ctx} />

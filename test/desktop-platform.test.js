@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { createServer } from 'node:net';
+import { createServer, Server } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
@@ -77,7 +77,11 @@ test('parallel desktop launches skip an occupied default port and reuse the chos
     rmrf(dir);
   });
   const launch = () => prepareDesktopRuntime(CODE_ROOT, ['--demo'], env);
+  // A probe that closes before the child starts leaves the selected port unreserved.
+  // Only the child should listen, even when both launchers see the same busy port.
+  const probe = t.mock.method(Server.prototype, 'listen');
   const [a, b] = await Promise.all([launch(), launch()]);
+  assert.equal(probe.mock.callCount(), 0);
   assert.notEqual(Number(new URL(a.url).port), port);
   assert.equal(other.listening, true);
   assert.equal(b.instanceId, a.instanceId);

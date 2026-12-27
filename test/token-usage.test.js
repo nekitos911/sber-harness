@@ -1,6 +1,68 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addTokenUsage, turnTokenUsage } from '../server/token-usage.js';
+import { addTokenUsage, retainDeletedUsage, turnTokenUsage } from '../server/token-usage.js';
+import { createSessions } from '../server/sessions.js';
+import { createStore } from '../server/store.js';
+import { tmpDir, rmrf } from './helpers.js';
+
+test('deletion preserves only settled usage per project, day, Monday-based week and lifetime', () => {
+  const db = {};
+  const chat = { kind: 'chat', id: 'secret-id', workspaceId: 'w1', title: 'secret-title', cwd: 'secret-path',
+    tokensIn: 100, tokensOut: 20, tokenTrackingSince: 1, liveTokenDays: { '2027-01-03': { input: 99 } } };
+  const sun = new Date(2027, 0, 3, 10).getTime();
+  addTokenUsage(chat, { tokensIn: 4, tokensOut: 1 }, new Date(2026, 11, 31, 12).getTime());
+  addTokenUsage(chat, { tokensIn: 10, tokensOut: 3, cacheRead: 7 }, sun);
+  const first = retainDeletedUsage(db, chat, sun);
+  assert.deepEqual(first.day, { start: '2027-01-03', input: 10, output: 3, cacheInput: 10, cacheRead: 7 });
+  assert.deepEqual(first.week, { start: '2026-12-28', input: 14, output: 4, cacheInput: 10, cacheRead: 7 });
+  assert.deepEqual(first.all, { input: 114, output: 24, cacheInput: 10, cacheRead: 7 });
+  assert.doesNotMatch(JSON.stringify(db), /secret|liveToken/);
+  const next = JSON.parse(JSON.stringify(db));
+  const mon = new Date(2027, 0, 4, 0, 1).getTime();
+  const legacy = { kind: 'chat', workspaceId: 'w1', createdAt: mon, tokensIn: 13, tokensOut: 1 };
+  const second = retainDeletedUsage(next, legacy, mon);
+  assert.deepEqual(second.day, { start: '2027-01-04', input: 13, output: 1 });
+  assert.deepEqual(second.week, second.day);
+  assert.equal(second.all.input, 127);
+  const third = retainDeletedUsage(next, { ...legacy, tokensOut: 0 }, mon);
+  assert.equal(third.all.partial, true);
+  assert.equal(third.day.input, 26);
+  assert.equal(second.day.input, 13);
+  assert.equal(next.deletedTokenUsage.length, 1);
+  retainDeletedUsage(next, { ...legacy, workspaceId: 'w2' }, mon);
+  assert.equal(next.deletedTokenUsage.length, 2);
+  for (const extra of [{ kind: 'terminal' }, { virtual: true }, { tokensIn: 0, tokensOut: 0 }]) {
+    assert.equal(retainDeletedUsage(next, { ...legacy, ...extra }, mon), undefined);
+  }
+});
+
+test('removing a chat publishes an absolute usage snapshot once with session.del', async t => {
+  const dataDir = tmpDir();
+  const store = createStore(dataDir);
+  const { db } = store;
+  const events = [];
+  const sessions = createSessions({ config: { agents: { mock: { launcher: 'mock' } } },
+    store, bus: { send: event => events.push(event) } });
+  let closed = false;
+  t.after(async () => { if (!closed) await sessions.close(); store.close(); rmrf(dataDir); });
+  const row = { id: 's_old', kind: 'chat', agent: 'mock', cwd: dataDir, queue: [], createdAt: Date.now(),
+    tokensIn: 90, tokensOut: 10, status: 'idle', archived: true };
+  db.sessions.push(row, { ...row, id: 's_next' });
+  sessions.remove(row.id);
+  sessions.remove('s_next');
+  assert.throws(() => sessions.remove(row.id));
+  assert.deepEqual(events.filter(e => e.t === 'session.del').map(e => e.deletedUsage.all.input), [90, 180]);
+  assert.equal(db.deletedTokenUsage[0].all.output, 20);
+  assert.equal(db.sessions.length, 0);
+  await sessions.close();
+  closed = true;
+  store.close();
+  const reopened = createStore(dataDir);
+  try {
+    assert.deepEqual(reopened.db.deletedTokenUsage, db.deletedTokenUsage);
+    assert.deepEqual(reopened.db.sessions, []);
+  } finally { reopened.close(); }
+});
 
 test('live step snapshots replace samples, keep local days and never increment settled counters', () => {
   const session = { tokensIn: 100, tokensOut: 7 };

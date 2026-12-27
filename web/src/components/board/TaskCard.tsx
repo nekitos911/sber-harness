@@ -1,7 +1,7 @@
 import { memo, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
 import { Check, ChevronRight, CircleDot, ExternalLink, LoaderCircle, Lock, MessageSquare, PauseCircle, Play, RotateCcw, X } from 'lucide-react'
 import { PRIORITY } from '../../lib/format'
-import { isImported, pendingDeps, taskKey } from '../../lib/tasks'
+import { cardKey, isImported, pendingDeps } from '../../lib/tasks'
 import type { AgentInfo, Priority, Session, Task, Workspace } from '../../types'
 import { StatusIcon, statusText } from '../bits'
 import { Button } from '../ui'
@@ -101,7 +101,7 @@ export const TaskCard = memo(function TaskCard({ task, ctx, handle }: { task: Ta
       <span className="card-id mono">{key}</span>
       {url && <a className="card-link" href={url} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере"
         data-tip="Открыть в трекере" onClick={stop} onKeyDown={stop} onPointerDown={stop}><ExternalLink /></a>}
-      {parent && <span className="card-parent mono" data-tip={parent.title}>↳ {taskKey(parent, ctx.byId)}</span>}
+      {parent && <span className="card-parent mono" data-tip={parent.title}>↳ {cardKey(parent)}</span>}
       <span className="grow" />
       {task.hidden && <span className="chip">скрыта</span>}
       {task.priority && <PriorityMark p={task.priority} />}

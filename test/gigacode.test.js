@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CODE_ROOT } from '../server/config.js';
+import { ROOT_EDITORS, rootNativeTools } from '../server/launchers.js';
 import { shimIdentity, resolveGigacode, parseShim, parseShShim, agentMcpServersFor, roleMcpExclusions, canRequestMcp, cliReadsMcpFile, gigacodeCommand, launchers, runMcpNames, sessionSettings, startupNote } from '../server/launchers.js';
 import { resolveShell } from '../server/config.js';
 import { SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
@@ -48,6 +49,20 @@ const giga = (command, extra = {}) => ({
   approvalMode: 'auto', approvalModes: MODES, settingsEnv: 'GIGACODE_SYSTEM_SETTINGS_PATH', firstEventTimeoutMs: 15000,
   settings: { agents: { modelGrades: {}, allowedGrades: [] }, chatRecording: true, permissions: { allow: ['everything'] } },
   ...extra,
+});
+
+test('a task reviewer can run checks, but has no native editors for the reviewed snapshot or external scratch files', () => {
+  const agentCfg = giga('unused', { transport: 'acp' });
+  const reviewer = { role: 'reviewer', parentId: 'owner', reviewAttempt: 'attempt', fullReview: true,
+    workspaceFence: true, approvalMode: 'auto', readOnly: false };
+  assert.deepEqual(rootNativeTools(reviewer, agentCfg), ['run_shell_command']);
+  const settings = sessionSettings({ session: reviewer, agentCfg, rootShell: true, rootEditors: [...ROOT_EDITORS],
+    harnessMcp: { command: 'node' }, agentMcpServers: {} });
+  for (const name of ROOT_EDITORS) assert.ok(settings.tools.exclude.includes(name));
+  assert.ok(!settings.tools.exclude.includes('run_shell_command'));
+  assert.deepEqual(rootNativeTools(reviewer, { ...agentCfg, settings: { tools: { exclude: ['run_shell_command'] } } }), []);
+  const writer = { role: 'coordinator', fullProjectLead: true, workRoute: { executionMode: 'team' }, approvalMode: 'auto' };
+  assert.ok(rootNativeTools(writer, agentCfg).includes('edit'));
 });
 
 let h;

@@ -52,7 +52,7 @@ import { continuationCheckpoint, continuationEvidence, inspectContinuationTree }
 import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, freshUserInput, holdsAcpReceipt } from './delivery.js';
 import { acpFailureDisposition, acpHookTimedOut, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
-import { addTokenUsage, turnTokenUsage } from './token-usage.js';
+import { addTokenUsage, retainDeletedUsage, turnTokenUsage } from './token-usage.js';
 import { ASSESS, capabilityHint, PLAN_DIALOGUE, PROCEDURES, SKILLS, teamPlanGuide } from './agent-instructions.js';
 import { isPeerQuestion } from './related-chats.js';
 import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
@@ -5317,7 +5317,15 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!peerQuestion && (workspaceFenced(s) || s.role === 'worker')) {
         const areas = workspaceAreas(store.dataDir, s);
         ctx.workspaceRuntime = areas.runtime;
-        if (!r.recoveringAcp && !r.compressing) {
+        const checking = s.role === 'reviewer' && s.reviewAttempt || s.plan?.reviewChecks;
+        if (checking && !r.recoveringAcp && !r.compressing) {
+          let help = '\n\n[harness] Проверь текущий снимок без правок. Не создавай файлы редактором и не меняй проверяемый код.';
+          if (ctx.rootShell) help += ' Для проверки используй run_shell_command в рабочей папке. Предпочитай готовые проверки или короткую команду без записи файлов.';
+          if (ctx.workspaceToolAllowed('workspace_ops')) help += ' Если нужен временный скрипт, используй только workspace_ops(action="write", zone="temp") с относительным путём. Для запуска узнай temporary через workspace_ops(action="areas").';
+          help += ' Если проверка недоступна, передай в worker_done, что удалось проверить и что осталось неподтверждённым.';
+          prompt += stableHint('areas', help);
+          ctx.prompt = prompt;
+        } else if (!r.recoveringAcp && !r.compressing) {
           const instructions = ctx.rootShell || ctx.rootEditors.length
             ? 'Узнай пути проектов через workspace_list. Общая папка может не быть репозиторием. Выполняй git -C по пути проекта или его рабочей копии. Итоги сохраняй прямо по согласованному пути. Для черновиков доступна zone="temp".'
             : s.atRoot
@@ -9178,6 +9186,7 @@ ${note.trim()}` : text });
       r.pty = null;
       killPty(p);
       acp.drop(sid);
+      const deletedUsage = retainDeletedUsage(db, s);
       db.sessions = db.sessions.filter((x) => x.id !== sid);
       if (db.deliveryBySession) delete db.deliveryBySession[sid];
       if (db.acpInFlight) delete db.acpInFlight[sid];
@@ -9188,7 +9197,7 @@ ${note.trim()}` : text });
       for (const f of ['settings.json', 'mcp.json']) fs.rmSync(path.join(runDir(sid), f), { force: true });
       void trackBackgroundUpdate(() => git.removeDir(runDir(sid))).catch(() => {});
       store.save();
-      bus.send({ t: 'session.del', id: s.id });
+      bus.send({ t: 'session.del', id: s.id, ...(deletedUsage && { deletedUsage }) });
       if (withTeam) return { removed: [...children.map(row => row.id), sid] };
     },
 

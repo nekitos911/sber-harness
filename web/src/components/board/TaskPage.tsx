@@ -4,7 +4,7 @@ import { api, ApiError, errorText, tryApi } from '../../api'
 import { closeDetail, getState, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession, wtKey } from '../../store'
 import { AgentGitLine } from '../AgentGit'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
-import { isImported, pendingDeps, taskKey } from '../../lib/tasks'
+import { cardKey, isImported, pendingDeps, taskKey } from '../../lib/tasks'
 import { useNow } from '../../lib/useNow'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { openChatFile } from '../../lib/git'
@@ -148,10 +148,10 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
 
 
   return (
-    <div className="detail-page task-detail" role="region" aria-label={`${key} · ${task.title}`} tabIndex={-1}>
+    <div className="detail-page task-detail" role="region" aria-label={`${cardKey(task)} · ${task.title}`} tabIndex={-1}>
       <DetailBar back="Задачи" crumbs={<>
-        {parent && <><button type="button" className="dp-crumb" onClick={() => ctx.onOpen(parent.id)} data-tip={`Родительская задача: ${parent.title}`}>{taskKey(parent, ctx.byId)}</button><span aria-hidden>/</span></>}
-        <span className="mono" data-tip={task.id}>{key}</span>
+        {parent && <><button type="button" className="dp-crumb" onClick={() => ctx.onOpen(parent.id)} data-tip={`Родительская задача: ${parent.title}`}>{cardKey(parent)}</button><span aria-hidden>/</span></>}
+        <span className="mono" data-tip={task.id}>{cardKey(task)}</span>
       </>}>
         {trackerUrl && (
           <>

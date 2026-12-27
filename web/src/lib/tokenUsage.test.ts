@@ -68,6 +68,44 @@ const sunday = new Date(2025, 0, 5, 23, 59, 59, 999).getTime()
 const day = tokenRange('day', sunday)!
 const week = tokenRange('week', sunday)!
 
+test('после удаления и обновления окна сохраняются расход и кэш за день, неделю и всё время', () => {
+  const removed = [{ workspaceId: 'one',
+    all: { input: 100, output: 20, cacheInput: 100, cacheRead: 50 },
+    week: { start: week.days[0], input: 70, output: 10, cacheInput: 70, cacheRead: 30 },
+    day: { start: day.days[0], input: 20, output: 4, cacheInput: 20, cacheRead: 5 } }]
+  const before = chat('archived', { archived: true, tokensIn: 100, tokensOut: 20, tokensCacheInput: 100, tokensCacheRead: 50,
+    createdAt: week.start - 1, tokenTrackingSince: week.start,
+    tokenDays: { '2025-01-04': { input: 50, output: 6, cacheInput: 50, cacheRead: 25 }, '2025-01-05': removed[0].day } })
+  const live = chat('current', { createdAt: day.start, status: 'running', liveTokenDays: { '2025-01-05': { input: 3, output: 1 } } })
+  for (const [range, amount] of [[day, 24], [week, 80], [undefined, 120]] as const) {
+    const original = tokenTotals([before, live], range)
+    const after = tokenTotals([live], range, removed)
+    assert.deepEqual(after.total, original.total)
+    assert.deepEqual(after.cache, original.cache)
+    assert.equal(after.deleted, amount)
+    assert.equal(after.total.live, 4)
+    assert.equal(tokenTotals([], range, removed).total.value, amount)
+  }
+  assert.equal(tokenTotals([], tokenRange('day', sunday + 1), removed).total.value, null)
+  assert.equal(tokenTotals([], tokenRange('week', sunday + 1), removed).total.value, null)
+  assert.equal(tokenTotals([], undefined, removed).total.value, 120)
+})
+
+test('удалённый расход относится только к своему проекту и не попадает в открытый чат', () => {
+  const spaces = [{ id: 'one', name: 'Проект', path: '/repo' }] as Workspace[]
+  const row = { workspaceId: 'one', all: { input: 80, output: 5 },
+    day: { start: day.days[0], input: 7, output: 1 }, week: { start: week.days[0], input: 8, output: 2 } }
+  const removed = [row, { ...row, workspaceId: 'gone' }, { ...row, workspaceId: null }]
+  const active = chat('open', { createdAt: day.start })
+  const data = tokenBreakdown([active], active.id, active.cwd, spaces, {}, day, removed)
+  assert.equal(data.project?.usage.total.value, 133)
+  assert.equal(data.project?.usage.deleted, 8)
+  assert.equal(data.projects.find(p => p.id === null)?.usage.total.value, 16)
+  assert.equal(tokenTotals(data.team, day).total.value, 125)
+  assert.equal(tokenTotals([active], day, removed).total.value, 149)
+  assert.equal(tokenBreakdown([], null, '/repo', spaces, {}, week, removed).project?.usage.total.value, 10)
+})
+
 test('Общая папка видна при ожидании MCP, затем учитывается только расход текущих суток и один итог', () => {
   const spaces = [{ id: 'root', kind: 'root', name: 'Projects', path: 'C:/Projects' },
     { id: 'project', name: 'Проект', path: 'C:/Projects/repo' }] as Workspace[]
