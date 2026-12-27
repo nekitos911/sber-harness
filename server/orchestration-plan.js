@@ -309,7 +309,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
   let draining;
   let wake = false;
   let lastStarted;
-  const launches = new Set();
+  const launches = new Map();
   let recoveries = 0;
   let paused = startPaused;
   const limit = (value) => typeof value === 'function' ? value() : value;
@@ -427,7 +427,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
                 onTerminal(plan, node);
               }
             }).finally(() => { launches.delete(launching); tick(); });
-            launches.add(launching);
+            launches.set(launching, node);
           }
           if (waitsChanged && isCurrent()) save(plan);
         }
@@ -448,6 +448,19 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
 
   return {
     hasUpdateActivity: () => !!draining || launches.size > 0 || recoveries > 0,
+    async waitForPeer(plan, caller) {
+      // Only wait for a sibling that already has a slot. Pending work may depend on the caller.
+      if (plan.nodes.some(n => n !== caller && n.state === 'running' && n.sessionId)) return;
+      const peers = [];
+      for (const [launch, node] of launches) {
+        if (node !== caller && node.state === 'dispatching' && plan.nodes.includes(node)) peers.push(launch);
+      }
+      if (!peers.length) return;
+      let timeout;
+      try {
+        await Promise.race([...peers, new Promise(resolve => { timeout = setTimeout(resolve, 12000); })]);
+      } finally { clearTimeout(timeout); }
+    },
     cancelPending(plan) {
       // An in-flight launch still needs its dispatch reservation to attach.
       // Revoking it here prevents a late launch after Stop or a new message.
@@ -766,7 +779,7 @@ export function createScheduler({ records, save, allowedWorkspace, launch, check
     },
     wake: tick,
     async drain() {
-      while (draining || launches.size) await Promise.all([draining, ...launches]);
+      while (draining || launches.size) await Promise.all([draining, ...launches.keys()]);
     },
   };
 }

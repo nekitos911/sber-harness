@@ -2,7 +2,7 @@
 // catch the assumptions it exists for — a lint nobody tests rots silently into "no findings".
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -39,6 +39,56 @@ test('the Windows launcher preserves the current PowerShell policy and propagate
   assert.match(launcher, /call "scripts\\start-hidden.cmd"\s+exit \/b %errorlevel%/i);
   assert.match(launcher, /node scripts\\ensure-bin\.js[\s\S]*:install[\s\S]*:build[\s\S]*node scripts\\desktop\.js --ui %\*/);
   assert.match(helper, /-Launcher "%~dp0\.\.\\run-harness\.cmd"/i);
+});
+
+test('Windows shortcut selects Node 22+ for preparation and desktop', { skip: process.platform !== 'win32' }, async t => {
+  const dir = fixture({
+    'Harness Test/run-harness.cmd': readFileSync(path.join(ROOT, 'run-harness.cmd')),
+    'Harness Test/node_modules/.bin/vite.cmd': '',
+    'Harness Test/node_modules/electron/index.js': '',
+    'Harness Test/web/dist/index.html': '',
+    'Harness Test/scripts/ensure-bin.js': 'console.log(process.execPath)',
+    'Harness Test/scripts/desktop.js': 'console.log(JSON.stringify([process.execPath, process.env.PATH, ...process.argv.slice(2)]))',
+    // Override only the reported version in the child processes, keeping the real cmd and Node executables.
+    'Harness Test/version.cjs': [
+      'const bundled = process.execPath === process.env.BUNDLED;',
+      'const major = bundled ? process.env.BUNDLED_MAJOR : process.env.PATH_MAJOR;',
+      'if (major) Object.defineProperty(process.versions, "node", { value: major + ".0.0" });',
+    ].join('\n'),
+  });
+  const cwd = path.join(dir, 'Harness Test');
+  const programFiles = path.join(dir, 'Program Files');
+  const bin = path.join(programFiles, '.gigacode', 'runtime', 'node');
+  const bundled = path.join(bin, 'node.exe');
+  mkdirSync(bin, { recursive: true });
+  copyFileSync(process.execPath, bundled);
+
+  const system32 = path.join(process.env.SystemRoot, 'System32');
+  for (const [name, onPath, inBundle, expected, hidden] of [
+    ['keeps supported PATH unchanged', 22, 26, process.execPath],
+    ['hidden launch uses system GigaCode with spaces and no Node on PATH', null, 22, bundled, true],
+    ['replaces outdated Node on PATH', 21, 26, bundled],
+    ['rejects outdated GigaCode Node', null, 21, null],
+    ['reports missing Node', null, null, null],
+  ]) await t.test(name, () => {
+    const PATH = onPath ? path.dirname(process.execPath) + ';' + system32 : system32;
+    const env = {
+      SystemRoot: process.env.SystemRoot, PATH, TEMP: dir, TMP: dir, ProgramFiles: inBundle ? programFiles : dir,
+      NODE_OPTIONS: '--require=./version.cjs', BUNDLED: bundled, BUNDLED_MAJOR: inBundle || '', PATH_MAJOR: onPath || '',
+    };
+    const args = hidden ? ['--run'] : ['--console', 'two words'];
+    const result = spawnSync(process.env.ComSpec, ['/d', '/c', 'run-harness.cmd', ...args], {
+      cwd, env, encoding: 'utf8', windowsHide: true, input: '\r\n', timeout: 15000,
+    });
+    assert.ifError(result.error);
+    const output = hidden ? readFileSync(path.join(dir, 'sber-harness-desktop.log'), 'utf8') : result.stdout;
+    assert.equal(result.status, expected ? 0 : 1, output + result.stderr);
+    if (!expected) return assert.match(output, /Не найден Node\.js 22/);
+    const [prepare, desktop] = output.trim().split(/\r?\n/);
+    assert.equal(prepare, expected);
+    const expectedPath = expected === bundled ? bin + ';' + PATH : PATH;
+    assert.deepEqual(JSON.parse(desktop), [expected, expectedPath, '--ui', ...(hidden ? [] : args)]);
+  });
 });
 
 test('the repository ships without platform assumptions', () => {

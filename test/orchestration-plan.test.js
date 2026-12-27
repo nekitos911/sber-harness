@@ -5,6 +5,60 @@ import { checkWorkScope, createScheduler, prepareWorkScope, scopeFromNodes, vali
 const makeNode = (id, dependencies = []) => ({ id, dependencies, goal: id, acceptance: ['checks'], workspaceId: 'ws', access: 'read' });
 const specs = [makeNode('a'), makeNode('b'), makeNode('c', ['a', 'b'])];
 
+test('contact lookup waits for an admitted peer, never for a dependent or an unrelated plan', async () => {
+  const slow = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const other = Promise.withResolvers();
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    launch(owner, node) {
+      if (owner === 'other') return other.promise;
+      if (node.id === 'b') { started.resolve(); return slow.promise; }
+      return 's_' + node.id;
+    } });
+  const plan = scheduler.submit('owner', specs);
+  await started.promise;
+  scheduler.submit('other', [makeNode('b')]);
+  try {
+    let returned = false;
+    const lookup = scheduler.waitForPeer(plan, plan.nodes[0]).then(() => { returned = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(returned, false);
+    slow.resolve('s_b');
+    await lookup;
+    assert.equal(plan.nodes[1].sessionId, 's_b');
+    assert.equal(plan.nodes[2].state, 'pending');
+    assert.equal(scheduler.ownerPlan('other').nodes[0].state, 'dispatching');
+  } finally {
+    slow.resolve('s_b');
+    other.resolve('s_other');
+    await scheduler.drain();
+  }
+});
+
+test('a contact lookup times out without cancelling the slow launch', async t => {
+  const slow = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const scheduler = createScheduler({ records: {}, save() {}, allowedWorkspace: () => true,
+    launch(owner, node) {
+      if (node.id === 'b') { started.resolve(); return slow.promise; }
+      return 's_' + node.id;
+    } });
+  const plan = scheduler.submit('owner', specs);
+  await started.promise;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const lookup = scheduler.waitForPeer(plan, plan.nodes[0]);
+    t.mock.timers.tick(12000);
+    await lookup;
+    assert.equal(plan.nodes[1].state, 'dispatching');
+  } finally {
+    t.mock.timers.reset();
+    slow.resolve('s_b');
+    await scheduler.drain();
+  }
+  assert.equal(plan.nodes[1].sessionId, 's_b');
+});
+
 test('ordinary review criteria are derived without widening the writer scope', () => {
   const author = { ...makeNode('dev'), access: 'write', writePaths: ['ledger.cjs'], acceptance: ['exports net'] };
   const verify = { ...makeNode('review', ['dev']), acceptance: ['independent check'] };

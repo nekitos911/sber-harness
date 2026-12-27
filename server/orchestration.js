@@ -5970,7 +5970,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'worker_list',
-      description: 'Direct workers by default. For short peer messages use scope="contacts" to find live session IDs in this work. Pass nextOffset as offset for the next page. Do not poll.',
+      description: 'Direct workers by default. For a peer question use scope="contacts" once. It waits briefly for a starting peer. Use the worker sessionId matching the intended nodeId, never the coordinator. Pass nextOffset as offset for the next page. Do not poll.',
       inputSchema: obj({ scope: str('Available recipients for info messages', { enum: ['contacts'] }),
         offset: { type: 'integer', minimum: 0 } }),
       run: (a, c) => {
@@ -7089,6 +7089,20 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
                 independentWriters(node, writers.slice(i + 1).map(other => ({ other })))))).every(Boolean)) {
                 fail(409, 'Для нескольких исполнителей с записью в одном репозитории укажите пути и проверяемую интеграцию');
               }
+            }
+          }
+        }
+        if (caller?.plan && (name === 'worker_list' && a.scope === 'contacts' && !a.offset ||
+            name === 'inspect_context' && !a.team_offset)) {
+          const member = teamMembership(caller);
+          if (member?.node?.state === 'running' && teamMayMessage(caller, member)) {
+            const { plan, node } = member;
+            const revision = plan.revision;
+            await scheduler.waitForPeer(plan, node);
+            const current = teamMembership(caller);
+            if (sessions.find(caller.id) !== caller || current?.node !== node || current.plan !== plan ||
+                revision !== plan.revision || node.state !== 'running' || !teamMayMessage(caller, current)) {
+              fail(409, 'Назначение изменилось при загрузке команды. Сверьте plan_status.');
             }
           }
         }

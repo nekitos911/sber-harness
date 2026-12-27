@@ -129,6 +129,9 @@ test('a live plan supersedes ancestry and requires the actual node attempts', as
   }
   const peers = await contacts(left);
   assert.deepEqual(peers.contacts.map(row => row.sessionId).sort(), ['lead', 'right']);
+  assert.deepEqual(peers.contacts.filter(row => row.canAskPeer).map(row => row.sessionId), ['right']);
+  await assert.rejects(send(left, lead, { expect_reply: true }), e => e.status === 400 && /worker_list/.test(e.message));
+  assert.equal(lead.queue.length, 0);
   assert.doesNotMatch(JSON.stringify(peers), /private-goal|private-result|private-title/);
   assert.equal((await send(left, right, { subtype: 'read_request', plan_revision: 2 })).accepted, true);
   await assert.rejects(send(left, right, { subtype: 'blocking_finding' }), { status: 403 });

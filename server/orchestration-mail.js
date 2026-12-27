@@ -234,7 +234,7 @@ export function createAgentMail({
       contracts.some(f => [...f.producerIds, ...f.consumerIds].includes(node.id));
     const nodes = scope === 'related' ? plan.nodes.filter(linked) : plan.nodes;
     const paths = values => values ? { paths: values.slice(0, 8), total: values.length } : null;
-    const unassigned = session_id ? [] : nodes.filter(n => !n.sessionId && n.state === 'pending');
+    const unassigned = session_id ? [] : nodes.filter(n => !n.sessionId && ['pending', 'dispatching'].includes(n.state));
     const visible = [];
     for (const id of [plan.owner, ...nodes.map(n => n.sessionId)]) {
       if (!id || session_id && id !== session_id) continue;
@@ -270,6 +270,7 @@ export function createAgentMail({
       integrations: plan.nodes.filter(n => n.integration?.outcome && integrationParty(membership.node, n))
         .slice(0, 8).map(teamIntegrationEvidence),
       pending: unassigned.slice(offset, offset + 12).map(n => ({ nodeId: n.id, workspaceId: n.workspaceId,
+        ...(n.state === 'dispatching' && { starting: true }),
         ...teamRole(n), access: n.access, planned: paths(n.writePaths), dependencies: n.dependencies.slice(0, 24) })),
       nextOffset: offset + 12 < Math.max(visible.length, unassigned.length) ? offset + 12 : null };
   }
@@ -396,8 +397,13 @@ export function createAgentMail({
   function mailContacts(caller, offset = 0) {
     if (!Number.isSafeInteger(offset) || offset < 0) fail(400, 'Неверное смещение');
     const team = planTeam(caller, { offset });
-    if (team) return { contacts: team.members.filter(m => m.canMessage).map(({ sessionId, role, status, nodeId, teamRole }) =>
-      ({ sessionId, role, status, nodeId, teamRole })), nextOffset: team.nextOffset };
+    if (team) {
+      const active = teamMembership(caller)?.node?.state === 'running';
+      const starting = team.pending.filter(n => n.starting).map(n => n.nodeId);
+      const contacts = team.members.filter(m => m.canMessage).map(({ sessionId, role, status, nodeId, teamRole, state }) =>
+        ({ sessionId, role, status, nodeId, teamRole, ...(caller.plan && { canAskPeer: active && !!nodeId && state === 'running' }) }));
+      return { contacts, nextOffset: team.nextOffset, ...(starting.length && { starting }) };
+    }
     const eligible = branchContacts(caller);
     const contacts = [];
     let skipped = 0;
@@ -725,7 +731,7 @@ export function createAgentMail({
       if ((a.expect_reply || a.reply_to != null) && (!member?.node || a.to.startsWith('@') ||
           ['parent', 'user', 'affected', c.parentId].includes(a.to) ||
           (a.reply_to != null ? a.expect_reply || !['info', 'dependency_result'].includes(subtype) :
-            !['info', 'read_request'].includes(subtype)))) fail(400, 'Укажите одного коллегу из текущего плана для вопроса или ответа');
+            !['info', 'read_request'].includes(subtype)))) fail(400, 'Для личного вопроса выбери sessionId исполнителя по nodeId из worker_list(scope="contacts"). Координатор не принимает expect_reply.');
       if (a.expected_turn != null && (!c || a.to.startsWith('@') || ['user', 'parent', 'affected'].includes(a.to) ||
           !['info', 'requirements_clarification'].includes(subtype))) fail(400, 'Для expected_turn укажите исполнителя и тип info или requirements_clarification.');
       const record = (result, key) => {

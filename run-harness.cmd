@@ -32,8 +32,16 @@ rem Keep the original argument list (CALL reparses quoted values).
 goto :prepare
 
 :prepare
-node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)" >nul 2>nul
-if errorlevel 1 goto :node-missing
+set "HARNESS_NODE_CHECK=process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)"
+node -e "%HARNESS_NODE_CHECK%" >nul 2>nul && goto :node-ready
+rem Only the system GigaCode installation is a fallback. SETLOCAL keeps PATH local to this launch.
+if not defined ProgramFiles goto :node-missing
+if not exist "%ProgramFiles%\.gigacode\runtime\node\node.exe" goto :node-missing
+"%ProgramFiles%\.gigacode\runtime\node\node.exe" -e "%HARNESS_NODE_CHECK%" >nul 2>nul || goto :node-missing
+set "PATH=%ProgramFiles%\.gigacode\runtime\node;%PATH%"
+
+:node-ready
+set "HARNESS_NODE_CHECK="
 
 rem repairs what a killed install leaves behind: node_modules\.bin, the Electron package, a half-downloaded binary
 node scripts\ensure-bin.js
