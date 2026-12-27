@@ -2,11 +2,28 @@
 // (node --test runs it as is).
 import type { Message, Session, Task } from '../types'
 import { answerWaitLabel, incompleteState, sessionVisualState, STATE_LABEL, teamProgress, type VisualState } from './sessionState.ts'
-import { safeToolText, shellCommand, toolKind, toolRunSummary } from './toolRun.ts'
+import { harnessMethod, mcpFailure, safeToolText, shellCommand, toolKind, toolRunSummary } from './toolRun.ts'
 import { wtKey } from './workContext.ts'
 
 // the harness's own paragraphs in a message (adopt.js cliTitle drops the same ones)
 const HARNESS_BLOCK = /^\s*(\[harness\]|Ты работаешь внутри harness|Субагенты не запускают своих субагентов)/
+
+/** Keep an approved review distinct from a rejected final report. */
+export function rejectedVerification(s: Session, messages: Message[]) {
+  const workflow = s.nativeWorkflow
+  if (!workflow || workflow.phase !== 'verifying' || workflow.verified >= workflow.required ||
+      s.status !== 'idle' || s.turnClosing || s.executionQueued || s.queued || s.waitingFor || s.openQuestionCount) return
+  const last = messages.findLast(m => m.sessionId === s.id && m.turn === s.turnCount && m.kind === 'tool' &&
+    m.tool && ['workflow_begin_verify', 'workflow_verify'].includes(harnessMethod(m.tool)))
+  const tool = last?.tool
+  if (!tool || harnessMethod(tool) !== 'workflow_verify' || tool.status !== 'error' || tool.unconfirmed ||
+      'timedOut' in tool && tool.timedOut || tool.outputTruncated || !tool.output) return
+  if (mcpFailure(tool)?.code === 'STATE_CONFLICT') return last?.id
+  try {
+    const data = JSON.parse(tool.output)
+    if (data?.code === 'STATE_CONFLICT' && (!data.tool || data.tool === 'workflow_verify')) return last?.id
+  } catch { /* An incomplete response cannot confirm rejection. */ }
+}
 
 /** The words of a message without the harness preamble paragraphs (a recorded CLI chat may carry them). */
 export function taskText(text: string): string {

@@ -3,6 +3,25 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { backgroundActivity, backgroundActivityRunning, workerActivityState, shellActivityDetail, branchHasTask, chatDisplayTitle, commandTaskKey, bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells, inspectorRows, workerGroup, workerResult } from './overview.ts'
 import type { Message, Session } from '../types'
+import { rejectedVerification } from './overview.ts'
+
+test('only the current rejected verification explains an unfinished checklist after review', () => {
+  const nativeWorkflow = { phase: 'verifying', required: 7, verified: 0, reviewProgress: { required: 1, models: ['reviewer'] } }
+  const owner = { id: 'lead', turnCount: 2, status: 'idle', nativeWorkflow } as Session
+  const tool = { name: 'mcp__harness__workflow_verify', status: 'error', output: '{"code":"STATE_CONFLICT"}' }
+  const row = { id: 'why', kind: 'tool', turn: 2, sessionId: 'lead', tool } as Message
+  assert.equal(rejectedVerification(owner, [row]), 'why')
+  for (const patch of [{ sessionId: 'other' }, { turn: 1 }, { tool: { ...tool, unconfirmed: true } },
+    { tool: { ...tool, mcpIdentityConflict: true } }, { tool: { ...tool, name: 'mcp__other__workflow_verify' } }]) {
+    assert.equal(rejectedVerification(owner, [{ ...row, ...patch } as Message]), undefined)
+  }
+  for (const name of ['workflow_verify', 'workflow_begin_verify']) {
+    const later = { ...row, tool: { ...tool, name: 'mcp__harness__' + name, status: 'ok' } } as Message
+    assert.equal(rejectedVerification(owner, [row, later]), undefined)
+  }
+  assert.equal(rejectedVerification({ ...owner, status: 'running' }, [row]), undefined)
+  assert.equal(rejectedVerification({ ...owner, nativeWorkflow: { ...owner.nativeWorkflow!, phase: 'done' } }, [row]), undefined)
+})
 
 const s = (id: string, parentId: string | null, extra: Partial<Session> = {}) =>
   ({ id, parentId, kind: 'chat', title: id, cwd: 'C:\\p', branch: null, createdAt: 1, status: 'idle', ...extra }) as Session

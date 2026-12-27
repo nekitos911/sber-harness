@@ -206,7 +206,30 @@ button.ov-next:hover { background: var(--deck-2); }
 .ov-goal > .ov-next { min-width: 0; margin: 0; padding: 8px 10px; border-radius: var(--r-2); }
 .ov-goal .ov-next-text { grid-template-columns: minmax(0, 1fr); gap: 3px; }
 .ov-goal .ov-next-text strong { font-weight: 600; }
-.ov-goal .ov-snapshot { padding: 4px 2px; }
+.ov-goal .ov-snapshot { display: grid; min-width: 0; gap: 4px; padding: 4px 2px; line-height: 1.55; overflow-wrap: anywhere; }
+.ov-snapshot > strong { color: var(--ink-2); font-size: var(--fs-sm); font-weight: 500; }
+.ov-snapshot > .link-file { display: block; min-width: 0; white-space: normal; text-align: left; line-height: inherit; overflow-wrap: anywhere; }
+.ov .ov-goal > .ov-verification { margin: 0; padding-block-start: 10px; border-block-start: 1px solid var(--rule-soft); }
+.ov-verification-link {
+  display: flex; align-items: center; gap: 7px; width: 100%; padding: 7px 8px;
+  border: 0; border-radius: var(--r-2); background: var(--deck-2); cursor: pointer;
+  color: var(--ink); font-family: inherit; font-weight: 550; font-size: var(--fs-md); text-align: left;
+}
+.ov-verification-link svg { width: 15px; height: 15px; flex: none; }
+.ov-verification-link svg:first-child { color: var(--lamp-fail); }
+.ov-verification-link svg:last-child { margin-inline-start: auto; color: var(--ink-2); }
+.ov-verification-link:hover { text-decoration: underline; }
+.ov-verification .ov-checks { margin-block: 10px 4px; }
+.ov-verification .ov-checks > div { grid-template-columns: 14px minmax(0, 1fr) minmax(0, 1fr); align-items: center; }
+.ov-verification .ov-checks svg { align-self: center; margin: 0; }
+.ov-verification .ov-plan > .disclosure-head { margin-inline: 0; }
+.ov-proof-summary { display: grid; gap: 8px; padding: 4px 0 8px; line-height: 1.45; color: var(--ink-2); font-size: var(--fs-sm); }
+.ov-proof-summary .plan-meter { width: 100%; }
+.ov-verification .ov-requirement { margin-inline-start: 0; gap: 9px; padding: 6px 0; line-height: 1.5; }
+.ov-verification .ov-requirement > svg { margin-block-start: 0.26em; }
+.ov-response .ov-snapshot { padding-inline: 20px 4px; }
+.ov-goal .ov-response > .disclosure-head button { font-size: var(--fs-sm); color: var(--ink-2); }
+.ov-history > .disclosure > .disclosure-head .num { margin-inline-start: auto; }
 .ov-goal .plan-progress { min-width: 0; border-block: 1px solid var(--rule); padding-block: 4px; }
 .ov .plan-progress > .disclosure-head > .disclosure-toggle {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px;

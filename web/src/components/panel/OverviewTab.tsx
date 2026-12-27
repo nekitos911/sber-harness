@@ -11,7 +11,7 @@ import { answerWaitLabel, dur, teamProgress, sessionVisualState, workflowStage }
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
-import { bucket, descendants, firstTask, gotoMessage, places, taskHead, taskText, timeline, workerGroup, workerResult, workSnapshot, type ChatEvent, type TreeNode } from '../../lib/overview'
+import { bucket, descendants, firstTask, gotoMessage, places, rejectedVerification, taskHead, taskText, timeline, workerGroup, workerResult, workSnapshot, type ChatEvent, type TreeNode } from '../../lib/overview'
 import type { GitStatus, Message, Session, SubAgent, Task } from '../../types'
 import { Branch, Skeleton, StatusIcon, SubStateIcon, subStateLabel } from '../bits'
 import { Disclosure } from '../ui'
@@ -55,6 +55,10 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
     : session.role === 'reviewer' && session.parentId ? { head: session.title, full: session.title }
     : first ? chatTask(first, task) : null
   const snapshot = workSnapshot(session, tail ?? list ?? [], nodes.map(n => n.s))
+  const rejected = rejectedVerification(session, tail ?? list ?? [])
+  const answer = snapshot.result && (snapshot.messageId
+    ? <button type="button" className="link-file" onClick={() => gotoMessage(sessionId, snapshot.messageId!)}>{snapshot.result}</button>
+    : <span>{snapshot.result}</span>)
   const hasPlan = !!plan?.nodes.length || !!session.planOpen?.some(step => step.trim())
   const step = session.status === 'done' || hasPlan && session.status === 'running' &&
     !session.waitingFor && !session.stalled && !tail?.some(m => m.turn === session.turnCount && m.tool?.status === 'running') ? '' : snapshot.step
@@ -63,6 +67,13 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
     <div className="ov">
       <section className="wpanel-section ov-goal">
         <h3 className="sr-only">Цель</h3>
+        {task && (
+          <div className="ov-task">
+            <button type="button" className="link-file mono" onClick={() => openTask(task.id)} data-tip="Открыть на доске">{task.externalId ?? task.id}</button>
+            <span className="muted">{task.externalStatus ?? statusLabel(task.status)}</span>
+            {task.externalUrl && <a className="icon-btn icon-btn-sm" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере"><ExternalLink /></a>}
+          </div>
+        )}
         {owner && ownNode && <div className="ov-assignment">
           <strong>{planRole(owner.orchestrationPlan!, ownNode) || 'Исполнитель'}</strong>
           <button type="button" className="link-file" onClick={() => openSession(owner.id)}>К координатору <ArrowRight aria-hidden /></button>
@@ -72,29 +83,24 @@ export function OverviewTab({ sessionId }: { sessionId: string }) {
             : <p className="muted">{nodes.length ? session.title : 'У чата пока нет задачи.'}</p>}
         <Attention session={session} nodes={nodes} messages={list} />
         {hasPlan && <PlanProgress key={`${sessionId}:${plan?.id ?? ''}`} plan={plan} owner={session} />}
-        {(step || snapshot.result) && <div className="ov-snapshot">
-          {step && <div><strong>Текущий шаг</strong><span>{step}</span></div>}
-          {snapshot.result && <div><strong>{snapshot.label}</strong>
-            {snapshot.messageId ? <button type="button" className="link-file" onClick={() => gotoMessage(sessionId, snapshot.messageId!)}>
-              {snapshot.result}
-            </button> : <span>{snapshot.result}</span>}
-          </div>}
-        </div>}
-        {task && (
-          <div className="ov-task">
-            <button type="button" className="link-file mono" onClick={() => openTask(task.id)} data-tip="Открыть на доске">{task.externalId ?? task.id}</button>
-            <span className="muted">{task.externalStatus ?? statusLabel(task.status)}</span>
-            {task.externalUrl && <a className="icon-btn icon-btn-sm" href={task.externalUrl} target="_blank" rel="noreferrer noopener" aria-label="Открыть в трекере" data-tip="Открыть в трекере"><ExternalLink /></a>}
-          </div>
-        )}
+        {step && <div className="ov-snapshot"><strong>Текущий шаг</strong><span>{step}</span></div>}
         {!!task?.deps.length && <div className="panel-facts"><strong>Зависимости задачи</strong>{task.deps.map((id) => {
           const dep = tasks.find((t) => t.id === id)
           return dep ? <button className="link-file" key={id} onClick={() => openTask(id)}>{dep.title} · {dep.status === 'done' ? 'готово' : 'ожидается'}</button>
             : <span key={id}>{id} · нет данных</span>
         })}</div>}
         {task?.checks && <p>Проверки задачи · {checkStatusLabels[task.checks.state]} · раунд {task.checks.round}</p>}
-        {session.nativeWorkflow && <h3 className="ov-stage">{workflowStage(session.nativeWorkflow)}</h3>}
-        {session.nativeWorkflow && <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />}
+        {session.nativeWorkflow && <div className="ov-verification">
+          {rejected ? <button type="button" className="ov-verification-link" onClick={() => gotoMessage(sessionId, rejected)}>
+            <TriangleAlert aria-hidden />Итоговый отчёт не принят<ChevronRight aria-hidden />
+          </button> : <h3 className="ov-stage">{workflowStage(session.nativeWorkflow)}</h3>}
+          <WorkflowProgress key={session.id} session={session} workflow={session.nativeWorkflow} />
+        </div>}
+        {answer && (rejected || session.nativeWorkflow && snapshot.result.length > 150
+          ? <Disclosure key={snapshot.messageId ?? session.id} className="ov-response" summary={snapshot.label}>
+              <div className="ov-snapshot">{answer}</div>
+            </Disclosure>
+          : <div className="ov-snapshot"><strong>{snapshot.label}</strong>{answer}</div>)}
         {task?.review?.state === 'changes_requested' && <ReviewFindings review={task.review} />}
         {ownNode && !snapshot.step && !snapshot.result && <p className="muted">{nodeStatus(ownNode, session)}</p>}
         {session.report?.verdict === 'INCONCLUSIVE' && <p className="ov-stage-reason">{session.report.reason}</p>}
@@ -203,9 +209,14 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
     </p>}
     <Disclosure className="ov-plan" open={open} onToggle={setOpen} summary={<>
       {!!workflow.openIssues && <strong>Открытые замечания · {workflow.openIssues}</strong>}
-      {required > 0 ? <>{!workflow.openIssues && <strong>Требования</strong>}<span className="muted num">{verified} из {required}</span></>
+      {required > 0 ? <>{!workflow.openIssues && <strong>Требования</strong>}<span className="muted num">Подтверждено {verified} из {required}</span></>
         : !workflow.openIssues && <strong>Подробности проверки</strong>}
     </>}>
+    {required > 0 && <div className="ov-proof-summary">
+      {verified > 0 && <progress className="plan-meter" aria-label="Подтверждено требований" value={verified} max={required} />}
+      {verified < required && reviewProgress && reviewProgress.required > 0 && reviewProgress.models.length === reviewProgress.required &&
+        <span>Ревью пройдено. Для приёмки нужны результаты проверок по каждому пункту.</span>}
+    </div>}
     {issues.length > 0 && <ScrollList size={5} items={issues} render={(issue) => {
       const requirement = items?.find((item) => item.id === issue.requirementId)
       const label = issue.kind === 'infrastructure' ? 'Проверка недоступна' : 'Проверка выявила проблему'
@@ -316,7 +327,7 @@ function WorkerSections({ nodes, session, registry }: {
   const total = nodes.length + items.length
   const { summary } = teamProgress(nodes.map(n => n.s))
   return <section className="wpanel-section ov-workers">
-    <Disclosure defaultOpen={!session.orchestrationPlan && (nodes.some(({ s }) => workerGroup(s, sessionVisualState(s)) !== 'done') ||
+    <Disclosure defaultOpen={!session.orchestrationPlan && (nodes.some(({ s }) => !['done', 'stop'].includes(workerGroup(s, sessionVisualState(s)))) ||
       items.some((s) => registryGroup(s.state) !== 'done'))} summary={<><strong>Команда</strong>
       <span className="muted ov-section-end num" data-tip={summary || undefined}>{total}</span>
     </>}>
@@ -328,7 +339,7 @@ function WorkerSections({ nodes, session, registry }: {
         if (!rows.length) return null
         const summary = <><strong>{label}</strong> <span className="muted num">{rows.length}</span></>
         const body = <ScrollList size={8} items={rows}
-          search={group === 'done' || rows.length > 8 ? {
+          search={rows.length > 8 ? {
             label: 'Имя или путь исполнителя',
             text: (r) => 's' in r ? `${r.s.title} ${r.s.worktreePath || r.s.cwd} ${r.s.agent}` : r.name,
           } : undefined}
@@ -338,7 +349,7 @@ function WorkerSections({ nodes, session, registry }: {
             <span className="muted">{subStateLabel(r.state)}</span>
           </div>}
         />
-        return group === 'done' ? <Disclosure key={group} className="ov-worker-group" summary={summary}>{body}</Disclosure>
+        return group === 'done' && rows.length > 3 ? <Disclosure key={group} className="ov-worker-group" summary={summary}>{body}</Disclosure>
           : <div key={group} className="ov-worker-group" data-group={group}><h4>{summary}</h4>{body}</div>
       })}
       {!!registry?.problems.length && <p className="muted" tabIndex={0} data-tip={registry.problems.join('\n')}>Пропущено записей: {registry.problems.length}</p>}
@@ -537,7 +548,7 @@ function FileHistory({ entry, cwd }: { entry: RecordedFile; cwd: string }) {
   </div>
 }
 
-export function Changes({ list, cwd, sessions }: { list: Message[]; cwd: string; sessions?: Session[] }) {
+export function Changes({ list, cwd, sessions, standalone = false }: { list: Message[]; cwd: string; sessions?: Session[]; standalone?: boolean }) {
   const files = useMemo(() => {
     const map = new Map<string, RecordedFile>()
     const dirs = new Map(sessions?.map((s) => [s.id, s.cwd]))
@@ -555,12 +566,11 @@ export function Changes({ list, cwd, sessions }: { list: Message[]; cwd: string;
     }
     return [...map.values()]
   }, [list, cwd, sessions])
-  if (!files.length) return null
+  if (!files.length) return standalone ? <div className="wpanel-empty">В чате пока нет правок файлов.</div> : null
   return <section className="wpanel-section ov-history">
-    <Disclosure defaultOpen={files.length <= 5} summary={<><strong>Правки чата</strong><span className="muted num">{files.length}</span></>}>
-      {files.length ? <ScrollList items={files} search={{ label: 'Имя или путь файла', text: (f) => f.path }}
+    <Disclosure defaultOpen={standalone || files.length <= 5} summary={<><strong>Правки чата</strong><span className="muted num">{files.length}</span></>}>
+      <ScrollList items={files} search={files.length > 5 ? { label: 'Имя или путь файла', text: (f) => f.path } : undefined}
         render={(f) => <FileHistory key={f.path} entry={f} cwd={cwd} />} />
-        : <p className="muted">В чате нет записей о правках.</p>}
     </Disclosure>
   </section>
 }

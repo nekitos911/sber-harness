@@ -59,6 +59,9 @@ export function TeamTreeList({ cwd, section, observed, id, onlyRelated = false }
   const selected = rows.filter((r) => r.group === 'target')
   const reference = rows.filter((r) => r.group === 'reference')
   const other = rows.filter((r) => r.group === 'other')
+  if (!relevant.length && !unlisted.length && section === 'changes') {
+    return onlyRelated ? null : <Changes list={observed.messages} sessions={team} cwd={cwd} standalone />
+  }
   return <div className="wpanel-section panel-tree-list">
     {(current.length > 0 || !selected.length) && <h3>Рабочие деревья{current.length ? ' · ' + current.length : ''}</h3>}
     {current.map(render)}
@@ -66,7 +69,7 @@ export function TeamTreeList({ cwd, section, observed, id, onlyRelated = false }
       <p className="muted">{unlisted.length === 1 ? 'Дерево пока не найдено' : 'Деревья пока не найдены'}</p>
       {unlisted.map(w => <WorkerLink key={w.id} worker={w} />)}
     </>}
-    {!relevant.length && section === 'changes' && <Changes list={observed.messages} sessions={team} cwd={cwd} />}
+    {!onlyRelated && !relevant.length && section === 'changes' && <Changes list={observed.messages} sessions={team} cwd={cwd} />}
     {!!selected.length && <><h3>Целевые репозитории</h3>{selected.map(render)}</>}
     {!current.length && !selected.length && !unlisted.length && <p className="muted">{missing ? 'Ищем рабочие деревья исполнителей…' : !onlyRelated && other.length ? 'Откройте рабочую копию из списка ниже.' : 'У чата нет связанных рабочих копий.'}</p>}
     {!!reference.length && <details><summary>Справочные папки · {reference.length}</summary>{reference.map(render)}</details>}
