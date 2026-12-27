@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowUp, ChevronRight, EyeOff, Folder, FolderGit2, GitCompar
 import { api, ApiError, errorText } from '../api'
 import { closeDialog, dirtyKey, getState, hasFeature, openDialog, openSession, openTask, wtKey, openWorktree, openWorktreeOverview, showPanel, setState, toast, useStore } from '../store'
 import { basename, COLUMNS, normPath } from '../lib/format'
-import { archiveMany, CLI_LIVE_TIP } from '../lib/sessionActions'
+import { archiveMany } from '../lib/sessionActions'
 import { cliLive } from '../lib/sessionState'
 import { isMac } from '../lib/keys'
 import { moveTask, newChat, newTerminal, sessionActionKey } from '../lib/actions'
@@ -111,7 +111,7 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
     { label: 'Терминал', icon: <SquareTerminal />, actionKey: sessionActionKey('terminal', where), onSelect: () => void newTerminal(where) },
     { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(wt.path, 'путь') },
     { label: 'Ещё', icon: <Ellipsis />, children: more },
-    ...(!wt.main ? [{ label: 'Удалить рабочее дерево', disabled: external, hint: external ? CLI_LIVE_TIP : undefined, icon: <Trash2 />, danger: true, divider: true, onSelect: () => openDialog({ kind: 'wt-delete', workspaceId: ws.id, path: wt.path }) }] : []),
+    ...(!wt.main ? [{ label: 'Удалить рабочее дерево', hint: external ? 'Потребуется подтвердить закрытие внешнего CLI' : undefined, icon: <Trash2 />, danger: true, divider: true, onSelect: () => openDialog({ kind: 'wt-delete', workspaceId: ws.id, path: wt.path }) }] : []),
   ]
 }
 
@@ -152,7 +152,8 @@ function useWorktree(workspaceId: string, path: string) {
   return useStore((s) => s.worktrees[workspaceId]?.find((w) => normPath(w.path) === normPath(path)))
 }
 
-interface Refusal { dirty?: number; ahead?: number; running?: number }
+interface CliHistory { count: number; version: string }
+interface Refusal { dirty?: number; ahead?: number; running?: number; cliHistory?: CliHistory }
 
 /** What is at stake in a worktree, from the enriched list or a 409 answer. */
 function Stakes({ wt, refusal }: { wt: Worktree | undefined; refusal: Refusal | null }) {
@@ -174,6 +175,8 @@ export function DeleteWorktreeDialog({ workspaceId, path }: { workspaceId: strin
   const wt = useWorktree(workspaceId, path)
   const [branch, setBranch] = useState<BranchMode>('no')
   const [refusal, setRefusal] = useState<Refusal | null>(null)
+  const [history, setHistory] = useState<CliHistory | null>(null)
+  const [closedCli, setClosedCli] = useState(false)
   const [sure, setSure] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -185,20 +188,28 @@ export function DeleteWorktreeDialog({ workspaceId, path }: { workspaceId: strin
       setError('Сохраните открытые изменения редактора перед удалением дерева.')
       return
     }
-    if (state.sessions.some((s) => wtKey(s.worktreePath || s.cwd) === wtKey(path) && cliLive(s))) {
-      setError(CLI_LIVE_TIP)
-      return
-    }
+    if (history && !closedCli) return
     setBusy(true)
     setError(null)
     try {
-      const r = await api<{ branchDeleted?: boolean; archivedSessions?: number }>('DELETE', `/workspaces/${encodeURIComponent(workspaceId)}/worktrees`, { path, deleteBranch: wt?.branch ? branch : 'no', force: refusal ? sure : undefined })
+      const r = await api<{ branchDeleted?: boolean; archivedSessions?: number }>('DELETE', `/workspaces/${encodeURIComponent(workspaceId)}/worktrees`, {
+        path, deleteBranch: wt?.branch ? branch : 'no', force: refusal ? sure : undefined,
+        closedCliVersion: closedCli ? history?.version : undefined,
+      })
       toast(`Рабочее дерево удалено${r?.branchDeleted ? ', ветка тоже' : ''}`, 'ok')
       void loadWorktrees(workspaceId)
       closeDialog()
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         const data = e.data && typeof e.data === 'object' ? (e.data as Refusal) : null
+        if (data?.cliHistory?.version && data.cliHistory.count > 0) {
+          setClosedCli(false)
+          setHistory(data.cliHistory)
+          setRefusal(null)
+          setSure(false)
+          if (history) setError('История CLI изменилась. Проверьте её ещё раз.')
+          return
+        }
         const canOverride = data && typeof data.dirty === 'number' && data.running === 0
         setSure(false)
         setRefusal(canOverride ? data : null)
@@ -211,9 +222,13 @@ export function DeleteWorktreeDialog({ workspaceId, path }: { workspaceId: strin
 
   return (
     <Dialog title={`Удалить рабочее дерево ${wt?.branch ?? basename(path)}?`} submitLabel={busy ? 'Удаляем…' : 'Удалить рабочее дерево'} danger
-      busy={busy} disabled={!!refusal && !sure} onClose={closeDialog} onSubmit={() => void submit()}>
+      busy={busy} disabled={!!refusal && !sure || !!history && !closedCli} onClose={closeDialog} onSubmit={() => void submit()}>
       <p className="mono muted wt-path">{path}</p>
       <Stakes wt={wt} refusal={refusal} />
+      {history && <>
+        <p>В дереве есть история внешнего CLI. Сеансов — {history.count}. Harness не видит, закрыты ли их терминалы. Перед удалением завершите работу в них.</p>
+        <Checkbox checked={closedCli} onChange={setClosedCli}>Все внешние сеансы CLI в этом дереве закрыты</Checkbox>
+      </>}
       {wt?.branch && <div className="field">
         <span>Ветка <span className="mono">{wt.branch}</span></span>
         <Segmented label="Что сделать с веткой" value={branch} onChange={setBranch} options={BRANCH_OPTIONS} />

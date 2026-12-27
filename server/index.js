@@ -46,6 +46,7 @@ import { getExternal, settleClosedTasks } from './integrations/tasks.js';
 import { pendingMutations, resolveMutation } from './integrations/mutations.js';
 import { prEnabled } from './integrations/pr.js';
 import { check, fail, pick } from './route-validation.js';
+import { tokenSnapshot } from './token-usage.js';
 import { registerWorkspaceRoutes } from './workspace-routes.js';
 import { registerTaskRoutes } from './task-routes.js';
 import { registerHandoffRoutes } from './handoff-routes.js';
@@ -1230,6 +1231,29 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
   runtimeControl.register(route);
   route('GET', '/api/diagnostics', () => diagnostics({ config, db, mcp, demo: opts.demo, connectionKeyFor: agentConnectionKey }));
   route('GET', '/api/terminal-icons', () => terminalIcons());
+  route('POST', '/api/token-usage/reset', ({ body }) => {
+    check(body, { confirm: 'boolean', expectedResetAt: 'number' });
+    if (body.confirm !== true) fail(400, 'Подтвердите сброс счётчиков');
+    const previous = db.tokenResetHistory;
+    const deleted = db.deletedTokenUsage;
+    const last = previous?.[0]?.at ?? 0;
+    if (body.expectedResetAt !== last) fail(409, 'Счётчики уже сбросили. Обновите данные.');
+    const snapshot = tokenSnapshot(db, Math.max(Date.now(), last + 1));
+    if (!snapshot.all.input && !snapshot.all.output) fail(409, 'Нет подтверждённого расхода для сброса');
+    const history = [snapshot, ...(previous ?? [])];
+    db.tokenResetHistory = history;
+    db.deletedTokenUsage = [];
+    try { store.commitDb(); }
+    catch (error) {
+      if (previous) db.tokenResetHistory = previous;
+      else delete db.tokenResetHistory;
+      if (deleted) db.deletedTokenUsage = deleted;
+      else delete db.deletedTokenUsage;
+      throw error;
+    }
+    bus.send({ t: 'tokens.reset', history });
+    return { history };
+  });
   route('GET', '/api/state', () => ({
     cursor: bus.cursor,
     defaultProjectsDir: defaultProjectsDir(),
@@ -1238,6 +1262,7 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
     workspaces: db.workspaces,
     sessions: sessions.views(),
     deletedTokenUsage: db.deletedTokenUsage ?? [],
+    tokenResetHistory: db.tokenResetHistory ?? [],
     notifications: db.notifications,
     agents: Object.entries(config.agents).map(([id, a]) => {
       return {

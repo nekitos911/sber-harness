@@ -336,7 +336,7 @@ async function exercise(t, area, finish = 'cancelled') {
   }
   if (area === 'live') {
     assert.deepEqual([state.tokensIn, state.tokensOut], [24, 4]);
-    assert.deepEqual(Object.values(state.tokenDays), [{ input: 24, output: 4 }]);
+    assert.deepEqual(Object.values(state.tokenDays), [{ input: 24, output: 4, activity: state.tokenActivity }]);
     assert.equal(state.liveTokenDays, undefined);
     assert.equal(state.context.tokens, 22);
     assert.ok(!frames.some(s => s.liveTokenDays && s.tokensIn > 0));

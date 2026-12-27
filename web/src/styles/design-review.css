@@ -575,6 +575,9 @@
   .ag-workspace:has(.ag-insights) .ag-time { grid-column: 3; grid-row: 1; }
   .ag-workspace:has(.ag-insights) .ag-actions { grid-column: 4; grid-row: 1; }
   .ag-workspace:has(.ag-insights) .ag-context { grid-column: 2 / -1; grid-row: 2; }
+  /* Without a summary the date and controls still occupy the last two columns. */
+  .ag-workspace:not(:has(.ag-insights)) .ag-time { grid-column: -3; }
+  .ag-workspace:not(:has(.ag-insights)) .ag-actions { grid-column: -2; }
   .ag-workspace .ag-context:has(> .ag-identity:empty:only-child) { display: none; }
   .ag-workspace[data-overview] .ag-name { font-size: var(--fs-base); }
   .ag-workspace[data-overview] .ag-identity > .ellipsis {

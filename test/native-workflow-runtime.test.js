@@ -920,6 +920,26 @@ function targetOutput(retained) {
   return { ...targetProbe, output: JSON.stringify({ retained }) };
 }
 
+test('verification explains missing items and distinguishes an unmatched call from an unreadable result', async t => {
+  const s = await openProbeTask(t);
+  s.change('Confirmed TTL implementation');
+  const attempt = await s.begin();
+  const missing = await s.tool(s.id, 'workflow_verify', { id: attempt, outcome: 'passed', items: [] });
+  assert.equal(missing.status, 409);
+  assert.match(missing.body.error, /Пропущены: task:1/);
+  const registration = await s.expect(attempt, targetProbe.tool, targetProbe.input, targetCondition);
+  const report = () => s.report(attempt, [registration.body.id]);
+  const unmatched = await report();
+  assert.equal(unmatched.status, 409);
+  assert.match(unmatched.body.error, /Нет совпадающего вызова/);
+  await s.emit(1, [{ ...targetProbe, output: 'plain output' }]);
+  const unreadable = await report();
+  assert.equal(unreadable.status, 409);
+  assert.match(unreadable.body.error, /Вызов найден.*\$text/);
+  assert.doesNotMatch(unreadable.body.error, /plain output|cache-ttl/);
+  assert.equal((await s.finish()).status, 409);
+});
+
 test('FAST needs matched semantic evidence and rejects an unrelated technically successful tool', async t => {
   const s = await openProbeTask(t);
   s.change('Confirmed TTL implementation');

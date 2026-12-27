@@ -2,6 +2,8 @@ import { Archive, ArchiveRestore, Pencil, Pin, PinOff, Square, Trash2 } from 'lu
 import { api, ApiError, errorText, tryApi, type ApiOpts } from '../api'
 import { activeTabOfView, closeSessionTab, closeTab, dirtyKey, getState, hasFeature, openDialog, openSession, setState, tabKey, toast, updateExistingSession, upsertSession, useStore, wtKey, type Tab } from '../store'
 import { runAction, useActionJob } from './jobs'
+import { diagnosticText } from './errorDiagnostic'
+import { refreshSession } from './revive'
 import { loadDraft, saveDraft } from './draft'
 import { Button, type MenuItem } from '../components/ui'
 import type { Session } from '../types'
@@ -180,30 +182,67 @@ export async function archiveSession(s: Session, archived = true, { stop = false
     setState((st) => ({ sessions: st.sessions.map(x => x === optimistic ? before : x) }))
     // it started working meanwhile: ask, like for a session known to be busy
     if (archived && !stop && e instanceof ApiError && e.status === 409) { openDialog({ kind: 'session-archive', id: s.id }); return false }
-    toast(`Не удалось ${archived ? 'убрать в архив' : 'вернуть из архива'}: ${errorText(e)}`, 'error')
+    toast(`Не удалось ${archived ? 'убрать в архив' : 'вернуть из архива'}: ${diagnosticText(errorText(e))}`, 'error')
     return false
   }
 }
 
-/** «В архив» for several chats at once (the agents screen): one toast for all; the server refuses a working one. */
+function archiveSkipReason(s: Session) {
+  if (cliLive(s)) return CLI_LIVE_TIP
+  if (isLive(s)) return 'Чат ещё работает'
+  if (s.parentId && (s.pinnedAt || s.workerKeepOpen)) return 'Исполнитель закреплён или оставлен открытым'
+  if (s.parentId && hasLocalWork(s.id, getState(), pendingChats())) return 'У исполнителя есть несохранённая работа'
+}
+
+/** A parent may archive its children. Check the latest state before each PATCH and again before reporting. */
 export async function archiveMany(list: Session[]) {
-  let done = 0
+  const skipped = new Map<string, string>()
+  const errors = new Map<string, string>()
+  const requested = new Set<string>()
   for (const s of list) {
-    const snapshot = getState().sessions.find(x => x.id === s.id)
-    if (!snapshot || cliLive(snapshot) || isLive(snapshot)) continue
+    if (requested.has(s.id)) continue
+    let snapshot = getState().sessions.find(x => x.id === s.id)
+    // The parent PATCH can finish before the batched WebSocket update for its children.
+    if (!snapshot?.archived && snapshot?.parentId && requested.has(snapshot.parentId)) {
+      try { snapshot = await refreshSession(s.id) }
+      catch (e) {
+        errors.set(s.id, `Не удалось проверить архив: ${diagnosticText(errorText(e))}`)
+        continue
+      }
+    }
+    if (snapshot?.archived) continue
+    const reason = snapshot && archiveSkipReason(snapshot)
+    if (!snapshot || reason) {
+      skipped.set(s.id, reason ?? 'Чат больше недоступен')
+      continue
+    }
     try {
-      if (snapshot.archived) { done++; continue }
-      if (snapshot.parentId && (snapshot.pinnedAt || snapshot.workerKeepOpen || hasLocalWork(snapshot.id, getState(), pendingChats()))) continue
+      requested.add(s.id)
       const saved = await api<Session>('PATCH', `/sessions/${encodeURIComponent(s.id)}`, archiveBody(snapshot))
-      if (!saved?.archived) continue
-      setState((st) => ({ sessions: upsertSession(st.sessions, saved, snapshot) }))
-      if (!getState().sessions.find(x => x.id === s.id)?.archived) continue
-      closeSessionTab(s.id)
-      done++
-    } catch { /* counted as skipped below */ }
+      if (saved?.id === s.id && saved.archived) setState(st => ({ sessions: upsertSession(st.sessions, saved, snapshot) }))
+    } catch (e) {
+      errors.set(s.id, diagnosticText(errorText(e)).trim() || 'Неизвестная ошибка')
+      if (e instanceof ApiError && e.responseLost && !getState().sessions.find(x => x.id === s.id)?.archived) {
+        await refreshSession(s.id).catch(() => undefined) // Only read back the outcome. Never replay a PATCH.
+      }
+    }
   }
-  const skipped = list.length - done
-  toast(done ? `В архиве: ${done}${skipped ? ` · пропущено ${skipped} (работают или заняты)` : ''} — вернуть можно в «Архив»` : 'Ничего не убрано: эти чаты работают или заняты', done ? 'ok' : 'info')
+  const archived = new Set(getState().sessions.filter(s => s.archived).map(s => s.id))
+  const done = new Set<string>()
+  for (const { id } of list) {
+    if (archived.has(id)) {
+      done.add(id)
+      skipped.delete(id)
+      errors.delete(id)
+      closeSessionTab(id)
+    } else if (!skipped.has(id) && !errors.has(id)) errors.set(id, 'Архивация не подтверждена')
+  }
+  const summary = [done.size ? `В архиве: ${done.size}` : 'Ничего не убрано']
+  if (errors.size) summary.push(`Не удалось убрать в архив: ${errors.size}. ${[...new Set(errors.values())].join(' · ')}`)
+  if (skipped.size) summary.push(`Пропущено: ${skipped.size}. ${[...new Set(skipped.values())].join(' · ')}`)
+  if (done.size) summary.push('Вернуть можно в разделе «Архив»')
+  toast(summary.join(' · '), errors.size ? 'error' : skipped.size || !done.size ? 'info' : 'ok')
+  return done
 }
 
 export const stopSession = (s: Pick<Session, 'id'>) => runAction(`stop:${s.id}`, 'Останавливаем сессию', async () => {

@@ -75,6 +75,7 @@ function validDb(db) {
   return object(db) && [...lists, ...maps].some(key => key in db)
     && lists.every(key => !(key in db) || rows(db[key]))
     && (!('deletedTokenUsage' in db) || rows(db.deletedTokenUsage))
+    && (!('tokenResetHistory' in db) || rows(db.tokenResetHistory))
     && maps.every(key => !(key in db) || object(db[key]))
     && (db.sessions ?? []).every(s => !('queue' in s) || rows(s.queue))
     && Object.values(db.deliveryBySession ?? {}).every(receipts => object(receipts) && Object.values(receipts).every(object));

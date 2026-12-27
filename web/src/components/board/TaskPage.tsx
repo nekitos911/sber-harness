@@ -4,7 +4,7 @@ import { api, ApiError, errorText, tryApi } from '../../api'
 import { closeDetail, getState, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession, wtKey } from '../../store'
 import { AgentGitLine } from '../AgentGit'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
-import { cardKey, isImported, pendingDeps, taskKey } from '../../lib/tasks'
+import { cardKey, hidesOnDelete, isImported, pendingDeps, taskKey } from '../../lib/tasks'
 import { useNow } from '../../lib/useNow'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { openChatFile } from '../../lib/git'
@@ -136,14 +136,14 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
   const column = <Select size="sm" label={syncsTracker ? 'Изменить колонку и статус в трекере' : 'Колонка на доске'} disabled={!connected || !!statusJob} busy={!!statusJob}
     value={task.status} display={statusJob ? 'Меняем…' : <><span className="col-mark" data-s={task.status} aria-hidden />{statusLabel(task.status, board)}</>}
     onChange={(v) => void moveTask(task, v as TaskStatus)} options={COLUMNS.map(c => ({ value: c.id, label: statusLabel(c.id, board) }))} />
-  // Imported tasks are only hidden by DELETE (re-import keeps them hidden); local ones are deleted.
+  const hide = hidesOnDelete(task)
   const removeKey = `remove-task:${task.id}`
   const removeJob = useActionJob(removeKey)
-  const remove = () => runAction(removeKey, imported ? 'Скрываем задачу' : 'Удаляем задачу', async () => {
+  const remove = () => runAction(removeKey, hide ? 'Скрываем задачу' : 'Удаляем задачу', async () => {
     await api('DELETE', `/tasks/${encodeURIComponent(task.id)}`)
-    setState((s) => ({ tasks: imported ? upsert(s.tasks, { ...task, hidden: true }) : without(s.tasks, task.id) }))
+    setState((s) => ({ tasks: hide ? upsert(s.tasks, { ...task, hidden: true }) : without(s.tasks, task.id) }))
     closeDetail()
-    toast(imported ? 'Задача скрыта' : 'Задача удалена', 'ok')
+    toast(hide ? 'Задача скрыта' : 'Задача удалена', 'ok')
   }, { confirmOutcome: true })
 
 
@@ -169,7 +169,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
             { label: 'Отправить ссылку в чат…', icon: <Send />, onSelect: () => setPanel('link') },
           ] : []),
           { label: 'Передать задачу в существующий чат…', icon: <Send />, disabled: !!owner, onSelect: () => setPanel('send') },
-          ...(!task.hidden ? [{ label: imported ? 'Скрыть с доски' : 'Удалить задачу', icon: imported ? <EyeOff /> : <Trash2 />, danger: !imported, divider: true, onSelect: () => setPanel('remove') }] : []),
+          ...(!task.hidden ? [{ label: hide ? 'Скрыть с доски' : 'Удалить задачу', icon: hide ? <EyeOff /> : <Trash2 />, danger: !hide, divider: true, onSelect: () => setPanel('remove') }] : []),
         ]} />
       </DetailBar>
 
@@ -255,8 +255,9 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
             }} role="group" aria-label={panel === 'remove' ? 'Подтверждение' : panel === 'edit' ? 'Изменить задачу' : panel === 'launch' ? 'Параметры запуска' : 'Передача задачи'}>
               {panel === 'remove' && (
                 <div className="drawer-note drawer-confirm">
-                  <span>{imported ? `Скрыть ${key} с доски? В трекере задача останется.` : `Удалить ${task.id} без возможности восстановления?`}</span>
-                  <Button size="sm" variant={imported ? "secondary" : "danger"} busy={!!removeJob && !removeJob.error} disabled={!!removeJob?.error} onClick={() => void remove()}>{removeJob?.error ? "Проверьте результат" : imported ? "Скрыть" : "Удалить"}</Button>
+                  <span>{hide ? `Скрыть ${cardKey(task)} с доски? В трекере задача останется.`
+                    : `Удалить локальную задачу ${task.id}${task.externalId ? ` (${task.externalId})` : ''} без возможности восстановления?`}</span>
+                  <Button size="sm" variant={hide ? "secondary" : "danger"} busy={!!removeJob && !removeJob.error} disabled={!!removeJob?.error} onClick={() => void remove()}>{removeJob?.error ? "Проверьте результат" : hide ? "Скрыть" : "Удалить"}</Button>
                   <button type="button" className="btn btn-sm btn-ghost" onClick={closePanel}>Отмена</button>
                 </div>
               )}

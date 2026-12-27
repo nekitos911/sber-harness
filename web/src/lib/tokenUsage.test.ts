@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Session, Workspace, Worktree } from '../types.ts'
-import { readTokenPeriod, saveTokenPeriod, tokenBreakdown, tokenRange, tokenThreshold, tokenTotals } from './tokenUsage.ts'
+import { readTokenPeriod, saveTokenPeriod, tokenBreakdown, tokenMeterSessions, tokenRange, tokenThreshold, tokenTotals, tokenWarningKey } from './tokenUsage.ts'
 
 const chat = (id: string, extra: Partial<Session> = {}) => ({
   id, kind: 'chat', cwd: '/repo', tokensIn: 100, tokensOut: 25, ...extra,
@@ -140,18 +140,136 @@ test('Профиль помнит период отдельно от порог�
     setItem: (key: string, value: string) => entries.set(key, value),
   } })
   assert.equal(readTokenPeriod(), 'all')
-  for (const period of ['day', 'week', 'all'] as const) {
+  for (const period of ['day', 'week', 'month', 'all'] as const) {
     assert.ok(saveTokenPeriod(period))
     assert.equal(readTokenPeriod(), period)
     assert.equal(entries.get('harness.tokenWarning'), '12000')
   }
-  for (const bad of ['"month"', 'null', '{}', '{']) {
+  assert.equal(tokenWarningKey('all', 'all'), 'harness.tokenWarning')
+  for (const scope of ['all', 'project', 'chat'] as const) {
+    const key = tokenWarningKey('month', scope, 'one')
+    assert.ok(key)
+    assert.notEqual(key, tokenWarningKey('week', scope, 'one'))
+    assert.notEqual(key, tokenWarningKey('all', scope, 'one'))
+  }
+  for (const bad of ['"year"', 'null', '{}', '{']) {
     entries.set('harness.draft.tokens:period', bad)
     assert.equal(readTokenPeriod(), 'all')
   }
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('blocked') } })
   assert.equal(readTokenPeriod(), 'all')
   assert.equal(saveTokenPeriod('day'), false)
+})
+
+test('Месяц с местной полуночи первого числа, включая 29 февраля и границу года', () => {
+  const end = new Date(2024, 1, 29, 23, 59, 59, 999).getTime()
+  const feb = tokenRange('month', end)!
+  assert.equal(feb.start, new Date(2024, 1, 1).getTime())
+  assert.equal(feb.days.length, 29)
+  assert.equal(feb.days.at(-1), '2024-02-29')
+  assert.deepEqual(tokenRange('month', end + 1)?.days, ['2024-03-01'])
+  assert.deepEqual(tokenRange('month', sunday)?.days, week.days.slice(2))
+})
+
+test('За месяц удалённые чаты учитываются один раз, для старой записи берётся только известная часть', () => {
+  const month = tokenRange('month', sunday)!
+  const activity = { skills: { count: 2, chars: 30 } }
+  const old = { workspaceId: null, all: { input: 100, output: 9 },
+    week: { start: week.days[0], input: 80, output: 7 }, day: { start: day.days[0], input: 20, output: 2, activity } }
+  const byDay = tokenTotals([], month, [old])
+  assert.deepEqual(byDay.total, { value: 22, partial: true })
+  assert.equal(byDay.incompleteHistory, true)
+  assert.deepEqual(byDay.activity, activity)
+  const newer = { ...old, week: { ...old.week, start: '2025-01-06' } }
+  const end = tokenRange('month', new Date(2025, 0, 31).getTime())!
+  assert.deepEqual(tokenTotals([], end, [newer]).total, { value: 87, partial: true })
+  const row = { ...newer, month: { start: '2025-01-01', input: 90, output: 8, cacheInput: 50, cacheRead: 11, activity } }
+  const actual = tokenTotals([], end, [row])
+  assert.deepEqual(actual.total, { value: 98, partial: false })
+  assert.equal(actual.deleted, 98)
+  assert.deepEqual(actual.cache, { read: 11, uncached: 39, unknown: 40 })
+  assert.deepEqual(actual.activity, activity)
+  assert.equal(tokenTotals([], tokenRange('month', new Date(2025, 1, 1).getTime()), [row, old]).total.value, null)
+})
+
+test('Символы и действия суммируются отдельно от токенов, в том числе без статистики модели', () => {
+  const month = tokenRange('month', sunday)!
+  const activity = { text: { count: 2, chars: 15 }, mcp: { count: 1, chars: 0 } }
+  const legacy = chat('old', { createdAt: month.start - 1, tokenTrackingSince: month.start,
+    tokenActivity: { agents: { count: 4, chars: 1000 } },
+    tokenDays: { '2024-12-31': { input: 40, output: 5, activity }, '2025-01-04': { input: 4, output: 2, activity } } })
+  const recent = chat('new', { createdAt: day.start, tokensIn: 0, tokensOut: 0, tokenActivity: activity,
+    tokenDays: { '2025-01-05': { input: 0, output: 0, activity } } })
+  const rows = [legacy, recent, chat('v', { virtual: true, tokenActivity: activity }), chat('t', { kind: 'terminal', tokenActivity: activity })]
+  const old = { workspaceId: null, all: { input: 12, output: 3 }, month: { start: month.days[0], input: 2, output: 1, activity },
+    week: { start: week.days[0], input: 2, output: 1 }, day: { start: day.days[0], input: 0, output: 0 } }
+  const result = tokenTotals(rows, month, [old])
+  assert.equal(result.total.value, 9)
+  assert.equal(result.total.partial, true)
+  assert.deepEqual(result.activity, { text: { count: 6, chars: 45 }, mcp: { count: 3, chars: 0 } })
+  assert.equal(tokenTotals(rows, day).total.value, null)
+  assert.deepEqual(tokenTotals(rows, day).activity, activity)
+  assert.equal(tokenTotals(rows, day, [], day.start).total.value, null)
+  assert.deepEqual(tokenTotals(rows).activity, { ...activity, ...legacy.tokenActivity })
+  assert.equal(activity.text.count, 2)
+})
+
+test('После сброса все области начинают с нуля, старые счётчики и чужая версия замера исключаются', () => {
+  const since = day.start + 1
+  const spaces = [{ id: 'one', name: 'Проект', path: '/repo' }] as Workspace[]
+  const old = chat('old', { createdAt: week.start - 1, tokensCacheInput: 90, tokensCacheRead: 80, tokenUsagePartial: true,
+    tokenTrackingSince: week.start, tokenActivity: { skills: { count: 2, chars: 42 } },
+    tokenDays: { '2025-01-05': { input: 60, output: 20 } } })
+  const stale = chat('stale', { ...old, id: 'stale', tokenMeter: { since: since - 1, tokensIn: 999, tokensOut: 99 } })
+  const rows = [old, stale]
+  assert.equal(tokenMeterSessions(rows, 0), rows)
+  const reset = tokenMeterSessions(rows, since)
+  assert.equal(reset[0].createdAt, since)
+  assert.equal(rows[0].tokensIn, 100)
+  for (const range of [day, week, tokenRange('month', sunday), undefined]) {
+    const data = tokenBreakdown(reset, old.id, old.cwd, spaces, {}, range, [], since)
+    for (const totals of [tokenTotals([], range, [], since), tokenTotals(reset, range, [], since),
+      data.project!.usage, tokenTotals([data.active!], range, [], since)]) {
+      assert.deepEqual(totals.total, { value: 0, partial: false })
+      assert.equal(totals.input.value, 0)
+      assert.equal(totals.output.value, 0)
+      assert.equal(totals.activity, undefined)
+      assert.equal(totals.cache, undefined)
+      assert.ok(!totals.incompleteHistory)
+    }
+  }
+  const activity = { files: { count: 1, chars: 160 } }
+  const current = chat('new', { createdAt: since + 1, tokenMeter: { since, tokensIn: 8, tokensOut: 2,
+    tokensCacheInput: 6, tokensCacheRead: 3, tokenActivity: activity }, status: 'running',
+    liveTokenDays: { '2025-01-05': { input: 4, output: 1 } } })
+  const next = tokenMeterSessions([...rows, current], since)
+  assert.equal(next[2].createdAt, since + 1)
+  for (const range of [day, undefined]) {
+    const totals = tokenTotals(next, range, [], since)
+    assert.deepEqual(totals.total, { value: 15, live: 5, partial: false })
+    assert.deepEqual(totals.cache, { read: 3, uncached: 3, unknown: 6 })
+    assert.deepEqual(totals.settled?.total, { value: 10, partial: false })
+    assert.deepEqual(totals.settled?.cache, { read: 3, uncached: 3, unknown: 2 })
+    assert.deepEqual(totals.activity, activity)
+  }
+})
+
+test('После начала нового месяца используются дневные записи текущего счётчика, включая только его кэш и категории', () => {
+  const since = week.start
+  const activity = { answers: { count: 3, chars: 450 } }
+  const rows = tokenMeterSessions([chat('old', {
+    createdAt: since - 1, tokenDays: { '2025-01-05': { input: 99, output: 22 } },
+    tokenMeter: { since, tokensIn: 85, tokensOut: 14, tokenTrackingSince: since,
+      tokenActivity: { ...activity, tools: { count: 4, chars: 300 } },
+      tokenDays: { '2024-12-31': { input: 80, output: 12, activity: { tools: { count: 4, chars: 300 } } },
+        '2025-01-05': { input: 5, output: 2, cacheInput: 5, cacheRead: 4, activity } } },
+  })], since)
+  const month = tokenTotals(rows, tokenRange('month', sunday), [], since)
+  assert.deepEqual(month.total, { value: 7, partial: false })
+  assert.deepEqual(month.activity, activity)
+  assert.deepEqual(month.cache, { read: 4, uncached: 1, unknown: 0 })
+  assert.equal(tokenTotals(rows, week, [], since).total.value, 99)
+  assert.equal(tokenTotals(rows, tokenRange('day', sunday + 1), [], since).total.value, 0)
 })
 
 test('Пустой день и новая неделя не подменяются значением порога за всё время', () => {
@@ -205,6 +323,8 @@ test('кэш входит во вход и не переносится на ст
   assert.equal(current.total.value, 300)
   assert.equal(current.total.live, 55)
   assert.deepEqual(current.cache, { read: 90, uncached: 60, unknown: 125 })
+  assert.deepEqual(current.settled?.cache, { read: 80, uncached: 20, unknown: 125 })
+  assert.equal(current.settled?.total.value, 245)
   assert.deepEqual(tokenTotals([old]).cache, { read: 150, uncached: 50, unknown: 300 })
   assert.equal(tokenTotals([chat('legacy')]).cache, undefined)
   assert.equal(tokenTotals([chat('bad', { tokensCacheInput: 100, tokensCacheRead: 101 })]).cache, undefined)

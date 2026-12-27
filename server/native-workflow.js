@@ -1933,7 +1933,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const expected = new Set(record.requirements.map((item) => item.id));
       const items = Array.isArray(args.items) && new Map(args.items.map((item) => [item?.id, item]));
       if (!items || args.items.length !== expected.size || items.size !== expected.size || [...items.keys()].some((id) => !expected.has(id))) {
-        fail(409, 'Проверьте каждый обязательный пункт');
+        const missing = [...expected].filter(id => !items || !items.has(id));
+        fail(409, 'Проверьте каждый обязательный пункт. Передайте все ' + expected.size + ' пунктов в одном items без повторов.' +
+          (missing.length ? ' Пропущены: ' + missing.slice(0, 12).join(', ') + '.' : ' Сверьте id с требованиями этой попытки.'));
       }
       const check = !nativeLead(s) && checkFor(s.workspaceId);
       if (verification.checkPolicy !== undefined && verification.checkPolicy !== (check ? sha(check) : null)) {
@@ -1975,7 +1977,15 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
             reads.add(read.id);
           }
         }
-        if (ids.length !== new Set([...reads, ...[...matched, ...supporting].map((entry) => entry.observation)]).size) fail(409, `Чужое, устаревшее или неподтверждённое наблюдение пункта ${id}`);
+        if (ids.length !== new Set([...reads, ...[...matched, ...supporting].map((entry) => entry.observation)]).size) {
+          const current = outcomes.filter(p => p.requirementId === id && refs.includes(p.key));
+          const hint = current.some(p => p.state === 'unknown' && !p.observation)
+            ? 'Нет совпадающего вызова после workflow_expect в этом ходе. Сверьте имя инструмента и все параметры. Повторять можно только безопасную проверку без побочных эффектов.'
+            : current.some(p => p.state === 'unknown')
+              ? 'Вызов найден, но результат не подтверждён. Сверьте полноту ответа и expect.path. Для обычного текста нужен ["$text"].'
+              : 'Каждый результат укажите один раз. Используйте ID успешной проверки этого пункта и текущей попытки.';
+          fail(409, `Чужое, устаревшее или неподтверждённое наблюдение пункта ${id}. ${hint}`);
+        }
         const projectCheck = !specification && !!check && item.projectCheck === true;
         if ((specification || verification.resource) && !matched.length && !reads.size) fail(409,
           `Результат пункта ${id} не подтверждён наблюдением реализации. Зарегистрируйте workflow_expect для этого пункта, выполните тот же вызов в своём чате и передайте полученный ID проверки в evidence.`);

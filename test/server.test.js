@@ -278,7 +278,8 @@ test('non-JSON stdout lines become one system message; a chat without a repo get
   assert.deepEqual([done.tokensIn, done.tokensOut], [10, 5]);
   assert.equal(done.tokenTrackingSince, done.createdAt);
   const day = new Date(done.lastActivityAt).toLocaleDateString('sv-SE');
-  assert.deepEqual(done.tokenDays, { [day]: { input: 10, output: 5 } });
+  assert.deepEqual(done.tokenDays, { [day]: { input: 10, output: 5, activity: done.tokenActivity } });
+  assert.equal(done.tokenActivity.text.count, 1);
 });
 
 test('ask with options reaches the parent as an addressed question', async () => {

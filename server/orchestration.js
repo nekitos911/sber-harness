@@ -135,6 +135,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
   sessions.hooks.missingReportReceipt = (worker, owner, id) =>
     id === mailId(worker.id, worker.turnCount, 'no-report', owner.id);
   sessions.hooks.delegationOwner = (s) => {
+    if (s.turnFlags?.conversation) return false;
     if (!s.plan) return true;
     try { scheduler.assert({ ...s.plan, sessionId: s.id }); return true; } catch { return false; }
   };
@@ -1402,6 +1403,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (s.plainRootId && (await plainFolderIdentity(findWs(s.workspaceId), s.cwd)).rootId !== s.plainRootId) {
       fail(409, 'Папка исполнителя заменена во время ожидания');
     }
+    if (s.turnFlags?.conversation) return;
     if (documentCycle(s) || s.sddImplementationOwner) {
       const local = await sdd.begin(s, items);
       if (local || documentCycle(s)) return local;
@@ -2059,7 +2061,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       }
     }
     for (const chat of db.sessions) {
-      if (chat.plan && scheduler.get(chat.plan.planId, chat.plan.nodeId)?.node.state === 'accepted') sessions.resumePlanChat(chat);
+      const worker = chat.plan ? chat : chat.role === 'reviewer' && sessions.find(chat.parentId);
+      if (worker?.plan && sessions.hooks.planChatMode(worker) === 'conversation') sessions.resumePlanChat(chat);
     }
     for (const plan of Object.values(db.orchestrationPlans)) if (plan.settledAt) deliverPlanOutcome(plan);
     for (const worker of db.sessions.filter(nativeWork)) {
@@ -4132,7 +4135,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     // A held ask ends with its turn. Async questions and headless permission cards accept a reply on the next turn.
     dropAsk(s.id);
     settleGitRequests(s, stopped);
-    if (s.planConversation?.attemptId && s.planConversation.attemptId === s.plan?.attemptId) return;
+    if (s.turnFlags?.conversation || s.planConversation?.attemptId && s.planConversation.attemptId === s.plan?.attemptId) return;
     if (s.deferredQuestionCount && !stopped && !reported && s.status !== 'error') return;
     if (s.sddParticipant && !reviving && queueEmpty && !s.waitingFor) { sdd.ended(s); return; }
     if (documentCycle(s) && !stopped && queueEmpty && !s.waitingFor && s.status !== 'error') sdd.ownerEnded(s);
@@ -4307,6 +4310,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (s.plan?.access === 'write') scheduler.wake();
   };
   sessions.hooks.turnStarted = (s) => {
+    if (s.turnFlags?.conversation) return;
     try { deliverAddressedContracts(s); }
     catch (error) { sessions.note(s.id, 'Не удалось доставить решение плана. Откройте inspect_context.team.contracts. ' + error.message); }
     if (s.plan && !s.acpRecovery && s.startBlocked !== 'reconciliation' && sessions.hooks.delegationOwner(s)) {
@@ -4649,7 +4653,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       workerStops.confirm(s);
       wake(s.id);
     }
-    syncAgentState(s);
+    if (!s.turnFlags?.conversation) syncAgentState(s);
   };
   sessions.hooks.executionPolicyChanged = scheduler.wake;
   sessions.hooks.turnEnded = turnEnded;
@@ -5748,7 +5752,8 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       name: 'whoami',
       description: 'Your harness session: id, role (coordinator/worker/solo), parent, task, cwd, branch.',
       inputSchema: obj({}),
-      run: (_, c) => (c ? { ...sessionInfo(c), mcpAssignmentRevision: c.mcpAssignmentRevision ?? 0,
+      run: (_, c) => c?.turnFlags?.conversation ? { id: c.id, role: 'solo', cwd: c.cwd, agent: c.agent } :
+        (c ? { ...sessionInfo(c), mcpAssignmentRevision: c.mcpAssignmentRevision ?? 0,
         ...((routedCoordinator(c) && c.atRoot || c.plan || c.role === 'reviewer' || c.workRoute?.executionMode === 'team') &&
           { shell: { available: sessions.rootShellAllowed(c) } }),
         taskKey: c.taskId && tasks.find(c.taskId) ? tasks.key(tasks.find(c.taskId)) : null } : { id: null, role: 'user' }),
@@ -6625,6 +6630,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
 
   sessions.hooks.stopRequested = (worker, options) => {
     if (!options?.shutdown) related.stopQueued(worker);
+    if (worker.turnFlags?.conversation) return;
     if (worker.plan && options?.byUser) {
       const current = teamMembership(worker);
       if (current?.node) current.node.userStopTurn = sessions.find(current.plan.owner)?.turnCount ?? 0;
@@ -6898,6 +6904,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     if (gateway) name = 'workflow_read_source';
     if (!actor || actor.archived || actor.virtual) return false;
     if (sessions.peerTurn?.(actor.id)) return name === 'read_chat_history' || name === 'whoami';
+    if (actor.turnFlags?.conversation) {
+      return name === 'read_chat_history' || name === 'whoami' ||
+        (name === 'worker_list' || name === 'send_message') && conversationOpen(actor);
+    }
     if (name === 'manage_chats' && !sessions.chatTrusted(actor)) return false;
     if (['search_chats', 'ask_chat', 'share_chat'].includes(name) && !related.allowed(actor)) return false;
     if (name === 'workflow_procedure' && !smartEnabled(config, 'skills')) return false;
@@ -7018,7 +7028,10 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       // Stop the recipient first. Terminal reports must not wake it up again.
       sessions.stop(id, { byUser: true });
       if (plan && !plan.settledAt) scheduler.cancelPending(plan);
-      for (const child of active.reverse()) sessions.stop(child.id, { byUser: true });
+      for (const child of active.reverse()) {
+        if (child.plan) sessions.closePlanReplies(child, { teamStop: true });
+        sessions.stop(child.id, { byUser: true });
+      }
       // An errored reviewer has no live turn to stop, but its assignment may still hold the team open.
       for (const child of team) {
         if (child.role !== 'reviewer' || child.status !== 'error' || !child.taskId ||
@@ -7057,7 +7070,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const caller = callerId ? sessions.find(callerId) : null;
       const noAgent = config.orchestration?.subagents === 'builtin' || atDepthLimit(caller);
       const tools = TOOLS.filter((t) => !(noAgent && t.name === 'agent') && (!caller?.acpRecovery || ACP_RECOVERY_TOOLS.has(t.name)) &&
-        (scoped || sessions.peerTurn?.(callerId) || ['search_chats', 'ask_chat', 'share_chat', 'assess_work', 'workspace_ops', 'file_sha256', 'workflow_procedure'].includes(t.name) || isScopedGateway(t.name)
+        (scoped || caller?.turnFlags?.conversation || sessions.peerTurn?.(callerId) || ['search_chats', 'ask_chat', 'share_chat', 'assess_work', 'workspace_ops', 'file_sha256', 'workflow_procedure'].includes(t.name) || isScopedGateway(t.name)
           ? toolAllowed(t.name, caller) : canCallTool(t.name, caller, { owner: true, planning: config.orchestration?.strategy === 'plan' }))).map(({ name, description, inputSchema }) => ({
         name, description, inputSchema,
         // MCP hint: these touch no file (a report, a question, a message, a look) — a CLI plan mode may let them through
@@ -7102,6 +7115,7 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
       const caller = callerId ? sessions.find(callerId) || fail(400, `неизвестная вызывающая сессия ${callerId}`) : null;
       let a;
       try {
+        if (caller?.turnFlags?.conversation && !toolAllowed(name, caller)) fail(403, 'Прежнее поручение завершено');
         if (caller && sessions.peerTurn?.(caller.id) && !toolAllowed(name, caller)) fail(403, 'На вопрос другого чата можно только ответить.');
         if (caller?.targetRepair && !toolAllowed(name, caller)) fail(403, 'Инструмент выходит за область доработки цели');
         if (caller?.acpRecovery && !ACP_RECOVERY_TOOLS.has(name)) fail(409, 'Во время сверки ACP доступны инструменты чтения');

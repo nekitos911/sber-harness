@@ -33,7 +33,11 @@ const COLUMN_NAMES: Record<string, string[]> = {
 export const trackerDiffers = (t: Task) =>
   !!t.externalStatus && !(COLUMN_NAMES[t.status] ?? []).includes(norm(t.externalStatus))
 
+/** Tracker details are available to tasks linked by key as well as imported tasks. */
 export const isImported = (t: Task) => !!(t.source || t.externalId)
+
+/** Matches remove() in server/tasks.js. A pasted key alone leaves the task local. */
+export const hidesOnDelete = (task: Task) => !!task.source
 
 export type BoardScope = 'tracker' | 'mine' | 'local' | 'all'
 export function boardScope(saved: unknown, connected: boolean): BoardScope {

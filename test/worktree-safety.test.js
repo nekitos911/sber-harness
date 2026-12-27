@@ -97,6 +97,140 @@ test('active includeDirs observer blocks force and batch even when its chat look
   assert.ok(fs.existsSync(wt.path));
 });
 
+test('idle CLI history requires an explicit current confirmation for one manual worktree only', async t => {
+  const { ws, wt } = await fixture(t);
+  await git(wt.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    'commit', '--allow-empty', '-m', 'fixture']);
+  await git(ws.path, ['branch', 'base', 'feature']);
+  const registry = new Map();
+  const records = ['a', 'b', 'c'].map(id => ({ id, agent: 'mock', kind: 'chat', origin: 'cli', externalSessionId: 'private-' + id,
+    status: 'idle', archived: true, cwd: wt.path, queue: [], lastActivityAt: 1 }));
+  const db = { workspaces: [ws], tasks: [], sessions: records };
+  const active = [];
+  await registerWorkspaceRoutes({
+    config: {}, store: { db }, getWs: () => ws, physicalPath: fs.realpathSync.native,
+    route: (method, url, fn) => registry.set(method + ' ' + url, fn),
+    sessions: { hooks: {}, reresolveWorkspaces() {}, archiveOrphanWorkers() {}, autoArchive() {},
+      purge() {}, activeRuntimeSessions: () => active, cliLive: id => records.some(row => row.id === id) },
+    orch: { worktreeMeta: () => ({ createdBy: 'user' }), markWorktree() {} }, projectSettings: { baseFor: () => 'base' },
+  });
+  const remove = (params = {}) => registry.get('DELETE /api/workspaces/:id/worktrees')({
+    params: ws, body: { path: wt.path, ...params },
+  });
+  const preview = await registry.get('POST /api/worktrees/cleanup/preview')({
+    body: { operation: 'sleep', rows: [{ workspaceId: ws.id, path: wt.path }] },
+  });
+  assert.match(preview.rows[0].reasons.join(' '), /CLI/);
+  let version;
+  await assert.rejects(remove({ force: true }), error => {
+    assert.equal(error.status, 409);
+    assert.equal(error.details.cliHistory.count, 3);
+    assert.doesNotMatch(JSON.stringify(error.details), /private/);
+    version = error.details.cliHistory.version;
+    return !!version;
+  });
+  const confirmed = () => remove({ closedCliVersion: version });
+  active.push('a');
+  await assert.rejects(confirmed(), /фоновый процесс/);
+  active.pop();
+  records[1].pid = 42;
+  await assert.rejects(confirmed(), /занята/);
+  delete records[1].pid;
+  records[0].queue.push({ id: 'm' });
+  await assert.rejects(confirmed(), /занята/);
+  records[0].queue.pop();
+  records[2].lastActivityAt++;
+  await assert.rejects(confirmed(), error => {
+    assert.notEqual(error.details.cliHistory.version, version);
+    version = error.details.cliHistory.version;
+    return true;
+  });
+  assert.ok(fs.existsSync(wt.path));
+  assert.ok((await confirmed()).removed);
+  assert.equal(fs.existsSync(wt.path), false);
+  assert.ok(fs.existsSync(ws.path));
+  assert.equal(records.length, 3);
+  assert.ok(records.every(s => s.archived && s.origin === 'cli'));
+});
+
+test('archiving a chat with queued input does not release its worktree for removal', async t => {
+  const { ws, wt } = await fixture(t);
+  await git(wt.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    'commit', '--allow-empty', '-m', 'fixture']);
+  await git(ws.path, ['branch', 'base', 'feature']);
+  const routes = new Map();
+  const chat = { id: 's', kind: 'chat', status: 'stopped', cwd: wt.path, archived: true,
+    queue: [{ id: 'q', from: 'user', text: 'продолжить работу' }] };
+  const db = { workspaces: [ws], tasks: [], sessions: [chat] };
+  await registerWorkspaceRoutes({
+    config: {}, store: { db }, getWs: () => ws, physicalPath: fs.realpathSync.native,
+    route: (method, url, fn) => routes.set(method + ' ' + url, fn),
+    sessions: { hooks: {}, reresolveWorkspaces() {}, archiveOrphanWorkers() {}, autoArchive() {}, purge() {},
+      activeRuntimeSessions: () => [], cliLive: () => false },
+    orch: { worktreeMeta: () => ({ createdBy: 'user' }), markWorktree() {} }, projectSettings: { baseFor: () => 'base' },
+  });
+  const before = structuredClone(chat);
+  const reason = /Верните чат из архива.*очеред/;
+  const remove = routes.get('DELETE /api/workspaces/:id/worktrees');
+  await assert.rejects(remove({ params: ws, body: { path: wt.path, force: true } }), { status: 409, message: reason });
+  const preview = routes.get('POST /api/worktrees/cleanup/preview');
+  const result = await preview({ body: { operation: 'remove', rows: [{ workspaceId: ws.id, path: wt.path }] } });
+  assert.match(result.rows[0].reasons.join(' '), reason);
+  assert.deepEqual(db.sessions, [before]);
+  assert.ok(fs.existsSync(wt.path));
+});
+
+test('a later active task protects a shared worktree even after CLI confirmation', async t => {
+  const { ws, wt } = await fixture(t);
+  const routes = new Map();
+  const row = { workspaceId: ws.id, path: wt.path };
+  const first = { id: 'first', status: 'backlog', worktrees: [row] };
+  const second = { id: 'second', status: 'todo', worktrees: [row] };
+  const cli = { id: 'cli', kind: 'chat', origin: 'cli', externalSessionId: 'external', status: 'idle', cwd: wt.path };
+  const db = { workspaces: [ws], tasks: [first, second], sessions: [cli] };
+  await registerWorkspaceRoutes({
+    config: {}, store: { db }, getWs: () => ws, physicalPath: fs.realpathSync.native,
+    route: (method, url, fn) => routes.set(method + ' ' + url, fn),
+    sessions: { hooks: {}, reresolveWorkspaces() {}, archiveOrphanWorkers() {}, autoArchive() {}, purge() {},
+      activeRuntimeSessions: () => [], cliLive: id => id === cli.id },
+    orch: { worktreeMeta: () => ({ createdBy: 'user' }), markWorktree() {} }, projectSettings: { baseFor: () => 'main' },
+  });
+  const remove = (extra = {}) => routes.get('DELETE /api/workspaces/:id/worktrees')({
+    params: ws, body: { path: wt.path, ...extra },
+  });
+  let closedCliVersion;
+  await assert.rejects(remove(), error => {
+    closedCliVersion = error.details.cliHistory.version;
+    return error.status === 409 && !!closedCliVersion;
+  });
+  second.status = 'in_progress';
+  const busy = { status: 409, message: /активной задачей/ };
+  await assert.rejects(remove(), busy);
+  await assert.rejects(remove({ closedCliVersion, force: true }), busy);
+  second.status = 'review';
+  const preview = await routes.get('POST /api/worktrees/cleanup/preview')({ body: { operation: 'remove', rows: [row] } });
+  assert.match(preview.rows[0].reasons.join(' '), /активной задачей/);
+  second.worktrees = [];
+  second.workspaceId = ws.id;
+  second.branch = wt.branch;
+  await assert.rejects(remove(), busy);
+  second.branch = 'other';
+  cli.taskId = second.id;
+  await assert.rejects(remove(), busy);
+  delete cli.taskId;
+  second.assigneeSessionId = cli.id;
+  await assert.rejects(remove(), busy);
+  delete second.assigneeSessionId;
+  second.ports = [{ cwd: wt.path }];
+  await assert.rejects(remove(), busy);
+  second.ports = [];
+  await assert.rejects(remove(), error => error.details?.cliHistory?.version === closedCliVersion);
+  second.status = 'done';
+  second.worktrees = [row];
+  await assert.rejects(remove(), error => error.details?.cliHistory?.version === closedCliVersion);
+  assert.ok(fs.existsSync(wt.path));
+});
+
 test('fast list returns placement while enrichment is blocked and explicit refresh reads new changes', async t => {
   const { ws, wt } = await fixture(t);
   const routes = new Map();

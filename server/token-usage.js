@@ -5,9 +5,87 @@ function localDay(date) {
 const tokens = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 const hasCache = (input, read) => input > 0 && Number.isSafeInteger(read) && read >= 0 && read <= input;
 
+const categories = ['text', 'agents', 'skills', 'mcp', 'files', 'tools', 'answers', 'instructions'];
+
+function mergeActivity(previous, incoming) {
+  const result = { ...previous };
+  for (const key of categories) {
+    const extra = incoming?.[key];
+    if (!extra) continue;
+    result[key] = { count: tokens(result[key]?.count) + tokens(extra.count), chars: tokens(result[key]?.chars) + tokens(extra.chars) };
+  }
+  return result;
+}
+
+// Count observable text once per recorded message. These are character counts,
+// never a reconstruction of a provider's tokenizer, cache or hidden prompt.
+export function turnActivity(messages, turn, promptChars = 0) {
+  const counts = {};
+  const size = value => typeof value === 'string' ? value.length : 0;
+  const add = (key, chars) => {
+    const row = counts[key] ??= { count: 0, chars: 0 };
+    row.count++;
+    row.chars += chars;
+  };
+  let input = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.turn < turn) break;
+    if (msg.turn !== turn) continue;
+    const tool = msg.tool;
+    if (msg.kind === 'user') {
+      input += size(msg.text);
+      add(msg.agentMessage || msg.from && msg.from !== 'user' ? 'agents' : 'text', size(msg.text));
+    } else if (msg.kind === 'assistant' && msg.text) add('answers', size(msg.text));
+    else if (msg.kind === 'tool' && tool) {
+      const name = tool.name ?? '';
+      const file = tool.input?.file_path ?? tool.input?.absolute_path ?? tool.input?.path;
+      const skill = /^(?:skill|activate_skill|use_skill|(?:mcp__harness__|harness\.)?workflow_skill)$/i.test(name) ||
+        name === 'read_file' && typeof file === 'string' && /(?:^|[\\/])SKILL\.md$/i.test(file);
+      const files = /^(?:read_file|read_many_files|write_file|edit|apply_patch|replace|glob|grep_search|list_directory)$/i.test(name);
+      const category = skill ? 'skills' : tool.mcpCall || /^mcp__/.test(name) ? 'mcp' : files ? 'files' : 'tools';
+      // Only sizes leave this function, never the arguments, paths or output.
+      add(category, (tool.input == null ? 0 : size(JSON.stringify(tool.input))) + size(tool.output));
+    }
+  }
+  if (promptChars > input) add('instructions', promptChars - input);
+  return counts;
+}
+
+export function settleTokenUsage(db, session, event, activity, now = Date.now()) {
+  addTokenUsage(session, event, now);
+  const since = db.tokenResetHistory?.[0]?.at;
+  let meter = session;
+  if (since) {
+    if (session.tokenMeter?.since !== since) session.tokenMeter = { since, tokensIn: 0, tokensOut: 0, tokenTrackingSince: since };
+    meter = session.tokenMeter;
+    addTokenUsage(meter, event, now);
+  }
+  if (activity && Object.keys(activity).length) {
+    const day = localDay(new Date(now));
+    meter.tokenActivity = mergeActivity(meter.tokenActivity, activity);
+    const days = meter.tokenDays ??= {};
+    const entry = days[day] ?? { input: 0, output: 0 };
+    days[day] = { ...entry, activity: mergeActivity(entry.activity, activity) };
+  }
+}
+
+function legacyMonth(row, start) {
+  if (!row || row.month) return row?.month;
+  const known = row.week?.start >= start ? row.week : row.day?.start >= start ? row.day : null;
+  return known ? { ...known, start, partial: true } : undefined;
+}
+
 // Keep only settled counters. Neither the chat nor its identity is needed after removal.
 export function retainDeletedUsage(db, session, now = Date.now()) {
-  if (session.kind !== 'chat' || session.virtual || !(tokens(session.tokensIn) || tokens(session.tokensOut))) return;
+  if (session.kind !== 'chat' || session.virtual) return;
+  const since = db.tokenResetHistory?.[0]?.at;
+  if (since) {
+    if (session.tokenMeter?.since !== since) return;
+    session = { ...session.tokenMeter, workspaceId: session.workspaceId, lastActivityAt: session.lastActivityAt,
+      createdAt: Math.max(since, session.createdAt || 0) };
+  }
+  if (!(tokens(session.tokensIn) || tokens(session.tokensOut) || session.tokenActivity)) return;
   const workspaceId = session.workspaceId || null;
   const rows = db.deletedTokenUsage ??= [];
   const index = rows.findIndex(row => row.workspaceId === workspaceId);
@@ -16,34 +94,60 @@ export function retainDeletedUsage(db, session, now = Date.now()) {
   today.setHours(0, 0, 0, 0);
   const monday = new Date(today);
   monday.setDate(today.getDate() - (today.getDay() + 6) % 7);
+  const month = new Date(today.getFullYear(), today.getMonth(), 1);
   function accumulate(previous, start) {
     const key = start && localDay(start);
     const result = previous && previous.start === key ? { ...previous }
       : { input: 0, output: 0, ...(key && { start: key }) };
-    function add(input, output, covered, read, partial) {
+    function add(input, output, covered, read, partial, activity) {
       result.input += tokens(input);
       result.output += tokens(output);
       if (tokens(covered) && covered <= input && hasCache(covered, read)) {
         Object.assign(result, cacheFields(result, covered, read));
       }
       if (partial || !tokens(input) || !tokens(output)) result.partial = true;
+      if (activity) result.activity = mergeActivity(result.activity, activity);
     }
     // Same calendar boundaries and legacy fallback as tokenTotals in the client.
     if (!start || session.createdAt >= start.getTime() && session.createdAt <= now) {
-      add(session.tokensIn, session.tokensOut, session.tokensCacheInput, session.tokensCacheRead, session.tokenUsagePartial);
+      add(session.tokensIn, session.tokensOut, session.tokensCacheInput, session.tokensCacheRead, session.tokenUsagePartial, session.tokenActivity);
     } else {
       const tracked = session.tokenTrackingSince > 0 && session.tokenTrackingSince <= start.getTime();
       for (const [date, day] of Object.entries(session.tokenDays ?? {})) {
-        if (date >= key && date <= localDay(today)) add(day.input, day.output, day.cacheInput, day.cacheRead, day.partial || !tracked);
+        if (date >= key && date <= localDay(today)) add(day.input, day.output, day.cacheInput, day.cacheRead, day.partial || !tracked, day.activity);
       }
       if (!tracked && session.lastActivityAt >= start.getTime() && session.lastActivityAt <= now) result.partial = true;
     }
     return result;
   }
-  const row = { workspaceId, all: accumulate(old?.all), day: accumulate(old?.day, today), week: accumulate(old?.week, monday) };
+  const row = { workspaceId, all: accumulate(old?.all), day: accumulate(old?.day, today), week: accumulate(old?.week, monday),
+    month: accumulate(legacyMonth(old, localDay(month)), month) };
   if (index < 0) rows.push(row);
   else rows[index] = row;
   return row;
+}
+
+export function tokenSnapshot(db, now = Date.now()) {
+  const copy = { deletedTokenUsage: [...(db.deletedTokenUsage ?? [])], tokenResetHistory: db.tokenResetHistory };
+  for (const s of db.sessions) retainDeletedUsage(copy, s, now);
+  const result = { at: now };
+  const date = new Date(now);
+  const keys = { day: localDay(date), month: localDay(new Date(date.getFullYear(), date.getMonth(), 1)) };
+  date.setDate(date.getDate() - (date.getDay() + 6) % 7);
+  keys.week = localDay(date);
+  for (const period of ['day', 'week', 'month', 'all']) {
+    const total = result[period] = { input: 0, output: 0 };
+    for (const row of copy.deletedTokenUsage) {
+      const entry = period === 'month' ? legacyMonth(row, keys.month) : row[period];
+      if (!entry || entry.start !== keys[period]) continue;
+      total.input += entry.input;
+      total.output += entry.output;
+      if (entry.partial) total.partial = true;
+      if (entry.cacheInput) Object.assign(total, cacheFields(total, entry.cacheInput, entry.cacheRead));
+      if (entry.activity) total.activity = mergeActivity(total.activity, entry.activity);
+    }
+  }
+  return result;
 }
 
 function cacheFields(day, input, read) {
@@ -166,7 +270,7 @@ function record(session, input, output, now, partial, cacheRead) {
   const day = localDay(date);
   const days = session.tokenDays ??= {};
   if (!days[day]) {
-    date.setDate(date.getDate() - 6);
+    date.setDate(date.getDate() - 30);
     const oldest = localDay(date);
     for (const key of Object.keys(days)) if (key < oldest) delete days[key];
     days[day] = { input: 0, output: 0 };

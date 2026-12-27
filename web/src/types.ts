@@ -399,7 +399,10 @@ export interface Session {
   tokenUsagePartial?: boolean
   tokensCacheInput?: number // portion of the input with a provider cache measurement
   tokensCacheRead?: number
-  tokenDays?: Record<string, { input: number; output: number; partial?: boolean; cacheInput?: number; cacheRead?: number }>
+  tokenDays?: Record<string, TokenCounter>
+  tokenActivity?: TokenActivity
+  tokenMeter?: { since: number; tokensIn: number; tokensOut: number; tokensCacheInput?: number; tokensCacheRead?: number
+    tokenUsagePartial?: boolean; tokenTrackingSince?: number; tokenDays?: Record<string, TokenCounter>; tokenActivity?: TokenActivity }
   liveTokenDays?: Record<string, { input: number; output: number; cacheInput?: number; cacheRead?: number }>
   preview: string
   command: string | null
@@ -725,12 +728,16 @@ export interface ExecutionBudget {
 
 export type ShellProfile = { id: string; label: string }
 
-type TokenCounter = { input: number; output: number; cacheInput?: number; cacheRead?: number; partial?: boolean }
+export type TokenActivity = Partial<Record<'text' | 'agents' | 'skills' | 'mcp' | 'files' | 'tools' | 'answers' | 'instructions',
+  { count: number; chars: number }>>
+export type TokenCounter = { input: number; output: number; cacheInput?: number; cacheRead?: number; partial?: boolean; activity?: TokenActivity }
+export type TokenResetRecord = { at: number; day: TokenCounter; week: TokenCounter; month: TokenCounter; all: TokenCounter }
 export interface DeletedTokenUsage {
   workspaceId: string | null
   all: TokenCounter
   day: TokenCounter & { start: string }
   week: TokenCounter & { start: string }
+  month?: TokenCounter & { start: string }
 }
 
 export interface AppState {
@@ -742,6 +749,7 @@ export interface AppState {
   workspaces: Workspace[]
   sessions: Session[]
   deletedTokenUsage?: DeletedTokenUsage[]
+  tokenResetHistory?: TokenResetRecord[]
   notifications: Notification[]
   agents: AgentInfo[]
   defaultAgent?: string
@@ -950,6 +958,7 @@ export type ServerEvent =
   | { t: 'execution.budget'; budget: ExecutionBudget }
   | { t: 'session'; session: Session }
   | { t: 'session.del'; id: string; deletedUsage?: DeletedTokenUsage }
+  | { t: 'tokens.reset'; history: TokenResetRecord[] }
   | { t: 'msg'; sessionId: string; msg: Message }
   | { t: 'notify'; n: Notification }
   | { t: 'workspaces'; workspaces: Workspace[] }

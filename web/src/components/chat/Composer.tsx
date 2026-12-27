@@ -15,7 +15,6 @@ import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeShort, useSettings } from '../../lib/agents'
 import { attachmentName, detachedRefs, displayRefs, isImagePath, numberImagesFirst, splitAttachments, withAttachments } from '../../lib/attachments'
 import { deliver, OutboxStorageError } from '../../lib/outbox'
-import { workerPlan } from '../../lib/workerName'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
@@ -91,21 +90,9 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const showStop = activeTeam || running && !hasDraft
   const compacting = isContextCompacting(session)
   const slash = text.trimStart().startsWith('/')
-  const conversation = useStore(st => {
-    const plan = workerPlan(session, st.sessions)
-    return !!plan?.nodes.some(n => n.sessionId === session.id && n.id === session.plan?.nodeId) &&
-      plan.nodes.every(n => n.state === 'accepted')
-  })
-  const savesPlanNote = useStore(st => {
-    if (conversation) return false
-    if (!session.plan) return false
-    const node = workerPlan(session, st.sessions)?.nodes.find(n => n.id === session.plan?.nodeId)
-    if (node && node.sessionId !== session.id) return false
-    return !!session.report || !!node && !['running', 'verifying'].includes(node.state)
-  })
-  const sendLabel = savesPlanNote ? 'Сохранить заметку' : !running ? 'Отправить' :
+  const sendLabel = !running ? 'Отправить' :
     compacting || slash || queueFollowups ? 'Поставить в очередь' : 'Передать уточнение при первой возможности'
-  const keyboardTip = savesPlanNote ? 'Enter · сохранить заметку' : compacting ? 'Enter · в очередь до конца сжатия' : `Enter · ${sendLabel.toLowerCase()}` +
+  const keyboardTip = compacting ? 'Enter · в очередь до конца сжатия' : `Enter · ${sendLabel.toLowerCase()}` +
     (running && !slash ? ` · Ctrl+Enter · ${queueFollowups ? 'уточнить сразу' : 'после ответа'}` : '')
   const stopPending = !!useActionJob(`stop:${session.id}`) || session.stopping
 
@@ -153,7 +140,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const queue = slashCommand || !!current && (isContextCompacting(current) || current.status === 'running' && queueFollowups !== alternate)
     try {
       void deliver(session.id, body, queue ? 'queue' : 'steer', force, false,
-        session.plan && clarification ? 'clarification' : conversation ? 'conversation' : undefined, reply)
+        session.plan ? clarification ? 'clarification' : 'conversation' : undefined, reply)
     } catch (error) {
       submitted.current = false
       if (!(error instanceof OutboxStorageError)) throw error
@@ -435,7 +422,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
           )}
           {hasDraft && session.plan && (
             <Select size="sm" className="delivery-menu" label="Назначение сообщения" display="" value="send" options={[
-                { value: 'send', label: savesPlanNote ? 'Сохранить заметку' : 'Сообщение исполнителю' },
+                { value: 'send', label: 'Сообщение исполнителю' },
                 { value: 'clarification', label: 'Отправить уточнение требований', hint: 'Координатор получит запрос на пересмотр плана.' },
               ]}
               compactHints disabled={slash || compacting}
@@ -443,7 +430,6 @@ export const Composer = memo(function Composer({ session, active, force = false,
           )}
         </div>
       </div>
-      {savesPlanNote && <div className="composer-policy muted">Справочное сообщение сохранится как заметка. Исполнитель не получит его.</div>}
       {modeError && <div className="composer-policy" role="alert">{modeError}</div>}
     </div>
     </>

@@ -356,8 +356,8 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
       if (force === true || cut === true || Object.keys(scope).length) fail(409, CLI_LIVE_TEXT);
       return deliverHere();
     }
-    if (session.plan) {
-      if (Object.keys(scope).length) fail(409, 'Сообщение узлу отправляется в текущий чат');
+    if (session.plan || session.parentId) {
+      if (Object.keys(scope).length) fail(409, 'Сообщение исполнителю отправляется в текущий чат');
       return deliverHere();
     }
     if (delivery.reply) return deliverHere();

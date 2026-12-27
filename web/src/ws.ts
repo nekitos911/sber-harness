@@ -110,7 +110,7 @@ export function connect() {
       wakeReceiptChecks()
       return
     }
-    if (duringSnapshot && ['task', 'task.del', 'session', 'session.del', 'notify', 'workspaces', 'tracker.sync', 'agent.models'].includes(ev.t)) {
+    if (duringSnapshot && ['task', 'task.del', 'session', 'session.del', 'tokens.reset', 'notify', 'workspaces', 'tracker.sync', 'agent.models'].includes(ev.t)) {
       if (duringSnapshot.length >= 4096) { ws.close(4102, 'state resync'); return }
       duringSnapshot.push(ev)
       return
@@ -179,6 +179,7 @@ async function refreshState(ws: WebSocket): Promise<number> {
         defaultProjectsDir: st.defaultProjectsDir,
         tasks: arr(st.tasks), sessions, workspaces, notifications: arr(st.notifications),
         deletedTokenUsage: arr(st.deletedTokenUsage),
+        tokenResetHistory: arr(st.tokenResetHistory),
         agents, agentMeta, defaultAgent: st.defaultAgent ?? null,
         shell: st.shell?.command ?? '', shellProfiles: st.shell?.profiles ?? [], integrations: st.integrations ?? { tasks: false, pr: false },
         demo: st.demo === true,
@@ -464,6 +465,10 @@ function apply(ev: Frame | UiAvailable) {
       wakeReceiptChecks(ev.session.id)
       break
     }
+    case 'tokens.reset':
+      setState(s => (ev.history[0]?.at ?? 0) > (s.tokenResetHistory?.[0]?.at ?? 0)
+        ? { tokenResetHistory: ev.history, deletedTokenUsage: [] } : {})
+      break
     case 'session.del':
       cancelHistoryRead(ev.id)
       reloadAfterDisconnect.delete(ev.id)

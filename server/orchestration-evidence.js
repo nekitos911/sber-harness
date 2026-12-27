@@ -249,6 +249,18 @@ function evaluateProbe(probe, message, cwd, expectedRejection = false) {
   return passed ? { state: 'passed', ...caution } : { state: 'failed', actual: typeof actual === 'string' ? redactHistory(actual).slice(0, 300) : actual };
 }
 
+function matchesProbeInput(probe, tool) {
+  const input = tool.input ?? {};
+  if (digest(canonical(input)) === probe.selector) return true;
+  // The native runner may append a display label after workflow_expect. Keep
+  // the original selector and log intact, including explicitly requested fields.
+  if (probe.tool !== 'run_shell_command' || tool.mcpCall || tool.mcpIdentityConflict ||
+      typeof input.description !== 'string' || typeof input.command !== 'string' || !input.command.trim() ||
+      Object.hasOwn(probe.input ?? {}, 'description')) return false;
+  const { description, ...execution } = input;
+  return digest(canonical(execution)) === probe.selector;
+}
+
 export function outcomeOfProbes(verification, actor, messages) {
   const cwd = verification.candidate?.cwd ?? actor.cwd;
   const checks = Object.values(verification.probes ?? {}).map((probe) => {
@@ -256,7 +268,7 @@ export function outcomeOfProbes(verification, actor, messages) {
     const matches = probe.actor === actor.id && probe.turn === (actor.turnCount ?? 0) && probe.lease && (!actor.mcpLease?.id || actor.mcpLease.id === probe.lease) && (!probe.after || offset >= 0) ? messages.slice(offset + 1).filter((message) =>
       message.kind === 'tool' && message.sessionId === actor.id && message.turn === probe.turn &&
       message.tool?.evidenceLease === probe.lease && message.at >= verification.at && ['running', 'ok', 'error'].includes(message.tool?.status) &&
-      message.tool.name === probe.tool && digest(canonical(message.tool.input ?? {})) === probe.selector) : [];
+      message.tool.name === probe.tool && matchesProbeInput(probe, message.tool)) : [];
     return { probe, matches };
   });
   const rejections = new Set();

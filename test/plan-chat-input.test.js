@@ -3,7 +3,123 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { startServer } from '../server/index.js';
-import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+import { makeRepo, reportGate, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+
+test('a human can talk to an accepted worker before its sibling finishes, and to the stopped sibling', async t => {
+  const tmp = tmpDir();
+  const repo = makeRepo(path.join(tmp, 'repo'));
+  const gate = reportGate(t);
+  const calls = path.join(tmp, 'calls.jsonl');
+  const h = await startTestServer({ workspaces: { repos: [repo] },
+    agents: { mock: { command: gate.command, env: { MOCK_AGENT_ARGV_FILE: calls } } } });
+  t.after(async () => { await h.close(); rmrf(tmp); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const call = (id, name, args) => h.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+  const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  const workspaceId = (await state()).workspaces.find(w => w.path === repo).id;
+  const nodes = ['read', 'wait'].map(id => ({ id, goal: id === 'read' ? '#await-local-report' : '#hang 30000',
+    access: 'read', workspaceId, acceptance: ['checked'] }));
+  const submitted = await call(owner.id, 'submit_plan', { nodes });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const child = async id => (await state()).sessions.find(s => s.plan?.nodeId === id);
+  const ready = id => waitFor(async () => { const s = await child(id); return s?.pid && s; });
+  const a = await ready('read');
+  const b = await ready('wait');
+  assert.equal((await call(a.id, 'whoami', {})).body.role, 'worker');
+  const status = async () => (await call(owner.id, 'plan_status', {})).body;
+  const pending = { text: '#say Из очереди', clientMessageId: 'queue-at-acceptance', deliveryMode: 'queue' };
+  const messages = '/api/sessions/' + a.id + '/messages';
+  assert.equal((await h.api('POST', messages, pending)).body.receipt.state, 'queued');
+  const report = { status: 'done', summary: 'OK', attemptId: a.plan.attemptId, criteria: ['checked'] };
+  assert.equal((await call(a.id, 'worker_done', report)).body.state, 'accepted');
+  gate.release();
+  await waitFor(async () => (await h.api('GET', '/api/sessions/' + a.id + '/delivery/' + pending.clientMessageId)).body.receipt.state === 'completed');
+  assert.ok((await h.api('GET', messages)).body.some(m => m.kind === 'assistant' && m.text.includes('Из очереди')));
+  const replay = await h.api('POST', messages, pending);
+  assert.equal(replay.body.receipt.state, 'completed');
+  assert.equal(replay.body.receipt.planDelivery, undefined);
+  const send = async (s, intent) => {
+    const url = '/api/sessions/' + s.id;
+    const body = { text: '#say Ответ для ' + s.id, clientMessageId: 'direct-' + s.id, intent };
+    const posted = await h.api('POST', url + '/messages', body);
+    assert.equal(posted.status, 200, JSON.stringify(posted.body));
+    assert.equal(posted.body.receipt.planDelivery, undefined);
+    await waitFor(async () => (await h.api('GET', url + '/delivery/' + body.clientMessageId)).body.receipt.state === 'completed');
+    assert.equal((await h.api('POST', url + '/messages', body)).body.receipt.id, posted.body.receipt.id);
+    const rows = (await h.api('GET', url + '/messages')).body;
+    assert.equal(rows.filter(m => m.text === body.text && m.from === 'user').length, 1);
+    assert.ok(rows.some(m => m.kind === 'assistant' && m.turn > s.turnCount && m.text.includes('Ответ для ' + s.id)));
+    const [run] = fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse)
+      .filter(row => row.env.HARNESS_SESSION_ID === s.id && row.argv.some(arg => arg.includes(body.text)));
+    assert.equal(run.argv[run.argv.indexOf('--approval-mode') + 1], 'plan');
+    assert.doesNotMatch(run.argv[run.argv.indexOf('-p') + 1], /План принят|#await-local-report|#hang 30000/);
+    assert.equal((await call(s.id, 'worker_done', { ...report, attemptId: s.plan.attemptId })).status, 403);
+  };
+  const accepted = await child('read');
+  await send(accepted);
+  assert.deepEqual((await child('read')).report, accepted.report);
+  assert.deepEqual((await status()).nodes.map(n => n.state), ['accepted', 'running']);
+  assert.equal((await call(a.id, 'send_message', { to: b.id, body: 'old assignment' })).status, 403);
+  assert.equal((await h.api('POST', '/api/sessions/' + b.id + '/stop', {})).status, 200);
+  await waitFor(async () => (await status()).nodes[1].state === 'cancelled');
+  await send(b, 'conversation');
+  const after = await status();
+  assert.deepEqual(after.nodes.map(n => n.state), ['accepted', 'cancelled']);
+  assert.equal(after.revision, submitted.body.revision);
+});
+
+test('team stop retires queued conversation mail, but a fresh message after restart gets its own reply', async t => {
+  const tmp = tmpDir();
+  const repo = makeRepo(path.join(tmp, 'repo'));
+  const config = { defaultAgent: 'mock', workspaces: { repos: [repo] }, recovery: { autoResume: true },
+    history: { adopt: false }, mcpServersFrom: null, agents: { mock: { modelsDiscovery: null } } };
+  const h = await startTestServer(config);
+  let reopened;
+  t.after(async () => { await reopened?.close(); await h.close(); rmrf(tmp); });
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: repo });
+  const workspaceId = (await state()).workspaces.find(w => w.path === repo).id;
+  const submitted = await h.api('POST', '/api/agent/submit_plan', { nodes: [
+    { id: 'check', goal: '#hang 30000', access: 'read', workspaceId, acceptance: ['checked'] },
+  ] }, { 'x-harness-session': owner.id });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const child = async () => (await state()).sessions.find(s => s.parentId === owner.id && s.plan);
+  const worker = await waitFor(async () => { const s = await child(); return s?.externalSessionId && s.pid && s; });
+  const url = '/api/sessions/' + worker.id;
+  const pending = { text: '#say Старый запрос', clientMessageId: 'before-stop', intent: 'conversation', deliveryMode: 'queue' };
+  const queued = await h.api('POST', url + '/messages', pending);
+  assert.equal(queued.body.receipt.state, 'queued');
+  const stopTeam = revision => h.api('POST', '/api/sessions/' + owner.id + '/stop-team', { planId: submitted.body.id, revision });
+  assert.equal((await stopTeam(submitted.body.revision + 1)).status, 409);
+  assert.equal((await h.api('GET', url + '/delivery/before-stop')).body.receipt.state, 'queued');
+  const stop = await stopTeam(submitted.body.revision);
+  assert.equal(stop.status, 200, JSON.stringify(stop.body));
+  await waitFor(async () => { const s = await child(); return s.status === 'stopped' && !s.stopping; });
+  await h.srv.close();
+  reopened = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides: config });
+  const request = async (path, body) => {
+    const r = await fetch(reopened.url + path, { method: body ? 'POST' : 'GET', headers: {
+      'x-harness-token': reopened.token, 'content-type': 'application/json',
+    }, body: body && JSON.stringify(body) });
+    const value = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(value));
+    return value;
+  };
+  const replay = await request(url + '/messages', pending);
+  assert.equal(replay.receipt.id, queued.body.receipt.id);
+  assert.equal(replay.receipt.state, 'not_received');
+  const restored = (await request('/api/state')).sessions.find(s => s.id === worker.id);
+  assert.deepEqual([restored.status, restored.queued, restored.turnCount], ['stopped', 0, worker.turnCount]);
+  await request(url + '/messages', { text: '#say Новый ответ', clientMessageId: 'after-stop' });
+  await waitFor(async () => (await request(url + '/delivery/after-stop')).receipt.state === 'completed');
+  const rows = await request(url + '/messages');
+  assert.deepEqual(rows.filter(m => m.text === pending.text).map(m => m.deliveryState), ['not_received']);
+  assert.ok(!rows.some(m => m.kind === 'assistant' && m.text.includes('Старый запрос')));
+  assert.ok(rows.some(m => m.kind === 'assistant' && m.turn === worker.turnCount + 1 && m.text.includes('Новый ответ')));
+  const { sessions } = await request('/api/state');
+  assert.equal(sessions.find(s => s.id === worker.id).externalSessionId, worker.externalSessionId);
+  assert.equal(sessions.find(s => s.id === owner.id).orchestrationPlan.nodes[0].state, 'cancelled');
+});
 
 test('a standalone plan chat receives user input and records accepted notes without restarting', async (t) => {
   const tmp = tmpDir();
@@ -29,7 +145,7 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.equal(queued.status, 200, JSON.stringify(queued.body));
   assert.equal(queued.body.receipt.state, 'queued');
   assert.equal((await chat(worker.id)).plan.attemptId, worker.plan.attemptId);
-  const priority = await post({ text: 'Уточни статус чтения', clientMessageId: 'running-worker-steer', deliveryMode: 'steer' });
+  const priority = await post({ text: 'Уточни статус чтения', clientMessageId: 'running-worker-steer', deliveryMode: 'steer', intent: 'conversation' });
   assert.equal(priority.status, 200);
   const cut = await h.api('POST', '/api/sessions/' + worker.id + '/queue/send', {
     interrupt: true, targetId: priority.body.receipt.id, expectedTurn: worker.turnCount,
@@ -41,7 +157,7 @@ test('a standalone plan chat receives user input and records accepted notes with
   });
   assert.ok(updated.some((message) => message.text === 'Уточни статус чтения' && message.turn > worker.turnCount));
   const pendingAt = Date.now();
-  const pending = { text: 'Queued immediately before acceptance', clientMessageId: 'queue-before-acceptance', deliveryMode: 'queue' };
+  const pending = { text: 'Queued immediately before acceptance', clientMessageId: 'queue-before-acceptance', deliveryMode: 'queue', intent: 'info' };
   assert.equal((await post(pending)).body.receipt.state, 'queued');
   const mail = await call(owner.id, 'send_message', { to: worker.id, subtype: 'info',
     body: 'Review final files', expected_turn: (await chat(worker.id)).turnCount, plan_revision: 1 });
@@ -61,12 +177,13 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.equal(preserved.coordinatorSessionId, owner.id);
   assert.equal((await receipt(pending.clientMessageId)).body.receipt.state, 'not_received');
   assert.equal((await chat(worker.id)).turnCount, accepted.turnCount);
-  const note = { text: 'Thanks for the evidence', clientMessageId: 'accepted-worker-info' };
+  const note = { text: 'Thanks for the evidence', clientMessageId: 'accepted-worker-info', intent: 'info' };
   const stored = await post(note);
   assert.equal(stored.status, 200);
   assert.equal(stored.body.receipt.state, 'completed');
   assert.equal(stored.body.receipt.planDelivery, 'note');
   assert.equal((await post(note)).body.receipt.id, stored.body.receipt.id);
+  assert.equal((await post({ ...note, intent: undefined })).body.receipt.id, stored.body.receipt.id);
   assert.equal((await chat(worker.id)).turnCount, accepted.turnCount);
   assert.equal((await history(worker.id)).filter((message) => message.text === note.text).length, 1);
   assert.equal((await post({ ...note, intent: 'clarification' })).status, 409);
@@ -81,6 +198,11 @@ test('a standalone plan chat receives user input and records accepted notes with
   await waitFor(async () => (await receipt(follow.clientMessageId)).body.receipt?.state === 'completed');
   assert.equal((await post(follow)).status, 200);
   assert.equal((await chat(worker.id)).turnCount, accepted.turnCount + 1);
+  const context = await waitFor(async () => {
+    const { entries } = (await call(worker.id, 'read_chat_history', {})).body;
+    return entries.some(m => m.text === follow.text) && entries;
+  });
+  assert.ok(!context.some(m => m.text === note.text || m.text === pending.text));
   assert.equal((await call(owner.id, 'plan_status', {})).body.nodes[0].state, 'accepted');
   const later = await call(owner.id, 'send_message', { to: worker.id, subtype: 'info', body: 'One more detail' });
   assert.equal(later.status, 200, JSON.stringify(later.body));
@@ -89,7 +211,7 @@ test('a standalone plan chat receives user input and records accepted notes with
   const rename = fs.renameSync;
   const dbPath = path.join(h.dataDir, 'db.json');
   const transcript = path.join(h.dataDir, 'transcripts', worker.id + '.json');
-  const lateNote = { text: 'Note awaiting transcript storage', clientMessageId: 'late-note-storage' };
+  const lateNote = { text: 'Note awaiting transcript storage', clientMessageId: 'late-note-storage', intent: 'info' };
   fs.renameSync = (from, to) => {
     if (to === transcript) throw Object.assign(new Error('simulated unavailable transcript'), { code: 'EPERM' });
     return rename(from, to);
@@ -157,6 +279,13 @@ test('a standalone plan chat receives user input and records accepted notes with
   assert.deepEqual((await request('POST', oldChat, revised)).receipt, changed.body.receipt);
   assert.equal((await response('POST', oldChat, { ...revised, text: 'Different content' })).status, 409);
   assert.equal((await response('POST', oldChat, { ...revised, clientMessageId: 'old-attempt-new-message' })).status, 409);
+  const direct = { text: '#say Ответ из старого чата', clientMessageId: 'direct-old-attempt' };
+  const sent = await response('POST', oldChat, direct);
+  assert.equal(sent.status, 200, await sent.text());
+  await waitFor(async () => (await request('GET', oldChat)).some(m => m.kind === 'assistant' && m.text.includes('Ответ из старого чата')));
+  const current = await request('POST', '/api/agent/plan_status', {}, { 'x-harness-session': owner.id });
+  assert.notEqual(current.nodes[0].sessionId, worker.id);
+  assert.equal(current.nodes[0].state, 'running');
   assert.equal((await restored()).filter((message) => message.text.includes(revised.text)).length, 1);
 });
 
@@ -255,6 +384,56 @@ test('cancellation preserves an active clarification already accepted for the co
   const done = await call(worker.id, 'worker_done', { status: 'done', summary: 'Read evidence',
     attemptId: worker.plan.attemptId, criteria: ['read evidence'] });
   assert.equal(done.status, 409);
+});
+
+test('after restart a retired plan, helper and ordinary reviewer answer only in their own chats', async t => {
+  const tmp = tmpDir();
+  const cwd = makeRepo(path.join(tmp, 'project'));
+  const workspaceId = 'w_test';
+  const row = { kind: 'chat', agent: 'mock', launcherId: 'mock', status: 'done', cwd, workspaceId, queue: [],
+    turnCount: 1, lastActivityAt: Date.now(), createdAt: Date.now(), parentId: 's_parent', role: 'worker',
+    report: { status: 'done', turn: 1, summary: 'old result' } };
+  const node = { id: 'read', sessionId: 's_old', attemptId: 'old', attemptRevision: 1, access: 'read', workspaceId, state: 'failed' };
+  const plan = { planId: 'prior', nodeId: node.id, attemptId: node.attemptId, revision: 1, access: 'read' };
+  const closedTeamPlans = { prior: { plan: { id: 'prior', revision: 1, owner: 's_parent', settledAt: Date.now(),
+    nodes: [node, { ...node, id: 'unsafe', sessionId: 's_unsafe', attemptId: 'unsafe', unknown: true }] } } };
+  const file = path.join(tmp, 'db.json');
+  fs.writeFileSync(file, JSON.stringify({ closedTeamPlans, workspaces: [{ id: workspaceId, path: cwd, isGit: true }], sessions: [
+    { ...row, id: 's_parent', role: 'solo', parentId: null, report: null },
+    { ...row, id: 's_old', plan, status: 'stopped' },
+    { ...row, id: 's_helper', ephemeral: true },
+    { ...row, id: 's_reviewer', role: 'reviewer', parentId: 's_old', readOnly: true },
+    { ...row, id: 's_unsafe', plan: { ...plan, nodeId: 'unsafe', attemptId: 'unsafe' } },
+    { ...row, id: 's_foreign', plan },
+    { ...row, id: 's_missing', plan: { ...plan, planId: 'missing' } },
+    { ...row, id: 's_archived', archived: true },
+    { ...row, id: 's_cli', origin: 'cli', externalSessionId: 'external' },
+  ].map(s => ({ ...s, settingsPath: path.join(tmp, 'runs', s.id, 'settings.json') })) }));
+  const srv = await startServer({ port: 0, dataDir: tmp, configOverrides: {
+    defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, workspaces: { repos: [cwd] },
+    agents: { mock: { modelsDiscovery: null, env: { MOCK_AGENT_STATE_DIR: tmp } } },
+  } });
+  t.after(async () => { await srv.close(); rmrf(tmp); });
+  const api = (path, body, id) => fetch(srv.url + '/api/' + path, { method: body ? 'POST' : 'GET', headers: {
+    'x-harness-token': srv.token, 'content-type': 'application/json', ...(id && { 'x-harness-session': id }),
+  }, body: body && JSON.stringify(body) });
+  const post = id => api('sessions/' + id + '/messages', { text: '#say Ответ для ' + id, clientMessageId: 'msg-' + id });
+  for (const id of ['s_old', 's_helper', 's_reviewer']) {
+    const sent = await post(id);
+    assert.equal(sent.status, 200, await sent.text());
+    await waitFor(async () => (await (await api('sessions/' + id + '/messages')).json()).some(m =>
+      m.kind === 'assistant' && m.turn === 2 && m.text.includes('Ответ для ' + id)), { what: 'reply in ' + id });
+    assert.equal((await (await api('agent/whoami', {}, id)).json()).role, 'solo');
+    assert.equal((await api('agent/worker_done', { status: 'done', summary: 'replacement' }, id)).status, 403);
+  }
+  for (const id of ['s_unsafe', 's_foreign', 's_missing', 's_archived']) assert.equal((await post(id)).status, 409, id);
+  assert.equal((await (await post('s_cli')).json()).wait, 'cli_ownership');
+  const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(snapshot.closedTeamPlans, closedTeamPlans);
+  for (const s of snapshot.sessions) {
+    if (s.parentId) assert.deepEqual(s.report, row.report);
+    assert.equal(s.turnCount, ['s_old', 's_helper', 's_reviewer'].includes(s.id) ? 2 : 1, s.id);
+  }
 });
 
 test('virtual and independent review chats cannot receive input or have their queues restarted', async (t) => {

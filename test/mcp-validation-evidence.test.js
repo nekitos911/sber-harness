@@ -118,6 +118,34 @@ test('a command probe requires a completed result in the candidate directory for
   }
 });
 
+test('a native shell description is presentation only, while arguments, outcome and attempt stay bound', () => {
+  const cwd = process.cwd();
+  const input = { command: 'node check.cjs', directory: cwd };
+  const name = 'run_shell_command';
+  const registration = { requirementId: 'task:1', tool: name, input,
+    expect: { path: ['$text'], op: 'contains', value: 'sum=42' } };
+  const probe = makeEvidenceProbe(registration, 'key', actor, [], cwd);
+  const output = { type: 'shell_result', version: 1, outcome: 'completed', exitCode: 0,
+    truncated: false, output: 'sum=42', directory: cwd };
+  const invoke = (extra = {}, fields = {}, observation = output, snapshot = probe) => {
+    const row = message('actual', observation, { ...input, description: 'Проверка суммы', ...extra });
+    Object.assign(row.tool, { name, ...fields });
+    return outcomeOfProbes({ at: 1, candidate: { cwd }, probes: [snapshot] }, actor, [row])[0];
+  };
+  assert.equal(invoke().state, 'passed');
+  assert.equal(invoke().observation, 'actual');
+  assert.equal(invoke({ description: 'sum=42' }, {}, { ...output, output: 'sum=7' }).state, 'failed');
+  for (const extra of [{ command: 'node other.cjs' }, { directory: cwd + '/other' }, { description: {} },
+    { timeout: 1 }, { env: {} }, { is_background: true }]) assert.equal(invoke(extra).state, 'unknown');
+  for (const extra of [{ unconfirmed: true }, { evidenceLease: 'different' }, { mcpCall: 'mcp__other__run_shell_command' },
+    { mcpIdentityConflict: true }, { outputTruncated: true }, { name: 'other' }]) assert.equal(invoke({}, extra).state, 'unknown');
+  for (const observation of [null, { ...output, directory: cwd + '/other' }, { ...output, truncated: true }]) {
+    assert.equal(invoke({}, {}, observation).state, 'unknown');
+  }
+  const custom = makeEvidenceProbe({ ...registration, tool: 'custom' }, 'key', actor, [], cwd);
+  assert.equal(invoke({}, { name: 'custom' }, output, custom).state, 'unknown');
+});
+
 test('procedure metadata stays supporting across command aliases and provider execution events', () => {
   const cwd = process.cwd();
   for (const name of ['bash', 'execute', 'run_command', 'custom_runner']) {

@@ -2,6 +2,7 @@ import { samePath, insidePath } from './workspace-paths.js';
 import { createWorktreeCleanup, gitFacts, unchangedOrphan, verifyWorktreeOwner } from './worktree-cleanup.js';
 import { createWorktreeRetention } from './worktree-retention.js';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { spawn as spawnProcess } from 'node:child_process';
 import { expandHome } from './config.js';
@@ -37,11 +38,13 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   // sessions working in the worktree `root`, also from a subfolder of it (a known worktreePath is exact)
   const sessionsIn = (root) => db.sessions.filter((s) => !s.virtual && (s.worktreePath ? samePath(s.worktreePath, root) : insidePath(root, s.cwd)));
 
+  const taskHasTree = (t, ws, wt) => t.worktrees?.some(row => row.workspaceId === ws.id && samePath(row.path, wt.path));
+  const taskHasBranch = (t, ws, wt) => wt.branch && t.workspaceId === ws.id && t.branch === wt.branch &&
+    !t.unconfirmedWorktrees?.some(row => samePath(row.path, wt.path));
   function taskOf(ws, wt, placed) {
-    return db.tasks.find(t => t.worktrees?.some(row => row.workspaceId === ws.id && samePath(row.path, wt.path)))
+    return db.tasks.find(t => taskHasTree(t, ws, wt))
       || (placed ?? sessionsIn(wt.path)).map((s) => s.taskId && tasks.find(s.taskId)).find(Boolean)
-      || db.tasks.find(t => wt.branch && t.workspaceId === ws.id && t.branch === wt.branch &&
-        !t.unconfirmedWorktrees?.some(row => samePath(row.path, wt.path))) || null;
+      || db.tasks.find(t => taskHasBranch(t, ws, wt)) || null;
   }
 
   function treeSessions(list) {
@@ -393,21 +396,48 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   });
 
   const isPrimary = p => db.workspaces.some(w => insidePath(p, w.path) || insidePath(physicalPath(p), physicalPath(w.path)));
-  function activity(p, ws, wt) {
+  function activity(p, ws, wt, manual) {
     const actual = physicalPath(p);
     const live = new Set(sessions.activeRuntimeSessions());
-    const uses = db.sessions.filter(s => [s.worktreePath, s.cwd, ...(s.includeDirs || [])].some(dir =>
-      dir && (insidePath(p, dir) || insidePath(actual, physicalPath(dir)))));
-    const active = s => live.has(s.id) || s.status === 'running' || s.turnClosing || s.warm || sessions.cliLive(s.id) ||
+    const touches = dir => dir && (insidePath(p, dir) || insidePath(actual, physicalPath(dir)));
+    const uses = db.sessions.filter(s => [s.worktreePath, s.cwd, ...(s.includeDirs || [])].some(touches));
+    const active = s => live.has(s.id) || s.status === 'running' || s.turnClosing || s.warm ||
       s.stopping || s.workerLiveness?.state === 'unverifiable' && s.pid ||
       (s.kind === 'terminal' && (!!s.pid || !['exited', 'stopped'].includes(s.status)));
-    return [
+    const external = uses.filter(s => !active(s) && sessions.cliLive(s.id));
+    // The list shows one task, but any active task sharing the tree must block removal.
+    const taskIds = new Set(uses.map(s => s.taskId).filter(Boolean));
+    const sessionIds = new Set(uses.map(s => s.id).filter(Boolean));
+    const busyTask = db.tasks.some(t => ['in_progress', 'review'].includes(t.status) &&
+      (taskIds.has(t.id) || sessionIds.has(t.assigneeSessionId) || taskHasTree(t, ws, wt) || taskHasBranch(t, ws, wt) ||
+        t.ports?.some(port => touches(port.path ?? port.cwd))));
+    const reasons = [
       uses.some(active) && 'Работает агент, терминал или фоновый процесс',
+      external.some(s => s.pid || s.queued || s.queue?.length || s.waitingFor || s.awaitedBy || s.interrupted ||
+        s.startRetryAt || s.revive?.due || s.openQuestionCount || s.pendingQuestion || s.acpRecovery ||
+        s.bgShells?.length || s.shellWakes?.length || db.writeClaims?.[s.id] || sessions.executionQueued?.(s.id) ||
+        !['idle', 'done', 'exited', 'stopped', 'error', 'failed'].includes(s.status)) &&
+        'Внешняя сессия CLI занята или ждёт завершения работы',
       uses.some(s => !s.archived && (s.waitingFor || s.awaitedBy || s.interrupted || s.startRetryAt || s.revive?.due || s.queue?.length)) &&
         'Есть ожидание, незавершённый ход или сообщения в очереди',
+      uses.some(s => s.archived && s.queue?.length && !sessions.cliLive(s.id)) &&
+        'В архивном чате остались неотправленные сообщения. Верните чат из архива и разберите очередь.',
       uses.some(s => s.pinnedAt) && 'В дереве есть закреплённый чат',
-      ['in_progress', 'review'].includes(taskOf(ws, wt)?.status) && 'Рабочее дерево используется активной задачей',
+      busyTask && 'Рабочее дерево используется активной задачей',
     ].filter(Boolean);
+    if (!external.length || reasons.length) return reasons;
+    // Unknown ownership is never an automatic cleanup candidate. A manual confirmation
+    // is valid only for this checkout and the same set of unchanged CLI recordings.
+    if (!manual || manual.orphan) return ['Подключена история внешнего CLI'];
+    const rows = external.map(s => [s.id, s.externalSessionId, s.status, s.archived, s.cliRecordStamp,
+      s.cliRecordCount, s.cliRecordAt, s.cliReleasedAt, s.lastActivityAt, s.turnCount]);
+    const version = createHash('sha256').update(JSON.stringify([ws.id, actual, wt.branch, wt.head, rows])).digest('hex');
+    if (manual.closedCliVersion !== version) {
+      throw Object.assign(new Error('Убедитесь, что все внешние сеансы CLI в этом дереве закрыты.'), {
+        status: 409, details: { cliHistory: { count: external.length, version } },
+      });
+    }
+    return [];
   }
   function reportCleanup(dir, reasons, failed) {
     const meta = orch.worktreeMeta(dir);
@@ -496,7 +526,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
   route('POST', '/api/worktrees/cleanup/apply', ({ body }) => cleanup.apply(check(body, { id: 'string' }).id));
   route('DELETE', '/api/workspaces/:id/worktrees', async ({ params, body }) => {
     const ws = getWs(params.id);
-    check(body, { path: 'string', force: 'boolean?', deleteBranch: 'string?', orphan: 'boolean?' });
+    check(body, { path: 'string', force: 'boolean?', deleteBranch: 'string?', orphan: 'boolean?', closedCliVersion: 'string?' });
     return cleanup.exclusive(body.path, () => removeTree(ws, body));
   });
 
@@ -504,7 +534,7 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     function protect(wt) {
       if (isPrimary(wt.path) || wt.locked || orch.worktreeMeta(wt.path)?.pinned)
         fail(409, 'Дерево закреплено, заблокировано или содержит проект');
-      const reasons = activity(wt.path, ws, wt);
+      const reasons = activity(wt.path, ws, wt, body);
       if (reasons.length) fail(409, reasons.join('. '));
     }
     if (body.orphan) {

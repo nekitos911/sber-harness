@@ -31,7 +31,7 @@
 .ag-item { border-top: 1px solid var(--rule-soft); }
 .ag-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) clamp(144px, 20cqi, 248px) 88px 158px;
+  grid-template-columns: auto minmax(0, 1fr) clamp(144px, 20cqi, 248px) minmax(88px, max-content) minmax(158px, max-content);
   gap: 8px 14px;
   align-items: center;
   min-height: 56px;

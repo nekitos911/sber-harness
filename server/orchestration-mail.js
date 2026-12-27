@@ -1,5 +1,6 @@
 import { samePath } from './workspace-paths.js';
 import { teamRole } from './orchestration-plan.js';
+import { matchesPlanAttempt } from './plan-chat.js';
 import { redactHistory } from './acp-recovery.js';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -141,9 +142,7 @@ export function createAgentMail({
       return plan?.owner === session.id ? { plan, node: null } : null;
     }
     const entry = scheduler.get(session.plan.planId, session.plan.nodeId);
-    if (!entry || entry.plan.owner !== session.parentId || entry.node.sessionId !== session.id || entry.node.agent && entry.node.agent !== session.agent ||
-        entry.node.attemptId !== session.plan.attemptId || entry.node.attemptRevision !== session.plan.revision ||
-        entry.node.workspaceId !== session.workspaceId || (entry.node.taskId && entry.node.taskId !== session.taskId)) return null;
+    if (!entry || entry.plan.owner !== session.parentId || !matchesPlanAttempt(session, entry.node)) return null;
     return entry;
   }
 
@@ -152,7 +151,8 @@ export function createAgentMail({
 
   function canConverse(session, membership, manual = false) {
     return !(manual ? unavailableChat(session) : mailClosed(session)) && !session.interrupted && !session.acpRecovery &&
-      !session.startBlocked && !session.independentReview && !session.workflowVerifier && acceptedPlan(membership);
+      !session.startBlocked && !session.independentReview && !session.workflowVerifier &&
+      (manual ? !session.reconciliation && session.workerLiveness?.state !== 'unverifiable' : acceptedPlan(membership));
   }
 
   function canReceiveMessage(session, membership) {
@@ -165,11 +165,16 @@ export function createAgentMail({
   }
 
   function deliverConversation(session, membership, deliver, { manual = false } = {}) {
-    if (!canConverse(session, membership, manual)) fail(409, 'Для продолжения нужен завершённый план и действующий чат исполнителя');
+    if (!canConverse(session, membership, manual)) fail(409, 'Чат исполнителя недоступен. Проверьте состояние попытки');
     if (conversationOpen(session, membership)) return deliver();
     sessions.closePlanReplies(session);
     // After the result, startTurn holds new mail until the previous process exits.
-    if (session.queue.length || sessions.isRunning(session.id) && !session.turnClosing) fail(409, 'Дождитесь завершения предыдущего хода');
+    if (session.queue.some(item => !item.planConversation) || !manual && sessions.isRunning(session.id) && !session.turnClosing) {
+      fail(409, 'Дождитесь завершения предыдущего хода');
+    }
+    // Only the original, fully accepted team may exchange mail. A human
+    // can still address a historical chat without opening that channel.
+    if (manual && !acceptedPlan(membership)) return deliver();
     const previous = session.planConversation;
     try {
       session.planConversation = { revision: membership.plan.revision, attemptId: membership.node.attemptId,

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addTokenUsage, retainDeletedUsage, turnTokenUsage } from '../server/token-usage.js';
+import { addTokenUsage, retainDeletedUsage, settleTokenUsage, tokenSnapshot, turnActivity, turnTokenUsage } from '../server/token-usage.js';
 import { createSessions } from '../server/sessions.js';
 import { createStore } from '../server/store.js';
-import { tmpDir, rmrf } from './helpers.js';
+import { tmpDir, rmrf, startTestServer, waitFor } from './helpers.js';
 
 test('deletion preserves only settled usage per project, day, Monday-based week and lifetime', () => {
   const db = {};
@@ -138,9 +138,85 @@ test('daily token deltas survive restart and midnight without attributing old co
   assert.equal(next.tokenTrackingSince, start);
   assert.deepEqual([next.tokensIn, next.tokensOut], [1019, 106]);
   addTokenUsage(next, { tokensIn: 7 }, new Date(2027, 0, 7).getTime());
-  assert.deepEqual(Object.keys(next.tokenDays), ['2027-01-01', '2027-01-07']);
+  assert.deepEqual(Object.keys(next.tokenDays), ['2026-12-31', '2027-01-01', '2027-01-07']);
   assert.deepEqual([next.tokensIn, next.tokensOut], [1026, 106]);
   addTokenUsage(next, { tokensIn: NaN, tokensOut: -1 }, new Date(2027, 0, 8).getTime());
   assert.equal(next.tokenDays['2027-01-08'], undefined);
   assert.deepEqual([next.tokensIn, next.tokensOut], [1026, 106]);
+  addTokenUsage(next, { tokensIn: 4 }, new Date(2027, 0, 31).getTime());
+  assert.deepEqual(Object.keys(next.tokenDays), ['2027-01-01', '2027-01-07', '2027-01-31']);
+});
+
+test('calendar totals, deleted chats, reset epochs and visible activity remain distinct', () => {
+  const last = new Date(2026, 11, 31, 23).getTime();
+  const first = new Date(2027, 0, 1, 1).getTime();
+  const s = { kind: 'chat', tokensIn: 0, tokensOut: 0, createdAt: last, tokenTrackingSince: last };
+  const db = { sessions: [s] };
+  const activity = turnActivity([
+    { turn: 1, kind: 'user', text: 'old' },
+    { turn: 2, kind: 'user', text: 'text' },
+    { turn: 2, kind: 'tool', tool: { name: 'read_file', input: { path: '/sample/SKILL.md' }, output: 'private' } },
+    { turn: 2, kind: 'tool', tool: { name: 'mcp__test__list', output: 'private' } },
+    { turn: 2, kind: 'tool', tool: { name: 'read_file', output: 'private' } },
+    { turn: 2, kind: 'assistant', text: 'private' },
+  ], 2, 20);
+  assert.equal(activity.text.chars, 4);
+  assert.equal(activity.instructions.chars, 16);
+  assert.equal(activity.skills.count, 1);
+  assert.equal(activity.mcp.chars, 7);
+  assert.equal(activity.files.count, 1);
+  assert.doesNotMatch(JSON.stringify(activity), /private|SKILL/);
+  settleTokenUsage(db, s, { tokensIn: 12, tokensOut: 8 }, activity, last);
+  settleTokenUsage(db, s, { tokensIn: 15, tokensOut: 3, cacheRead: 7 }, activity, first);
+  const snapshot = tokenSnapshot(db, first);
+  assert.equal(snapshot.all.input, 27);
+  assert.equal(snapshot.month.input, 15);
+  assert.equal(snapshot.week.input, 27);
+  assert.equal(snapshot.day.cacheRead, 7);
+  assert.equal(snapshot.all.activity.skills.count, 2);
+  db.tokenResetHistory = [snapshot];
+  assert.equal(tokenSnapshot(db, first).all.input, 0);
+  settleTokenUsage(db, s, { tokensIn: 6, tokensOut: 2 }, activity, first + 1);
+  assert.equal(s.tokensIn, 33);
+  const after = tokenSnapshot(db, first + 2);
+  assert.equal(after.all.input, 6);
+  assert.equal(after.month.activity.skills.count, 1);
+  retainDeletedUsage(db, s, first + 2);
+  db.sessions = [];
+  assert.deepEqual(tokenSnapshot(db, first + 2), after);
+  db.tokenResetHistory.unshift(after);
+  db.deletedTokenUsage = [];
+  assert.equal(retainDeletedUsage(db, s), undefined);
+  assert.equal(tokenSnapshot(db).all.input, 0);
+  assert.equal(snapshot.all.input, 27);
+});
+
+test('reset needs explicit current confirmation and does not erase the transcript or rebook deleted usage', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const state = async () => (await h.api('GET', '/api/state')).body;
+  const reset = (expectedResetAt = 0, confirm = true) => h.api('POST', '/api/token-usage/reset', { confirm, expectedResetAt });
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', prompt: '#usage' })).body;
+  const route = '/api/sessions/' + id;
+  const idle = turn => waitFor(async () => (await state()).sessions.find(s => s.id === id && s.turnCount === turn && s.status === 'idle'));
+  const one = await idle(1);
+  assert.equal((await reset(0, false)).status, 400);
+  const result = await reset();
+  assert.equal(result.status, 200);
+  const [row] = result.body.history;
+  for (const period of ['day', 'week', 'month', 'all']) assert.equal(row[period].input, one.tokensIn);
+  assert.equal((await reset()).status, 409);
+  assert.equal((await reset(row.at)).status, 409);
+  assert.ok((await h.api('GET', route + '/messages')).body.some(m => m.kind === 'user'));
+  await h.api('POST', route + '/messages', { text: 'again' });
+  const two = await idle(2);
+  assert.equal(two.tokenMeter.since, row.at);
+  assert.equal(two.tokenMeter.tokensIn, two.tokensIn - one.tokensIn);
+  assert.equal((await h.api('DELETE', route)).status, 200);
+  assert.equal((await state()).deletedTokenUsage[0].all.input, two.tokenMeter.tokensIn);
+  assert.equal((await reset(row.at)).status, 200);
+  const end = await state();
+  assert.equal(end.tokenResetHistory.length, 2);
+  assert.equal(end.tokenResetHistory[0].all.input, two.tokenMeter.tokensIn);
+  assert.deepEqual(end.deletedTokenUsage, []);
 });

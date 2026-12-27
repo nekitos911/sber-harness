@@ -1,6 +1,13 @@
 import { deliveryKey } from './delivery.js';
 import { fail } from './orchestration-common.js';
 
+export function matchesPlanAttempt(worker, node) {
+  const { nodeId, revision, attemptId } = worker.plan;
+  return node.id === nodeId && node.sessionId === worker.id && node.attemptId === attemptId &&
+    node.attemptRevision === revision && node.workspaceId === worker.workspaceId &&
+    (!node.agent || node.agent === worker.agent) && (!node.taskId || node.taskId === worker.taskId);
+}
+
 export function planDeliveryFields(receipt) {
   return {
     ...(receipt?.planDelivery && { planDelivery: receipt.planDelivery }),
@@ -26,9 +33,10 @@ export function createPlanInbox({ store, bus, newId, runtime, emit, hooks, deliv
   function preserveUnreadPlanInputs(s) {
     // Frozen attempts cannot consume ordinary agent mail either. Answers and
     // reports have separate delivery protocols and must not be reclassified.
-    const inputs = s.queue.filter(item => item.from === 'user' ? item.planUserInput :
+    const inputs = s.queue.filter(item => item.from === 'user' ? item.planUserInput && !item.planConversation :
       item.agentMessage?.kind === 'message' && item.agentMessage.senderSessionId === item.from &&
-      !item.answerTo && !item.report && !item.recorded && !item.questionWake);
+      !item.answerTo && !item.report && !item.questionWake &&
+      (!item.recorded || item.clientMessageId && deliveryRecords(s.id)[deliveryKey(item.clientMessageId)]?.state === 'queued'));
     if (!inputs.length) return;
     const records = deliveryRecords(s.id);
     const coordinatorSessionId = db.orchestrationPlans?.[s.plan.planId]?.owner ?? s.parentId;
@@ -62,8 +70,13 @@ export function createPlanInbox({ store, bus, newId, runtime, emit, hooks, deliv
     emit(s);
   }
 
-  function closePlanReplies(s) {
-    if (!s.plan || !s.queue?.length || !hooks.frozenPlanAttempt?.(s)) return;
+  function closePlanReplies(s, { teamStop = false } = {}) {
+    if (!s.plan || !s.queue?.length || (!teamStop && !hooks.frozenPlanAttempt?.(s))) return;
+    // Only the mail already queued at Stop loses its right to start a new
+    // conversation. Keep that decision on the item even if storage retries.
+    if (teamStop) {
+      for (const item of s.queue) if (item.from === 'user') delete item.planConversation;
+    }
     preserveUnreadPlanInputs(s);
     const stale = s.queue.filter(item => {
       if (!item.answerTo || item.from === 'user' || item.from !== s.parentId || item.agentMessage?.subtype !== 'addressed_answer') return false;
@@ -107,6 +120,23 @@ export function createPlanInbox({ store, bus, newId, runtime, emit, hooks, deliv
 // Route a new conversation, a note, or a request to revise the plan.
 export function createPlanChat({ store, sessions, scheduler, native, nativeWork, newId, mailId, teamMembership, deliverConversation }) {
   const db = store.db;
+  // Recheck the exact attempt at dispatch. A user message may have waited in
+  // the queue while the assignment ended, was replaced or the plan was closed.
+  function planChatMode(worker) {
+    const { planId, nodeId, revision, attemptId } = worker.plan;
+    const plan = db.orchestrationPlans[planId] ?? db.closedTeamPlans?.[planId]?.plan;
+    if (!plan || plan.id !== planId || !worker.parentId || plan.owner !== worker.parentId ||
+        !attemptId || !revision || !worker.workspaceId || worker.role !== 'worker') return;
+    const same = n => matchesPlanAttempt(worker, n);
+    const node = plan.nodes.find(same) ?? plan.history?.flatMap(h => h.nodes).find(same);
+    if (!node || node.unknown || node.recovery) return;
+    if (['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state)) return 'conversation';
+    if (scheduler.get(planId, nodeId)?.node === node && ['running', 'verifying'].includes(node.state)) {
+      return worker.report || worker.status === 'stopped' || worker.turnFlags?.conversation ? 'conversation' : 'assignment';
+    }
+  }
+  sessions.hooks.planChatMode = planChatMode;
+
   function forwardPlanClarification(plan, event) {
     if (event.forwarded) return;
     const owner = sessions.find(plan.owner);
@@ -135,11 +165,15 @@ export function createPlanChat({ store, sessions, scheduler, native, nativeWork,
 
   function userPlanMessage(worker, input) {
     const meta = { ...worker.plan, sessionId: worker.id };
-    const intent = input.intent ?? 'info';
+    const intent = input.intent ?? 'conversation';
     const clientMessageId = input.clientMessageId ?? newId('u', 8);
     const deliveryMode = input.deliveryMode ?? 'steer';
     if (!['queue', 'steer'].includes(deliveryMode)) fail(400, 'deliveryMode: нужно queue или steer');
-    const routeKey = mailId('plan-user-input', meta.planId, meta.attemptId, intent);
+    const keyFor = kind => mailId('plan-user-input', meta.planId, meta.attemptId, kind);
+    // Older clients omitted intent on both active messages and saved notes.
+    // A replay must finish that receipt, never turn a note into a new prompt.
+    const routeKey = input.intent == null && sessions.readDelivery(worker.id, clientMessageId, keyFor('info'))
+      ? keyFor('info') : keyFor(intent);
     const args = { ...input, clientMessageId, deliveryMode, routeKey };
     const prior = sessions.readDelivery(worker.id, clientMessageId);
     const eventId = mailId('user-clarification', worker.id, clientMessageId, meta.attemptId);
@@ -150,9 +184,14 @@ export function createPlanChat({ store, sessions, scheduler, native, nativeWork,
       if (event) forwardPlanClarification(plan, event);
       return sessions.finishPlanNote(worker.id, clientMessageId);
     }
+    if (intent === 'conversation') {
+      const mode = planChatMode(worker);
+      if (!mode) fail(409, 'Сначала сверьте состояние и принадлежность попытки');
+      const deliver = () => sessions.deliver(worker.id, { ...args, from: 'user', humanSteer: true, planUserInput: intent,
+        planReceiptFields: { coordinatorSessionId: worker.parentId } });
+      return mode === 'assignment' ? deliver() : deliverConversation(worker, teamMembership(worker), deliver, { manual: true });
+    }
     const { plan, node } = scheduler.assert(meta);
-    if (intent === 'conversation') return deliverConversation(worker, teamMembership(worker), () =>
-      sessions.deliver(worker.id, { ...args, from: 'user', humanSteer: true }), { manual: true });
     const inProgress = ['running', 'verifying'].includes(node.state);
     const active = inProgress && !worker.report;
     if (!active && input.cut) fail(409, 'У завершённого узла нет хода для прерывания');

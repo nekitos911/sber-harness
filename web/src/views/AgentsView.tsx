@@ -215,7 +215,20 @@ export function AgentsView() {
         const sessions = new Map(safe.flatMap((r) => [r.s, ...r.kids, ...r.related])
           .filter((s) => !s.archived && !s.virtual).map((s) => [s.id, s]))
         setBulkBusy(true)
-        void archiveMany([...sessions.values()]).finally(() => { setPicked(new Set()); setBulkBusy(false) })
+        void archiveMany([...sessions.values()]).then(done => {
+          setPicked(current => {
+            const next = new Set(current)
+            for (const row of safe) {
+              if (!current.has(row.s.id) || !done.has(row.s.id)) continue
+              next.delete(row.s.id)
+              // A remaining child or related chat can become the row after its parent disappears.
+              for (const chat of [...row.kids, ...row.related]) {
+                if (sessions.has(chat.id) && !done.has(chat.id)) next.add(chat.id)
+              }
+            }
+            return next
+          })
+        }).finally(() => setBulkBusy(false))
       },
     })
   }
@@ -248,8 +261,15 @@ export function AgentsView() {
           <span className="muted" role="status">Выбрано {chosen.length}</span>
           {archive ? <button type="button" className="btn btn-sm" disabled={!chosen.length || bulkBusy} onClick={() => void (async () => {
             setBulkBusy(true)
-            try { for (const r of chosen) await archiveSession(r.s, false) }
-            finally { setPicked(new Set()); setBulkBusy(false) }
+            try {
+              for (const r of chosen) {
+                if (await archiveSession(r.s, false)) setPicked(current => {
+                  const next = new Set(current)
+                  next.delete(r.s.id)
+                  return next
+                })
+              }
+            } finally { setBulkBusy(false) }
           })()}><ArchiveRestore aria-hidden />Вернуть</button> : <>
             {running.length > 0 && <button type="button" className="btn btn-sm" onClick={() => openDialog({
               kind: 'confirm', danger: true, title: 'Остановить выбранные чаты?', text: 'Текущие ходы выбранных работающих агентов завершатся.',

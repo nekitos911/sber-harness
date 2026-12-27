@@ -20,43 +20,81 @@
 
 .popover.sb-mcp-pop.token-pop {
   --output: var(--ink-4);
-  width: min(342px, calc(100vw - 20px)); max-height: min(680px, calc(100vh - 60px));
-  padding: 14px 16px; border-radius: 9px; gap: 0; font-size: 13px;
+  width: min(382px, calc(100vw - 20px)); max-height: min(740px, calc(100vh - 60px));
+  padding: 10px 14px; border-radius: 9px; gap: 0; font-size: var(--fs-md);
+  grid-auto-rows: max-content;
 }
 
 .token-pop .sb-mcp-head { padding: 0; font-size: 14px; }
-.token-pop .segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-block: 10px 7px; }
-.token-pop .segmented button { padding-inline: 4px; }
+.token-pop .segmented { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-block: 7px 6px; }
+.token-pop .segmented button { min-width: 0; padding-inline: 2px; }
 .token-pop .token-scope { width: 100%; margin-bottom: 6px; justify-content: space-between; }
 .token-pop .token-scope .select-value { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .token-pop .token-settings > summary { flex-wrap: wrap; }
 .token-pop #token-limit-status { overflow-wrap: anywhere; }
 .token-pop small { display: block; font-size: 12px; color: var(--ink-3); line-height: 1.45; }
-.token-total { padding-block: 10px 6px; }
-.token-number { display: flex; justify-content: space-between; align-items: baseline; color: var(--ink-2); }
+.token-total { padding-block: 6px 4px; }
+.token-number { display: flex; flex-wrap: wrap; gap: 2px 6px; justify-content: space-between; align-items: baseline; color: var(--ink-2); }
 .token-total p { color: var(--ink-2); max-width: 35ch; }
 .token-total strong { color: var(--ink); font-size: 21px; letter-spacing: -.025em; font-weight: 600; line-height: 1.15; }
 .token-track { display: block; height: 6px; background: var(--rule-strong); border-radius: 8px; overflow: hidden; }
 .token-track i { display: block; height: 100%; background: var(--signal); border-radius: inherit; }
-.token-split { margin-block: 8px; height: 4px; background: var(--output); }
+.token-split { margin-block: 6px; height: 4px; background: var(--output); }
 .token-legend, .token-legend span { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: var(--ink-2); }
-.token-legend { justify-content: space-between; margin-block: 8px; }
+.token-legend { justify-content: space-between; margin-block: 5px 0; }
 .token-legend b { color: var(--ink); font-weight: 550; }
 .token-legend span::before { content: ''; width: 7px; height: 7px; background: var(--signal); border-radius: 3px; }
 .token-legend span + span::before { background: var(--output); }
-.token-accounting { display: grid; gap: 4px; padding-block: 7px; margin-block: 6px; border-block: 1px solid var(--rule-soft); }
+.token-legend .token-no-cache { font-size: var(--fs-sm); color: var(--ink-3); }
+.token-legend .token-no-cache::before { content: none; }
+.token-accounting { display: grid; gap: 2px; margin-top: 5px; }
 .token-accounting > div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; color: var(--ink-2); font-size: 12px; }
 .token-accounting .num { flex: none; color: var(--ink); }
 .token-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 12px; padding-block: 6px; }
 .token-pop summary svg { flex: none; width: 16px; height: 16px; color: var(--ink-3); }
 .token-row .num { text-align: end; }
-.token-pop summary { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; cursor: pointer; min-height: 32px; }
+.token-pop summary { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; cursor: pointer; min-height: 30px; border-radius: 3px; }
+.token-pop summary:focus:not(:focus-visible) { outline: none; }
 .token-pop summary::-webkit-details-marker { display: none; }
 .token-pop summary:hover { color: var(--signal); }
-.token-pop summary span { margin-inline-start: auto; overflow-wrap: anywhere; }
-.token-pop details:not([open]) summary svg:last-of-type { transform: rotate(-90deg); }
-.token-projects, .token-settings { border-top: 1px solid var(--rule-strong); margin-top: 6px; padding-top: 6px; }
-.token-settings { margin-bottom: -6px; }
+.token-pop summary > span, .token-activity-title > span { margin-inline-start: auto; overflow-wrap: anywhere; }
+.token-pop details:not([open], .token-method) > summary svg:last-of-type { transform: rotate(-90deg); }
+.token-activity, .token-actions, .token-reset-confirm { border-top: 1px solid var(--rule-strong); margin-top: 4px; padding-top: 4px; }
 .token-limit { display: flex; gap: 6px; flex-wrap: wrap; padding-block: 8px; align-items: center; }
 .token-limit label { flex-basis: 100%; }
 .token-limit input { flex: 1 1 96px; min-width: 90px; }
+
+.token-activity { padding-bottom: 6px; border-bottom: 1px solid var(--rule-strong); margin-bottom: 3px; }
+.token-record .token-activity { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
+.token-activity:has(> summary:focus-visible) { border-top-color: transparent; }
+.token-empty { margin-block: 3px; }
+.token-activity > summary { display: grid; gap: 5px; padding-block: 2px; }
+.token-activity > summary > span { margin: 0; }
+.token-activity-title { display: flex; align-items: center; gap: 6px; }
+.token-activity-title .num { color: var(--ink-2); font-size: var(--fs-sm); font-weight: 400; }
+.token-band { display: flex; height: 8px; overflow: hidden; border-radius: 3px; }
+.token-top { display: flex; gap: 2px 11px; flex-wrap: wrap; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 400; }
+.token-top i, .token-table i { display: inline-block; margin-inline-end: 5px; width: 8px; height: 8px; border-radius: 2px; }
+.token-activity[open] .token-top { display: none; }
+.token-table { width: 100%; margin-top: 3px; font-size: var(--fs-sm); border-collapse: collapse; text-align: end; }
+.token-table th, .token-table td { padding: 2px 0 2px 6px; text-align: end; font-weight: 400; }
+.token-table th:first-child { padding-left: 0; text-align: start; }
+.token-table thead, .token-table tbody th { color: var(--ink-2); }
+.token-table tbody tr:hover { background: var(--deck-2); }
+.token-table tfoot :is(th, td), .token-record > table tbody tr:last-child > * { font-weight: 600; color: var(--ink); }
+.token-record { margin-top: 5px; }
+.token-record > summary { font-size: var(--fs-sm); }
+.token-record + .token-record { border-top: 1px solid var(--rule-strong); }
+.token-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; justify-content: space-between; }
+.token-method > summary { color: var(--ink-2); font-size: var(--fs-sm); font-weight: 400; min-height: 26px; }
+.token-method[open] { flex-basis: 100%; }
+.token-method small + small { margin-top: 5px; }
+.token-pop .token-reset { color: var(--ink-2); margin-inline: auto -6px; }
+.token-reset-confirm { display: grid; gap: 6px; padding-block: 9px 2px; }
+.token-reset-confirm > div { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; }
+.token-pop .token-error { margin-top: 6px; color: var(--lamp-fail); }
+@media (max-width: 379px) {
+  .popover.sb-mcp-pop.token-pop { padding-inline: 10px; }
+  .token-pop .segmented button { font-size: var(--fs-sm); }
+  .token-table th, .token-table td { padding-inline-start: 4px; }
+}

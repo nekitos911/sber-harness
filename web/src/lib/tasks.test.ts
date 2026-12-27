@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { boardScope, cardKey, inBoardScope, taskKey } from './tasks.ts'
+import { boardScope, cardKey, hidesOnDelete, inBoardScope, isImported, taskKey } from './tasks.ts'
 import type { Task } from '../types.ts'
 
 test('доска подключённого трекера отделяет локальное ревью, ручные ссылки и импорт', () => {
@@ -18,6 +18,16 @@ test('доска подключённого трекера отделяет ло
   assert.deepEqual(ids('all'), rows.map(t => t.id))
   assert.deepEqual(ids(null, false), ids('all'))
   assert.deepEqual(ids('tracker', false), ids(null))
+})
+
+test('удаление скрывает только задачи с источником, даже если у локальной есть ключ трекера', () => {
+  const linked = { id: 'T-3', externalId: 'DEMO-3', source: null } as Task
+  assert.equal(cardKey(linked), 'DEMO-3')
+  assert.equal(isImported(linked), true)
+  assert.equal(hidesOnDelete(linked), false)
+  assert.equal(hidesOnDelete({ ...linked, externalId: null }), false)
+  assert.equal(hidesOnDelete({ ...linked, source: 'onework' }), true)
+  assert.equal(hidesOnDelete({ ...linked, source: 'onework', externalId: null }), true)
 })
 
 test('подзадача показывает собственный номер, а ключ ветки остаётся общим', () => {

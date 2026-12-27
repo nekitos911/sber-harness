@@ -96,6 +96,7 @@ export interface State extends Prefs {
   executionBudget?: ExecutionBudget
   sessions: Session[]
   deletedTokenUsage?: DeletedTokenUsage[]
+  tokenResetHistory?: import('./types').TokenResetRecord[]
   workspaces: Workspace[]
   notifications: Notification[]
   closedEscalations: Record<string, number>

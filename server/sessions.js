@@ -52,7 +52,7 @@ import { continuationCheckpoint, continuationEvidence, inspectContinuationTree }
 import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, freshUserInput, holdsAcpReceipt } from './delivery.js';
 import { acpFailureDisposition, acpHookTimedOut, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
-import { addTokenUsage, retainDeletedUsage, turnTokenUsage } from './token-usage.js';
+import { retainDeletedUsage, settleTokenUsage, turnActivity, turnTokenUsage } from './token-usage.js';
 import { ASSESS, capabilityHint, PLAN_DIALOGUE, PROCEDURES, SKILLS, teamPlanGuide } from './agent-instructions.js';
 import { isPeerQuestion } from './related-chats.js';
 import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } from './steer.js';
@@ -234,7 +234,7 @@ const EDIT_TOOL = /^(edit|replace|write_file|writefile|write|multiedit|apply_pat
  * `beforeTurn` only (the current turn's message goes as itself). '' when there is nothing before.
  */
 export function recapText(messages, beforeTurn, max = 9000, intro = '[harness] Твоя прежняя сессия не загрузилась (ошибка CLI), это новая — без прежнего контекста. Ниже — запись этого чата в харнессе:') {
-  const past = messages.filter((m) => (m.turn ?? 0) < beforeTurn);
+  const past = messages.filter((m) => (m.turn ?? 0) < beforeTurn && !m.planDelivery);
   if (!past.some((m) => m.kind === 'user' || m.kind === 'assistant')) return '';
   const cut = (t, n) => (t.length > n ? `${t.slice(0, n)}…` : t);
   const first = past.find((m) => m.kind === 'user');
@@ -420,6 +420,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const get = (sid) => find(sid) || fail(404, `сессия ${sid} не найдена`);
   function userInputRestriction(s) {
     if (s.virtual) return 'Внутренний субагент GigaCode: писать можно в родительский чат.';
+    if (s.archived && (s.parentId || s.plan)) return 'Сначала верните чат из архива.';
     if (s.blindReview) return 'Слепое ревью получает только постановку, критерии и снимок.';
     if (s.workflowVerifier || s.sddParticipant) return 'Независимая проверка принимает только назначенную постановку.';
     return null;
@@ -739,7 +740,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
    * parent chat and the parent's CLI session id (the session_id the parent's own hooks report).
    */
   const subagentEnv = (s) => {
-    if (!s.parentId) return {};
+    if (!s.parentId || s.turnFlags?.conversation) return {};
     const p = find(s.parentId);
     return {
       HARNESS_AGENT_TYPE: s.profile || 'agent',
@@ -1196,7 +1197,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   }
 
   function rootToolsFor(s, profile = config.agents[s.agent]) {
-    if (!profile || profile.enabled === false || planning()) return [];
+    if (!profile || profile.enabled === false || planning() || s.turnFlags?.conversation) return [];
     if (s.plan || s.reviewAttempt || projectTeam(s) || s.role === 'worker' && s.writerRoot) return rootNativeTools(rootToolSession(s), profile);
     if (!routedCoordinator(s) || !s.atRoot) return [];
     const root = db.workspaces.find(w => w.id === s.workspaceId && w.kind === 'root');
@@ -2007,7 +2008,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function settleUsage(s, c, event) {
     clearTimeout(c.usageTimer);
     c.usage = null;
-    addTokenUsage(s, event);
+    const activity = c.accountedText ? null : turnActivity(store.messages(s.id), runtime(s.id).turn, c.promptChars);
+    settleTokenUsage(db, s, event, activity);
+    c.accountedText = true;
   }
 
   const scratchHint = 'TEMP, TMP и TMPDIR указывают на служебный каталог runtime. Редактору там запись запрещена. Временный код создавай и правь через workspace_ops в zone="temp" по относительному пути. Для запуска бери папку из поля temporary ответа workspace_ops(action="areas").';
@@ -3955,7 +3958,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function planCheck(s, { res, status, stopped, reviving, tools, r, cleanWorkflowResult }) {
     // A read-only recovery has its own completion receipt. It cannot
     // continue a previous plan or request a worker report on its behalf.
-    if (r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly || item.afterRefusal?.pull || item.afterRefusal?.planLookup) || isPeerQuestion(r.lastItems?.[0])) return false;
+    if (r.flags.conversation || r.flags.recoveryOnly || r.lastItems?.some(item => item.recoveryReadOnly || item.afterRefusal?.pull || item.afterRefusal?.planLookup) || isPeerQuestion(r.lastItems?.[0])) return false;
     if (stopped || reviving || s.incompleteTurn === s.turnCount || status !== 'idle' || !res.sawResult || s.waitingFor || s.queue.length || r.flags.reported ||
         s.virtual || s.kind !== 'chat' || s.archived || s.continuedTo || s.startBlocked || s.interrupted || s.acpRecovery ||
         s.workflowVerifier || s.sddParticipant || s.targetRepair || s.investigationOnly ||
@@ -4678,6 +4681,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return true;
   }
 
+  function conversationItem(s, item) {
+    if (!s.parentId || !item) return false;
+    if (s.plan) {
+      if (item.from === 'user') return !!item.planConversation && hooks.planChatMode(s) === 'conversation';
+      return !!item.agentMessage && s.planConversation?.attemptId === s.plan.attemptId && !hooks.frozenPlanAttempt(s);
+    }
+    if (item.from !== 'user' || item.answerTo) return false;
+    if (s.role === 'reviewer') return !currentReview(s);
+    return !!(s.report || s.turnFlags?.conversation || ['stopped', 'done', 'failed', 'error'].includes(s.status));
+  }
+
   async function startTurn(s, grantedLead) {
     if (closed || find(s.id) !== s) return;
     if (s.workerMcpRequest) applyWorkerMcp(s);
@@ -4697,9 +4711,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         continuation.planLookup && !currentPlanLookup(s, continuation.planLookup, r.turn) ||
         s.queue.length || s.archived || s.status === 'stopped' || s.startBlocked ||
         continuation.sessionId !== s.externalSessionId || s.investigationOnly || admission.isPaused())) r.retryItems = null;
-    if (s.plan && hooks.frozenPlanAttempt?.(s)) {
-      api.closePlanReplies(s);
-      return;
+    if (s.plan) {
+      const frozen = hooks.frozenPlanAttempt?.(s);
+      if (frozen) api.closePlanReplies(s);
+      const next = (r.retryItems ?? s.queue)[0];
+      if (frozen && !conversationItem(s, next)) return;
+      if (next?.planConversation && !hooks.planChatMode(s)) return;
     }
     if (externalCli(s) || providerReserved(s)) return;
     const recoveryReadOnly = s.startBlocked === 'reconciliation' && !r.recoveringAcp && s.queue?.[0]?.recoveryReadOnly;
@@ -4769,16 +4786,21 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     else {
       const first = s.queue[0];
       const firstMode = investigationMode(first);
+      const firstConversation = conversationItem(s, first);
       const beforeCompression = new Set(s.compression?.queuedBefore);
       const standalone = (it) => it.cut || it.answerTo || it.text.trimStart().startsWith('/');
       const boundary = first.cut || isPeerQuestion(first) || first.steer?.checkpoint || transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
-        (isPeerQuestion(it) || investigationMode(it) !== firstMode || it.cut || it.steer?.checkpoint || it.modelRetryBatch !== first.modelRetryBatch ||
+        (isPeerQuestion(it) || conversationItem(s, it) !== firstConversation || investigationMode(it) !== firstMode ||
+          it.cut || it.steer?.checkpoint || it.modelRetryBatch !== first.modelRetryBatch ||
           beforeCompression.has(it.id) !== beforeCompression.has(first.id) ||
           priorityMessage(first) && !priorityMessage(it) ||
           transport === 'acp' && (standalone(it) || it.from !== first.from || it.intent !== first.intent || it.deliveryMode !== first.deliveryMode)));
       items = queue.splice(0, boundary === -1 ? queue.length : boundary);
     }
     const peerQuestion = isPeerQuestion(items[0]);
+    const conversation = conversationItem(s, items[0]);
+    if (conversation && (s.archived || s.reconciliation || s.workerLiveness?.state === 'unverifiable')) return;
+    const dialogue = peerQuestion || conversation;
     const nativeContinuation = items.find(item => typeof item.afterNativeStep === 'string');
     if (peerQuestion && !hooks.peerAllowed?.(s, items[0])) {
       if (retry) {
@@ -4836,7 +4858,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.turnSandbox = null;
     r.sandboxOperationFailure = null;
     r.sandboxAbort = false;
-    const nextInvestigation = recoveryReadOnly ? true : r.recoveringAcp ? null : investigationMode(items[0]);
+    const nextInvestigation = recoveryReadOnly ? true : r.recoveringAcp || conversation ? null : investigationMode(items[0]);
     if (nextInvestigation !== null) s.investigationOnly = nextInvestigation;
     const isAcp = transport === 'acp';
     const compressing = !!compress && items.length === 1 && items[0].text.trim() === compress;
@@ -4888,7 +4910,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const deliveryTurn = ++r.turn;
     s.turnCount = r.turn;
     if (!isAcp) settleDeliveryItems(s.id, items, 'dispatching');
-    r.flags = r.recoveringAcp ? { recoveryOnly: true } : {};
+    r.flags = r.recoveringAcp ? { recoveryOnly: true } : conversation ? { conversation: true } : {};
     s.turnFlags = { ...r.flags };
     s.queued = s.queue.length;
     r.cur = { assistant: null, thought: null, raw: null, tools: new Map(), subTools: new Map(), gotText: false };
@@ -4897,7 +4919,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const userMsgs = retry ? [] : items.filter((it) => !it.recorded && !answeredLocally?.has(it.id)).map((it) => addMessage(s, { kind: 'user', text: it.text, ...(it.displayText ? { displayText: it.displayText } : {}), ...(it.requestText ? { requestText: it.requestText } : {}), from: it.from, ...teamMessageFields(s, it, r.turn), queueId: it.id, ...(it.answerTo ? { answerTo: it.answerTo } : {}), ...((it.deliveryMode === 'steer' || it.clientMessageId) ? { deliveryState: 'dispatching' } : {}), ...(it.clientMessageId ? { clientMessageId: it.clientMessageId } : {}), ...(it.options ? { options: it.options } : {}) }));
     const steering = items.filter((it) => it.deliveryMode === 'steer' || it.clientMessageId);
     const steerMessages = steering.length ? store.messages(s.id).filter((m) => steering.some((it) => it.id === m.queueId)) : [];
-    let checkPlan = !!s.planOpen?.length && items.some(item => item.from === 'user' && !item.liveAnswer?.skipped &&
+    let checkPlan = !conversation && !!s.planOpen?.length && items.some(item => item.from === 'user' && !item.liveAnswer?.skipped &&
       !item.text.trimStart().startsWith('/'));
     const steerState = (state) => {
       if (checkPlan && (state === 'cli_activity' || state === 'completed')) {
@@ -5035,7 +5057,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const dropped = droppedGrades(s).filter(([level]) => level !== selected.grade);
       const note = dropped.length && `⚠ Недоступные назначения уровней: ${dropped.map(([g, id]) => `${g} → ${id}`).join(', ')}`;
       if (note && !store.messages(s.id).some((m) => m.text === note)) addMessage(s, { kind: 'system', text: note });
-      const brief = !r.compressing && !r.recoveringAcp && smartEnabled(config, 'context') && turnWorkBrief(s, items, db, store.messages(s.id), r.turn);
+      const brief = !conversation && !r.compressing && !r.recoveringAcp && smartEnabled(config, 'context') && turnWorkBrief(s, items, db, store.messages(s.id), r.turn);
       const last = items.at(-1);
       // Separate a single direct ACP request from the surrounding instructions.
       // Keep commands, assignments, answers, quoted replies and routed payloads
@@ -5049,7 +5071,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       let legacyAttachments = false;
       let prompt = promptOf(items.map((item) => {
         let executionText = item.agentMessage && !item.answerTo ? `[harness] Сообщение агента:\n${JSON.stringify(steerInput(item))}` :
-          item.planUserInput ? `[harness] ${item.planUserInput === 'clarification'
+          item.planUserInput && !item.planConversation ? `[harness] ${item.planUserInput === 'clarification'
             ? 'Уточнение передано координатору. Область и критерии узла изменяет только допущенный пересмотр плана.'
             : 'Сообщение пользователя для сведения. Допущенные область и критерии узла продолжают действовать.'}\n${item.text}` :
           item.executionText ?? item.text;
@@ -5118,6 +5140,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         prompt = '[harness] Режим сверки. Только чтение в назначенной рабочей папке. Оставайся в режиме плана. ' +
           'Не запускай подчинённых, не обращайся к внешним системам и не раскрывай секреты. ' +
           'Используй переданную историю, доступные файлы и сведения Git. Если фактов не хватает, перечисли пробелы.\n\n' + prompt;
+      } else if (conversation) {
+        const team = s.planConversation?.attemptId && s.planConversation.attemptId === s.plan?.attemptId &&
+          hooks.workspaceToolAllowed?.(s, 'send_message');
+        if (!team || !s.externalSessionId || s.planConversation.firstTurn === r.turn) {
+          prompt += '\n\n[harness] ' + (team ? PLAN_DIALOGUE :
+            'Ответь пользователю в этом чате. Прежнее поручение завершено. Не возобновляй его, не меняй файлы и не отправляй worker_done.');
+        }
       } else if (documentation) {
         const resource = documentation.documentFormat === 'markdown' ? null : readSddWorkflow(discoverSddWorkflows({
           cwd: documentation.changeDirectory ?? s.cwd, agentCfg, projectDirs: db.workspaces.filter((w) => !w.kind).map((w) => w.path),
@@ -5140,9 +5169,6 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const hint = command && launcher.defaults.commandHint?.(command);
         if (pre) prompt = prompt.startsWith('/') ? [prompt, hint, pre].filter(Boolean).join('\n\n') : `${pre}\n\n${prompt}`;
       } else {
-        if (s.planConversation?.firstTurn === r.turn && s.planConversation.attemptId === s.plan?.attemptId) {
-          prompt += '\n\n[harness] ' + PLAN_DIALOGUE;
-        }
         if (!r.compressing) peers = hooks.peerContext?.(s);
         // A resumed CLI retains the initial solo preamble, even after the
         // server has switched to a team. Send the current contract once.
@@ -5174,7 +5200,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           ...hooks.manualSkillContext?.(s) })
         : [];
       const explicitSkills = selectedSkillPrompt(manualSkills, s, skillEvents);
-      if (!peerQuestion && (!s.externalSessionId || attachContract || isAcp && !r.mcpRevision) && !cmd && !prompt.startsWith('/') &&
+      if (!dialogue && (!s.externalSessionId || attachContract || isAcp && !r.mcpRevision) && !cmd && !prompt.startsWith('/') &&
           !r.compressing && !r.recoveringAcp && !s.blindReview && !s.workflowVerifier) {
         if (agentCfg.launcher === 'gigacode' && !recoveryReadOnly && !s.sddParticipant && !s.targetRepair && !s.investigationOnly &&
             typeof agentCfg.startupInstructions === 'string' && agentCfg.startupInstructions.trim()) {
@@ -5197,7 +5223,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         prompt = '[harness] Уточнение пользователя к текущей работе. Продолжи в этом же контексте с учётом сообщения ниже. Сохрани выполненное, сверь результаты и обнови план. Не повторяй завершённые действия и запущенные фоновые команды.\n\n' + prompt;
       }
       if (notice) prompt = cmd ? `${prompt}\n\n${notice}` : prompt.startsWith('/') ? `${prompt.split('\n', 1)[0]}\n\n${notice}\n\n${prompt.slice(prompt.indexOf('\n') + 1)}` : `${notice}\n\n${prompt}`;
-      const assignment = !peerQuestion && !r.compressing && !r.recoveringAcp && !s.investigationOnly && !planning() &&
+      const assignment = !dialogue && !r.compressing && !r.recoveringAcp && !s.investigationOnly && !planning() &&
         !documentation && !cmd && hooks.assignmentHint?.(s, items);
       if (assignment) prompt += '\n\n' + assignment;
       if (r.compressing) prompt = compress;
@@ -5208,7 +5234,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const taskContext = nextInvestigation === true && investigationTaskContext(db.tasks.find((task) => task.id === s.taskId));
         prompt = ['[harness] Исследование на чтение. Объясни причины или расхождения и укажи источники. Не меняй файлы, ветку или статус задачи и не запускай исполнителей для правок.', prompt, taskContext].filter(Boolean).join('\n\n');
       }
-      methodContext = !peerQuestion && !s.investigationOnly && !r.compressing && !r.recoveringAcp
+      methodContext = !dialogue && !s.investigationOnly && !r.compressing && !r.recoveringAcp
         ? hooks.nativeMethodPrompt?.(s)
         : null;
       s.worktreeRulesSent = true;
@@ -5216,13 +5242,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const access = chatAccess(s);
       const projectTools = access.trusted && s.workspaceId && (approvalOnce || s.approvalMode || agentCfg.approvalMode) !== 'plan'
         ? db.prefs?.allowedToolsByWorkspace?.[s.workspaceId] ?? [] : [];
-      const restricted = peerQuestion || approvalRestricted(s);
+      const restricted = dialogue || approvalRestricted(s);
       const turnSession = restricted
-        ? { ...s, readOnly: true, approvalMode: peerQuestion ? 'plan' : restrictedApprovalMode(s, s.approvalMode || agentCfg.approvalMode),
-          ...(planning() || peerQuestion ? { investigationOnly: true } : {}), grantsOnce: [], allowedTools: [] }
+        ? { ...s, readOnly: true, approvalMode: dialogue ? 'plan' : restrictedApprovalMode(s, s.approvalMode || agentCfg.approvalMode),
+          ...(planning() || dialogue ? { investigationOnly: true } : {}), grantsOnce: [], allowedTools: [] }
         : { ...s, ...(approvalOnce ? { approvalMode: approvalOnce } : {}), grantsOnce, ...(projectTools.length ? { allowedTools: [...new Set([...(s.allowedTools || []), ...projectTools])] } : {}) };
+      // Keep the transcript and provider id, but do not launch with the old delegation.
+      if (conversation) Object.assign(turnSession, { role: 'solo', parentId: null, profile: null, taskId: null,
+        plan: null, reviewAttempt: null, delegatedApprovalMode: null, includeDirs: [] });
       // Investigation forces the launcher's read-only mode independently of the user's selectable modes.
-      if (restricted && !peerQuestion && !s.investigationOnly) checkMode(agentCfg, turnSession.approvalMode);
+      if (restricted && !dialogue && !s.investigationOnly) checkMode(agentCfg, turnSession.approvalMode);
       if (agentCfg.transport !== 'acp' && prompt.length + (prompt.match(/["\\]/g)?.length ?? 0) + (methodContext?.text?.length ?? 0) > ARGV_PROMPT_MAX) {
         // the CLI reads files only inside its workspace dirs: the prompt's own folder joins them for this turn
         const dir = path.join(runDir(s.id), 'prompts');
@@ -5280,7 +5309,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const brief = peerLookup ? stableHint('peers', peers, warmStep) : peers;
         ctx.prompt = prompt += '\n\n' + (brief || '[harness] Соседи и занятые пути прежние. Перед правкой сверь их через worktree_peers.');
       }
-      if (peerQuestion) ctx.noBuiltinAgent = true;
+      if (dialogue) ctx.noBuiltinAgent = true;
       if (request?.requestText && !cmd && !documentation && !r.compressing && !r.recoveringAcp &&
           !prompt.startsWith('/') && ctx.workspaceToolAllowed('search_chats')) {
         const hint = hooks.peerHint?.(s, request.requestText, !s.externalSessionId || isAcp && !r.mcpRevision);
@@ -5292,7 +5321,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const review = planReviewHint(s);
         if (review) ctx.prompt = prompt = '[harness] ' + review + '\n\n' + prompt;
       }
-      if (request && !peerQuestion && agentCfg.launcher === 'gigacode' && access.trusted && !cmd && !prompt.startsWith('/') &&
+      if (request && !dialogue && agentCfg.launcher === 'gigacode' && access.trusted && !cmd && !prompt.startsWith('/') &&
           !r.recoveringAcp && !r.compressing && !s.virtual && !s.blindReview && !s.workflowVerifier && smartEnabled(config, 'context')) {
         const hint = ctx.capabilityHint();
         if (hint) ctx.prompt = prompt = hint + '\n\n' + prompt;
@@ -5314,7 +5343,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (r.sentDir && routedCoordinator(s)) ctx.sentReadRoot = input =>
         r.running && r.sentDir && !r.stopRequested && !r.recoveringAcp && find(s.id) === s && acceptsChatFiles(s)
           ? sentReadRoot(runDir(s.id), r.sentFiles, input) : null;
-      if (!peerQuestion && (workspaceFenced(s) || s.role === 'worker')) {
+      if (!dialogue && (workspaceFenced(s) || s.role === 'worker')) {
         const areas = workspaceAreas(store.dataDir, s);
         ctx.workspaceRuntime = areas.runtime;
         const checking = s.role === 'reviewer' && s.reviewAttempt || s.plan?.reviewChecks;
@@ -5470,6 +5499,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (r.stopRequested || closed) throw Object.assign(new Error('stopped before start'), { beforeStart: true }); // stopped while waiting for its slot
       checkWriter();
       startup.queueMs = Math.round(performance.now() - launchQueuedAt);
+      r.cur.promptChars = prompt.length;
       preparingRunSettings = !!launcher.settingsChanged;
       if (access !== chatAccess(s)) {
         throw Object.assign(new Error('Настройки доступа изменились до запуска'), { code: 'EBUSY' });
@@ -5642,7 +5672,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           },
           // its CLI session would not load: the new one gets the harness's rules and what this chat was about
           recap: r.compressing || referenceTurn != null || (r.recoveringAcp && (s.acpRecovery.idleTimeout || s.acpRecovery.backgroundInspection)) ? undefined
-            : () => [hooks.preamble(s), recapText(store.messages(s.id), r.turn)].filter(Boolean).join('\n\n'),
+            : () => conversation ? 'Ответь в этом чате. Прежнее поручение не возобновляй. При необходимости используй read_chat_history.'
+              : [hooks.preamble(s), recapText(store.messages(s.id), r.turn)].filter(Boolean).join('\n\n'),
         });
       } else {
         store.commitTranscript(s.id);
@@ -7689,7 +7720,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const current = scope === 'requirements' && r.running && !s.acpRecovery && !s.parentId && s.id === sid
         ? new Set(briefMessages(s, messages).filter(m => m.kind === 'user' && m.turn === r.turn &&
           r.lastItems?.some(item => item.from === 'user' && item.id === m.queueId))) : null;
-      const own = messages.filter((m) => !m.turn || m.turn <= cutoff || m.provenance || current?.has(m));
+      const own = messages.filter((m) => !m.planDelivery && (!m.turn || m.turn <= cutoff || m.provenance || current?.has(m)));
       const inherited = (s.pendingContinuityIds || []).flatMap((id) => {
         const predecessor = find(id);
         return predecessor?.continuation?.sourceSessionId && continuityId(predecessor.continuation.sourceSessionId) === s.id &&
@@ -8559,13 +8590,16 @@ ${note.trim()}` : text });
         if (from === 'user' && requestText) item.requestText = requestText;
         if (reply) item.reply = reply;
         if (agentMessage) item.agentMessage = agentMessage;
-        if (planUserInput) item.planUserInput = planUserInput;
+        // check_in understands 'info' on a live assignment. Keep the durable
+        // conversation route separately in case the assignment ends first.
+        if (planUserInput === 'conversation') Object.assign(item, { planUserInput: 'info', planConversation: true });
+        else if (planUserInput) item.planUserInput = planUserInput;
         if (manualSend === true && humanSteer && sourceId === sid && from === 'user' &&
             !force && !options && !report && !question && !internalDeliveryId && !questionWake) manualFollowups.add(item);
         const userSteer = humanSteer && from === 'user' && deliveryMode === 'steer' && !cut && !questionWake && !options && !report && !question;
         if (from === 'harness' && report && internalDeliveryId && planTasks) item.planTasks = planTasks;
         // A pending permission or question delays delivery, not eligibility. reserveSteerReply checks it again.
-        if (userSteer || important || agentMessage?.direct) prepareInTurn(s, r, item);
+        if ((userSteer || important || agentMessage?.direct) && (!conversationItem(s, item) || r.flags?.conversation)) prepareInTurn(s, r, item);
         const beforeCompression = new Set(s.compression?.queuedBefore);
         // Compression cannot be cut. Keep urgent inputs FIFO ahead of the normal queue.
         const boundary = cut && !(r.running && r.compressing) ? (s.queue[0]?.steer?.checkpoint || s.queue[0]?.interruptTurn === r.turn ? 1 : 0) : cut || deliveryMode === 'steer' || important
@@ -8747,7 +8781,9 @@ ${note.trim()}` : text });
     sendQueue(sid, { interrupt = false, targetId, expectedTurn, manualSend = false } = {}) {
       const s = get(sid);
       if (userInputRestriction(s)) fail(409, userInputRestriction(s));
-      if (s.plan && hooks.frozenPlanAttempt?.(s)) fail(409, 'Ход узла завершён. Новый запуск требует допуска плана');
+      if (s.plan && hooks.frozenPlanAttempt?.(s) && !s.queue?.every(item => conversationItem(s, item))) {
+        fail(409, 'Ход узла завершён. Новый запуск требует допуска плана');
+      }
       if (externalCli(s) || providerReserved(s)) fail(409, 'Владение CLI не подтверждено. Очередь сохранена', { wait: 'cli_ownership' });
       const r = runtime(sid);
       const targeted = targetId !== undefined || expectedTurn !== undefined;
