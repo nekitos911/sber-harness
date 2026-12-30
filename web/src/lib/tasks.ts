@@ -48,10 +48,26 @@ export function boardScope(saved: unknown, connected: boolean): BoardScope {
 // An external reference alone can be a placeholder made from a pasted link.
 export function inBoardScope(task: Task, scope: BoardScope) {
   if (scope === 'all') return true
-  if (scope === 'mine') return task.trackerMine === true
-  const imported = !!task.source || task.trackerMine === true
+  const imported = !!task.source
+  if (scope === 'mine') return imported && !!task.externalId && task.trackerMine === true
   return scope === 'tracker' ? imported : !imported
 }
 
 /** Navigation uses each card's own number. Branches keep the root key. */
 export const cardKey = (task: Task) => task.externalId || task.id
+
+/** A local link can share its key with an imported card. Only the matching source identifies a related issue. */
+export function trackerReference(tasks: Task[], source: Task['source'], key: string) {
+  const matches = tasks.filter(task => task.externalId === key && !!task.source && (!source || task.source === source))
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+export const expectedBinding = (task: Task) => ({
+  expectedSource: task.source ?? null, expectedExternalId: task.externalId ?? null,
+})
+
+/** A WS update or removal received during the request wins over its response or rollback. */
+export function settleTask(rows: Task[], submitted: Task, result: Task): Task[] {
+  const index = rows.indexOf(submitted)
+  return index < 0 ? rows : rows.with(index, result)
+}

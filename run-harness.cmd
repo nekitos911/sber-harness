@@ -34,11 +34,33 @@ goto :prepare
 :prepare
 set "HARNESS_NODE_CHECK=process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)"
 node -e "%HARNESS_NODE_CHECK%" >nul 2>nul && goto :node-ready
-rem Only the system GigaCode installation is a fallback. SETLOCAL keeps PATH local to this launch.
-if not defined ProgramFiles goto :node-missing
-if not exist "%ProgramFiles%\.gigacode\runtime\node\node.exe" goto :node-missing
-"%ProgramFiles%\.gigacode\runtime\node\node.exe" -e "%HARNESS_NODE_CHECK%" >nul 2>nul || goto :node-missing
+rem Prefer the system GigaCode installation. SETLOCAL keeps PATH local to this launch.
+if not defined ProgramFiles goto :user-node
+if not exist "%ProgramFiles%\.gigacode\runtime\node\node.exe" goto :user-node
+"%ProgramFiles%\.gigacode\runtime\node\node.exe" -e "%HARNESS_NODE_CHECK%" >nul 2>nul || goto :user-node
 set "PATH=%ProgramFiles%\.gigacode\runtime\node;%PATH%"
+goto :node-ready
+
+:user-node
+if not defined LOCALAPPDATA goto :node-missing
+set "HARNESS_CLI_ROOT=%LOCALAPPDATA%\Programs\gigacode-cli"
+if not exist "%HARNESS_CLI_ROOT%\current-version.txt" goto :node-missing
+rem Pass only a numeric package version to the path. Do not execute the forwarding shim.
+set "HARNESS_CLI_VERSION="
+for /f "usebackq delims=" %%V in ("%HARNESS_CLI_ROOT%\current-version.txt") do (
+  if defined HARNESS_CLI_VERSION goto :node-missing
+  set "HARNESS_CLI_VERSION=%%V"
+)
+if not defined HARNESS_CLI_VERSION goto :node-missing
+rem Check the value without expanding it as a command. The installer writes no final newline.
+set HARNESS_CLI_VERSION | "%SystemRoot%\System32\findstr.exe" /r /x "HARNESS_CLI_VERSION=[0-9][0-9]\.[0-9][0-9]*\.[0-9][0-9]*" >nul || goto :node-missing
+set "HARNESS_CLI_BIN=%HARNESS_CLI_ROOT%\%HARNESS_CLI_VERSION%\runtime\node"
+if not exist "%HARNESS_CLI_BIN%\node.exe" goto :node-missing
+"%HARNESS_CLI_BIN%\node.exe" -e "%HARNESS_NODE_CHECK%" >nul 2>nul || goto :node-missing
+set "PATH=%HARNESS_CLI_BIN%;%PATH%"
+set "HARNESS_CLI_VERSION="
+set "HARNESS_CLI_BIN="
+set "HARNESS_CLI_ROOT="
 
 :node-ready
 set "HARNESS_NODE_CHECK="

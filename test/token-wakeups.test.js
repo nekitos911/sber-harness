@@ -86,7 +86,8 @@ if (process.env.SYNTHETIC_WAKE_LOG) {
   test('synthetic final read node gives the coordinator distinct receipts for report and plan outcome', async t => {
     const root = tmpDir();
     const repo = makeRepo(path.join(root, 'project'));
-    const h = await startTestServer({ workspaces: { root, repos: [] }, agents: { mock: { spawnGapMs: 0 } } });
+    const calls = path.join(root, 'calls.jsonl');
+    const h = await startTestServer({ workspaces: { root, repos: [] }, agents: { mock: { spawnGapMs: 0, env: { MOCK_AGENT_ARGV_FILE: calls } } } });
     t.after(async () => { await h.close(); rmrf(root); });
     const workspaceId = (await h.api('POST', '/api/workspaces', { path: repo })).body.id;
     for (const [mode, directive, expected, count] of [
@@ -114,6 +115,14 @@ if (process.env.SYNTHETIC_WAKE_LOG) {
       assert.equal(new Set(result.rows.map(m => m.clientMessageId)).size, count);
       const summary = result.rows.find(m => m.clientMessageId === summaryId);
       assert.match(summary.text, new RegExp('reader: ' + expected));
+      if (mode === 'success') {
+        const prompts = fs.readFileSync(calls, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
+          .filter(row => row.env.HARNESS_SESSION_ID === owner.id).map(row => row.argv[row.argv.indexOf('-p') + 1]);
+        assert.equal(prompts.length, 1);
+        assert.match(prompts[0], /synthetic evidence/);
+        assert.match(prompts[0], /уже приняты/);
+        assert.equal(summary.planTasks[0].summary, 'synthetic evidence');
+      }
       if (mode === 'failure') assert.match(result.rows.find(m => m.from === result.node.sessionId).text, /mock failure/);
       if (mode === 'no-report') assert.match(result.rows.find(m => m.from === result.node.sessionId).text, /без worker_done/);
       const turns = new Set(result.rows.map(m => m.turn));

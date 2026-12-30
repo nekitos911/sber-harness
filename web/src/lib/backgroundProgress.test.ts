@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { BackgroundShell } from '../types'
-import { commandOutput, shellNotices } from './backgroundProgress.ts'
+import { commandOutput, pendingShellSummary, shellNotices, shellObservation } from './backgroundProgress.ts'
+import { BACKGROUND_CONFIRM_MS } from './overview.ts'
 
 const now = 1000000
 
@@ -31,6 +32,31 @@ const shell: BackgroundShell = {
   id: 'bg', command: 'build', outputFile: null, statusFile: 'test.status',
   state: 'running', tail: '', verifiedAt: now - 1000, startedAt: now - 180000,
 }
+
+test('a verification gap, disconnection and a missing process are pending, not a final outcome', () => {
+  const stale = now - BACKGROUND_CONFIRM_MS
+  for (const verifiedAt of [undefined, null, stale, now + 3000]) {
+    const pending = { ...shell, verifiedAt, canStop: true, tail: 'BUILD SUCCESS' }
+    assert.equal(shellObservation(pending, true, now)?.label, 'Уточняем статус')
+    assert.equal(shellObservation(pending, true, now)?.live, false)
+    assert.doesNotMatch(commandOutput(pending, true, now).check, /активен|подтверждён|итог неизвестен/i)
+  }
+  assert.equal(shellObservation(shell, false, now)?.label, 'Нет связи')
+  assert.equal(shellObservation({ ...shell, goneAt: now }, true, now)?.label, 'Ждём итог')
+  assert.equal(shellObservation({ ...shell, verifiedAt: stale + 1 }, true, now)?.live, true)
+  for (const state of ['lost', 'completed', 'failed', 'cancelled']) {
+    assert.equal(shellObservation({ ...shell, state }, true, now), null)
+  }
+})
+
+test('a mixed group keeps waiting commands apart from confirmed activity and unknown outcomes', () => {
+  const gone = { ...shell, goneAt: now }
+  const rows = [shell, gone, { ...shell, state: 'lost' }]
+  assert.deepEqual(pendingShellSummary(rows, true, now), { verified: 1, waiting: 1, waitingLabel: 'Ждём итог' })
+  assert.deepEqual(pendingShellSummary(rows, true, now + BACKGROUND_CONFIRM_MS),
+    { verified: 0, waiting: 2, waitingLabel: 'Уточняем статус' })
+  assert.deepEqual(pendingShellSummary(rows, false, now), { verified: 0, waiting: 2, waitingLabel: 'Нет связи' })
+})
 
 test('a live process and an empty log are independent observations', () => {
   const live = commandOutput(shell, true, now)

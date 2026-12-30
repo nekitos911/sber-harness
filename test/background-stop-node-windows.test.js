@@ -238,6 +238,7 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
   'idle-wrong-sent', 'idle-wrong-args', 'idle-temp', 'java-home', 'wrong-home', 'java-env', 'wrong-env', 'external-env']) test('Windows native ACP Maven progress and stop: ' + mode, windows, async t => {
   const idle = mode.startsWith('idle');
   const wrapped = mode.startsWith('idle-') || mode.endsWith('-home') || mode.endsWith('-env');
+  const flag = mode === 'idle-wrapper' ? 'run_in_background' : 'is_background';
   const { cwd, command: original } = await startMaven(t, { acp: true, log: 2 });
   const shim = path.join(cwd, 'fixture.cmd');
   const peer = path.join(cwd, 'cli.js');
@@ -303,7 +304,7 @@ for (const mode of ['redirect', 'project', 'idle', 'idle-wrapper', 'idle-log', '
     '  const event = data => send({method:"session/update",params:{sessionId:params.sessionId,update:{toolCallId:"cmd",',
     '    _meta:{toolName:"run_shell_command",provenance:"builtin"}, ...data}}});',
     '  event({sessionUpdate:"tool_call",status:"pending",title:"Shell",rawInput:{}});',
-    '  event({sessionUpdate:"tool_call_update",status:"in_progress",rawInput:{command,is_background:true,directory:process.cwd(),timeout:60000,description:"test"}});',
+    '  event({sessionUpdate:"tool_call_update",status:"in_progress",rawInput:{command,' + flag + ':true,directory:process.cwd(),timeout:60000,description:"test"}});',
     '  const child=cp.spawn(process.env.ComSpec,["/d","/s","/c",String.fromCharCode(34)+command+String.fromCharCode(34)],',
     '    {windowsHide:true,windowsVerbatimArguments:true,stdio:"ignore"});',
     '  const pid=child.pid;',

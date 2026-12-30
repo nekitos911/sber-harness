@@ -762,27 +762,32 @@ function SessionDeleteDialog({ id }: { id: string }) {
   const [include, setInclude] = useState(true)
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof deletionPreview>>>()
   const [failure, setFailure] = useState('')
+  const [attempt, setAttempt] = useState(0)
   const initial = useRef(s)
   useEffect(() => {
     let active = true
+    setFailure('')
     if (initial.current) void deletionPreview(initial.current).then(
       result => { if (active) setPreview(result) },
       e => { if (active) setFailure(errorText(e)) },
     )
     return () => { active = false }
-  }, [])
+  }, [attempt])
   if (!s) return null
   const running = isLive(s)
   const count = preview?.children.length ?? 0
   const remaining = (preview?.remaining ?? 0) + (include ? 0 : count)
-  const label = failure || count && !include ? 'Удалить только этот чат' : 'Удалить'
+  const label = count && !include ? 'Удалить только этот чат' : 'Удалить'
   return (
     <Modal title={`Удалить «${s.title || s.id}»?`} submitLabel={running ? 'Остановить и ' + label.toLowerCase() : label}
-      danger busy={busy} disabled={!preview && !failure} lockWhileBusy progress={step}
-      onClose={closeDialog} onSubmit={() => run(async () => { if (await deleteSession(s, include ? preview?.children : [])) closeDialog() })}>
+      danger busy={busy} disabled={!preview || preview.sending} lockWhileBusy progress={step}
+      onClose={closeDialog} onSubmit={() => run(async () => { if (preview && await deleteSession(s, preview, include)) closeDialog() })}>
       <p>История удалённых чатов исчезнет навсегда. {running ? 'Работающий агент будет остановлен.' : 'Чтобы сохранить историю, выберите «В архив» в меню чата.'}</p>
-      {!preview && !failure && <p role="status">Проверяем чаты исполнителей…</p>}
-      {failure && <p role="alert">Не удалось проверить чаты исполнителей. Доступно удаление только этого чата. {failure}</p>}
+      {!preview && !failure && <p role="status">Проверяем состояние чата…</p>}
+      {failure && <p role="alert">Не удалось проверить чат. {failure} <button type="button" className="btn btn-sm" onClick={() => setAttempt(n => n + 1)}>Повторить</button></p>}
+      {!!preview?.queued && <p>Вместе с чатом удалятся сообщения в очереди ({preview.queued}).</p>}
+      {preview?.sending ? <p role="alert">Приём сообщения не подтверждён. Проверьте исходящие сообщения в чате.</p>
+        : preview?.localWork && <p>В чате остались черновики или незавершённые действия. После удаления они могут быть потеряны.</p>}
       {count > 0 && <Checkbox checked={include} disabled={busy} onChange={setInclude}>
         Удалить также завершённые чаты исполнителей ({count})
       </Checkbox>}

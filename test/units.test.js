@@ -6,7 +6,7 @@ import path from 'node:path';
 import { render } from '../server/orchestration.js';
 import { readRegistry } from '../server/registry.js';
 import { findLiteralSecrets } from '../server/config.js';
-import { expandCommand, gigaShellInput, gigaShellReceipt } from '../server/launchers.js';
+import { expandCommand, gigaShellInput, gigaShellReceipt, gigaShellPermission } from '../server/launchers.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from '../server/background-agents.js';
 import { exitCodeText } from '../server/runner.js';
 import { tmpDir, rmrf } from './helpers.js';
@@ -243,6 +243,33 @@ test('only a bound ACP shell and a matching native receipt can request a local M
     [start, running, { ...completed, _meta: { ...end._meta, serverId: 'other' } }],
     [start, { ...running, _meta: { ...progress._meta, provenance: 'mcp' } }, completed],
   ]) assert.equal(gigaShellReceipt(replay(...frames), receipt, { command }), false);
+});
+
+test('GigaCode 26.11.141 supplies a background command only on its matching permission request', () => {
+  // Recorded using an empty project and a cancelled permission. The positive
+  // case uses a successful finish in the same format as the completed call.
+  const [start, request, failed] = fs.readFileSync(new URL('./fixtures/gigacode.acp-shell-permission.ndjson', import.meta.url), 'utf8')
+    .trim().split(/\r?\n/).map(line => JSON.parse(line).params);
+  const { toolCall } = request;
+  const receipt = backgroundShell(fs.readFileSync(new URL('./fixtures/gigacode.background-shell.txt', import.meta.url), 'utf8'));
+  const check = ({ data = request, selected = true, duplicate = false, finish = 'completed', late = false, announced = start.update } = {}) => {
+    const calls = new Map();
+    gigaShellInput(calls, announced);
+    const accept = gigaShellPermission(calls, data, start.sessionId);
+    if (duplicate) gigaShellPermission(calls, data, start.sessionId);
+    if (selected && !late) accept?.();
+    gigaShellInput(calls, { ...failed.update, status: finish });
+    if (late) accept?.();
+    return gigaShellReceipt(calls.get(toolCall.toolCallId), receipt, toolCall.rawInput);
+  };
+  assert.equal(check(), true);
+  const change = fields => ({ data: { ...request, toolCall: { ...toolCall, ...fields } } });
+  for (const bad of [{ selected: false }, { late: true }, { duplicate: true }, { finish: 'failed' },
+    { data: { ...request, sessionId: 'other' } }, change({ toolCallId: 'other' }),
+    change({ _meta: { ...toolCall._meta, serverId: 'other' } }), change({ _meta: { ...toolCall._meta, provenance: 'mcp' } }),
+    change({ _meta: { toolName: 'other' } }), change({ rawInput: { ...toolCall.rawInput, remote: true } }),
+    change({ rawInput: { ...toolCall.rawInput, is_background: false } }),
+    { announced: { ...start.update, rawInput: { command: 'another command' } } }]) assert.equal(check(bad), false);
 });
 
 test('a background shell launch: its id, pid and files; its status file in any layout', () => {

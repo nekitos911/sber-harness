@@ -6,6 +6,38 @@ import { createHash, randomUUID } from 'node:crypto';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { autonomyDirective, autonomyProposal, createWorkspaceOperations } from '../server/workspace-operations.js';
+import { plainFolderIdentity } from '../server/plain-folder-evidence.js';
+
+test('a reader can inspect the exact absolute path supplied by its assigned plain folder', async t => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const root = path.join(dir, 'папка без Git');
+  const other = path.join(dir, 'other');
+  fs.mkdirSync(path.join(dir, 'data'));
+  fs.mkdirSync(root);
+  fs.mkdirSync(other);
+  const file = path.join(root, 'left.txt');
+  fs.writeFileSync(file, 'ALFA');
+  fs.writeFileSync(path.join(other, 'left.txt'), 'OTHER');
+  fs.symlinkSync(other, path.join(root, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  const ws = { id: 'plain', path: root, isGit: false };
+  const { rootId } = await plainFolderIdentity(ws, root);
+  const actor = { id: 'reader', workspaceId: ws.id, role: 'worker', readOnly: true, cwd: root,
+    turnCount: 1, plan: { nodeId: 'read', attemptId: 'first', access: 'read' } };
+  const run = createWorkspaceOperations({ store: { dataDir: path.join(dir, 'data'), db: { workspaces: [ws] } },
+    sessions: {}, authorize: () => ({ root, turn: 1, write: false, plainWorkspace: ws, plainRootId: rootId }) });
+  assert.deepEqual(await run(actor, { action: 'stat', path: file }), { size: 4, directory: false });
+  assert.equal((await run(actor, { action: 'read', path: file })).content, 'ALFA');
+  assert.deepEqual(await run(actor, { action: 'search', path: file, text: 'LF' }),
+    await run(actor, { action: 'search', path: 'left.txt', text: 'LF' }));
+  assert.deepEqual(await run(actor, { action: 'list', path: root }), await run(actor, { action: 'list', path: '.' }));
+  for (const invalid of [path.join(other, 'left.txt'), path.join(root, 'link', 'left.txt'), path.join(root, '.env'),
+    [root, 'link', '..', 'left.txt'].join(path.sep)]) {
+    await assert.rejects(run(actor, { action: 'stat', path: invalid }), { status: 403 });
+  }
+  await assert.rejects(run(actor, { action: 'write', path: file, text: 'OTHER' }), { status: 403 });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'ALFA');
+});
 
 test('общая папка принимает чтение по полному пути и статус только выбранного Git-проекта', async t => {
   const root = tmpDir();

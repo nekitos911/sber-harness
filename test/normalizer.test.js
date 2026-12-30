@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { normalize, contextUsage } from '../server/launchers.js';
+import { launchers, normalize, contextUsage } from '../server/launchers.js';
 
 // a fixture may open with `//` comment lines saying where the capture came from
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8').split('\n').filter((l) => l.trim() && !l.trim().startsWith('//')).map((l) => JSON.parse(l));
-const run = (objs) => {
+const run = (objs, parse = normalize) => {
   const state = {};
-  return objs.flatMap((o) => normalize(o, state)).filter((e) => e.type !== 'meta');
+  return objs.flatMap((o) => parse(o, state)).filter((e) => e.type !== 'meta');
 };
 const MCP = [{ name: 'onework', status: 'connected' }, { name: 'sourcecontrol', status: 'connected' }, { name: 'java-lsp', status: 'disconnected' }];
 const init = {
@@ -19,40 +19,71 @@ const init = {
 
 // GigaCode (Qwen-Code / Claude style), reconstructed from the target machine: test/fixtures/README.md
 test('gigacode: init note, text, the context after each step (usage), run tokens from the result only', () => {
-  assert.deepEqual(run(fixture('gigacode.stream.ndjson')), [
+  assert.deepEqual(run(fixture('gigacode.stream.ndjson'), launchers.gigacode.parse), [
     { type: 'session', id: '7d1e2a40-5b6c-4f1d-9a3e-0c8b2f6e1a11' },
     init,
     { type: 'text', text: 'OK', delta: false },
-    { type: 'usage', contextTokens: 54991, input: 54989, output: 2, cacheRead: 0 },
-    { type: 'result', text: 'OK', isError: false, tokensIn: 124394, tokensOut: 133 },
+    { type: 'usage', contextTokens: 54989, input: 54989, output: 2, cacheRead: 0 },
+    { type: 'result', text: 'OK', isError: false, tokensIn: 124394, tokensOut: 133, cacheRead: 512 },
   ]);
 });
 
 test('gigacode: tool call and result', () => {
-  assert.deepEqual(run(fixture('gigacode.stream-tool.ndjson')), [
+  assert.deepEqual(run(fixture('gigacode.stream-tool.ndjson'), launchers.gigacode.parse), [
     { type: 'session', id: '4f416018-e66e-4a22-bca3-bee0f23c7e39' },
     init,
     { type: 'tool_call', id: 'call_f66cd08f988b4093ad36d4dd', name: 'read_file', input: { absolute_path: 'C:\\Users\\dev\\projects\\demo\\probe.txt' } },
-    { type: 'usage', contextTokens: 54140, input: 54100, output: 40, cacheRead: 0 },
+    { type: 'usage', contextTokens: 54100, input: 54100, output: 40, cacheRead: 0 },
     { type: 'tool_result', id: 'call_f66cd08f988b4093ad36d4dd', output: 'OK\n', isError: false },
     { type: 'text', text: 'Файл содержит: OK', delta: false },
-    { type: 'usage', contextTokens: 54309, input: 54300, output: 9, cacheRead: 35328 }, // cache_read is part of input here
-    { type: 'result', text: 'Файл содержит: OK', isError: false, tokensIn: 108400, tokensOut: 49 },
+    { type: 'usage', contextTokens: 54300, input: 54300, output: 9, cacheRead: 35328 }, // cache_read is part of input here
+    { type: 'result', text: 'Файл содержит: OK', isError: false, tokensIn: 108400, tokensOut: 49, cacheRead: 35328 },
   ]);
 });
 
 test('gigacode: --resume keeps the session id', () => {
-  assert.deepEqual(run(fixture('gigacode.resume.ndjson')), [
+  assert.deepEqual(run(fixture('gigacode.resume.ndjson'), launchers.gigacode.parse), [
     { type: 'session', id: '7d1e2a40-5b6c-4f1d-9a3e-0c8b2f6e1a11' },
     init,
     { type: 'text', text: 'Ты просил ответить OK.', delta: false },
-    { type: 'usage', contextTokens: 55208, input: 55200, output: 8, cacheRead: 37888 },
-    { type: 'result', text: 'Ты просил ответить OK.', isError: false, tokensIn: 55200, tokensOut: 8 },
+    { type: 'usage', contextTokens: 55200, input: 55200, output: 8, cacheRead: 37888 },
+    { type: 'result', text: 'Ты просил ответить OK.', isError: false, tokensIn: 55200, tokensOut: 8, cacheRead: 37888 },
   ]);
 });
 
+test('GigaCode result without total_tokens includes cache in input, unknown cache stays unknown', () => {
+  for (const read of [undefined, null, -1, 0, 0.5, '2', 4, 5]) {
+    const usage = { input_tokens: 4, output_tokens: 2, cache_read_input_tokens: read };
+    const [step, result] = run([
+      { type: 'assistant', message: { usage } },
+      { type: 'assistant', parent_tool_use_id: 'child', message: { usage } },
+      { type: 'result', usage },
+    ], launchers.gigacode.parse);
+    const cache = read === 0 || read === 4 ? read : undefined;
+    assert.deepEqual([step.contextTokens, step.input, step.output, step.cacheRead], [4, 4, 2, cache]);
+    assert.deepEqual([result.tokensIn, result.tokensOut, result.cacheRead], [4, 2, cache]);
+  }
+  const usage = { input_tokens: 4, cache_read_input_tokens: 10, cache_creation_input_tokens: 2, output_tokens: 2 };
+  assert.equal(launchers.claude.parse({ type: 'result', usage })[0].tokensIn, 16);
+  assert.equal(launchers.claude.parse({ type: 'assistant', message: { usage } })[0].contextTokens, 18);
+  for (const input_tokens of [undefined, null, -1, 0.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+    const bad = { ...usage, input_tokens };
+    assert.equal(run([{ type: 'assistant', message: { usage: bad } }], launchers.gigacode.parse).length, 0);
+  }
+});
+
+test('GigaCode headless command without model usage yields no step or charge', () => {
+  const rows = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode-context-detail-headless-26.11.141.live.json', import.meta.url), 'utf8'));
+  const events = run(rows, launchers.gigacode.parse);
+  assert.equal(events.some(e => e.type === 'usage'), false);
+  assert.deepEqual(events.at(-1), { type: 'result', text: 'Command executed successfully.', isError: false });
+  // createUsage() initializes split assistant blocks with an empty counter before the measured block.
+  const empty = { type: 'assistant', message: { usage: { input_tokens: 0, output_tokens: 0 } } };
+  assert.deepEqual(run([empty], launchers.gigacode.parse), []);
+});
+
 test('gigacode: built-in sub-agent events are tagged with the parent tool call', () => {
-  assert.deepEqual(run(fixture('gigacode.subagent.ndjson')), [
+  assert.deepEqual(run(fixture('gigacode.subagent.ndjson'), launchers.gigacode.parse), [
     { type: 'session', id: '4f416018-e66e-4a22-bca3-bee0f23c7e39' },
     { type: 'tool_call', id: 'call_agent_1', name: 'agent', input: { subagent_type: 'java-reviewer', prompt: 'Review the diff', model: 'review' } },
     { type: 'text', text: 'Reviewing…', delta: false, parentToolId: 'call_agent_1' },
@@ -60,12 +91,12 @@ test('gigacode: built-in sub-agent events are tagged with the parent tool call',
     { type: 'tool_result', id: 'call_sub_grep', output: 'no matches', isError: false, parentToolId: 'call_agent_1' },
     { type: 'tool_result', id: 'call_agent_1', output: 'APPROVED, 0 findings', isError: false },
     { type: 'text', text: 'Ревью пройдено.', delta: false },
-    { type: 'result', text: 'Ревью пройдено.', isError: false, tokensIn: 2000, tokensOut: 50 },
+    { type: 'result', text: 'Ревью пройдено.', isError: false, tokensIn: 2000, tokensOut: 50, cacheRead: 0 },
   ]);
 });
 
 test('gigacode: a background sub-agent call answers at once, its output_file in the answer', () => {
-  const events = run(fixture('gigacode.subagent-background.ndjson')).filter((e) => e.type !== 'session');
+  const events = run(fixture('gigacode.subagent-background.ndjson'), launchers.gigacode.parse).filter((e) => e.type !== 'session');
   assert.deepEqual(events.map((e) => e.type), ['tool_call', 'tool_result']);
   assert.equal(events[0].name, 'agent');
   assert.equal(events[0].input.run_in_background, true);
@@ -75,7 +106,7 @@ test('gigacode: a background sub-agent call answers at once, its output_file in 
 });
 
 test('gigacode: slash command expands into the skill tool; a tool error is a tool result with isError', () => {
-  const events = run(fixture('gigacode.slash.ndjson'));
+  const events = run(fixture('gigacode.slash.ndjson'), launchers.gigacode.parse);
   assert.deepEqual(events.map((e) => [e.type, e.name ?? e.id ?? null, e.isError ?? null]), [
     ['session', '00000000-0000-4000-8000-000000000041', null],
     ['init', null, null],

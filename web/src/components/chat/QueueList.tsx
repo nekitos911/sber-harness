@@ -14,12 +14,13 @@ import { isContextCompacting } from './contextCompaction'
 import { isImagePath, splitAttachments } from '../../lib/attachments'
 import { clarificationCancellation, deliveryCancelled, deliveryWaitLabel, readDelivery } from '../../lib/outbox'
 import { queueLocation } from '../../lib/chatQueue'
+import { withoutCancelledItem } from './QueueCancellation'
 import { useCountdown, useElapsed } from '../../lib/live'
 import { admissionLabel } from '../../lib/admission'
 
 type Queued = NonNullable<Session['queue']>[number] & {
   steer?: { checkpoint?: unknown }
-  intent?: string; options?: unknown; modelRetryBatch?: unknown
+  intent?: string; options?: unknown; modelRetryBatch?: unknown; verificationRetry?: string
 }
 type Move = (id: string, targetId: string) => void
 type Restore = (id: string, body: string, reply: MessageReply | undefined, cancel: () => Promise<boolean>) => Promise<void>
@@ -93,7 +94,7 @@ function queueGroups(session: Session, queue: Queued[]) {
   queue.forEach((q, index) => {
     const fixed = locked || q.from !== 'user' || q.answerTo || q.questionWake || q.cut || q.interruptTurn != null ||
       q.steer?.checkpoint || q.recoveryReadOnly || q.recorded || q.planUserInput || q.options ||
-      q.intent || q.agentMessage || q.modelRetryBatch || q.text.trimStart().startsWith('/')
+      q.intent || q.agentMessage || q.modelRetryBatch || q.verificationRetry || q.text.trimStart().startsWith('/')
     const group = fixed ? null : [q.deliveryMode ?? 'queue', q.inBandTurn, before.has(q.id)].join('/')
     if (group && group === previous) groups.at(-1)!.items.push(q)
     else groups.push({ start: index, items: [q] })
@@ -247,15 +248,22 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
     if (saving.current || resuming.current || cancelling.current.has(id)) return false
     cancelling.current.add(id)
     const clientId = queue.find((item) => item.id === id)?.clientMessageId
+    const confirmed = (current?: Session) => setState(st => {
+      const sessions = current ? upsertSession(st.sessions, current, session) : st.sessions
+      return { sessions: withoutCancelledItem(sessions, session.id, id, clientId) }
+    })
     setFeedback('')
     try {
       const current = await api<Session>('DELETE', `/sessions/${session.id}/queue/${id}`, undefined, { timeoutMs: 5000, allowDisconnected: true })
       if (current?.id !== session.id || current.queue?.some(item => item.id === id)) throw new Error('Отмена не подтверждена.')
-      setState(st => ({ sessions: upsertSession(st.sessions, current, session) }))
+      confirmed(current)
       return true
     } catch (e) {
       const observed = clientId ? await readDelivery(session.id, clientId).catch(() => null) : null
-      if (deliveryCancelled(observed)) return true
+      if (deliveryCancelled(observed)) {
+        confirmed()
+        return true
+      }
       setFeedback(observed?.receipt?.state === 'completed' || observed?.receipt?.state === 'cli_activity'
         ? 'Агент уже получил сообщение.' : errorText(e))
       return false
@@ -302,7 +310,7 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
           const preview = q.answerTo ? 'Ответ на вопрос агента' : pasted?.refs.length ? item?.text.replace(/(?:\s*«Вставленный текст(?: №\d+)?»)+$/, '') : item?.text
           const expanded = attachments === q.id
           const selectable = !q.cut || (!running && q.priorityTurn != null)
-          const direct = sendOne && mine && selectable && (canPrioritize || canResume || (paused && !session.plan && !running)) &&
+          const direct = sendOne && mine && selectable && !q.verificationRetry && (canPrioritize || canResume || (paused && !session.plan && !running)) &&
             !q.answerTo && !q.questionWake && !q.options && !q.intent && !q.recorded && !q.recoveryReadOnly &&
             !q.agentMessage && !q.modelRetryBatch && !q.steer?.checkpoint && !q.text.trimStart().startsWith('/')
           const now = direct || queue.length === 1 && canResume
@@ -322,13 +330,13 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
               {item && (item.paths.length > 0 || !!pasted?.refs.length) && <AttachmentCounts
                 paths={item.paths} clips={pasted?.refs.length ?? 0} open={expanded}
                 toggle={() => setAttachments(expanded ? null : q.id)} />}
-              {mine && !q.answerTo && !coordinatorAccepted && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" data-tip="Вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
+              {mine && !q.answerTo && !coordinatorAccepted && !q.verificationRetry && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" data-tip="Вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
               {!coordinatorAccepted && <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" data-tip="Убрать из очереди" onClick={() => void take(q.id).then(cancelled => {
                 if (cancelled) toast('Сообщение удалено из очереди', 'ok')
               })}><Trash2 /></button>}
               {now && <button type="button" className="btn btn-ghost btn-sm" disabled={resumingUi || moving}
                 aria-label={`Отправить сейчас сообщение №${index + 1}`}
-                data-tip={canPrioritize ? 'Передать при первой возможности, не прерывая текущий ответ' : 'Отправить только это сообщение'}
+                data-tip={q.verificationRetry ? 'Возобновить итоговую проверку' : canPrioritize ? 'Передать при первой возможности, не прерывая текущий ответ' : 'Отправить только это сообщение'}
                 onClick={() => void resume(direct ? q.id : undefined)}><CornerDownRight aria-hidden />Сейчас</button>}
             </span>
             {item && expanded && <div className="cq-attachments" role="group" aria-label="Вложения сообщения">

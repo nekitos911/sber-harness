@@ -93,6 +93,7 @@ export function AgentsView() {
   const filter = useStore((s) => s.agentsMode)
   const loaded = useStore((s) => s.loaded)
   const searchRef = useRef<HTMLInputElement>(null)
+  const workspaceRef = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState(() => loadDraft<string>('agents:query') ?? '')
   const [group, setGroup] = useState<GroupBy>(() => {
     const saved = loadDraft<GroupBy>('agents:group')
@@ -117,6 +118,8 @@ export function AgentsView() {
   useEffect(() => saveDraft('agents:query', query || null), [query])
   useEffect(() => saveDraft('agents:group', group), [group])
   useEffect(() => saveDraft('agents:period', period === 'app' ? null : period), [period])
+  // In narrow windows the workspace, not the keyed list, owns the scroll position.
+  useLayoutEffect(() => { workspaceRef.current?.scrollTo(0, 0) }, [filter, query, group, period])
 
   const policy = useSettings()?.orchestration
   const budget = useStore(s => s.executionBudget)
@@ -128,6 +131,7 @@ export function AgentsView() {
     return { total: nodes.length, pending: nodes.filter(node => node.state === 'pending').length }
   }, [sessions])
   const archive = filter === 'archive'
+  const grouping = archive && group === 'status' ? 'none' : group
   const { projectNames, chatsMaxAgeDays } = useSbPrefs()
   const project = useMemo(() => locationOf(workspaces, trees, projectNames), [workspaces, trees, projectNames])
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks])
@@ -154,6 +158,7 @@ export function AgentsView() {
       task?.id, task?.externalId, task?.title, agentTaskKey(s.title)]
   }
   const showFinished = useStore(st => showFinishedSubagents(st.settings))
+  const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ')
   const hits = new Map<Row, NonNullable<ReturnType<typeof searchRank>>>()
   const matches = (r: Row) => {
     if (!query.trim()) return true
@@ -176,7 +181,7 @@ export function AgentsView() {
   const visible = archive ? matchingArchive : filter === 'all' ? (overview ? important : all) : matching.filter(r => inFilter(r, filter))
   const groups = query.trim() ? ['В названии', 'Другие совпадения', 'В пути'].map((label, rank) => ({
     key: String(rank), label, rows: visible.filter(r => hits.get(r)?.rank === rank),
-  })) : groupRows(visible, archive && group === 'status' ? 'none' : group, (s) => project(s).name)
+  })) : groupRows(visible, grouping, (s) => project(s).name)
   let remaining = PAGE + more
   const renderedGroups = groups.map((g) => ({ ...g, total: g.rows.length, rows: overview ? g.rows.slice(0, 3) : g.rows.filter(() => {
     if (remaining <= 0) return false
@@ -243,9 +248,9 @@ export function AgentsView() {
             <input ref={searchRef} className="input" type="search" placeholder="Поиск работ" aria-label="Поиск работ" value={query}
               onChange={e => { setQuery(e.target.value); reset() }} />
           </div>
-          <Select size="sm" label="Группировать" value={group} onChange={(g) => { setGroup(g); reset() }}
-            display={group === 'none' ? 'Без групп' : <><span className="ag-group-label">Группы: </span>{GROUPS[group]}</>}
-            options={(Object.keys(GROUPS) as GroupBy[]).map(g => ({ value: g, label: GROUPS[g] }))} />
+          {!phrase && <Select size="sm" className="ag-grouping" label="Группировать" value={grouping} onChange={(g) => { setGroup(g); reset() }}
+            display={grouping === 'none' ? 'Без групп' : <><span className="ag-group-label">Группы: </span>{GROUPS[grouping]}</>}
+            options={(Object.keys(GROUPS) as GroupBy[]).filter(g => !archive || g !== 'status').map(g => ({ value: g, label: GROUPS[g] }))} />}
           <Select size="sm" label="Фильтр работ" value={filter} onChange={updateFilter}
             options={FILTERS.map(f => ({ value: f, label: `${FILTER_LABEL[f]} (${totals[f]})` }))} />
           {(selecting || visible.length > 0) && <button type="button" className="btn btn-sm" aria-pressed={selecting}
@@ -282,7 +287,7 @@ export function AgentsView() {
         </div>
       )}
 
-      <div className="ag-workspace" data-overview={overview || undefined}>
+      <div ref={workspaceRef} className="ag-workspace" data-overview={overview || undefined}>
         {loaded && !archive && !query.trim() && (active.length > 0 || hidden > 0) && (
           <aside className="ag-insights" aria-label="Обзор работы">
             <section>
@@ -324,7 +329,14 @@ export function AgentsView() {
         )}
       {!loaded ? <Loading label="Загружаем работы…" /> : !visible.length ? (
         <div className="empty ag-empty">
-          <h2>{query.trim() ? 'Ничего не найдено' : hidden && (filter === 'all' || filter === 'done') ? 'За этот период работ нет' : EMPTY[filter]}</h2>
+          <h2>{phrase ? (totals.all || totals.archive ? 'В этом разделе совпадений нет' : 'Ничего не найдено')
+            : hidden && (filter === 'all' || filter === 'done') ? 'За этот период работ нет' : EMPTY[filter]}</h2>
+          {phrase && totals.all > 0 && <button type="button" className="link" onClick={() => { updateFilter('all'); searchRef.current?.focus() }}>
+            Все работы · {totals.all}
+          </button>}
+          {phrase && totals.archive > 0 && <button type="button" className="link" onClick={() => { updateFilter('archive'); searchRef.current?.focus() }}>
+            В архиве · {totals.archive}
+          </button>}
           {query.trim() ? <button type="button" className="btn" onClick={() => { setQuery(''); reset(); searchRef.current?.focus() }}>Очистить поиск</button>
             : filter !== 'all' ? <button type="button" className="btn" onClick={() => { updateFilter('all'); searchRef.current?.focus() }}>Все работы</button>
             : hidden ? <button type="button" className="btn" onClick={showOlder}>Показать старые · {hidden}</button>
@@ -341,6 +353,7 @@ export function AgentsView() {
               <ul className="ag-items">
                 {g.rows.map((r) => (
                   <AgentRow key={r.s.id} r={r} pathHit={hits.get(r)?.path} missing={missingReports.has(r.who.id)} task={r.taskId ? taskMap.get(r.taskId) : undefined} project={project}
+                    titleQuery={hits.get(r)?.rank === 0 ? phrase : undefined}
                     overview={overview} issue={issues.get(r.who.id)?.text}
                     detail={expanded?.root === r.s.id ? expanded : null} onDetail={setDetail}
                     selecting={selecting} picked={picked.has(r.s.id)} onPick={() => setPicked((p) => toggle(p, r.s.id))} />
@@ -371,9 +384,9 @@ function Model({ session }: { session: Session }) {
   </span>
 }
 
-function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick, pathHit, missing, overview, issue }: {
+function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick, pathHit, titleQuery, missing, overview, issue }: {
   overview: boolean; issue?: string
-  pathHit?: string; missing: boolean
+  pathHit?: string; titleQuery?: string; missing: boolean
   r: Row; task?: Task; project: LocationOf; detail: Detail | null; onDetail: (d: Detail | null) => void
   selecting: boolean; picked: boolean; onPick: () => void
 }) {
@@ -389,6 +402,8 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   const delegatePlan = useStore(st => workerPlan(who, st.sessions))
   const ownName = ownPlan && workerName(s, ownPlan)
   const title = ownName?.primary || agentWorkTitle(s.title, selectingTask)
+  const titleHit = titleQuery && !title.toLowerCase().includes(titleQuery)
+    ? [s, ...r.kids, ...r.related].find(x => x.title.toLowerCase().includes(titleQuery)) : undefined
   const key = selectingTask?.key ?? agentTaskKey(s.title)
   const position = project(s)
   const repos = [...new Set([s, ...r.kids].map(project).filter((p) => p.repo).map((p) => p.name))]
@@ -469,7 +484,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
 
   function rowKeys(e: KeyboardEvent<HTMLButtonElement>) {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      const buttons = [...(e.currentTarget.closest('.ag-list')?.querySelectorAll<HTMLButtonElement>('.ag-name') ?? [])]
+      const buttons = [...(e.currentTarget.closest('.ag-list')?.querySelectorAll<HTMLButtonElement>('.ag-row .ag-name') ?? [])]
       const target = buttons[buttons.indexOf(e.currentTarget) + (e.key === 'ArrowDown' ? 1 : -1)]
       if (target) { e.preventDefault(); target.focus() }
     } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -501,13 +516,17 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
             {(!overview || !['fail', 'review'].includes(r.cat)) && <span className="ag-state">{!s.archived && who.report?.status === 'failed' ? `${stateLabel} · ошибка в отчёте` : stateLabel}</span>}
             <span data-tip={repos.length > 1 ? repos.join('\n') : s.worktreePath ?? s.cwd}>{repos.length > 1 ? `${repos.length} ${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}` : repos[0] ?? position.name}</span>
             {branch && <span className="ag-branch mono muted" data-tip={branch}><GitBranch aria-label="Ветка" /><span className="ellipsis">{branch}</span></span>}
-            {who !== s && !s.archived && <span className="ag-who" data-tip={who.title}>{workerName(who, delegatePlan).primary || who.id}</span>}
+            {who !== s && who !== titleHit && !s.archived && <span className="ag-who" data-tip={who.title}>{workerName(who, delegatePlan).primary || who.id}</span>}
             {s.queued > 0 && <span>В очереди {s.queued}</span>}
           </div>
+          {titleHit && <button type="button" className="ag-workplace ag-match" onClick={() => openSession(titleHit.id)}>
+            {titleHit.title}{titleHit.archived && ' · в архиве'}
+          </button>}
         </div>
         <div className="ag-context">
           <span className="ag-identity">
-            {context && !recipient && <span className="ellipsis" data-tip={context}>{context}</span>}
+            {context && !recipient && !(open && context === (problem || report)) &&
+              <span className="ellipsis" data-tip={context}>{context}</span>}
           </span>
           {!!s.orchestrationPlan?.nodes.length && <progress className="ag-progress" aria-label="Принято этапов" max={s.orchestrationPlan.nodes.length} value={progress.accepted} />}
           {(r.kids.length > 0 || s.orchestrationPlan) && !recipient && <button type="button" className="ag-team-count" onClick={toggleOpen}

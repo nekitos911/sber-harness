@@ -12,7 +12,7 @@ import { samePath, insidePath } from './workspace-paths.js';
 import { createSessionPlacement } from './session-placement.js';
 import { projectAccess } from './project-hooks.js';
 import fs from 'node:fs';
-import { structuredObservation } from './orchestration-evidence.js';
+import { structuredObservation, UNFINISHED_TOOL } from './orchestration-evidence.js';
 import { promptSkillActivity } from './transcript-view.js';
 import os from 'node:os';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
@@ -62,7 +62,7 @@ import * as git from './git.js';
 import { captureLocalCommit, reconcileLocalCommit } from './verified-commit-result.js';
 import { recordGitWrite } from './commit-scope.js';
 import { projectCliHistory } from './cli-history-agents.js';
-import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, shellStatus } from './background-agents.js';
+import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, readShellStatus } from './background-agents.js';
 import { mavenInvocation, proveShellChild } from './background-stop.js';
 import { observeBuildLog } from './background-output.js';
 
@@ -172,7 +172,7 @@ export const contextSize = (v) => {
 };
 /** Exit codes as signed numbers: Windows reports a forced end as 4294967295 (= -1). */
 /** A tool call whose turn ended without its result (stopped, crashed, the harness restarted): never «running» again. */
-export const UNFINISHED_TOOL = 'Ход закончился без результата этого вызова.';
+export { UNFINISHED_TOOL };
 
 export function pendingShell(s) {
   return !!s.bgShells?.length || !!s.shellWakes?.some(w =>
@@ -336,7 +336,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     try { return await operation(); }
     finally { backgroundUpdates--; }
   }
-  const { contextView, contextReport, contextLimit, compactionContext, captureNativeContext, prepareMeasurement } =
+  const { contextView, contextReport, contextLimit, compactionContext, captureNativeContext, measurementOnly, prepareMeasurement } =
     createSessionContext({ config, store, catalog, followupScope });
   store.keepLoaded = (sid) => !!rt.get(sid)?.running; // a streaming turn keeps its transcript in memory
   // agents.<id>.transport "acp": long-lived agent processes; session.warm = its process is loaded
@@ -1013,9 +1013,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return { wanted: s.model, model: null, required: true, missing: true, candidates: [], grade: 'review' };
     }
     const hasAssignments = Object.values(grades).some(Boolean) || Object.values(cfg.settings?.agents?.modelGradeFallbacks ?? {}).some(list => list?.length);
-    // Routing the user's own chat through the projects folder does not make
-    // it a delegated worker. A fresh installation can use the CLI default here.
-    const useChatDefault = s.routingId && !s.parentId && s.role === 'coordinator' && !s.plan &&
+    // Both routes to the user's own coordinator can use the CLI default on a
+    // fresh profile. A delegated role still needs an allowed model assignment.
+    const directChat = s.kind === 'chat' && !s.taskId && !s.profile && !s.workflow && !s.system && !s.ephemeral &&
+      !s.reviewAttempt && !s.modelExcludedIds?.length && !s.modelExcludedFamilies?.length;
+    const useChatDefault = (s.routingId || directChat) && !s.parentId && s.role === 'coordinator' && !s.plan &&
       !s.workflowVerifier && !s.targetRepair && !hasAssignments && !s.modelGrade && !s.model;
     // Choosing the profile's own primary in an ordinary chat keeps its
     // configured reserves. Other explicit pins and team assignments stay exact.
@@ -1437,7 +1439,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function recordWorkspaceDenial(s, c, entry, reason, externalName) {
     (c.deniedTools ??= new Map()).set(entry, reason);
     if (externalName) bindCommitRead(entry.tool, externalName);
-    entry.tool = { ...entry.tool, status: 'error', output: reason };
+    entry.tool = { ...entry.tool, status: 'error', output: reason, workspaceDenied: true };
     // Only the local permission gate can certify a veto before dispatch.
     if (externalName && !entry.tool.autoApproved && externalName === entry.tool.mcpCall &&
         sourceReadKind(entry.tool, config.integrations?.pr) === 'commit') {
@@ -1580,6 +1582,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     s.turnClosing = false; // a lingering process is not followed across a restart (re-attach sets it again at result)
     const acpFlight = db.acpInFlight?.[s.id];
     const inFlight = acpFlight ?? headlessFlight;
+    if (s.questionWakes) retireClosedQuestions(s, inFlight);
     const steerFlight = db.steerInFlight?.[s.id];
     if (steerFlight && (steerFlight.outcome || acpFlight || stopping || closing ||
         s.kind !== 'chat' || s.virtual || s.continuityRootId || s.status !== 'running' ||
@@ -1601,6 +1604,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const recorded = new Map(store.messages(s.id).filter((m) => m.queueId).map((m) => [m.queueId, m]));
       const settled = new Set(['completed', 'cancelled', 'cli_activity', 'unknown_delivery']);
       const pending = inFlight.items.filter(item => {
+        if (item.questionWake && s.questionWakes && !s.questionWakes[item.questionWake]) return false;
         const receipt = item.clientMessageId && db.deliveryBySession?.[s.id]?.[deliveryKey(item.clientMessageId)];
         return !item.afterRefusal && !settled.has(receipt?.state) && !settled.has(recorded.get(item.id)?.deliveryState);
       });
@@ -2008,7 +2012,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   function settleUsage(s, c, event) {
     clearTimeout(c.usageTimer);
     c.usage = null;
-    const activity = c.accountedText ? null : turnActivity(store.messages(s.id), runtime(s.id).turn, c.promptChars);
+    const r = runtime(s.id);
+    if (measurementOnly(s, r, event)) return;
+    const activity = c.accountedText ? null : turnActivity(store.messages(s.id), r.turn, c.promptChars);
     settleTokenUsage(db, s, event, activity);
     c.accountedText = true;
   }
@@ -2184,6 +2190,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         break;
       case 'usage': {
         if (ev.contextTokens === null) {
+          if (c.acpUsage && s.launcherId === 'gigacode') c.previousMeasurement = s.context;
           delete s.context;
           store.save();
           publishUsage(s, r);
@@ -3238,8 +3245,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (!proof || proof.pid !== shell.pid || !Number.isFinite(proof.pidStartedAt) ||
           current.pidStartedAt != null && current.pidStartedAt !== proof.pidStartedAt) return explain(reason);
       (r.shellStops ??= new Map()).set(m.id, { ...proof, shell, ...(nativeMaven && { build: { cwd, temp, sentDir, startedAt: m.at } }) });
-      const canStop = shellStatus(readTail(shell.statusFile, 4096))?.status === 'running';
-      m.tool = { ...m.tool, bgShell: { ...current, canStop, checkingStop: !canStop, pidStartedAt: proof.pidStartedAt, verifiedAt: canStop ? Date.now() : null,
+      const canStop = readShellStatus(shell)?.status === 'running';
+      // Remember only the need to wait for this PID to exit, never the ability to stop it.
+      m.tool = { ...m.tool, bgShell: { ...current, canStop, checkingStop: !canStop, waitForExit: true, pidStartedAt: proof.pidStartedAt, verifiedAt: canStop ? Date.now() : null,
         stopReason: canStop ? undefined : 'Проверяем, появился ли статус выполнения команды.' } };
       updateMessage(s, m);
     }).catch(() => {
@@ -3257,19 +3265,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (closed || s.archived || sh.state !== 'running' || !s.bgShells?.includes(messageId) || !sh.canStop ||
         !proof || proof.pid !== sh.pid || proof.pidStartedAt !== sh.pidStartedAt ||
         proof.shell.id !== sh.id || proof.shell.command !== sh.command || proof.shell.statusFile !== sh.statusFile ||
-        shellStatus(readTail(sh.statusFile, 4096))?.status !== 'running') {
+        readShellStatus(sh)?.status !== 'running') {
       fail(409, 'Нельзя подтвердить, что эта команда чата ещё выполняется. Остановка отклонена.');
     }
     // Consume the authority before yielding. The watcher skips this card until the outcome is known.
     r.shellStops.delete(messageId);
     (r.stoppingShells ??= new Set()).add(messageId);
-    m.tool = { ...m.tool, bgShell: { ...sh, canStop: false, checkingStop: true, stopReason: 'Проверяем остановку команды.' } };
+    m.tool = { ...m.tool, bgShell: { ...sh, canStop: false, verifiedAt: null, checkingStop: true, stopReason: 'Проверяем остановку команды.' } };
     updateMessage(s, m);
     try {
       const stopped = await proof.stop().catch(() => false);
       if (!stopped || closed || find(sessionId) !== s) {
         if (!closed && find(sessionId) === s) {
-          m.tool = { ...m.tool, bgShell: { ...sh, canStop: false, checkingStop: false, stopReason: 'Повторная проверка не подтвердила остановку. Ожидаем итог команды.' } };
+          m.tool = { ...m.tool, bgShell: { ...sh, canStop: false, verifiedAt: null, checkingStop: false, stopReason: 'Повторная проверка не подтвердила остановку. Ожидаем итог команды.' } };
           updateMessage(s, m);
         }
         fail(409, 'Остановка процесса не подтверждена. Итог команды уточняется.');
@@ -3292,16 +3300,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const SHELL_POLL_MS = 5000;
   function watchShells(s, registered = false) {
     const r = runtime(s.id);
-    if (r.shellTimer) return;
     if (!registered) {
       for (const id of s.bgShells ?? []) {
         const m = store.messages(s.id).find(x => x.id === id);
         const sh = m?.tool?.bgShell;
-        if (sh?.state !== 'running' || sh.checkingStop === false && !sh.canStop) continue;
-        m.tool = { ...m.tool, bgShell: { ...sh, canStop: false, checkingStop: false, stopReason: 'После перезапуска доступно только наблюдение за командой.' } };
+        if (sh?.state !== 'running') continue;
+        const wasChecking = sh.waitForExit || sh.canStop || sh.checkingStop !== false;
+        if (!wasChecking && sh.verifiedAt == null && sh.canStop === false) continue;
+        m.tool = { ...m.tool, bgShell: { ...sh, verifiedAt: null, canStop: false, checkingStop: false,
+          ...(sh.canStop && sh.pidStartedAt != null && { waitForExit: true }),
+          ...(wasChecking && { stopReason: 'После перезапуска доступно только наблюдение за командой.' }) } };
         updateMessage(s, m);
       }
     }
+    if (r.shellTimer) return;
     r.shellTimer = setInterval(() => {
       const x = find(s.id);
       if (x && !r.pollingShells) {
@@ -3328,20 +3340,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         settled.add(id);
         continue;
       }
-      const st = shellStatus(readTail(sh.statusFile, 4096));
-      let state = ['completed', 'exited', 'failed', 'cancelled', 'canceled', 'killed'].includes(st?.status) ? st.status : null;
-      // its process is gone and the status file still says «running»: one more look (the file may be written just after)
       const proof = r.shellStops?.get(id);
       const owned = !!proof;
-      const birth = (owned || (!state && st?.status === 'running')) && sh.pid && isAlive(sh.pid)
+      const waitForExit = sh.pid && (owned || sh.waitForExit || r.checkingShells?.has(id));
+      // Only a verified launch needs an OS check to accept a final status.
+      // Read its status after the asynchronous check, which can take seconds on Windows.
+      const observed = waitForExit ? null : readShellStatus(sh);
+      const birth = (waitForExit || observed?.status === 'running') && sh.pid && isAlive(sh.pid)
         ? await processStartTime(sh.pid, { fresh: true }) : null;
       if (closed || find(s.id) !== s) return;
       if (m.tool.bgShell !== sh || r.stoppingShells?.has(id)) continue;
+      const st = waitForExit ? readShellStatus(sh) : observed;
+      let state = ['completed', 'exited', 'failed', 'cancelled', 'canceled', 'killed'].includes(st?.status) ? st.status : null;
       // A replacement process born after the launch receipt cannot be the original command.
       const reused = birth != null && (sh.pidStartedAt != null ? sh.pidStartedAt !== birth : birth > sh.startedAt);
       const alive = !reused && pidAlive(sh.pid);
       // A file alone cannot release a live, confirmed process or its write claim.
-      if (owned && alive) state = null;
+      if (waitForExit && alive) state = null;
+      // Check once more if the process disappeared just before the file was written.
       if (!state && !alive) state = sh.goneAt ? 'lost' : null;
       const tail = shellTail(sh);
       const goneAt = alive ? null : sh.goneAt ?? Date.now();
@@ -3370,8 +3386,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (canStop) stopReason = undefined;
         else if (reused && (owned || sh.checkingStop)) {
           stopReason = 'Время запуска процесса изменилось. Остановка недоступна.';
-        } else if (owned) stopReason = 'Проверяем состояние процесса и статус выполнения команды.';
-        const checkingStop = !canStop && !reused && !!(owned || r.checkingShells?.has(id));
+        } else if (owned) stopReason = alive ? 'Проверяем, можно ли остановить команду.' : 'Нет активного процесса для остановки.';
+        const checkingStop = !canStop && alive && !!(owned || r.checkingShells?.has(id));
         if (tail !== sh.tail || buildProgress !== sh.buildProgress || goneAt !== sh.goneAt || verifiedAt !== (sh.verifiedAt ?? null) ||
             sh.canStop !== canStop || stopReason !== sh.stopReason || sh.checkingStop !== checkingStop) {
           m.tool = { ...m.tool, bgShell: { ...sh, ...output, goneAt, verifiedAt, canStop, checkingStop, stopReason, pidStartedAt: sh.pidStartedAt ?? (verifiedAt ? birth : null) } };
@@ -3381,7 +3397,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       r.checkingShells?.delete(id);
       r.shellStops?.delete(id);
-      m.tool = { ...m.tool, bgShell: { ...sh, ...output, state, canStop: false, checkingStop: false, exitCode: st?.exitCode ?? null, endedAt: Date.now(), verifiedAt: null } };
+      m.tool = { ...m.tool, bgShell: { ...sh, ...output, state, canStop: false, checkingStop: false, exitCode: state === 'lost' ? null : st?.exitCode ?? null, endedAt: Date.now(), verifiedAt: null } };
       updateMessage(s, m);
       settled.add(id);
       shellDone(s, m);
@@ -3602,6 +3618,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return plan.owner === s.parentId && !!plan.settledAt && node?.sessionId === s.id &&
       node.attemptId === s.plan.attemptId && !node.unknown && !node.recovery && !node.clarification &&
       ['accepted', 'failed', 'blocked', 'cancelled'].includes(node.state);
+  }
+
+  // Only consent to remove the work shown in the confirmation. Streaming
+  // progress may change while the dialog is open, but new input invalidates it.
+  function deletionConfirmation(s) {
+    return createHash('sha256').update(JSON.stringify([
+      s.id, s.turnCount, s.status, s.waitingFor, s.pinnedAt, s.archived, s.taskId,
+      s.queue?.map(item => [item.id, item.text, item.deliveryMode]),
+      Object.keys(db.deliveryBySession?.[s.id] ?? {}),
+    ])).digest('hex');
   }
 
   // Follow ownership, never a shared project path. Process descendants before their parents.
@@ -4484,6 +4510,20 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return r.running ? (s.queue.some(item => item.id === queueId && item.inBandTurn === r.turn) ? 'tool_reply' : 'turn') : null;
   }
 
+  // A coordinator can answer while the wake has left the queue but no
+  // prompt has been sent yet. Never withdraw a dispatched or uncertain turn.
+  function retireClosedQuestions(s, flight) {
+    const closedWake = item => item.questionWake && !s.questionWakes[item.questionWake];
+    const preparing = flight?.stage === 'preparing' ? flight.items.filter(closedWake) : [];
+    const stale = [...(s.queue ?? []).filter(closedWake), ...preparing];
+    if (!stale.length) return false;
+    s.queue = s.queue.filter(item => !closedWake(item));
+    s.queued = s.queue.length;
+    settleDeliveryItems(s.id, stale, 'cancelled');
+    settleDeliveryTranscript(s, { items: stale }, 'cancelled');
+    return preparing.length > 0;
+  }
+
   function cancelDelivery(s, id, index) {
     const key = deliveryKey(id);
     const records = deliveryRecords(s.id);
@@ -4521,10 +4561,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.admissionRevision = ++admissionRevision;
     if (isPeerQuestion(previousQueue[index])) hooks.peerCancelled?.(id);
     if (preparing) {
-      r.cancelPrepared = true;
-      r.stopRequested = true;
-      r.handle?.stop();
-      r.slotWake?.();
+      cancelPreparingTurn(r);
       for (const msg of store.messages(s.id).filter((m) => m.clientMessageId === id)) {
         msg.deliveryState = 'cancelled';
         updateMessage(s, msg);
@@ -4532,6 +4569,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     emit(s);
     return receipt;
+  }
+
+  function cancelPreparingTurn(r) {
+    r.cancelPrepared = true;
+    r.stopRequested = true;
+    r.handle?.stop();
+    r.slotWake?.();
   }
 
   function deliveryCancelled(sid, item) {
@@ -4789,8 +4833,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const firstConversation = conversationItem(s, first);
       const beforeCompression = new Set(s.compression?.queuedBefore);
       const standalone = (it) => it.cut || it.answerTo || it.text.trimStart().startsWith('/');
-      const boundary = first.cut || isPeerQuestion(first) || first.steer?.checkpoint || transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
-        (isPeerQuestion(it) || conversationItem(s, it) !== firstConversation || investigationMode(it) !== firstMode ||
+      const boundary = first.verificationRetry || first.cut || isPeerQuestion(first) || first.steer?.checkpoint || transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
+        (it.verificationRetry || isPeerQuestion(it) || conversationItem(s, it) !== firstConversation || investigationMode(it) !== firstMode ||
           it.cut || it.steer?.checkpoint || it.modelRetryBatch !== first.modelRetryBatch ||
           beforeCompression.has(it.id) !== beforeCompression.has(first.id) ||
           priorityMessage(first) && !priorityMessage(it) ||
@@ -5002,7 +5046,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         Object.assign(routedRun, decision);
         s.workRoute = { ...s.workRoute, ...decision };
       }
-      const localStatus = !peerQuestion && !planning() && !s.investigationOnly && await hooks.nativeBeginTurn?.(s, items);
+      // The retry message only has meaning at the native checklist boundary.
+      // A mode change while queued must never turn it into a free-form prompt.
+      const retryBlocked = items[0]?.verificationRetry && (planning() || s.investigationOnly || conversation ||
+        !nativeWork(s) || s.sddImplementationOwner || s.workflow?.documentAction);
+      const localStatus = retryBlocked ? 'Повтор проверки не запущен. Режим работы изменился. Вернитесь к выполнению задачи и сверьте результат.'
+        : !peerQuestion && !planning() && !s.investigationOnly && await hooks.nativeBeginTurn?.(s, items);
       if (find(s.id) !== s) return;
       if (localStatus && !r.compressing && !r.recoveringAcp) {
         if (closed || r.stopRequested) throw Object.assign(new Error('stopped before start'), { beforeStart: true });
@@ -6995,8 +7044,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       status = 'stopped'; // already set by stop(); a late exit never overwrites it
       if (!r.cur?.delegationBlocked) addMessage(s, { kind: 'system',
         text: userStopped ? 'Остановлено пользователем' : agentStopped ? 'Остановлено ведущим агентом' : 'Ход остановлен' });
-    } else if (steered || reconnecting) {
-      status = 'idle'; // the person's message starts the next turn: nothing was stopped by the person
+    } else if (steered || reconnecting || cancelledBeforeSend) {
+      // A prepared prompt may be withdrawn before there is a process or result.
+      status = 'idle';
     } else if (unadopted && !res.sawResult) {
       // the saved pid is gone or now belongs to another process: what the file had is shown, the rest is lost
       if (s.interrupted?.reason !== 'unknown_result') markInterrupted(s);
@@ -7179,18 +7229,24 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (!r.compressing || stopped) runTurnEnded(s, r, stopped, reviving);
     if (stopped || status === 'error' || res.error || !res.sawResult || unknownResult) store.flush();
     else store.flushTurn(s.id); // a finished turn is never lost to a crash right after it
-    const resumeAfterStop = r.resumeAfterStop;
-    r.resumeAfterStop = false;
+    const resumeAfterStop = takeStopFollowup(s, r);
     if (s.workerMcpRequest) applyWorkerMcp(s);
     if (unknownResult) startAfterWarning(s);
     if (s.acpRecovery || s.sandboxBlocked || unknownResult || reconcileStop || s.startBlocked === 'reconciliation') return;
     if (!stopped && s.lastRecovery?.turn === r.turn) resumeWriters(s);
     if (stopped) {
-      if (resumeAfterStop && s.queue.length) startTurn(s);
+      if (resumeAfterStop) startTurn(s);
       return;
     }
     if (r.requeued) r.requeued = false; // no retry loop: the next message (or a model change) sends them
     else if (!stopped && !unknownResult && !s.waitingFor && !(r.compressing && (stopped || status === 'error')) && (!overflow || recover) && (r.retryItems || s.queue.length)) startTurn(s);
+  }
+
+  // Withdrawing all messages sent during cancellation must leave the pre-Stop queue paused.
+  function takeStopFollowup(s, r) {
+    const ids = r.resumeAfterStop;
+    r.resumeAfterStop = null;
+    return ids && s.queue.some(item => ids.has(item.id));
   }
 
   /** The process of a turn already closed at `result` has exited (by itself or killed after exitGraceMs). */
@@ -7226,8 +7282,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     emit(s);
     if (res.error || res.stopped) store.flush();
     else store.flushTurn(s.id);
-    const resumeAfterStop = r.resumeAfterStop;
-    r.resumeAfterStop = false;
+    const resumeAfterStop = takeStopFollowup(s, r);
     if (s.queue.length && (s.status !== 'stopped' || resumeAfterStop)) startTurn(s);
   }
 
@@ -7406,14 +7461,19 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const attemptId = attemptIdentity(s);
     const handle = r.handle;
     const pid = handle?.pid || s.pid;
-    const owner = hooks.delegationOwner?.(s) !== false;
-    const reported = workerReported(s);
+    // A follow-up has its own live process. The previous assignment's
+    // permissions and report cannot prove whether this conversation is running.
+    const ownsTurn = () => s.turnFlags?.conversation
+      ? !s.plan || hooks.planChatMode?.(s) === 'conversation'
+      : hooks.delegationOwner?.(s) !== false;
+    const owner = ownsTurn();
+    const reported = !s.turnFlags?.conversation && workerReported(s);
     const state = !owner ? 'unverifiable' : reported ? 'settled'
       : pid ? await trackBackgroundUpdate(() => processIdentity(pid, started, !!handle?.pid && !handle.reattached && !r.unadopted))
         : s.workerLiveness?.state || (!r.running && s.finishedAt && !s.interrupted ? 'settled' : 'unverifiable');
     if (closed || find(s.id) !== s || r.turn !== turn || s.status !== status || s.stopping !== stopping ||
         s.report !== report || started !== s.pidStartedAt ||
-        owner !== (hooks.delegationOwner?.(s) !== false) || attemptId !== attemptIdentity(s) ||
+        owner !== ownsTurn() || attemptId !== attemptIdentity(s) ||
         handle !== r.handle || pid !== (r.handle?.pid || s.pid)) return s.workerLiveness;
     const reason = !owner ? 'obsolete_lease' : reported ? 'report' : pid ?
       state === 'verified_running' ? 'verified_pid' : state === 'lost' ? 'process_missing_or_reused' : 'identity_unavailable'
@@ -8467,6 +8527,10 @@ ${note.trim()}` : text });
       const hash = deliveryHash(text, cut, deliveryMode, undefined, reply);
       const prior = records[key];
       if (prior) {
+        // A DELETE that beat the first POST has no content or route to compare.
+        if (replayOnly && prior.state === 'cancelled' && prior.hash === null && prior.routeKey == null) {
+          return api.readDelivery(sid, clientMessageId);
+        }
         if (prior.hash !== hash || prior.routeKey !== routeKey && routeKey !== undefined) {
           fail(409, 'Сообщение уже принято с другим содержимым');
         }
@@ -8503,13 +8567,13 @@ ${note.trim()}` : text });
       const s = find(sid);
       if (!s?.questionWakes?.[questionId]) return;
       delete s.questionWakes[questionId];
-      settleDeliveryItems(s.id, s.queue.filter(item => item.questionWake === questionId), 'cancelled');
-      s.queue = s.queue.filter((item) => item.questionWake !== questionId);
-      s.queued = s.queue.length;
+      const flight = db.acpInFlight?.[sid] ?? db.headlessInFlight?.[sid];
+      const r = rt.get(sid);
+      if (retireClosedQuestions(s, flight) && r?.running && flight.turn === r.turn && !r.stopRequested) cancelPreparingTurn(r);
       emit(s);
     },
 
-    deliver(sid, { from = 'user', text, reply, displayText, options, report = false, cut = false, force = false, clientMessageId, question = false, deliveryMode, executionText, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks, manualSend, sourceId, planReceiptFields, commitPlanInput }) {
+    deliver(sid, { from = 'user', text, reply, displayText, options, report = false, cut = false, force = false, clientMessageId, question = false, deliveryMode, executionText, verificationRetry, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks, manualSend, sourceId, planReceiptFields, commitPlanInput }) {
       const s = get(sid);
       const planHash = planUserInput && deliveryHash(text, cut, deliveryMode, undefined, reply);
       if (from === 'user' && userInputRestriction(s)) fail(409, userInputRestriction(s));
@@ -8588,6 +8652,7 @@ ${note.trim()}` : text });
         if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
         if (from === 'user' && requestText) item.requestText = requestText;
+        if (verificationRetry) item.verificationRetry = verificationRetry;
         if (reply) item.reply = reply;
         if (agentMessage) item.agentMessage = agentMessage;
         // check_in understands 'info' on a live assignment. Keep the durable
@@ -8627,9 +8692,11 @@ ${note.trim()}` : text });
       }
       if (externalCli(s) || providerReserved(s) || s.acpRecovery || s.modelBlocked || s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation' || s.startRetryNotBefore > Date.now() ||
           s.startRetryAt > Date.now() && from !== 'user' || (s.status === 'stopped' && from !== 'user') || r.stopRequested && !r.cutAt) {
-        if (from === 'user' && r.stopRequested && !r.cutAt && !s.acpRecovery && !r.compressing) r.resumeAfterStop = true;
         if (from === 'user' && s.interrupted?.dismissedAt) delete s.interrupted.dismissedAt;
-        enqueue();
+        const item = enqueue();
+        if (from === 'user' && r.stopRequested && !r.cutAt && !s.acpRecovery && !r.compressing) {
+          (r.resumeAfterStop ??= new Set()).add(item.id);
+        }
         s.queued = s.queue.length;
         if (startAfterWarning(s)) return result({ queued: admission.waiting(sid) });
         emit(s);
@@ -8732,7 +8799,7 @@ ${note.trim()}` : text });
         const q = queue[i];
         if (q.from !== 'user' || q.answerTo || q.questionWake || q.cut || q.interruptTurn != null ||
             q.steer?.checkpoint || q.recoveryReadOnly || q.recorded || q.planUserInput || q.options ||
-            q.intent || q.agentMessage || q.modelRetryBatch || q.text.trimStart().startsWith('/') ||
+            q.intent || q.agentMessage || q.modelRetryBatch || q.verificationRetry || q.text.trimStart().startsWith('/') ||
             q.id === r?.cutTarget && r.cutTimer || priorityMessage(q) !== priorityMessage(source) ||
             q.inBandTurn !== source.inBandTurn || before.has(q.id) !== before.has(source.id))
           fail(409, 'Перемещать можно только соседние сообщения пользователя с одинаковым режимом отправки.');
@@ -8807,7 +8874,7 @@ ${note.trim()}` : text });
             (!prioritize && (r.running !== interrupt || r.selfTurn)) || r.closedEarly || r.compressing || s.startWait ||
             s.startRetryNotBefore > Date.now() || worktreeReserved(s) || recoveringPlanChats.has(sid))
           fail(409, 'Ход изменился или не принимает сообщение. Проверьте очередь.');
-        if (target.answerTo || target.questionWake || target.agentMessage || target.options || target.report || target.intent ||
+        if (target.verificationRetry || target.answerTo || target.questionWake || target.agentMessage || target.options || target.report || target.intent ||
             target.modelRetryBatch || target.recorded || target.recoveryReadOnly || target.steer?.checkpoint ||
             target.text.trimStart().startsWith('/') || s.queue.some(item => item.recoveryReadOnly || item.steer?.checkpoint))
           fail(409, 'Эту запись нельзя передать отдельно.');
@@ -8872,7 +8939,7 @@ ${note.trim()}` : text });
       if (byAgent && r.running && !r.stopRequested) r.agentStopTurn = r.turn;
       hooks.stopRequested?.(s, { shutdown, byAgent, byUser });
       revokeMcpAttempt(s, r);
-      r.resumeAfterStop = false;
+      r.resumeAfterStop = null;
       if (s.interrupted?.reason !== 'unknown_result') s.interrupted = null;
       r.cancelPrepared = false;
       if (r.running && r.compressing) {
@@ -9177,15 +9244,19 @@ ${note.trim()}` : text });
     },
 
     deletionPreview(sid) {
-      get(sid);
+      const s = get(sid);
       const { members, eligible } = teamHistory([sid]);
-      return { eligible: eligible.map(s => ({ id: s.id, turnCount: s.turnCount ?? 0 })),
+      return { confirmation: deletionConfirmation(s), queued: s.queue?.length ?? 0,
+        eligible: eligible.map(s => ({ id: s.id, turnCount: s.turnCount ?? 0 })),
         protectedCount: members.length - eligible.length };
     },
 
-    remove(sid, { force = false, children = [], keep = [], withTeam = false } = {}) {
+    remove(sid, { force = false, children = [], keep = [], withTeam = false, confirmation } = {}) {
       const s = get(sid);
       if (externalCli(s)) fail(409, 'Сессия принадлежит внешнему CLI');
+      if (confirmation !== undefined && confirmation !== deletionConfirmation(s)) {
+        fail(409, 'Состояние чата изменилось. Проверьте чат и откройте подтверждение заново.');
+      }
       const r0 = runtime(sid);
       if (hooks.claimHeldOnRemoval?.(s)) fail(409, 'Сначала завершите фоновую запись или сверьте исход попытки');
       if (!force && ((r0.running && !r0.closedEarly) || r0.pty)) fail(409, 'сессия работает — остановите её или удалите с ?force=1');
@@ -9390,6 +9461,19 @@ ${note.trim()}` : text });
       // themselves only with recovery.autoResume; otherwise the chat is in the recovery dialog: nothing starts unasked
       for (const s of db.sessions) {
         if (s.plan) {
+          // A previous Runtime could label a finished conversation as a stale
+          // assignment during worker_inspect. Never clear a doubtful process,
+          // interrupted turn or an observation belonging to another attempt.
+          const last = s.workerLiveness;
+          if (last?.state === 'unverifiable' && last.reason === 'obsolete_lease' &&
+              s.turnFlags?.conversation && s.plan.attemptId && last.attemptId === s.plan.attemptId &&
+              hooks.planChatMode?.(s) === 'conversation' && ['idle', 'stopped'].includes(s.status) &&
+              Number.isFinite(s.turnStartedAt) && Number.isFinite(s.finishedAt) && s.finishedAt >= s.turnStartedAt &&
+              !s.pid && !s.turnClosing && !s.stopping &&
+              !s.inFlight && !s.interrupted && !s.acpRecovery && !s.reconciliation && !s.startBlocked && !runtime(s.id).running) {
+            s.workerLiveness = { ...last, state: 'settled', reason: 'finished' };
+            emit(s);
+          }
           for (const receipt of Object.values(db.deliveryBySession?.[s.id] ?? {})) {
             if (receipt.pendingPlanNote) {
               try { api.finishPlanNote(s.id, receipt.clientMessageId); } catch { /* Retry with the same receipt. */ }
@@ -9426,16 +9510,7 @@ ${note.trim()}` : text });
       }
       for (const s of db.sessions) {
         if (s.archived && !db.writeClaims?.[s.id]) continue;
-        if (s.bgShells?.length) {
-          const tracked = new Set(s.bgShells);
-          for (const m of store.messages(s.id)) {
-            if (tracked.has(m.id) && m.tool?.bgShell && (m.tool.bgShell.verifiedAt != null || m.tool.bgShell.canStop !== false)) {
-              m.tool = { ...m.tool, bgShell: { ...m.tool.bgShell, verifiedAt: null, canStop: false } };
-              updateMessage(s, m);
-            }
-          }
-          watchShells(s);
-        }
+        if (s.bgShells?.length) watchShells(s);
         if (s.shellWakes?.length) flushShellWakes(s);
       }
       await Promise.all(toRespawn.splice(0).filter((s) => find(s.id)).map(respawnTerminal));

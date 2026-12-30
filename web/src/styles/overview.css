@@ -141,6 +141,10 @@
 .ov-workers .ov-fold { width: 24px; min-height: 26px; align-items: center; justify-content: center; border-radius: var(--r-1); }
 .ov-workers :is(.ov-fold, .ov-sub-title):hover { background: var(--deck-2); }
 .ov-workers .ov-sub-title { min-height: 26px; }
+.ov-workers .ov-sub-body { grid-template-columns: minmax(0, 1fr); padding-inline-start: 50px; }
+.ov-workers .ov-meta > .mono { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.ov-workers .ov-meta .branch span { white-space: normal; overflow-wrap: anywhere; }
+.ov-workers .ov-fold[aria-expanded="true"] ~ .ov-sub-title { white-space: normal; overflow-wrap: anywhere; }
 .ov-registry-row { display: flex; align-items: center; gap: 6px; padding: 0 6px 0 30px; min-width: 0; }
 
 .ov-list { grid-template-columns: minmax(0, 1fr); }
@@ -199,9 +203,8 @@ button.ov-next:hover { background: var(--deck-2); }
 .ov-assignment .link-file { display: inline-flex; gap: 4px; align-items: center; font-size: var(--fs-sm); }
 .ov-assignment .link-file svg { width: 13px; height: 13px; }
 .ov-goal .ov-stage { margin: 0; font-size: var(--fs-sm); color: var(--ink-2); font-weight: 500; }
-.ov-goal .ov-plan > .disclosure-head > .disclosure-toggle {
-  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; text-align: left; gap: 6px;
-}
+.ov-goal .ov-plan > .disclosure-head > .disclosure-toggle { gap: 2px 6px; }
+.ov-goal .ov-plan > .disclosure-head .num { margin-inline-start: auto; }
 .ov-goal .ov-plan > .disclosure-head strong { font-weight: 500; font-size: var(--fs-md); }
 .ov-goal > .ov-next { min-width: 0; margin: 0; padding: 8px 10px; border-radius: var(--r-2); }
 .ov-goal .ov-next-text { grid-template-columns: minmax(0, 1fr); gap: 3px; }
@@ -219,9 +222,10 @@ button.ov-next:hover { background: var(--deck-2); }
 .ov-verification-link svg:first-child { color: var(--lamp-fail); }
 .ov-verification-link svg:last-child { margin-inline-start: auto; color: var(--ink-2); }
 .ov-verification-link:hover { text-decoration: underline; }
+.ov-verification .ov-retry { margin-block: 4px; }
 .ov-verification .ov-checks { margin-block: 10px 4px; }
-.ov-verification .ov-checks > div { grid-template-columns: 14px minmax(0, 1fr) minmax(0, 1fr); align-items: center; }
-.ov-verification .ov-checks svg { align-self: center; margin: 0; }
+.ov-verification .ov-checks > div { grid-template-columns: 14px fit-content(50%) minmax(0, 1fr); align-items: baseline; }
+.ov-verification .ov-checks > div > .muted { text-wrap: pretty; }
 .ov-verification .ov-plan > .disclosure-head { margin-inline: 0; }
 .ov-proof-summary { display: grid; gap: 8px; padding: 4px 0 8px; line-height: 1.45; color: var(--ink-2); font-size: var(--fs-sm); }
 .ov-proof-summary .plan-meter { width: 100%; }

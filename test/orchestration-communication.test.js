@@ -50,6 +50,29 @@ function fixture(t, { plain = false } = {}) {
     async restart() { store.commitDb(); await close(); open(); api.resumeWaits(); } };
 }
 
+test('a settled plan returns only the current accepted reports to the coordinator, bounded and redacted', async t => {
+  const h = fixture(t);
+  for (const id of ['left', 'right', 'failed']) h.member(id);
+  const [left, right, failed] = h.plan.nodes;
+  Object.assign(left, { state: 'accepted', evidence: { summary: 'ALFA ORANGE\nDEMO_TOKEN=hidden-value' } });
+  Object.assign(right, { state: 'accepted', evidence: { summary: 'BRAVO ТЕСТ ' + 'ы'.repeat(10000) } });
+  Object.assign(failed, { state: 'failed', evidence: { summary: 'superseded finding' } });
+  h.plan.settledAt = Date.now();
+  await h.sessions.hooks.reconcilePlanRecovery();
+  const delivery = h.owner.queue.find(m => m.clientMessageId === 'plan-summary-plan-1');
+  assert.ok(delivery);
+  assert.match(delivery.executionText, /ALFA ORANGE/);
+  assert.match(delivery.executionText, /BRAVO ТЕСТ/);
+  assert.doesNotMatch(JSON.stringify(delivery), /hidden-value|superseded finding/);
+  assert.doesNotMatch(delivery.text, /ALFA|BRAVO/);
+  assert.ok(Buffer.byteLength(delivery.executionText) < 5000);
+  assert.match(delivery.planTasks[1].summary, /…$/);
+  assert.ok(!delivery.planTasks[2].summary);
+  assert.equal(right.evidence.summary.length, 10011);
+  await h.restart();
+  assert.deepEqual(h.get('lead').queue.filter(m => m.clientMessageId === delivery.clientMessageId), [JSON.parse(JSON.stringify(delivery))]);
+});
+
 test('supervision wakes the direct lead on progress or a warning, with bounded traffic and no raw data', async t => {
   const h = fixture(t);
   const worker = h.add('worker', 'lead', { status: 'running', turnStartedAt: Date.now(), preview: 'sensitive' });
@@ -175,6 +198,28 @@ async function reportFixture(t, access = 'read') {
   }, authorized);
   return { ...h, worker, node, report };
 }
+
+test('only a current Harness shell veto prevents retrying a failed read assignment', async t => {
+  const h = fixture(t, { plain: true });
+  h.store.db.workspaces.push({ id: 'ws', path: h.cwd, isGit: false });
+  const worker = h.member('reader', { launcherId: 'gigacode', transport: 'acp', status: 'failed', readOnly: true });
+  const node = h.plan.nodes[0];
+  node.state = 'failed';
+  const view = async () => (await h.call('lead', 'plan_status')).nodes[0];
+  const tool = { name: 'run_shell_command', status: 'error', mcpAttempt: node.attemptId };
+  const record = (id, fields) => h.store.putMessage(worker.id, { id, turn: 1, kind: 'tool', tool: { ...tool, ...fields } });
+  assert.equal((await view()).retryable, true);
+  record('bad-data', { output: 'Harness не подтвердил разрешение на вызов инструмента.' });
+  assert.equal((await view()).retryable, true);
+  record('other', { workspaceDenied: true, mcpAttempt: 'stale' });
+  assert.equal((await view()).retryable, true);
+  record('denied', { workspaceDenied: true });
+  record('check-grant', { name: 'mcp__harness__workspace_ops', input: { action: 'areas' }, status: 'ok' });
+  record('report', { name: 'mcp__harness__worker_done', status: 'ok' });
+  assert.equal((await view()).retryable, false);
+  record('different-failure', { name: 'read_file' });
+  assert.equal((await view()).retryable, true);
+});
 
 test('direct plan mail holds worker_done until the queued or in-flight message is received', async t => {
   const h = await reportFixture(t);
@@ -984,6 +1029,10 @@ test('no_questions preserves one addressed decision, independent steps can proce
   h.sessions.answerQuestion(agent.id, { questionId: entry.questionId, expectedTurn: entry.expectedTurn, answer: 'Второй' });
   assert.equal(agent.deferredQuestionCount, 0);
   assert.equal(agent.queue.filter(q => q.answerTo === entry.questionId).length, 1);
+  const updated = await h.call(agent.id, 'ask', { ...request, options: ['Третий', 'Четвёртый'] });
+  assert.notEqual(updated.questionId, entry.questionId);
+  assert.equal((await h.call(agent.id, 'ask', { ...request, options: ['Второй', 'Третий'] })).state, 'blocked');
+  assert.equal(agent.deferredQuestionCount, 2);
 });
 
 test('a direct worker can have a deferred user decision and a distinct question for the coordinator', async t => {
@@ -998,6 +1047,30 @@ test('a direct worker can have a deferred user decision and a distinct question 
   assert.deepEqual(refs.filter(ref => ref.coordinatorOnly).map(ref => ref.questionId), [team.questionId]);
   await h.call('lead', 'answer_question', { question_id: team.questionId, answer: 'Only these files' });
   assert.deepEqual(h.sessions.view(worker).openQuestionRefs.map(ref => ref.questionId), [choice.id]);
+});
+
+for (const mode of ['acpInFlight', 'headlessInFlight', 'queued']) test('an answer before dispatch retires only that coordinator wake on restart: ' + mode, async t => {
+  const h = fixture(t);
+  const asker = h.member('waiting');
+  const { questionId } = await h.call(asker.id, 'ask', { question: 'Куда положить отчёт?', answer_authority: 'coordination' });
+  const wake = h.owner.queue.find(item => item.questionWake === questionId);
+  assert.ok(wake?.clientMessageId);
+  h.sessions.deliver('lead', { text: 'Не потерять это сообщение', clientMessageId: 'independent-input' });
+  const items = h.owner.queue.splice(0);
+  const flight = mode === 'queued' ? 'acpInFlight' : mode;
+  (h.store.db[flight] ??= {}).lead = { turn: 1, stage: 'preparing', items };
+  await h.call('lead', 'answer_question', { question_id: questionId, answer: 'В папку результатов' });
+  // A pre-upgrade shutdown could persist the old wake in the queue.
+  if (mode === 'queued') {
+    delete h.store.db[flight].lead;
+    h.owner.queue.push(...items);
+    h.store.db.deliveryBySession.lead['m:' + wake.clientMessageId].state = 'queued';
+  }
+  await h.restart();
+  const pending = h.get('lead').queue;
+  assert.deepEqual(pending.map(item => item.clientMessageId), ['independent-input']);
+  assert.equal(h.sessions.readDelivery('lead', wake.clientMessageId).receipt.state, 'cancelled');
+  assert.equal(h.get(asker.id).queue.filter(item => item.answerTo === questionId).length, 1);
 });
 
 test('only the asking worker waits when a coordinator loses its connection', async t => {
@@ -1051,6 +1124,48 @@ test('coordination questions go to the owner first, then to the user on explicit
   await assert.rejects(h.call('lead', 'answer_question', { ...next, answer: 'Первое' }), { status: 403 });
   h.sessions.answerQuestion(asker.id, { questionId: second.questionId, expectedTurn: second.expectedTurn, answer: 'Второе' });
   assert.equal(asker.queue.filter(q => q.answerTo === second.questionId).length, 1);
+});
+
+test('retrying an escalated ask cannot open a second path for a coordinator to decide', async t => {
+  const h = fixture(t, { plain: true });
+  const worker = h.member('writer', { launcherId: 'gigacode', transport: 'acp' });
+  const input = { question: 'Куда передать файл?', options: ['A', 'B'], answer_authority: 'coordination' };
+  const ask = args => h.call(worker.id, 'ask', args);
+  const first = await ask(input);
+  await h.call('lead', 'answer_question', { question_id: first.questionId, escalate_reason: 'Выбор получателя за пользователем' });
+  const retry = await ask(input);
+  assert.equal(retry.questionId, first.questionId);
+  assert.equal(retry.state, 'needs_user');
+  assert.equal(retry.waitMs, 0);
+  assert.equal(retry.answer, undefined);
+  assert.equal((await ask({ ...input, answer_authority: 'user' })).questionId, first.questionId);
+  await assert.rejects(h.call('lead', 'answer_question', { question_id: retry.questionId, expected_turn: retry.expectedTurn, answer: 'A' }), { status: 403 });
+  assert.equal(h.sessions.messages(worker.id).filter(m => m.question).length, 1);
+  assert.equal(h.store.db.notifications.filter(n => n.kind === 'question').length, 1);
+  assert.equal(worker.queue.length, 0);
+  assert.ok(!h.owner.queue.some(item => item.questionWake));
+});
+
+test('team asks reuse the exact choices and evidence while an answer is pending or queued', async t => {
+  const h = fixture(t, { plain: true });
+  h.member('source');
+  const worker = h.member('reader', { launcherId: 'gigacode', transport: 'acp' });
+  const ask = args => h.call(worker.id, 'ask', args);
+  const coordination = { question: 'Which one?', options: ['A', 'B'], answer_authority: 'coordination' };
+  const first = await ask(coordination);
+  assert.notEqual((await ask({ ...coordination, options: ['C', 'D'] })).questionId, first.questionId);
+  await h.call('lead', 'answer_question', { question_id: first.questionId, answer: 'A' });
+  assert.equal((await ask(coordination)).questionId, first.questionId);
+  assert.equal(worker.queue.filter(m => m.answerTo === first.questionId).length, 1);
+  assert.ok(!h.owner.queue.some(m => m.questionWake === first.questionId));
+  const technical = { question: 'Which one?', answer_authority: 'technical', fact_key: 'version', source_nodes: ['source'] };
+  const fact = await ask(technical);
+  assert.equal((await ask(technical)).questionId, fact.questionId);
+  assert.notEqual((await ask({ ...technical, fact_key: 'schema' })).questionId, fact.questionId);
+  const optional = { question: 'Which one?', blocking: false, answer_authority: 'user' };
+  const choice = await ask(optional);
+  assert.equal((await ask(optional)).questionId, choice.questionId);
+  assert.notEqual((await ask({ ...optional, blocking: true })).questionId, choice.questionId);
 });
 
 test('a late coordination question is escalated once across restarts without losing the reply address', async t => {

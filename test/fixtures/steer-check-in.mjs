@@ -5,6 +5,9 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 let sessionId, bridge;
+const wrapped = process.env.MOCK_CHECK_IN_WRAPPER === '1' &&
+  JSON.parse(fs.readFileSync(new URL('./gigacode.acp-check-in-26.11.141.live.json', import.meta.url), 'utf8'));
+const permissions = new Map();
 const emit = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const update = data => emit({ method: 'session/update', params: { sessionId, update: data } });
 // Keep test synchronization out of a read-only plan's project snapshot.
@@ -47,14 +50,23 @@ async function prompt() {
   }
   async function checkIn(id) {
     const name = 'mcp__harness__check_in';
-    update({ sessionUpdate: 'tool_call', toolCallId: id, title: name, status: 'in_progress', rawInput: {},
+    if (wrapped) {
+      update({ ...wrapped.start, toolCallId: id });
+      const requestId = 'permit-' + id;
+      const grant = new Promise(resolve => permissions.set(requestId, resolve));
+      emit({ id: requestId, method: 'session/request_permission', params: {
+        sessionId, toolCall: { ...wrapped.permission, toolCallId: id },
+        options: [{ kind: 'allow_once', optionId: 'once' }, { kind: 'reject_once', optionId: 'reject' }],
+      } });
+      if ((await grant)?.outcome?.optionId !== 'once') throw new Error('check_in was not approved');
+    } else update({ sessionUpdate: 'tool_call', toolCallId: id, title: name, status: 'in_progress', rawInput: {},
       _meta: { toolName: name, provenance: 'mcp', serverId: 'harness' } });
     if (id === 'first') await gate('check-in');
     const { content } = await rpc(id, 'tools/call', { name: 'check_in', arguments: {} });
     const messages = content[1] ? JSON.parse(content[1].text.trim().split('\n').at(-1)).messages : [];
     record({ id, blocks: content.length, messages: messages.length, result: JSON.parse(content[0].text) });
     if (id === 'first') await gate('echo');
-    update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed',
+    update({ sessionUpdate: 'tool_call_update', ...wrapped.finish, toolCallId: id, status: 'completed',
       content: content.map(content => ({ type: 'content', content })) });
     return messages;
   }
@@ -75,13 +87,15 @@ async function prompt() {
 }
 
 createInterface({ input: process.stdin }).on('line', async line => {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result } = JSON.parse(line);
+  if (permissions.has(id)) { permissions.get(id)(result); permissions.delete(id); return; }
   if (method === 'session/cancel') return record('cancel');
   if (method === 'initialize') return emit({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   if (method === 'session/new' || method === 'session/load') {
     bridge = params.mcpServers.find(server => server.name === 'harness');
     sessionId = params.sessionId ?? 'mock-check-in';
-    return emit({ id, result: { sessionId } });
+    return emit({ id, result: { sessionId, ...(wrapped && { models: {
+      currentModelId: 'GigaCode', availableModels: [{ modelId: 'GigaCode' }] } }) } });
   }
   if (method === 'session/prompt') {
     try { await prompt(); return emit({ id, result: { stopReason: 'end_turn' } }); }

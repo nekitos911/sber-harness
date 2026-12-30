@@ -79,6 +79,8 @@ test('a revised plan keeps a coordination question on the same attempt and rejec
   assert.equal((await answer(x.owner, original.reply)).status, 409);
   const current = await question();
   assert.equal(current.reply.plan_revision, 2);
+  const replay = await x.tools(worker.id, 'ask', { question: 'Where to send?', answer_authority: 'coordination' });
+  assert.equal(replay.body.questionId, sent.body.questionId);
   assert.equal((await answer(worker.id, current.reply)).status, 403);
   assert.equal((await answer(x.owner, current.reply)).body.state, 'completed');
   assert.equal((await answer(x.owner, { question_id: current.id })).body.duplicate, true);
@@ -119,6 +121,9 @@ test('busy coordinator sees one evidence wake and answers only the dependent ask
     const consent = list.find((entry) => entry.authority?.kind === 'user');
     return q && consent && [q, consent];
   });
+  const replay = await x.tools(q.sessionId, 'ask', { question: q.text, answer_authority: 'technical',
+    fact_key: q.authority.key, source_nodes: q.authority.sourceNodes });
+  assert.equal(replay.body.questionId, q.id);
   assert.equal((await x.tools(x.owner, 'answer_question', answerArgs(consent, 1, 'yes'))).status, 403);
   assert.equal((await x.tools(x.owner, 'answer_question', answerArgs(q, 1, 'made-up'))).status, 409);
   assert.equal((await x.node('dependent')).state, 'pending');

@@ -15,6 +15,16 @@ const gauge = { used: 65536, limit: 200000, basis: 'auto', percent: 32.8, remain
 const measured = { ...session, model: 'alpha-262k', cliModel: 'Alpha', cliModelTurn: 2, context: { model: 'Alpha', tokens: gauge.used },
   contextMatchesWindow: true, contextWindow: windowA, contextGauge: gauge }
 
+test('a CLI nominal gives an estimated share until an active threshold is known', () => {
+  const nominal = { ...windowA, source: 'acp' as const }
+  const reading = contextReading(nominal, null, 65536)
+  assert.equal(reading.percent, 25)
+  assert.equal(reading.estimated, true)
+  assert.equal(reading.level, 'nominal')
+  assert.equal(contextReading(nominal, gauge, 65536).estimated, false)
+  assert.equal(contextReading(nominal, gauge, 65536).limit, 200000)
+})
+
 test('model change, save rollback and reopen bind both usage and window to the selection', () => {
   const saved = { ...measured, model: 'beta' }
   for (const selection of [ringModel(measured, catalog, 'beta', null, { saving: true }), ringModel(saved, catalog, 'beta', null)]) {

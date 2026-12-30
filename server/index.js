@@ -1270,9 +1270,12 @@ async function startWithStore({ opts, root, port, config, serverJson, crashed, s
         models: catalog.merged(id), model: a.model ?? null, catalogRevision: catalog.info(id).revision,
         // what a chat on «по умолчанию» runs (grade → configured model → the one the CLI calls current)
         defaultModel: catalog.running(id, null),
-        // slash commands of the CLI (gigacode defaults; VERIFY, GIGACODE-FACTS q.15): «Сжать контекст» / breakdown (unused yet)
+        // The detailed command is an explicit action in the current ACP session.
         compressCommand: a.compressCommand ?? launchers[a.launcher]?.defaults.compressCommand ?? null,
         contextCommand: a.contextCommand ?? launchers[a.launcher]?.defaults.contextCommand ?? null,
+        ...(effectiveTransport(a) === 'acp' && launchers[a.launcher]?.defaults.contextDetailCommand &&
+          (a.contextCommand == null || a.contextCommand === launchers[a.launcher].defaults.contextCommand) &&
+          { contextDetailCommand: launchers[a.launcher].defaults.contextDetailCommand }),
         tasksCommand: a.tasksCommand ?? launchers[a.launcher]?.defaults.tasksCommand ?? null,
       };
     }),
@@ -1930,16 +1933,22 @@ export function checkSetup(config, { nodeVersion = process.versions.node } = {})
     const view = resolveAgentView(a);
     add(`agent ${id}`, view.ok, view.ok ? `${view.node ?? view.command ?? ''}${view.entry ? ` ${view.entry}` : ''}` : `${view.error} (agents.${id}.command в harness.config.local.json)`);
   }
-  const from = process.env.CONSOLE_MCP_SETTINGS || config.mcpServersFrom;
-  if (from) {
-    const file = path.resolve(config.root, expandHome(from));
-    add('user MCP settings', fs.existsSync(file),
-      fs.existsSync(file) ? `${file} (серверы оттуда сливаются с своими)` : `${file} нет — это нормально: MCP будут только свои. Свой файл задайте в mcpServersFrom или CONSOLE_MCP_SETTINGS`);
+  const { path: file, servers, error } = serversFromFile(config);
+  if (file) {
+    // GigaCode may not have written the default settings yet on first launch.
+    const optional = !process.env.CONSOLE_MCP_SETTINGS && config.mcpServersFrom === '~/.gigacode/settings.json';
+    const found = fs.existsSync(file);
+    add('user MCP settings', !error && (found || optional),
+      error ? `Не удалось прочитать ${file} (${error}). Проверьте формат и доступ.`
+        : found ? `${file} · настройки MCP прочитаны`
+          : optional ? 'Файл настроек GigaCode необязателен. Доступны подключения из настроек Harness.'
+            : `Файл ${file} не найден. Проверьте mcpServersFrom и CONSOLE_MCP_SETTINGS.`);
   }
-  const defs = serverDefs(config);
+  const defs = serverDefs(config, servers);
   for (const [name, def] of Object.entries(defs)) {
-    const where = def.transport === 'http' ? def.url : [def.command, ...(def.args || [])].filter(Boolean).join(' ');
-    add(`mcp ${name}`, true, where || 'пустое определение');
+    // Both command arguments and URL components may carry credentials.
+    const transport = def.transport === 'http' ? 'HTTP' : def.command ? 'stdio' : 'пустое определение';
+    add(`mcp ${name}`, true, def.enabled ? transport : transport + ' · отключён');
   }
   return { ok: checks.every((c) => c.ok), checks };
 }

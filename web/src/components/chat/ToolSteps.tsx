@@ -6,10 +6,11 @@ import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
 import { sentMail } from './mailView'
 import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
+import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Clock, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
-import { backgroundActivityRunning, shellActivityDetail } from '../../lib/overview'
+import { shellActivityDetail } from '../../lib/overview'
+import { shellObservation } from '../../lib/backgroundProgress'
 import { basename, fullTime } from '../../lib/format'
 import { backgroundStatus, harnessActionLabel, harnessMethod, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, skillKind, skillName, toolKind, toolResolution, toolStatus, webQuery, type ToolStepMessage } from '../../lib/toolRun'
 import { emptyInput, summarizeInput } from '../../lib/toolcall'
@@ -106,7 +107,7 @@ function stepLine(t: ToolCall, diagnostic: boolean): { icon: ReactNode; text: Re
 const subChat = (t: ToolCall) => t.subSessionId
   ?? (/(^|__)(worker_run|worker_start|agent)$/.test(t.name) && t.output ? /"sessionId"\s*:\s*"([^"]+)"/.exec(t.output)?.[1] ?? null : null)
 
-const STATUS = { running: 'Выполняется', error: 'Ошибка', ok: 'Готово', skipped: 'Пропущено', unknown: 'Итог неизвестен', stopped: 'Остановлено' } as const
+const STATUS = { running: 'Выполняется', waiting: 'Уточняем статус', error: 'Ошибка', ok: 'Готово', skipped: 'Пропущено', unknown: 'Итог неизвестен', stopped: 'Остановлено' } as const
 
 export function AutomaticPermission({ text }: { text: string }) {
   const details = safeToolText(text.trim().replace(/^Разрешено автоматически: /, ''))
@@ -121,7 +122,7 @@ export function AutoApproval() {
 }
 
 export function OperationStatus({ state, label }: { state: keyof typeof STATUS; label?: string }) {
-  const Icon = { running: LoaderCircle, error: CircleX, ok: Check, skipped: CircleMinus, unknown: CircleHelp, stopped: Square }[state]
+  const Icon = { running: LoaderCircle, waiting: Clock, error: CircleX, ok: Check, skipped: CircleMinus, unknown: CircleHelp, stopped: Square }[state]
   return <span className="step-status" data-status={state}>
     <Icon className={state === 'running' ? 'spinner' : undefined} aria-hidden />{label || STATUS[state]}
   </span>
@@ -289,6 +290,7 @@ export const ToolStep = memo(function ToolStep({ m, standalone = false, live: ru
     : null
   return (
     <div className={standalone ? 'msg step step-standalone' : 'step'} data-mid={standalone ? undefined : m.id}
+      data-inline={standalone && !shell && !diagnostic && !unknown && !failure && !notice || undefined}
       data-current={running || undefined} data-error={(!unknown && status === 'error' && !m[toolResolution]) || undefined}>
       <Disclosure
         chevron="end" open={expanded} onToggle={onToggle ?? setLocalOpen}
@@ -364,13 +366,15 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
   const connected = useStore((s) => s.conn === 'open')
   const mode = useContext(ChatModeContext)
   const elapsed = useElapsed(sh.startedAt, sh.state === 'running')
-  const running = connected && sh.state === 'running' && !sh.goneAt && backgroundActivityRunning({ verifiedAt: sh.verifiedAt ?? null }, Date.now())
-  const observedDuration = sh.endedAt != null && sh.endedAt >= sh.startedAt ? longDur(sh.endedAt - sh.startedAt) : null
+  const observation = shellObservation(sh, connected, Date.now())
+  const running = observation?.live
+  const lost = sh.state === 'lost'
+  const observedDuration = !lost && sh.endedAt != null && sh.endedAt >= sh.startedAt ? longDur(sh.endedAt - sh.startedAt) : null
   const result = backgroundStatus(sh)
   const notice = shellResultNotice(sh)
   const difference = result === 'difference'
   const failed = result === 'error'
-  const state = result === 'difference' ? 'ok' : result === 'running' && !running ? 'unknown' : result
+  const state = result === 'difference' ? 'ok' : result === 'running' && !running ? 'waiting' : result
   const detail = shellActivityDetail(message)!
   const invocation = safeToolText(detail.invocation)
   const input = obj(message.tool!.input)
@@ -382,7 +386,7 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
     <Disclosure open={open} onToggle={setOpen} chevron="end" summary={<>
       <span className="step-icon"><SquareTerminal aria-hidden /><span className="sr-only">Фоновая команда</span></span>
       <span className="step-text step-command">{invocation || 'Фоновая команда'}</span>
-      <span className="step-meta">{message.tool?.autoApproved && <AutoApproval />}<OperationStatus state={state} label={running ? 'В фоне' : difference ? 'Есть различия' : undefined} />
+      <span className="step-meta">{message.tool?.autoApproved && <AutoApproval />}<OperationStatus state={state} label={difference ? 'Есть различия' : observation?.label} />
         {sh.exitCode != null && <span className="num step-exit" data-failed={failed || undefined}>{notice ? 'код оболочки' : 'код'} {sh.exitCode}</span>}
         {(running || observedDuration) && <span className="num">{running ? longDur(elapsed * 1000) : observedDuration}</span>}
       </span>
@@ -392,8 +396,9 @@ export function BackgroundShellStep({ message, reveal }: { message: Message; rev
         <StopCommand owner={message.sessionId} id={message.id} /></div>
       {invocation && <CommandBlock command={invocation} />}
       <div className="step-detail-meta">{typeof directory === 'string' ? `Папка команды · ${safeToolText(directory)}` : cwd ? `Папка команды не указана · папка чата ${cwd}` : 'Папка команды не указана'}</div>
-      <span>Запуск · {fullTime(sh.startedAt)}{sh.endedAt != null && ` · результат получен ${fullTime(sh.endedAt)}`}</span>
-      {sh.exitCode == null && sh.state !== 'running' && <span>Код выхода не получен</span>}
+      <span>Запуск · {fullTime(sh.startedAt)}{sh.endedAt != null && ` · ${lost ? 'наблюдение завершено' : 'результат получен'} ${fullTime(sh.endedAt)}`}</span>
+      {lost ? <span>Процесс не найден. Итог команды не получен.</span>
+        : sh.exitCode == null && sh.state !== 'running' && <span>Код выхода не получен</span>}
       {notice && <span className="chat-command-note">{notice.text}</span>}
       <BackgroundOutput shell={sh} />
       {relative && cwd ? <button className="step-link" onClick={() => openTab({ kind: 'file', cwd, path: relative })}>Открыть файл лога</button>

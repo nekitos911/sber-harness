@@ -3,17 +3,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { startServer } from '../server/index.js';
+import { deriveMcpToken } from '../server/mcp-lease.js';
 import { gitIn, makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
 const link = 'https://tracker.example.invalid/swtr/units/all/unit/DEMO-41';
 const implementation = 'Исправь чтение кеша по описанию, сохрани TTL.';
 const secret = 'FULL_TASK_POISON_SHOULD_NOT_APPEAR';
-async function setup(t, { transport = 'headless', installed = false, poison = false, probeFixture = false, ponytail = false, verificationMode = 'business', cli = false, extraEnv = {} } = {}) {
+async function setup(t, { transport = 'headless', installed = false, poison = false, probeFixture = false, ponytail = false, verificationMode = 'business', cli = false, extraEnv = {}, plain = false } = {}) {
   const temp = tmpDir();
   const projects = path.join(temp, 'projects');
   fs.mkdirSync(projects);
   const a = makeRepo(path.join(projects, 'alpha'));
   makeRepo(path.join(projects, 'beta'));
+  if (plain) fs.mkdirSync(path.join(projects, 'plain'));
   const commands = path.join(temp, 'commands');
   fs.mkdirSync(commands);
   const shim = path.join(temp, 'giga.cmd');
@@ -63,7 +65,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
     import fs from 'node:fs'; import {spawnSync} from 'node:child_process';
     ${captureHookEnv}
     const prompt = process.argv[process.argv.indexOf('-p')+1];
-    if (prompt?.includes('Local review fixture')) {
+    if (prompt?.includes('Local review fixture') || ${plain} && prompt?.includes('reviewAttempt: "')) {
       fs.appendFileSync(process.env.MOCK_AGENT_ARGV_FILE, JSON.stringify({argv:process.argv.slice(2),env:{HARNESS_SESSION_ID:process.env.HARNESS_SESSION_ID}})+'\\n');
       process.stdout.write(JSON.stringify({type:'system',subtype:'init',session_id:'fixture-reviewer',model:'GLM-5.3-Flash'})+'\\n');
       await new Promise(resolve=>setTimeout(resolve,3000));
@@ -91,7 +93,12 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
       else for (let i=0; i<200 && !fs.existsSync(file); i++) await new Promise(resolve=>setTimeout(resolve,50));
       if (fs.existsSync(file)) for (const [i,event] of JSON.parse(fs.readFileSync(file, 'utf8')).entries()) {
         row({type:'tool_use',tool_name:event.tool,tool_id:'fixture-tool-'+i,parameters:event.input});
-        if (!event.pending) row({type:'tool_result',tool_id:'fixture-tool-'+i,status:'success',output:event.output});
+        if (!event.pending) row({type:'tool_result',tool_id:'fixture-tool-'+i,status:'success',
+          output:event.readReport ? fs.readFileSync('report.txt','utf8') : event.output});
+      }
+      if (manual && fs.existsSync(file + '.echo-wait')) {
+        await waitForFile(file + '.echo');
+        row({type:'tool_result',tool_id:'fixture-tool-1',status:'success',output:fs.readFileSync(file + '.echo','utf8')});
       }
       if (manual) await waitForFile(file + '.done');
       else await new Promise(resolve=>setTimeout(resolve,650));
@@ -132,7 +139,7 @@ async function setup(t, { transport = 'headless', installed = false, poison = fa
   fs.writeFileSync(path.join(a, 'sa.md'), '- Cache misses fall back to source\n');
   gitIn(a, 'add', '-A'); gitIn(a, 'commit', '-qm', 'Synthetic source artifacts');
   const configOverrides = {
-    workspaces: { root: projects, repos: ['alpha', 'beta'] }, defaultAgent: 'fixture',
+    workspaces: { root: projects, repos: plain ? ['alpha', 'beta', 'plain'] : ['alpha', 'beta'] }, defaultAgent: 'fixture',
     integrations: { tasks: { enabled: false, urlTemplate: 'https://tracker.example.invalid/swtr/units/all/unit/{key}' } },
     orchestration: { review: { promptTemplate: 'Local review fixture\n#hang 15000' } },
     agents: { fixture: { launcher: 'gigacode', command: shim, node: process.execPath,
@@ -885,8 +892,8 @@ test('native evidence rejects a FAST claim backed only by prose', async t => {
 });
 
 
-async function openProbeTask(t) {
-  const s = await setup(t, { probeFixture: true });
+async function openProbeTask(t, probeFixture = true) {
+  const s = await setup(t, { probeFixture });
   const { id } = (await s.open(implementation)).body;
   const tool = (name, args) => s.tool(id, name, args);
   await s.prompt(id);
@@ -919,6 +926,387 @@ const targetCondition = { path: ['retained'], op: 'equals', value: true };
 function targetOutput(retained) {
   return { ...targetProbe, output: JSON.stringify({ retained }) };
 }
+
+test('retry an idle rejected checklist once, using only new observations in its own turn', async t => {
+  const s = await openProbeTask(t, 'manual');
+  s.change('Confirmed TTL implementation');
+  const attempt = await s.begin();
+  const url = '/api/sessions/' + s.id + '/workflow';
+  const retry = (attemptId = attempt, clientMessageId = 'retry-one') =>
+    s.h.api('POST', url + '/retry', { attemptId, clientMessageId });
+  const register = id => s.expect(id, targetProbe.tool, targetProbe.input, targetCondition);
+  const first = await register(attempt);
+  const [prior] = await s.emit(1, [targetOutput(true)]);
+  assert.equal((await s.report(attempt, ['wrong'])).status, 409);
+  assert.equal((await retry()).status, 409);
+  fs.writeFileSync(path.join(s.gate, s.id + '-1.done'), '');
+  await waitFor(async () => (await s.session(s.id)).status === 'idle');
+  assert.equal((await s.session(s.id)).nativeWorkflow.retryAttemptId, attempt);
+  const original = (await s.h.api('GET', url)).body;
+  assert.equal(original.retryAttemptId, attempt);
+  const agentRetry = await s.h.api('POST', url + '/retry', { attemptId: attempt, clientMessageId: 'retry-one' },
+    { 'x-harness-session': s.id });
+  assert.equal(agentRetry.status, 403);
+  assert.equal((await retry('wrong')).status, 409);
+  const file = path.join(s.a, 'README.md');
+  const content = fs.readFileSync(file);
+  s.change('New candidate');
+  assert.equal((await retry()).status, 409);
+  fs.writeFileSync(file, content);
+  const responses = await Promise.all([retry(), retry()]);
+  for (const response of responses) {
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.body.receipt.id, responses[0].body.receipt.id);
+  }
+  await waitFor(() => s.records().filter(row => row.env.HARNESS_SESSION_ID === s.id)[1]);
+  const current = (await s.h.api('GET', url)).body;
+  assert.deepEqual(current.requirements, original.requirements);
+  assert.equal(current.revision, original.revision);
+  const second = await s.begin();
+  assert.notEqual(second, attempt);
+  assert.equal(current.retryAttemptId, second);
+  assert.equal(await s.begin(), second);
+  s.change('Drift after retry');
+  assert.equal((await s.tool(s.id, 'workflow_begin_verify', {})).status, 409);
+  fs.writeFileSync(file, content);
+  assert.equal(await s.begin(), second);
+  assert.equal((await retry(second)).status, 409);
+  assert.equal((await retry(attempt, 'different-id')).status, 409);
+  assert.equal((await register(attempt)).status, 409);
+  assert.equal((await s.report(attempt, [prior.id])).status, 409);
+  assert.equal((await s.finish()).status, 409);
+  const fresh = await register(second);
+  assert.notEqual(fresh.body.id, first.body.id);
+  assert.equal((await register(second)).body.duplicate, true);
+  assert.equal((await s.report(second, [fresh.body.id])).status, 409);
+  await s.emit(2, [targetOutput(true)]);
+  for (const stale of [prior.id, first.body.id]) assert.equal((await s.report(second, [stale])).status, 409);
+  assert.equal((await s.report(second, [fresh.body.id])).body.outcome, 'passed');
+  assert.equal((await s.finish()).status, 200);
+  fs.writeFileSync(path.join(s.gate, s.id + '-2.done'), '');
+  assert.equal((await retry()).body.receipt.id, responses[0].body.receipt.id);
+  assert.equal((await retry(second, 'retry-two')).status, 409);
+  const inputs = (await s.messages(s.id)).filter(m => m.clientMessageId === 'retry-one');
+  assert.equal(inputs.length, 1);
+  assert.match(inputs[0].text, /проверк/);
+  assert.ok(!inputs[0].text.includes(attempt));
+  assert.equal((await s.session(s.id)).nativeWorkflow.retryAttemptId, undefined);
+});
+
+test('a queued checklist retry rechecks the snapshot and cannot absorb a later user request', async t => {
+  const s = await openProbeTask(t, 'manual');
+  const attemptId = await s.begin();
+  await s.emit(1, []);
+  fs.writeFileSync(path.join(s.gate, s.id + '-1.done'), '');
+  await waitFor(async () => (await s.session(s.id)).status === 'idle');
+  const url = '/api/sessions/' + s.id;
+  const body = { attemptId, clientMessageId: 'retry-delayed' };
+  const retry = args => s.h.api('POST', url + '/workflow/retry', args);
+  const { instanceId } = (await s.h.api('GET', '/api/runtime/status')).body;
+  const mode = async action => assert.equal((await s.h.api('POST', '/api/runtime/' + action, { instanceId })).status, 200);
+  await mode('pause');
+  assert.equal((await retry({ ...body, text: 'Replace criteria' })).status, 400);
+  assert.equal((await retry({ attemptId })).status, 400);
+  assert.equal((await retry(body)).body.queued, true);
+  assert.equal((await retry({ ...body, clientMessageId: 'retry-other' })).status, 409);
+  s.change('different candidate');
+  await mode('resume');
+  await waitFor(async () => (await s.messages(s.id)).some(m => m.localStatusFor && /Снимок/.test(m.text)));
+  assert.equal((await s.session(s.id)).nativeWorkflow.retryAttemptId, attemptId);
+  assert.equal(s.records().length, 1);
+  fs.writeFileSync(path.join(s.a, 'README.md'), 'line 1\nline 2\nline 3\n');
+  const strategy = async value => assert.equal((await s.h.api('PUT', '/api/settings', { orchestration: { strategy: value } })).status, 200);
+  await mode('pause');
+  assert.equal((await retry({ ...body, clientMessageId: 'retry-before-plan' })).body.queued, true);
+  await strategy('plan');
+  await mode('resume');
+  await waitFor(async () => (await s.messages(s.id)).some(m => m.localStatusFor && /Режим работы изменился/.test(m.text)));
+  assert.equal((await s.session(s.id)).nativeWorkflow.retryAttemptId, attemptId);
+  assert.equal(s.records().length, 1);
+  await strategy('adaptive');
+  await mode('pause');
+  assert.equal((await retry({ ...body, clientMessageId: 'retry-with-user' })).body.queued, true);
+  const text = 'Дополнительное требование к кэшу.';
+  assert.equal((await s.h.api('POST', url + '/messages', { text, clientMessageId: 'new-request', deliveryMode: 'queue' })).status, 200);
+  await mode('resume');
+  await waitFor(() => s.records().length === 2);
+  const history = await s.messages(s.id);
+  const user = history.find(m => m.clientMessageId === 'new-request');
+  assert.ok(user);
+  assert.notEqual(history.find(m => m.clientMessageId === 'retry-with-user').turn, user.turn);
+  assert.ok(s.records()[1].argv.some(arg => arg.includes(text) && !arg.includes('побочными эффектами')));
+  assert.equal((await s.session(s.id)).nativeWorkflow.phase, 'preparing');
+  assert.equal((await retry({ ...body, clientMessageId: 'new-request' })).status, 409);
+});
+
+for (const stop of [false, true]) test('unreported negative evidence survives ' + (stop ? 'Stop and continuation' : 'explicit retry'), async t => {
+  const s = await openProbeTask(t, 'manual');
+  const attemptId = await s.begin();
+  await s.expect(attemptId, targetProbe.tool, targetProbe.input, targetCondition);
+  const [negative] = await s.emit(1, [targetOutput(false)]);
+  const base = '/api/sessions/' + s.id;
+  if (stop) assert.equal((await s.h.api('POST', base + '/stop')).status, 200);
+  else fs.writeFileSync(path.join(s.gate, s.id + '-1.done'), '');
+  await waitFor(async () => {
+    const chat = await s.session(s.id);
+    return chat.status === (stop ? 'stopped' : 'idle') && !chat.turnClosing && !chat.pid;
+  });
+  if (stop) assert.equal((await s.session(s.id)).nativeWorkflow.openIssues, 1);
+  const sent = stop ? await s.h.api('POST', base + '/messages', { text: 'Продолжай', clientMessageId: 'resume-after-stop' })
+    : await s.h.api('POST', base + '/workflow/retry', { attemptId, clientMessageId: 'retry-negative' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  await waitFor(() => s.records().length === 2);
+  const next = await s.begin();
+  const check = await s.expect(next, targetProbe.tool, targetProbe.input, targetCondition);
+  await s.emit(2, [targetOutput(true)]);
+  const result = await s.report(next, [check.body.id]);
+  assert.equal(result.body.outcome, 'failed', JSON.stringify(result.body));
+  assert.equal(result.body.issues[0].state, 'open');
+  assert.equal(result.body.issues[0].observation, negative.id);
+  assert.equal(result.body.issues[0].attemptId, attemptId);
+  assert.equal((await s.finish()).status, 409);
+});
+
+test('retry does not run a changed project command or silently discard an unfinished tool', async t => {
+  const s = await openProbeTask(t, 'manual');
+  const attemptId = await s.begin();
+  await s.expect(attemptId, targetProbe.tool, targetProbe.input, targetCondition);
+  const base = path.join(s.gate, s.id + '-1');
+  fs.writeFileSync(base, JSON.stringify([{ ...targetProbe, pending: true }]));
+  await waitFor(async () => (await s.messages(s.id)).some(m => m.tool?.status === 'running'));
+  fs.writeFileSync(base + '.done', '');
+  await waitFor(async () => (await s.session(s.id)).status === 'idle');
+  const retry = () => s.h.api('POST', '/api/sessions/' + s.id + '/workflow/retry', { attemptId, clientMessageId: 'retry-not-safe' });
+  const incomplete = await retry();
+  assert.equal(incomplete.status, 409);
+  assert.match(incomplete.body.error, /незавершённые вызовы/);
+  await s.enableCheck();
+  const changed = await retry();
+  assert.equal(changed.status, 409);
+  assert.match(changed.body.error, /команда проверки/);
+  assert.equal((await s.session(s.id)).nativeWorkflow.verified, 0);
+  assert.equal(s.records().length, 1);
+});
+
+async function restartWorkflowServer(s) {
+  await s.h.srv.close();
+  const next = await startServer({ port: 0, configFile: s.h.configFile, dataDir: s.h.dataDir,
+    configOverrides: { ...s.configOverrides, mcpServersFrom: null, history: { adopt: false }, recovery: { autoResume: false } } });
+  Object.assign(s.h.srv, next); // Keep the API helper and cleanup pointed at the live server.
+}
+
+test('a write left open before beginVerify blocks retry on both sides of a restart', async t => {
+  const s = await openProbeTask(t, 'manual');
+  const gate = path.join(s.gate, s.id + '-1');
+  fs.writeFileSync(gate, JSON.stringify([{ tool: 'write_file', input: { path: 'report.txt', content: 'new' }, pending: true }]));
+  await waitFor(async () => (await s.messages(s.id)).some(m => m.tool?.status === 'running'));
+  const attemptId = await s.begin();
+  fs.writeFileSync(gate + '.done', '');
+  await waitFor(async () => {
+    const chat = await s.session(s.id);
+    return chat.status === 'idle' && !chat.pid && !chat.turnClosing;
+  });
+  for (const restart of [false, true]) {
+    if (restart) await restartWorkflowServer(s);
+    const retry = await s.h.api('POST', '/api/sessions/' + s.id + '/workflow/retry',
+      { attemptId, clientMessageId: 'unsettled-write-' + restart });
+    assert.equal(retry.status, 409);
+    assert.match(retry.body.error, /незавершённые вызовы/);
+    assert.equal(s.records().length, 1);
+    assert.equal((await s.finish()).status, 409);
+  }
+});
+
+test('a failed project check stays open across check_in, context classification and a green retry', async t => {
+  const s = await openProbeTask(t, 'manual');
+  const ws = (await s.session(s.id)).workspaceId;
+  const file = s.witness;
+  const cmd = file + '.mjs';
+  fs.writeFileSync(cmd, `import fs from 'node:fs';
+    const path = process.argv[2], fail = !fs.existsSync(path);
+    fs.appendFileSync(path, fail ? '1' : '0');
+    for (let i=0; i<500 && !fs.existsSync(path+'.release'); i++) await new Promise(resolve=>setTimeout(resolve,30));
+    process.exitCode = fail ? 1 : 0;`);
+  const settings = { checks: { byWorkspace: { [ws]: `node "${cmd}" "${file}"` } } };
+  assert.equal((await s.h.api('PUT', '/api/settings', settings)).status, 200);
+  const attemptId = await s.begin();
+  const first = await s.expect(attemptId, targetProbe.tool, targetProbe.input, targetCondition);
+  const base = '/api/sessions/' + s.id;
+  const gate = path.join(s.gate, s.id + '-1');
+  fs.writeFileSync(gate + '.echo-wait', '');
+  fs.writeFileSync(gate, JSON.stringify([targetOutput(true), { tool: 'mcp__harness__check_in', input: {}, pending: true }]));
+  await waitFor(async () => (await s.messages(s.id)).some(m => m.tool?.status === 'running' && m.tool.name.endsWith('check_in')));
+  const result = s.report(attemptId, [first.body.id]);
+  const classify = liveInput => s.tool(s.id, 'workflow_verify', { liveInput });
+  let context;
+  try {
+    await waitFor(() => fs.existsSync(file));
+    const input = { text: 'Как долго ждать?', clientMessageId: 'question-during-check', deliveryMode: 'steer' };
+    assert.equal((await s.h.api('POST', base + '/messages', input)).status, 200);
+    const lease = (await s.session(s.id)).mcpLease.id;
+    const headers = { 'x-harness-session': s.id, 'x-harness-token': deriveMcpToken(s.h.srv.token, s.id, lease) };
+    assert.equal((await s.h.api('POST', '/api/agent/check_in', {}, headers)).status, 200);
+    const echo = await s.h.api('POST', '/api/agent/steer_response', { tool: 'check_in', input: {} }, headers);
+    assert.ok(echo.body.text, JSON.stringify(echo.body));
+    fs.writeFileSync(gate + '.echo', '{"ok":true}' + echo.body.text);
+    await waitFor(async () => (await s.h.api('GET', base + '/delivery/' + input.clientMessageId)).body.receipt.state === 'completed');
+    const [message] = (await classify([])).body.pending;
+    context = [{ ...message, kind: 'context' }];
+    assert.equal((await classify(context)).status, 409);
+  } finally { fs.writeFileSync(file + '.release', ''); }
+  assert.equal((await result).status, 409);
+  assert.equal((await s.finish()).status, 409);
+  const [issue] = (await s.h.api('GET', base + '/workflow')).body.issues;
+  assert.equal(issue.tool, 'project-check');
+  assert.equal(issue.actual, 1);
+  assert.equal(issue.state, 'open');
+  assert.equal((await classify(context)).body.outcome, 'context_recorded');
+  fs.writeFileSync(gate + '.done', '');
+  await waitFor(async () => (await s.session(s.id)).status === 'idle');
+  assert.equal((await s.h.api('POST', base + '/workflow/retry', { attemptId, clientMessageId: 'retry-after-check' })).status, 200);
+  await waitFor(() => s.records().length === 2);
+  const next = await s.begin();
+  const second = await s.expect(next, targetProbe.tool, targetProbe.input, targetCondition);
+  await s.emit(2, [targetOutput(true)]);
+  const final = await s.report(next, [second.body.id]);
+  assert.equal(fs.readFileSync(file, 'utf8'), '10');
+  assert.equal(final.body.outcome, 'failed');
+  assert.equal(final.body.issues[0].observation, issue.observation);
+  assert.equal((await s.finish()).status, 409);
+});
+
+// Let another HTTP client edit the card while the real snapshot is in progress.
+async function duringSnapshot(t, file, request, update) {
+  const open = fs.promises.open;
+  let changed = false;
+  const hook = t.mock.method(fs.promises, 'open', async function (target, ...args) {
+    if (!changed && target === file) {
+      changed = true;
+      await update();
+    }
+    return open.call(this, target, ...args);
+  });
+  try {
+    const result = await request();
+    assert.ok(changed, 'the second request ran during the file read');
+    return result;
+  } finally { hook.mock.restore(); }
+}
+
+for (const closeTask of [false, true]) test(closeTask
+  ? 'a task closed while its queued retry takes a snapshot cannot dispatch'
+  : 'T-53: retry after restart retains the reviewed plain snapshot and all seven criteria', async t => {
+  const s = await setup(t, { probeFixture: 'manual', plain: true });
+  const cwd = path.join(s.projects, 'plain');
+  const { id } = (await s.open('Сделай отчёт report.txt из семи строк.', cwd)).body;
+  const url = '/api/sessions/' + id + '/workflow';
+  const tool = (name, args = {}) => s.tool(id, name, args);
+  const criteria = Array.from({ length: 7 }, (_, i) => 'Отчёт содержит значение ' + (i + 1));
+  const file = path.join(cwd, 'report.txt');
+  const gate = n => path.join(s.gate, id + '-' + n);
+  const active = n => waitFor(() => s.records().filter(row => row.env.HARNESS_SESSION_ID === id)[n - 1]);
+  const finish = async n => {
+    if (!fs.existsSync(gate(n))) fs.writeFileSync(gate(n), '[]');
+    fs.writeFileSync(gate(n) + '.done', '');
+    await waitFor(async () => {
+      const chat = await s.session(id);
+      return chat.status !== 'running' && !chat.turnClosing && !chat.pid;
+    }, { what: 'end of turn ' + n });
+  };
+  const restart = () => restartWorkflowServer(s);
+  await active(1);
+  const prep = await tool('workflow_prepare', { sources: [], criteria, paths: ['report.txt'], reviewRequired: true });
+  assert.equal(prep.status, 200, JSON.stringify(prep.body));
+  fs.writeFileSync(file, criteria.join('\n'));
+  const mtime = fs.statSync(file).mtimeMs;
+  assert.equal((await tool('workflow_begin_verify')).body.phase, 'reviewing');
+  await finish(1);
+  const task = async () => (await s.state()).tasks.find(t => t.assigneeSessionId === id);
+  const review = (await task()).review;
+  await s.prompt(review.reviewerSessionId);
+  const approved = await s.tool(review.reviewerSessionId, 'worker_done', { status: 'done', verdict: 'APPROVED',
+    summary: 'Сверены семь строк отчёта.', criteria: prep.body.requirements.map(r => r.id), findings: [], reviewAttempt: review.attempt });
+  assert.equal(approved.body.verificationPending, true, JSON.stringify(approved.body));
+  await active(2);
+  const read = { tool: 'read_file', input: { path: file } };
+  const observe = async (n, attempt, bad) => {
+    const items = [];
+    for (const { id: requirementId, text } of attempt.requirements) {
+      const probe = await tool('workflow_expect', { id: attempt.id, requirementId, ...read,
+        expect: { path: [bad && !items.length ? 'content' : '$text'], op: 'contains', value: text } });
+      assert.equal(probe.status, 200, JSON.stringify(probe.body));
+      items.push({ id: requirementId, evidence: [probe.body.id] });
+    }
+    const submit = () => tool('workflow_verify', { id: attempt.id, outcome: 'passed', items });
+    assert.equal((await submit()).status, 409);
+    fs.writeFileSync(gate(n), JSON.stringify([{ ...read, readReport: true }]));
+    await waitFor(async () => (await s.messages(id)).some(m => m.turn === n && m.tool?.status === 'ok'));
+    return submit();
+  };
+  const old = (await tool('workflow_begin_verify')).body;
+  assert.equal(old.candidate.kind, 'plain');
+  assert.equal((await observe(2, old, true)).status, 409);
+  await finish(2);
+  await restart();
+  const blocked = (await s.session(id)).nativeWorkflow;
+  assert.equal(blocked.phase, 'blocked');
+  assert.equal(blocked.retryAttemptId, old.id);
+  assert.equal(blocked.verified, 0);
+  assert.equal((await tool('workflow_begin_verify')).status, 409);
+  assert.equal((await tool('workflow_prepare', { sources: [], criteria: ['Убраны шесть пунктов'] })).status, 409);
+  const retry = { attemptId: old.id, clientMessageId: 'retry-reviewed' };
+  const card = await task();
+  const rename = async title => assert.equal((await s.h.api('PATCH', '/api/tasks/' + card.id, { title })).status, 200);
+  await rename('Другая задача');
+  assert.equal((await s.h.api('POST', url + '/retry', retry)).status, 409);
+  await rename(card.title);
+  const { instanceId } = (await s.h.api('GET', '/api/runtime/status')).body;
+  if (closeTask) assert.equal((await s.h.api('POST', '/api/runtime/pause', { instanceId })).status, 200);
+  const sent = await s.h.api('POST', url + '/retry', retry);
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  if (closeTask) {
+    const refused = await duringSnapshot(t, file, async () => {
+      assert.equal((await s.h.api('POST', '/api/runtime/resume', { instanceId })).status, 200);
+      return waitFor(async () => (await s.messages(id)).find(m => m.localStatusFor) ||
+        s.records().filter(r => r.env.HARNESS_SESSION_ID === id)[2]);
+    }, async () => {
+      assert.equal((await s.h.api('PATCH', '/api/tasks/' + card.id, { status: 'done' })).status, 200);
+    });
+    assert.match(refused.text, /Повтор проверки не запущен/);
+    assert.equal(s.records().filter(r => r.env.HARNESS_SESSION_ID === id).length, 2);
+    assert.equal((await s.session(id)).nativeWorkflow.verified, 0);
+    return;
+  }
+  const turn = await active(3);
+  assert.ok(turn.argv.some(arg => arg.includes('workflow_begin_verify') && arg.includes('побочными эффектами')));
+  const fresh = (await tool('workflow_begin_verify')).body;
+  assert.notEqual(fresh.id, old.id);
+  assert.deepEqual(fresh.candidate, old.candidate);
+  assert.deepEqual(fresh.requirements, old.requirements);
+  assert.deepEqual(fresh.requirements.map(item => item.text), criteria);
+  assert.equal((await tool('worker_done', { status: 'done', summary: 'Старый отчёт' })).status, 409);
+  const verified = await observe(3, fresh, false);
+  assert.equal(verified.body.outcome, 'passed', JSON.stringify(verified.body));
+  const stale = await duringSnapshot(t, file, () => tool('worker_done', { status: 'done', summary: 'Старые условия' }),
+    () => rename('Добавьте восьмую строку'));
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.equal((await task()).log.some(entry => entry.type === 'agent_done'), false);
+  assert.equal((await s.session(id)).nativeWorkflow.phase, 'verified');
+  await rename(card.title);
+  assert.equal((await tool('worker_done', { status: 'done', summary: 'Все семь пунктов проверены.' })).status, 200);
+  await finish(3);
+  await restart();
+  const completed = (await s.session(id)).nativeWorkflow;
+  assert.equal(completed.phase, 'done');
+  assert.equal(completed.revision, blocked.revision);
+  assert.equal(completed.reviewRequired, true);
+  assert.equal(completed.verified, 7);
+  assert.equal((await task()).review.attempt, review.attempt);
+  assert.equal(fs.statSync(file).mtimeMs, mtime);
+  const replay = await s.h.api('POST', url + '/retry', retry);
+  assert.equal(replay.body.receipt.id, sent.body.receipt.id);
+  assert.equal((await s.session(id)).turnCount, 3);
+});
 
 test('verification explains missing items and distinguishes an unmatched call from an unreadable result', async t => {
   const s = await openProbeTask(t);

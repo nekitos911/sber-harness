@@ -14,14 +14,14 @@ import { createMemoryPressure } from './execution-admission.js';
 import { acpLookup, ACP_RECOVERY_TOOLS, approvalOption } from './orchestration-policy.js';
 import { endChild, exitCodeText, processIdentity, readTail, spawnOptions } from './runner.js';
 import { launchAccessError } from './access-errors.js';
-import { acpCacheRead, editorTargets, gigaDeferredPlanError, gigaPlanDiscovery, gigaShellInput, providerMcpName, ROOT_EDITORS, rootShellAllowed, withProviderIdentity } from './launchers.js';
+import { acpCacheRead, editorTargets, gigaCheckInBindings, gigaDeferredPlanError, gigaPlanDiscovery, gigaShellInput, gigaShellPermission, providerMcpName, ROOT_EDITORS, rootShellAllowed, withProviderIdentity } from './launchers.js';
 import { isDeepStrictEqual } from 'node:util';
 import { delegationSource } from './delegation.js';
 import { readRpcFrames, rpcWrite, validRpcMessage } from './rpc-frames.js';
 import { resolveInside } from './fs.js';
 import { nativeWritePath, safeNativeRead, readWorkspaceText } from './workspace-operations.js';
 import { acpFailureDisposition, connectAcp, retryCompression } from './acp-recovery.js';
-import { acpModelCatalogue, catalogueHit } from './models.js';
+import { acpModelCatalogue, acpModelOption, acpSessionModels, catalogueHit } from './models.js';
 
 const PROTOCOL_VERSION = 1;
 /** The managed-launch dead end, in the words the chat shows (START_FATAL in sessions.js: no retries). */
@@ -248,9 +248,12 @@ function measureInspectContext(c, ev, payload, bytes) {
 /** The step's token usage as a harness 'usage' event; GigaCode reports it in the chunk's _meta, not in the prompt response. */
 function usageFrom(update) {
   const u = update?._meta?.usage;
-  return u && Number.isFinite(u.inputTokens)
-    ? [{ type: 'usage', contextTokens: (u.inputTokens || 0) + (u.outputTokens || 0), input: u.inputTokens || 0, output: u.outputTokens || 0, cacheRead: acpCacheRead(u) }]
-    : [];
+  // A nested prompt must not replace the main agent's latest step. The final prompt receipt remains authoritative.
+  if (update?._meta?.parentToolCallId || !Number.isSafeInteger(u?.inputTokens) || u.inputTokens < 0) return [];
+  const output = Number.isSafeInteger(u.outputTokens) && u.outputTokens >= 0 ? u.outputTokens : 0;
+  if (!u.inputTokens && !output) return [];
+  const conflict = u.cachedReadTokens != null && u.cacheReadTokens != null && u.cachedReadTokens !== u.cacheReadTokens;
+  return [{ type: 'usage', contextTokens: u.inputTokens, input: u.inputTokens, output, cacheRead: conflict ? undefined : acpCacheRead(u) }];
 }
 
 const isEmptyInput = (v) => v == null || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
@@ -977,6 +980,9 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         if (c.loading) return; // load replays the transcript we already have
         const helper = c.helpers.get(params.sessionId);
         if (helper) { // a hidden helper session (e.g. /models) on this warm process
+          if (withoutId && params.update?.sessionUpdate === 'current_model_update') {
+            helper.models = { ...helper.models, currentModelId: params.update.modelId };
+          }
           if (params.update?.sessionUpdate === 'agent_message_chunk' && params.update.content?.type === 'text') helper.text += params.update.content.text;
           return;
         }
@@ -1027,7 +1033,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           throw Object.assign(new Error('ACP: выполняется только сжатие контекста'), { code: -32600 });
         }
         if (method === 'session/request_permission') {
-          c.turn?.observeToolPermission?.(params.toolCall);
+          const confirmTool = c.turn?.observeToolPermission?.(params);
           const call = acpToolCall(params.toolCall);
           const questionTools = o.ctx.agentCfg?.questionTools;
           const wantsQuestion = asksQuestion(call, questionTools);
@@ -1132,6 +1138,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               turn.permissionTools.set(id, null);
               // GigaCode may announce an empty card and supply the actual
               // command and background flag only with the permission request.
+              confirmTool?.();
               turn.emit({ type: 'tool_input', id, name: meta.toolName, input: toolCall.rawInput, approvedShell: true });
               turn.emit({ type: 'permission_auto', toolId: id, tool: meta.toolName, why: 'Полный доступ в общей папке' });
               return { outcome: { outcome: 'selected', optionId: once.optionId } };
@@ -1140,7 +1147,10 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             const name = call.name?.replace(/^mcp__harness__/, '');
             const approved = c.turn && o.ctx.workspaceToolAllowed?.(name) &&
               autoApprove({ ...params, toolCall: { ...toolCall, fullAccess: false } });
-            if (approved) return { outcome: { outcome: 'selected', optionId: approved.optionId } };
+            if (approved) {
+              confirmTool?.();
+              return { outcome: { outcome: 'selected', optionId: approved.optionId } };
+            }
             const readPath = call.input?.path ?? call.input?.file_path;
             const extraReadRoot = turn?.extraReadRoot(readPath);
             const safe = turn && native && !shell && toolCall?._meta?.toolName === call.name && toolCall.rawInput === call.input &&
@@ -1163,6 +1173,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           if (c.readOnly || o.ctx.session?.investigationOnly || o.ctx.session?.sddParticipant || o.ctx.session?.workflow?.intent === 'draft-sdd' ||
             (o.ctx.session?.workflow?.harness && (o.ctx.session.atRoot || o.ctx.session.role === 'coordinator'))) {
             const read = c.turn && autoApprove({ ...params, questionTools, toolCall: { ...params.toolCall, fullAccess: false }, recoveryOnly: c.readOnly || o.ctx.session?.investigationOnly });
+            if (read) confirmTool?.();
             return read ? { outcome: { outcome: 'selected', optionId: read.optionId } } : { outcome: { outcome: 'cancelled' } };
           }
           if (!c.turn) {
@@ -1174,10 +1185,16 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           if (params.toolCall?.toolCallId && call.input != null) c.turn.emit({ type: 'tool_input', id: params.toolCall.toolCallId, input: call.input, name: call.name });
           const yes = autoApprove({ ...params, questionTools, toolCall: { ...params.toolCall, fullAccess: !!c.turn.fullAccess && idleFullAccess(o.sid) } });
           if (yes) {
+            confirmTool?.();
             c.turn.emit({ type: 'permission_auto', toolId: params.toolCall?.toolCallId, tool: call.name, input: call.input, why: yes.why });
             return { outcome: { outcome: 'selected', optionId: yes.optionId } };
           }
-          return holdPermission(c, params.toolCall, call.name, call.input, params.options || [], params.sessionId);
+          const decision = await holdPermission(c, params.toolCall, call.name, call.input, params.options || [], params.sessionId);
+          if (confirmTool && turn && turn === c.turn && !turn.cancelling && decision.outcome?.outcome === 'selected') {
+            const options = (params.options ?? []).filter(option => option.optionId === decision.outcome.optionId);
+            if (options.length === 1 && ['allow_once', 'allow_always'].includes(options[0].kind)) confirmTool();
+          }
+          return decision;
         }
         if (method === 'fs/read_text_file') {
           if (o.ctx.assertPlainRead) {
@@ -1245,7 +1262,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               const loaded = await c.rpc.request('session/load', { sessionId: o.externalSessionId, cwd: o.cwd, mcpServers }, o.initTimeoutMs || ACP_INIT_TIMEOUT_MS);
               if (o.expectedReload && loaded?.sessionId != null && loaded.sessionId !== o.externalSessionId)
                 throw new Error('Провайдер ACP вернул другой идентификатор сессии.');
-              c.models = loaded?.models ?? null;
+              c.models = acpSessionModels(loaded);
               observe?.(c.models);
               c.sessionId = o.externalSessionId;
               break;
@@ -1274,7 +1291,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           exited.then(({ code }) => { throw new Error(`ACP-агент завершился при создании сессии (код ${exitCodeText(code)})`); }),
         ]);
         c.sessionId = created.sessionId;
-        c.models = created.models || null;
+        c.models = acpSessionModels(created);
         observe?.(c.models);
       }
       if (o.startup) o.startup.sessionMs = Math.round(performance.now() - sessionStartedAt);
@@ -1302,24 +1319,42 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     return c;
   }
 
-  /**
-   * One prompt as a turn; returns the same handle shape as runner.runTurn ({ pid, startedAt, stop, detach, done }).
-   * o = { sid, launcher, ctx, command, cwd, env, logFile, roots, externalSessionId, prompt, onEvent, initTimeoutMs, clientFs,
-   *       fullAccess: the chat runs in «Полный доступ» — permission requests are answered without a card }
-   */
-  /**
-   * Puts the session on the asked model when this account really has it: `session/new` answers with its own catalogue
-   * (`models.currentModelId` / `availableModels`), so an id that left the catalogue gets a note in the chat instead of a
-   * failed turn. Best effort: an agent without `session/set_model` keeps whatever it chose.
-   */
+  const conflict = (message) => Object.assign(new Error(message), { action: 'pick-model' });
+
+  // GigaCode's legacy set_model can change the user's default. Once a session
+  // advertises a model select, use it exclusively, including for helpers.
+  async function switchSessionModel(c, modelId, timeoutMs, ids) {
+    const { rpc, sessionId, models } = c;
+    if (!models?.optionIds) {
+      await rpc.request('session/set_model', { sessionId, modelId }, timeoutMs);
+      // Older agents may send a current_model_update before the empty acknowledgement.
+      if (c.models !== models && catalogueHit(ids, c.models.currentModelId) !== modelId) {
+        throw conflict(`Вместо «${modelId}» агент сообщил «${c.models.currentModelId}». Выберите модель для отправки.`);
+      }
+      c.models = { ...models, currentModelId: modelId };
+      return;
+    }
+    if (!models.optionIds.includes(modelId)) throw new Error('В списке выбора этой сессии нет требуемой модели.');
+    const result = await rpc.request('session/set_config_option', { sessionId, configId: 'model', value: modelId }, timeoutMs);
+    const option = acpModelOption(result?.configOptions);
+    if (option?.current !== modelId || c.models !== models && c.models?.currentModelId !== modelId) {
+      throw new Error('Ответ ACP не подтвердил выбор модели в этой сессии.');
+    }
+    c.models = { ...models, currentModelId: modelId, optionIds: option.ids };
+  }
+
+  /** Resolve the requested model against the freshest catalogue before sending a prompt. */
   async function fitModel(o, c) {
     let wanted = o.ctx.acpWantedModel ?? null;
     const models = c.models;
     const observed = acpModelCatalogue(models);
     const latest = o.knownModels?.();
-    const ids = latest?.size ? latest : new Set(observed?.models.map(m => m.id) ?? []);
+    const ids = latest?.size ? latest : new Set(observed?.models.map(m => m.id) ?? models?.optionIds ?? []);
     const current = models?.currentModelId ?? null;
-    const conflict = (message) => Object.assign(new Error(message), { action: 'pick-model' });
+    const switchFailure = (id, error) => conflict(`ACP не подтвердил переключение на «${id}» (${error.message}). Выберите модель для отправки.`);
+    if (models?.optionIds && (!models.optionIds.length || !current && !wanted && !o.ctx.acpModelChoices)) {
+      throw conflict('ACP не подтвердил текущую модель. Обновите каталог и выберите модель.');
+    }
     const setModel = async (id) => {
       const deadline = Date.now() + (o.initTimeoutMs / 4 || 30000);
       for (const delay of [0, 100, 400]) {
@@ -1328,14 +1363,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw conflict('Истёк срок переключения модели');
         try {
-          const before = c.models;
-          await c.rpc.request('session/set_model', { sessionId: c.sessionId, modelId: id }, remaining);
-          // A current_model_update may arrive before the empty RPC acknowledgement.
-          if (c.models !== before && catalogueHit(ids, c.models.currentModelId) !== id) {
-            throw conflict(`Вместо «${id}» агент сообщил «${c.models.currentModelId}». Выберите модель для отправки.`);
-          }
-          c.models = { ...models, currentModelId: id };
-          return;
+          return await switchSessionModel(c, id, remaining, ids);
         } catch (error) {
           const failure = error.rpcFailure;
           if (delay === 400 || failure?.method !== 'session/set_model' || failure.sessionId !== c.sessionId ||
@@ -1346,22 +1374,30 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     };
     if (o.ctx.acpModelChoices) {
       // session/new can be older than a later catalogue refresh on a warm
-      // connection. A different model still requires a successful set_model.
+      // connection. A different model still requires a confirmed switch.
       const offered = [...ids];
       const choices = [...new Set(o.ctx.acpModelChoices.map(id => catalogueHit(offered, id) ??
         (!offered.length && catalogueHit([current].filter(Boolean), id))).filter(Boolean))];
       for (const id of choices) {
         if (o.cancelled?.()) throw Object.assign(new Error('stopped'), { stopped: true });
         if (c.models?.currentModelId !== id) {
+          const before = c.models;
           try {
             await setModel(id);
           } catch (error) {
             if (error.action === 'pick-model') throw error;
-            c.models = { ...models, currentModelId: null };
-            o.onEvent({ type: 'model_unconfirmed' });
             const failure = error.rpcFailure;
-            if (failure?.method === 'session/set_model' && ![401, 403, 429].includes(failure.httpStatus ?? failure.code) &&
-                /(?:model|модел).*(?:unavailable|not found|not present|недоступ)/i.test(error.message)) continue;
+            // Only a definitive rejection before switching permits another
+            // configured choice. Timeouts and missing echoes must hold the queue.
+            const rejected = models?.optionIds
+              ? failure?.method === 'session/set_config_option' && failure.code === -32602 && !failure.httpStatus &&
+                failure.sessionId === c.sessionId && c.models === before
+              : failure?.method === 'session/set_model' && ![401, 403, 429].includes(failure.httpStatus ?? failure.code);
+            c.models = { ...models, currentModelId: null };
+            c.fittedModel = null;
+            o.onEvent({ type: 'model_unconfirmed' });
+            if (rejected && /(?:model|модел).*(?:unavailable|not found|not present|недоступ)/i.test(error.message)) continue;
+            if (models?.optionIds) throw switchFailure(id, error);
             throw error;
           }
         }
@@ -1399,7 +1435,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         c.models = { ...models, currentModelId: null };
         c.fittedModel = null;
         o.onEvent({ type: 'model_unconfirmed' });
-        if (o.ctx.requireModel) throw conflict(`GigaCode не переключился на «${hit}» (${e.message}). Выберите доступную модель.`);
+        if (o.ctx.requireModel || models?.optionIds) throw switchFailure(hit, e);
         o.onEvent({ type: 'note', text: `⚠ Не удалось подтвердить переключение на «${hit}». Фактическая модель неизвестна.` });
         return;
       }
@@ -1407,6 +1443,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     c.fittedModel = current === hit ? wanted : hit;
   }
 
+  /** One prompt as a turn, with the same handle shape as runner.runTurn. */
   function turn(o) {
     const previous = conns.get(o.sid);
     const res = { code: null, signal: null, sawResult: false, timedOut: false, stopped: false, detached: false, error: null, stderrTail: '', eventCount: 0, priorOutput: false };
@@ -1425,6 +1462,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
     const usage = o.tokenUsage ?? turnTokenUsage();
     const inspections = new Set();
     const nativeShells = o.ctx.agentCfg?.launcher === 'gigacode' && process.platform === 'win32' ? new Map() : null;
+    const wrappedCheckIns = o.ctx.agentCfg?.launcher === 'gigacode' ? gigaCheckInBindings() : null;
     const done = new Promise((resolve) => { settle = resolve; });
     const emit = (ev) => {
       res.eventCount++;
@@ -1484,10 +1522,15 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (prompting) tools?.observeUpdate(update);
             if (prompting && planDiscovery) res.deferredPlanId = planDiscovery(update);
             if (nativeShells && prompting && !this.compressionOnly) gigaShellInput(nativeShells, update);
+            if (prompting && !this.compressionOnly) wrappedCheckIns?.observe(update);
           },
-          observeToolPermission(toolCall) {
-            if (prompting) tools?.observePermission(toolCall);
+          observeToolPermission(params) {
+            if (prompting) tools?.observePermission(params.toolCall);
             if (prompting && planDiscovery) res.deferredPlanId = planDiscovery(null);
+            if (!prompting || stop) return;
+            const checkIn = wrappedCheckIns?.permission(params, c.sessionId);
+            if (checkIn) return () => this.emit(checkIn);
+            if (nativeShells) return gigaShellPermission(nativeShells, params, c.sessionId);
           },
           emit(ev, update) {
             if (ev.type === 'tool_identity') return o.onEvent(ev); // not progress or a new operation
@@ -1580,7 +1623,8 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
           res.payload.promptBytes += Buffer.byteLength(text);
           const compress = o.ctx.agentCfg?.compressCommand ?? o.launcher.defaults?.compressCommand ?? o.launcher.acpCompression?.command;
           const context = o.launcher.defaults?.contextCommand;
-          const maintenance = control || o.ctx.acpRecovery || o.compressionRetry?.manual || [compress, context].includes(text.trim());
+          const maintenance = control || o.ctx.acpRecovery || o.compressionRetry?.manual ||
+            [compress, context, o.launcher.defaults?.contextDetailCommand].includes(text.trim());
           const turn = c.turn;
           const idle = maintenance ? undefined : { progress: promptProgress(c.promptToolIds ??= new Set(), c.sessionId) };
           turn.promptIdle = idle;
@@ -1643,7 +1687,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
               const fresh = created?.sessionId;
               if (!available() || !policy.shouldContinue() || typeof fresh !== 'string' || !fresh.trim() ||
                   fresh === c.sessionId || c.helpers.has(fresh) || !policy.acceptsSession(fresh)) throw failure;
-              const candidate = { ...c, sessionId: fresh, models: created.models ?? null };
+              const candidate = { ...c, sessionId: fresh, models: acpSessionModels(created) };
               await fitModel({ ...o, cancelled: () => stop || o.cancelled?.() }, candidate);
               if (!available() || !policy.shouldContinue() || !policy.acceptsSession(fresh) ||
                   res.selectedModel && candidate.models?.currentModelId !== res.selectedModel) throw failure;
@@ -1853,17 +1897,18 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
       try {
         const created = await c.rpc.request('session/new', { cwd: c.cwd, mcpServers: c.mcp }, timeoutMs);
         sessionId = created.sessionId;
-        const observed = acpModelCatalogue(created.models);
+        const helper = { text: '', rpc: c.rpc, sessionId, models: acpSessionModels(created) };
+        const observed = acpModelCatalogue(helper.models);
         if (catalogueOnly) return observed;
-        if (target?.model && target.model !== observed?.current) {
-          const modelId = catalogueHit(observed?.models.map(m => m.id) ?? [], target.model);
-          if (!modelId) return null;
-          if (modelId !== observed.current) await c.rpc.request('session/set_model', { sessionId, modelId }, timeoutMs);
-        }
-        const helper = { text: '' };
         c.helpers.set(sessionId, helper);
+        if (target?.model && target.model !== observed?.current) {
+          const ids = observed?.models.map(m => m.id) ?? [];
+          const modelId = catalogueHit(ids, target.model);
+          if (!modelId) return null;
+          if (modelId !== observed.current) await switchSessionModel(helper, modelId, timeoutMs, ids);
+        }
         await c.rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, timeoutMs);
-        return Object.assign(String(helper.text ?? ''), observed || {});
+        return Object.assign(String(helper.text ?? ''), acpModelCatalogue(helper.models) || {});
       } finally {
         c.helperCalls--;
         c.helpers.delete(sessionId);

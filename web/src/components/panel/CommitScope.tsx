@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { FileDiff, GitBranch, MessageSquare, RefreshCw } from 'lucide-react'
-import { api, ApiError } from '../../api'
+import { api, ApiError, qs } from '../../api'
+import { gitActionKey } from '../../lib/agentGit'
+import { useActionJob } from '../../lib/jobs'
+import { refreshGit } from '../../lib/git'
+import type { GitCommit } from '../../types'
 import { parseDiff } from '../../lib/diff'
 import { workerName, workerPlan } from '../../lib/workerName'
 import { worktreeCaption } from '../../lib/workContext'
-import { openSession, useStore, wtKey } from '../../store'
+import { openSession, openTab, useStore, wtKey } from '../../store'
 import { DiffLines } from '../DiffLines'
 import { IconButton, Segmented } from '../ui'
 import { Modal } from '../ui/Dialog'
@@ -46,6 +50,29 @@ function CandidateDiff({ cwd, snapshot, path, staged, invalidate }: {
     <pre>{detail.diff || 'Содержимое совпадает'}</pre>}</div>
 }
 
+// The global acknowledgement is outside the native dialog and therefore inert while it is open.
+// Inspect HEAD without re-submitting the selection or treating the latest commit as proof of success.
+function CheckCommit({ cwd, error, close }: { cwd: string; error: string; close: () => void }) {
+  const [last, setLast] = useState<GitCommit | null>()
+  useEffect(() => {
+    const request = new AbortController()
+    api<GitCommit[]>('GET', '/git/log' + qs({ cwd, n: 1 }), undefined, { signal: request.signal })
+      .then(rows => setLast(rows[0] ?? null), () => { if (!request.signal.aborted) setLast(null) })
+    return () => request.abort()
+  }, [cwd])
+  const back = () => { close(); void refreshGit(cwd, true) }
+  return <Modal title="Проверьте результат коммита" submitLabel="К изменениям" cancelLabel={null} onSubmit={back} onClose={back}
+    extraAction={last && <button type="button" className="btn" onClick={() => {
+      back()
+      openTab({ kind: 'diff', cwd, path: null, rev: last.hash })
+    }}>Открыть коммит</button>}>
+    <div role="alert" className="scope-error">{error}</div>
+    {last ? <p className="scope-path">Последний коммит · {last.hash.slice(0, 8)} · {last.subject}</p>
+      : <p role="status">{last === null ? 'Не удалось найти последний коммит.' : 'Читаем историю Git…'}</p>}
+    <p>Сверьте историю Git и оставшиеся изменения. Затем нажмите «Проверил результат» в уведомлении.</p>
+  </Modal>
+}
+
 export function CommitScope({ preview, cwd, initialStaged, andPush, onChoose, close }: {
   preview: CommitPreview; cwd: string; initialStaged: boolean; andPush: boolean
   onChoose: (paths: string[], staged: boolean, snapshot: string) => Promise<void>; close: () => void
@@ -57,6 +84,7 @@ export function CommitScope({ preview, cwd, initialStaged, andPush, onChoose, cl
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
+  const job = useActionJob(gitActionKey(cwd))
   const sessions = useStore(st => st.sessions)
   const showAdvice = useCommitAdvice(cwd)
   const visible = current.files.filter(f => staged ? f.staged : f.worktree)
@@ -84,6 +112,7 @@ export function CommitScope({ preview, cwd, initialStaged, andPush, onChoose, cl
     } finally { pending.current = false; setBusy(false) }
   }
   const action = andPush ? 'Закоммитить и отправить' : 'Закоммитить выбранные'
+  if (job?.error && job.acknowledge) return <CheckCommit cwd={cwd} error={job.error} close={close} />
   return <Modal title="Выберите файлы для коммита" wide submitLabel={paths.length ? action + ' · ' + paths.length : action}
     disabled={!paths.length || !!error} busy={busy} lockWhileBusy onClose={close} onSubmit={() => void run(false)}>
     <details className="scope-location"><summary><strong>{current.repository}</strong>{worktree && <span>{worktree}</span>}

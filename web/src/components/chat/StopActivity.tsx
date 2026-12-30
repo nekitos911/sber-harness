@@ -37,7 +37,7 @@ export function StopCommand({ owner, id, compact }: { owner: string; id: string;
         </summary>
         <small>{reason} {next}</small>
       </details>
-      : <p className="chat-command-note" role="status" tabIndex={0}>{reason} {next}</p>
+      : <p className="chat-command-note" role="status" tabIndex={0}>{reason}</p>
   }
   const label = 'Остановить фоновую команду'
   return compact

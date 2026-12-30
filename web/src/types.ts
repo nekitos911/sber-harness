@@ -226,6 +226,8 @@ export interface Session {
   workRoute?: { strategy?: 'direct' | 'inspect' | 'delegate' | 'reuse'; workspaceIds?: string[]; state: string; targets?: PlanTarget[]; executionMode?: 'solo' | 'team' | 'plan'; preference?: 'adaptive' | 'solo' | 'team' | 'plan'; assessmentPending?: boolean; assessmentStatus?: 'pending' | 'working' | 'ended' | 'inactive' | 'selection_required' | 'unresolved'; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
     phase: 'preparing' | 'blocked' | 'implementing' | 'verifying' | 'verified' | 'reviewing' | 'done' | 'failed'
+    retryAttemptId?: string
+    retryRequiresReview?: boolean
     profile: 'FAST' | 'STANDARD' | 'STRICT'
     methodRevision?: number
     openIssues?: number
@@ -506,7 +508,7 @@ export interface Message extends PlanDelivery {
   errorCode?: string
   attemptId?: string
   reply?: MessageReply
-  planTasks?: { id: string; title: string; role?: string; project?: string; sessionId?: string; verification?: string }[]
+  planTasks?: { id: string; title: string; role?: string; project?: string; sessionId?: string; verification?: string; summary?: string }[]
   systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission' | 'operation-review' | 'tool-stop'
   stoppedToolMessageId?: string | null
   toolSyntaxError?: boolean
@@ -565,6 +567,7 @@ export interface Notification {
 /** A model in an agent's catalog (config may give a plain string; servers normalize it to {id}). */
 export interface ContextGauge {
   used: number | null
+  rounded?: boolean
   limit: number | null
   limitDisplay?: string | null
   basis: 'auto' | 'effective' | null
@@ -587,7 +590,7 @@ export interface ContextWindow {
   policyStale?: boolean
   displays?: Partial<Record<'nominal' | 'effective' | 'reserve' | 'warn' | 'auto' | 'hard', string>>
   precision: 'exact' | 'approximate'
-  source: 'context-command' | 'catalogue' | 'catalogue-label' | 'configured' | 'global-fallback'
+  source: 'context-command' | 'catalogue' | 'acp' | 'catalogue-label' | 'configured' | 'global-fallback'
   detail?: boolean
   at?: number
   stale?: boolean
@@ -635,7 +638,8 @@ export interface AgentInfo {
   catalogRevision?: number
   defaultModel?: string | null // what a chat on «по умолчанию» really runs (from /api/state)
   compressCommand?: string | null // e.g. «/compress»: what «Сжать контекст» sends
-  contextCommand?: string | null // e.g. «/context»: the per-category breakdown (later)
+  contextCommand?: string | null
+  contextDetailCommand?: string
   tasksCommand?: string | null
 }
 

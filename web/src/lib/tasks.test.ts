@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { boardScope, cardKey, hidesOnDelete, inBoardScope, isImported, taskKey } from './tasks.ts'
+import { boardScope, cardKey, expectedBinding, hidesOnDelete, inBoardScope, isImported, settleTask, taskKey, trackerReference } from './tasks.ts'
 import type { Task } from '../types.ts'
 
 test('доска подключённого трекера отделяет локальное ревью, ручные ссылки и импорт', () => {
@@ -39,4 +39,34 @@ test('подзадача показывает собственный номер,
   parent.externalId = 'DEMO-1'
   assert.equal(taskKey(child, byId), 'DEMO-1')
   assert.equal(cardKey(child), 'T-37')
+})
+
+test('устаревшая отметка назначения не переносит отвязанную карточку в трекер', () => {
+  const task = { id: 'T-1', trackerMine: true, source: null, externalId: 'DEMO-2' } as Task
+  assert.equal(inBoardScope(task, 'mine'), false)
+  assert.equal(inBoardScope(task, 'tracker'), false)
+  assert.equal(inBoardScope(task, 'local'), true)
+  assert.equal(inBoardScope({ ...task, source: 'tracker', externalId: null }, 'mine'), false)
+})
+
+test('запоздавшее сохранение и откат не возвращают старое название, связь или удалённую задачу', () => {
+  const task = { id: 'T-1', title: 'Старая', source: 'tracker', externalId: 'DEMO-2' } as Task
+  const changed = { ...task, title: 'Новая', source: null, externalId: null }
+  const edit = { ...task, labels: ['метка'] }
+  assert.deepEqual(expectedBinding(task), { expectedSource: 'tracker', expectedExternalId: 'DEMO-2' })
+  assert.deepEqual(expectedBinding(changed), { expectedSource: null, expectedExternalId: null })
+  assert.deepEqual(settleTask([task], task, edit), [edit])
+  assert.deepEqual(settleTask([changed], task, edit), [changed])
+  assert.deepEqual(settleTask([changed], edit, task), [changed])
+  assert.deepEqual(settleTask([], task, edit), [])
+})
+
+test('ссылка из трекера не открывает первую попавшуюся локальную карточку с таким же ключом', () => {
+  const local = { id: 'T-1', externalId: 'DEMO-1', source: null } as Task
+  const imported = { ...local, id: 'T-2', source: 'tracker' }
+  const other = { ...imported, id: 'T-3', source: 'other' }
+  const all = [local, other, imported]
+  assert.equal(trackerReference(all, 'tracker', 'DEMO-1'), imported)
+  assert.equal(trackerReference(all, null, 'DEMO-1'), undefined)
+  assert.equal(trackerReference([local], 'tracker', 'DEMO-1'), undefined)
 })

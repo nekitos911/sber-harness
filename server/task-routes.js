@@ -1,6 +1,6 @@
-import { managedDelivery } from './tasks.js';
+import { managedDelivery, watchTaskBinding } from './tasks.js';
 import { importTasks, importIssue, transitionTask, getExternal, getTransitions, importChildren, syncColumn } from './integrations/tasks.js';
-import { check, fail, pick } from './route-validation.js';
+import { check, fail, pick, requireWindowSnapshot } from './route-validation.js';
 
 export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch, wss }) {
   const { db } = store;
@@ -50,15 +50,29 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
 
   /** Tracker writes are explicit and never silent: a failure keeps the board as is, logs ⚠ on the task and notifies. */
   async function trackerWrite(task, what, fn) {
+    const key = task.externalId || tasks.key(task);
+    const current = watchTaskBinding(task);
     try {
       await fn();
     } catch (e) {
-      tasks.addLog(task.id, 'harness', `⚠ Трекер: не удалось (${what}): ${e.message}`, 'tracker_transition', { error: e.message });
-      orch.notify({ kind: 'error', taskId: task.id, text: `${tasks.key(task)}: трекер — не удалось (${what}): ${e.message}` });
+      if (current()) tasks.addLog(task.id, 'harness', `⚠ Трекер: не удалось (${what}): ${e.message}`, 'tracker_transition', { error: e.message });
+      orch.notify({ kind: 'error', ...(current() && { taskId: task.id }), text: `${key}: трекер — не удалось (${what}): ${e.message}` });
     }
   }
 
   const tracksTracker = (task) => !!(config.integrations.tasks?.enabled && task?.externalId);
+
+  // Legacy scripts omit these fields. An explicit null means the card was local.
+  function selectedTask({ params, body = {}, req }) {
+    check(body, { expectedExternalId: 'string?', expectedSource: 'string?' });
+    requireWindowSnapshot(req, 'expectedExternalId' in body && 'expectedSource' in body);
+    const task = tasks.get(params.id);
+    if (('expectedExternalId' in body && body.expectedExternalId !== (task.externalId ?? null)) ||
+        ('expectedSource' in body && body.expectedSource !== (task.source ?? null))) {
+      fail(409, 'Привязка задачи изменилась. Откройте её ещё раз.');
+    }
+    return task;
+  }
 
   function syncMove(task, before, column = task.status) {
     if (config.board?.moveSyncsTracker && before !== task.status && tracksTracker(task)) {
@@ -117,23 +131,32 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
     return tasks.update(task.id, { status: 'done', statusManual: true });
   });
   // a human editing the status pins the column: tracker sync no longer moves the card
-  route('PATCH', '/api/tasks/:id', async ({ params, body }) => {
-    const task = tasks.get(params.id);
+  route('PATCH', '/api/tasks/:id', async request => {
+    const { params, body } = request;
+    const task = selectedTask(request);
     if (managedDelivery(task) && ['ports', 'assigneeSessionId', 'worktrees', 'checks', 'review', 'agentState'].some((key) => key in body)) {
       fail(403, 'Доказательства приёмки обновляет Harness');
     }
     if (body.status === 'done' && (managedDelivery(task) || managedDelivery({ ...task, ...body }))) {
       if ('targets' in body || 'workspaceId' in body || 'branch' in body) fail(409, 'Сначала сохраните выбор проекта и целей');
+      const current = watchTaskBinding(task);
       await orch.delivery.canMarkDone(task);
+      if (!current()) fail(409, 'Привязка задачи изменилась. Откройте её ещё раз.');
     }
     if (Array.isArray(body.worktrees)) body.worktrees = body.worktrees.map(row => ({ ...row, confirmedByUser: true }));
     return tasks.update(params.id, 'status' in body ? { ...body, statusManual: true } : body);
   });
-  route('DELETE', '/api/tasks/:id', ({ params }) => tasks.remove(params.id));
-  route('POST', '/api/tasks/:id/move', async ({ params, body }) => {
+  route('DELETE', '/api/tasks/:id', request => tasks.remove(selectedTask(request).id));
+  route('POST', '/api/tasks/:id/move', async request => {
+    const { params, body } = request;
     check(body, { status: 'string', beforeId: 'string?' });
-    if (body.status === 'done' && managedDelivery(tasks.get(params.id))) await orch.delivery.canMarkDone(tasks.get(params.id));
-    const before = tasks.get(params.id).status;
+    const selected = selectedTask(request);
+    const before = selected.status;
+    if (body.status === 'done' && managedDelivery(selected)) {
+      const current = watchTaskBinding(selected);
+      await orch.delivery.canMarkDone(selected);
+      if (!current() || selected.status !== before) fail(409, 'Задача изменилась. Проверьте её перед переносом.');
+    }
     const task = tasks.move(params.id, body.status, body.beforeId || null);
     syncMove(task, before);
 
@@ -145,10 +168,11 @@ export function registerTaskRoutes({ route, config, store, bus, tasks, mcp, orch
   });
   route('GET', '/api/tasks/:id/external', ({ params }) => trackUpdate(() => getExternal({ config, mcp, tasks, task: tasks.get(params.id) })));
   route('GET', '/api/tasks/:id/transitions', ({ params }) => trackUpdate(() => getTransitions({ config, mcp, tasks, task: tasks.get(params.id) })));
-  route('POST', '/api/tasks/:id/import-children', ({ params }) => trackUpdate(() => importChildren({ config, mcp, tasks, task: tasks.get(params.id) })));
-  route('POST', '/api/tasks/:id/tracker-status', ({ params, body }) => {
+  route('POST', '/api/tasks/:id/import-children', request => trackUpdate(() => importChildren({ config, mcp, tasks, task: selectedTask(request) })));
+  route('POST', '/api/tasks/:id/tracker-status', request => {
+    const { body } = request;
     check(body, { transition: 'string?', status: 'string?', comment: 'string?' });
-    return trackUpdate(() => transitionTask({ config, mcp, tasks, task: tasks.get(params.id), transition: body.transition, status: body.status, comment: body.comment || '' }));
+    return trackUpdate(() => transitionTask({ config, mcp, tasks, task: selectedTask(request), transition: body.transition, status: body.status, comment: body.comment || '' }));
   });
 
   return {

@@ -11,6 +11,15 @@ const EDITABLE = ['title', 'description', 'status', 'order', 'priority', 'deps',
 const DEFAULTS = { parentId: null, targets: null, branch: null, ports: [], externalStatus: null, statusManual: false, hidden: false, takenAt: null, snapshot: null, pr: null, agentState: null, review: null, checks: null };
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+// In-flight tracker reads must expire even if the same key is attached again.
+// Only live requests use this token. No migration or persisted revision is needed.
+const bindings = new WeakMap();
+export function watchTaskBinding(task) {
+  const token = bindings.get(task);
+  const { externalId, source } = task;
+  return () => bindings.get(task) === token && task.externalId === externalId && task.source === source;
+}
+
 const isStrArr = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const defined = (f) => Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined));
 const distinctTargets = (targets) => [...new Set(targets.map((branch) => branch.trim()))];
@@ -22,6 +31,10 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
   const db = store.db;
   let suggest = null; // (task) -> workspace id | null, set by the server (auto-fill of the repository)
   for (const t of db.tasks) {
+    if (!t.source || !t.externalId) {
+      delete t.trackerMine;
+      delete t.trackerSpace;
+    }
     for (const [k, v] of Object.entries(DEFAULTS)) t[k] ??= Array.isArray(v) ? [] : v;
     t.targets = t.targets?.length ? distinctTargets(t.targets) : [baseFor(t.workspaceId)];
     if (t.publishTargets) t.publishTargets = t.targets.filter((branch) => t.publishTargets.includes(branch));
@@ -174,9 +187,10 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
       const task = get(id);
       validate(f, id, by);
       const statusChanged = 'status' in f && f.status !== task.status;
-      if (task.externalId && ['externalId', 'source'].some(k => k in f && f[k] !== task[k])) {
+      if (['externalId', 'source'].some(k => k in f && f[k] !== task[k])) {
         // The local card survives a rebind. Its cached files and links belong to the old issue.
-        for (const key of ['attachments', 'externalFields', 'externalLinks', 'documentSources', 'sourceSnapshot']) delete task[key];
+        bindings.set(task, {});
+        for (const key of ['attachments', 'externalFields', 'externalLinks', 'documentSources', 'sourceSnapshot', 'trackerMine', 'trackerSpace']) delete task[key];
         task.externalUrl = null;
         task.externalStatus = null;
       }
@@ -255,6 +269,7 @@ export function createTasks({ store, bus, defaultBase = 'main', baseFor = () => 
       if (db.sessions?.some((s) => s.taskId === id && (s.status === 'running' || s.waitingFor || s.queue?.length))) {
         fail(409, 'Задача выполняется. Дождитесь завершения или остановите исполнителя.');
       }
+      bindings.set(task, {});
       db.tasks = db.tasks.filter((t) => t.id !== id);
       for (const t of db.tasks) {
         if (t.parentId === id) {

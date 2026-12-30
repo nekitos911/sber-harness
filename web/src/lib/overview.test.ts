@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { backgroundActivity, backgroundActivityRunning, workerActivityState, shellActivityDetail, branchHasTask, chatDisplayTitle, commandTaskKey, bucket, childOfCall, clock, descendants, dockRows, places, plainInline, runningShells, taskHead, taskText, timeline, watchedShells, inspectorRows, workerGroup, workerResult } from './overview.ts'
 import type { Message, Session } from '../types'
-import { rejectedVerification } from './overview.ts'
+import { rejectedVerification, verificationRetry } from './overview.ts'
 
 test('only the current rejected verification explains an unfinished checklist after review', () => {
   const nativeWorkflow = { phase: 'verifying', required: 7, verified: 0, reviewProgress: { required: 1, models: ['reviewer'] } }
@@ -27,6 +27,20 @@ const s = (id: string, parentId: string | null, extra: Partial<Session> = {}) =>
   ({ id, parentId, kind: 'chat', title: id, cwd: 'C:\\p', branch: null, createdAt: 1, status: 'idle', ...extra }) as Session
 const m = (id: string, kind: Message['kind'], text: string, extra: Partial<Message> = {}) =>
   ({ id, sessionId: 'a', at: Number(id.slice(1)), kind, text, from: null, tool: null, turn: 1, ...extra }) as Message
+
+test('повтор проверки доступен только для выданной сервером попытки в свободном чате', () => {
+  const workflow = { phase: 'verifying', profile: 'STANDARD', revision: 1, required: 2, verified: 0, reviewRequired: true } as const
+  const owner = s('owner', null, { nativeWorkflow: { ...workflow, retryAttemptId: 'attempt' } })
+  assert.equal(verificationRetry(owner), 'attempt')
+  assert.equal(verificationRetry({ ...owner, nativeWorkflow: { ...owner.nativeWorkflow!, retryRequiresReview: true } }), 'attempt')
+  for (const patch of [
+    { nativeWorkflow: workflow }, { nativeWorkflow: { ...workflow, retryAttemptId: ' ' } },
+    { status: 'running' }, { status: 'done' }, { turnClosing: true }, { stopping: true }, { startWait: 1 },
+    { queued: 1 }, { executionQueued: true }, { waitingFor: 'permission' }, { openQuestionCount: 1 },
+    { deferredQuestionCount: 1 }, { archived: true }, { readOnly: true }, { bgShells: ['shell'] },
+    { pendingPlanQuestions: ['ask'] }, { approvalMode: 'plan' }, { report: { status: 'done', at: 1 } },
+  ] satisfies Partial<Session>[]) assert.equal(verificationRetry({ ...owner, ...patch }), undefined)
+})
 
 test('worker details show only the current failure, not a previous answer or error', () => {
   const worker = s('a', null, { status: 'error', turnCount: 2 })

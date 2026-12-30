@@ -8,7 +8,7 @@ import * as wfs from './fs.js';
 import { generateMessage } from './generate.js';
 import { jobStep, holdJob } from './jobs.js';
 import { assertPrBranches, fillTemplate, createPullRequest, findOpenPr, prEnabled } from './integrations/pr.js';
-import { check, fail, cwdOf } from './route-validation.js';
+import { check, fail, cwdOf, requireWindowSnapshot } from './route-validation.js';
 
 async function originUrl(cwd) {
   const result = await git.git(cwd, ['remote', 'get-url', 'origin'], { ok: [0, 2, 128] }).catch(() => null);
@@ -66,9 +66,14 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     check(body, { cwd: 'string', paths: 'array?', all: 'boolean?' });
     return commitScope.indexPaths(body, false);
   });
-  route('POST', '/api/git/discard', async ({ body }) => {
-    check(body, { cwd: 'string', paths: 'array', confirm: 'boolean?' });
+  route('POST', '/api/git/discard-preview', ({ body }) => {
+    check(body, { cwd: 'string', paths: 'array' });
+    return git.discardPreview(body.cwd, gitPaths(body.cwd, body.paths));
+  });
+  route('POST', '/api/git/discard', async ({ body, req }) => {
+    check(body, { cwd: 'string', paths: 'array', confirm: 'boolean?', snapshot: 'string?' });
     if (body.confirm !== true) fail(400, 'отмена изменений необратима: передайте confirm: true');
+    requireWindowSnapshot(req, body.snapshot);
     const paths = gitPaths(body.cwd, body.paths);
     const top = (await git.git(body.cwd, ['rev-parse', '--show-toplevel'], { ok: [0, 128] })).stdout.trim();
     const checkWriter = () => {
@@ -76,9 +81,10 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       if (busy) fail(409, `В этой папке сейчас работает агент (${busy.title}); дождитесь окончания хода, прежде чем отменять изменения.`);
     };
     checkWriter();
-    const st = await git.status(body.cwd);
+    // Older clients have no preview. Still check their selection again after the mutation queue.
+    const snapshot = body.snapshot ?? (await git.discardPreview(body.cwd, paths)).snapshot;
     // an untracked / just-added file is deleted: only a file, only inside cwd
-    await git.discard(body.cwd, paths, st.files, (p) => {
+    await git.discard(body.cwd, paths, snapshot, (p) => {
       const { abs } = wfs.resolveInside(body.cwd, p);
       if (fs.existsSync(abs) && fs.statSync(abs).isFile()) fs.rmSync(abs);
     }, checkWriter);
@@ -116,7 +122,7 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
       if (query.scope !== undefined) fail(400, 'scope: staged или base');
       return git.diff(cwd, query.path || undefined);
     }
-    if (!/^[0-9a-f]{7,40}$/i.test(String(query.rev))) fail(400, 'rev: хеш коммита');
+    if (!/^[0-9a-f]{7,64}$/i.test(String(query.rev))) fail(400, 'rev: хеш коммита');
     if (query.summary === 'files' && !query.path) return git.commitDiffFiles(cwdOf(query), query.rev);
     return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
   });

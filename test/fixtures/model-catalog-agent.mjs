@@ -16,7 +16,8 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
     const reply = (result) => send({ jsonrpc: '2.0', id, result });
     const fail = (message, code = 400, data) => send({ jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } });
     const snapshot = state();
-    log({ method, pid: process.pid, model: params?.modelId ?? sessions.get(params?.sessionId), argvModel: option('--model'), snapshot: snapshot.models, at: Date.now(),
+    log({ method, pid: process.pid, model: params?.modelId ?? params?.value ?? sessions.get(params?.sessionId), argvModel: option('--model'), snapshot: snapshot.models, at: Date.now(),
+      ...(method === 'session/set_config_option' && { configId: params.configId }),
       ...(method === 'session/prompt' ? { prompt: params.prompt.map(item => item.text).join('') } : {}) });
     if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
     else if (method === 'session/new' || method === 'session/load') {
@@ -28,7 +29,26 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
       sessions.set(sessionId, snapshot.current);
       const models = { ...(snapshot.partial ? {} : { currentModelId: snapshot.current }),
         availableModels: snapshot.models.map(modelId => ({ modelId, name: modelId })) };
-      reply({ ...(method === 'session/new' ? { sessionId } : {}), models });
+      reply({ ...(method === 'session/new' ? { sessionId } : {}), ...(snapshot.frame ?? { models }) });
+    } else if (method === 'session/set_config_option') {
+      if (snapshot.configUnsupported) {
+        fail('Method not found', -32601);
+        continue;
+      }
+      const option = snapshot.frame?.configOptions?.find(row => row.id === params.configId);
+      if (params.configId !== 'model' || !option?.options.some(row => row.value === params.value)) {
+        fail('Invalid model option', -32602);
+        continue;
+      }
+      if (snapshot.rejectSelection === params.value) {
+        fail('Model is not present in the current backend catalogue', -32602);
+        continue;
+      }
+      sessions.set(params.sessionId, params.value);
+      if (snapshot.selectedModel) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,
+        update: { sessionUpdate: 'current_model_update', modelId: snapshot.selectedModel } } });
+      if (snapshot.configTimeout) continue;
+      reply(snapshot.configReply ?? { configOptions: [{ ...option, currentValue: params.value }] });
     } else if (method === 'session/set_model') {
       if (snapshot.rejectSelection === params.modelId) fail('Internal error', -32603, { details: '404 Model not found' });
       else if (!snapshot.models.includes(params.modelId)) fail('Model is not present in the current backend catalogue');

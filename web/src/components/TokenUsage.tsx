@@ -51,9 +51,11 @@ function Activity({ activity }: { activity?: TokenActivity }) {
       <thead><tr><th>Категория</th><th>Действия</th><th>Символы</th><th>Доля</th></tr></thead>
       <tbody>{rows.map(row => <tr key={row.key}>
         <th scope="row"><i style={{ backgroundColor: row.color }} />{row.label}</th>
-        <td>{number.format(row.count)}</td><td>{number.format(row.chars)}</td><td>{share(row.chars)}</td>
+        <td data-label="Действий">{number.format(row.count)}</td>
+        <td data-label="Символов">{number.format(row.chars)}</td><td>{share(row.chars)}</td>
       </tr>)}</tbody>
-      <tfoot><tr><th scope="row">Всего</th><td>{number.format(actions)}</td><td>{number.format(chars)}</td><td>{share(chars)}</td></tr></tfoot>
+      <tfoot><tr><th scope="row">Всего</th><td data-label="Действий">{number.format(actions)}</td>
+        <td data-label="Символов">{number.format(chars)}</td><td>{share(chars)}</td></tr></tfoot>
     </table>
   </details>
 }
@@ -157,8 +159,8 @@ function ResetHistory({ history, summary }: { history: TokenResetRecord[]; summa
           <tbody>{periodOptions.map(({ value, label }) => {
             const row = record[value]
             return <tr key={value}><th scope="row">{label}</th>
-              <td>{!row.input && row.partial ? '—' : number.format(row.input)}</td>
-              <td>{!row.output && row.partial ? '—' : number.format(row.output)}</td>
+              <td data-label="Вход">{!row.input && row.partial ? '—' : number.format(row.input)}</td>
+              <td data-label="Выход">{!row.output && row.partial ? '—' : number.format(row.output)}</td>
               <td>{historicalTotal(row)}</td>
             </tr>
           })}</tbody>

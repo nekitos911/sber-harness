@@ -32,7 +32,7 @@ import { desktopNotifyOn, setDesktopNotify } from '../lib/notify'
 import { ago, COLUMNS, plural } from '../lib/format'
 import { useActionJob } from '../lib/jobs'
 import { FULL_ACCESS, gradeLabel, GRADE_ROLES, GRADES, mainAgent, modeHint, modelRefreshKey, refreshModels, useAgentMeta } from '../lib/agents'
-import { catalogModel, pickerModels, teamModelHint } from '../lib/models'
+import { catalogModel, pickerModels, singleTeamCandidate, teamModelHint } from '../lib/models'
 import { useNow } from '../lib/useNow'
 import { isMac, modKey, shortcut } from '../lib/keys'
 import type { AgentSettings, BoardColumn, BoardSettings, GitConventions, Grade, ProjectCheckRun, ProjectSettingsSummary, Settings, TaskStatus, Workspace } from '../types'
@@ -744,6 +744,8 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
   const affected = GRADES.filter((grade) => gone(a.modelGrades[grade] ?? undefined))
   const configured = GRADES.filter(grade => a.modelGrades[grade] || a.modelGradeFallbacks?.[grade]?.length).length
   const teamHint = teamModelHint(a, catalog)
+  const candidate = agent?.enabled && !agent.catalog?.running && !agent.catalog?.error && !agent.catalog?.timedOut
+    ? singleTeamCandidate(a, catalog) : null
   const removed = affected.length > 0 || gone(a.model ?? undefined)
   const change = agent?.catalog?.change
   const actual = agent?.defaultModel
@@ -758,9 +760,13 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
             <Select value={id} label="Агент для настройки моделей" onChange={(agentId) => setState({ settingsModelAgent: agentId })}
               options={Object.keys(form.agents).map((agentId) => ({ value: agentId, label: agents.find((x) => x.id === agentId)?.label ?? agentId }))} />
           </Row>}
-          <Row label="Уровни моделей" hint={<span>{teamHint && !gradesOpen && !searching ? teamHint : 'Для разных видов работы можно назначить разные модели. Например, одну для разработки, другую для ревью.'}</span>}>
+          <Row label="Уровни моделей" hint={<span>{candidate ? 'Назначение разрешит исполнителям использовать эту модель на базовом уровне.' :
+            teamHint && !gradesOpen && !searching ? teamHint : 'Для разных видов работы можно назначить разные модели. Например, одну для разработки, другую для ревью.'}</span>}>
             <div className="auto-value">
-              <span className="auto-text">{configured ? `Назначено ${configured} из ${GRADES.length}` : 'Нет назначений'}</span>
+              {candidate ? <Button size="sm" onClick={() => set({ modelGrades: { ...a.modelGrades, default: candidate.id },
+                allowedGrades: a.allowedGrades.includes('default') ? a.allowedGrades : [...a.allowedGrades, 'default'] })}>
+                Назначить {candidate.label || candidate.id}
+              </Button> : <span className="auto-text">{configured ? `Назначено ${configured} из ${GRADES.length}` : 'Нет назначений'}</span>}
               <Button size="sm" variant="ghost" aria-expanded={gradesOpen || searching} onClick={() => setGradesOpen(!gradesOpen)}>
                 {gradesOpen || searching ? 'Скрыть уровни' : 'Показать уровни'}
               </Button>

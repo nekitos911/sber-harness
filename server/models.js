@@ -132,10 +132,39 @@ export const catalogueHit = (ids, id) => {
   return candidates.length === 1 && (!suffix(id) || !suffix(candidates[0])) ? candidates[0] : null;
 };
 
+// A select option is scoped to the session. Never carry unrelated config options
+// (or arbitrary provider metadata) into the catalogue or a later session.
+export function acpModelOption(configOptions) {
+  if (!Array.isArray(configOptions)) return null;
+  const rows = configOptions.filter(row => row?.id === 'model');
+  if (!rows.some(row => row.type === 'select')) return null;
+  const { currentValue, options } = rows[0];
+  const ids = Array.isArray(options) ? options.flatMap(row =>
+    Array.isArray(row?.options) ? row.options.map(item => item?.value) : [row?.value]) : [];
+  // Distinguish a broken advertisement from a legacy client. Falling back to
+  // set_model on a broken option could write the user's default.
+  if (rows.length !== 1 || ids.some(id => typeof id !== 'string' || !id.trim()) ||
+      new Set(ids).size !== ids.length || !ids.includes(currentValue)) return { ids: [], current: null };
+  return { ids, current: currentValue };
+}
+
+export function acpSessionModels(reply) {
+  const option = acpModelOption(reply?.configOptions);
+  const models = reply?.models;
+  if (!option) return models ? { currentModelId: models.currentModelId, availableModels: models.availableModels } : null;
+  const currentModelId = models?.currentModelId == null || models.currentModelId === option.current ? option.current : null;
+  return { currentModelId, optionIds: currentModelId ? option.ids : [],
+    availableModels: models?.availableModels ?? option.ids.map(modelId => ({ modelId })) };
+}
+
 export function acpModelCatalogue(value) {
   const { availableModels, currentModelId } = value || {};
   if (!Array.isArray(availableModels) || !availableModels.length) return null;
-  const models = availableModels.map(m => ({ id: m?.modelId ?? m?.id }));
+  const models = availableModels.map(m => {
+    const nominal = m?._meta?.contextLimit;
+    return { id: m?.modelId ?? m?.id,
+      ...(Number.isSafeInteger(nominal) && nominal > 0 && { acpNominal: nominal }) };
+  });
   if (models.some(m => typeof m.id !== 'string' || !m.id.trim())) return null;
   if (typeof currentModelId !== 'string' || !catalogueHit(models.map(m => m.id), currentModelId)) return null;
   return { models, current: currentModelId ?? null };
@@ -530,7 +559,7 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
       const context = knownContext ?? (configured ? entry.context : null);
       const contextSource = knownContext ? 'known' : 'configured';
       if (!current) {
-        const { context: _context, load: _load, ...fields } = entry;
+        const { context: _context, load: _load, acpNominal: _nominal, ...fields } = entry;
         entries.set(key, { ...fields, id, ...(context ? { context, contextSource } : {}), available: confirmedAvailability ? !!hit : null });
       } else if (context && !current.context) {
         current.context = context;
@@ -582,9 +611,17 @@ export function createModelCatalog({ config, store, getUrl, onChange = () => {} 
       const listed = listedModels.get(model.id);
       const labelWindow = parseContextWindow(listed && suffix(listed.id));
       const configured = parseContextWindow(manual.get(id));
-      const contextWindow = (observed && { ...observed, stale: !isCurrent(observed) })
+      // The ACP value can be a CLI default. Keep it on this exact catalogue
+      // row only, outside measured windows, aliases and compaction policy.
+      const nominal = listed?.acpNominal;
+      const acpWindow = m.catalog?.profile === profile && Number.isSafeInteger(nominal) && nominal > 0
+        ? { limit: nominal, source: 'acp', precision: 'exact', at: m.catalog.at, stale: catalogueStale } : null;
+      const measured = observed && { ...observed, stale: !isCurrent(observed) };
+      const preferAcp = acpWindow && !acpWindow.stale && (!measured || measured.stale || measured.precision !== 'exact');
+      const contextWindow = (preferAcp ? acpWindow : measured)
         || (configured && { ...configured, source: 'configured' })
         || fallbackWindow(agent)
+        || acpWindow
         || (labelWindow && { ...labelWindow, source: 'catalogue-label', at: m.catalog.at, stale: catalogueStale });
       if (contextWindow) {
         const { id: _id, profile: _profile, ...view } = contextWindow;

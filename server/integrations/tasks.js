@@ -40,9 +40,9 @@
  */
 import { createHash } from 'node:crypto';
 import { redactHistory } from '../acp-recovery.js';
-import { configuredTaskKey } from '../task-intent.js';
+import { bindingTaskKey, configuredTaskKey } from '../task-intent.js';
 import { toolResultValue } from '../mcp-client.js';
-import { STATUSES, PRIORITIES, managedDelivery } from '../tasks.js';
+import { STATUSES, PRIORITIES, managedDelivery, watchTaskBinding } from '../tasks.js';
 import { fillTemplate } from './pr.js';
 import { jobStep } from '../jobs.js';
 import { runMutation } from './mutations.js';
@@ -83,7 +83,7 @@ export function settleClosedTasks(config, tasks) {
   const closed = closedSet(config.integrations?.tasks);
   let n = 0;
   for (const t of tasks.all()) {
-    if (t.externalId && t.externalStatus && closed.has(String(t.externalStatus).toLowerCase()) && settleClosed(tasks, t)) n++;
+    if (t.source && t.externalId && t.externalStatus && closed.has(String(t.externalStatus).toLowerCase()) && settleClosed(tasks, t)) n++;
   }
   return n;
 }
@@ -217,12 +217,25 @@ const toolOf = (cfg, name) => cfg.tools?.[name] || (name === 'find' ? cfg.tool :
 
 // ---- import ----
 
+const priorIssue = task => ({
+  id: task.id, current: watchTaskBinding(task), status: task.externalStatus, title: task.title,
+  priority: task.priority, description: task.description, parentId: task.parentId,
+});
+const priorIssues = (tasks, source) => new Map(tasks.all().filter(t => t.source === source).map(t => [t.externalId, priorIssue(t)]));
+
 /** closed (sync only): a new closed issue is not imported; a known one gets the closed rule (settleClosed). */
-function upsert(config, tasks, source, externalId, fields, closed, createExtra = {}) {
+function upsert(config, tasks, source, externalId, fields, closed, { createExtra = {}, before } = {}) {
+  // A previous page can predate a transition, rebind or first import of this key.
+  if (before && !before.current()) return null;
   const mapped = statusFor(config, fields.externalStatus);
   const existing = tasks.all().find((t) => t.source === source && t.externalId === externalId);
+  if (before?.id !== existing?.id) return null;
   if (existing) {
+    if (before.status !== existing.externalStatus) return null;
     const patch = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+    if (before.title !== existing.title) delete patch.title;
+    if (before.priority !== existing.priority) delete patch.priority;
+    if (before.description !== existing.description) delete patch.description;
     if (patch.attachments && JSON.stringify(existing.attachments ?? []) === JSON.stringify(patch.attachments)) delete patch.attachments;
     if (!existing.statusManual && STATUSES.includes(mapped) && !(mapped === 'done' && managedDelivery(existing))) patch.status = mapped;
     let changed = null;
@@ -242,7 +255,11 @@ export async function importTasks({ config, mcp, tasks }) {
   const source = cfg.source || cfg.server;
   const closed = closedSet(cfg);
   const counts = { imported: 0, updated: 0 };
-  const count = (r) => { if (r) counts[r]++; };
+  const before = priorIssues(tasks, source);
+  const merge = (key, fields) => {
+    const r = upsert(config, tasks, source, key, fields, closed.has(String(fields.externalStatus).toLowerCase()), { before: before.get(key) });
+    if (r) counts[r]++;
+  };
 
   if (markdown(cfg)) {
     const spaces = [cfg.space].flat().filter(Boolean); // one space code or several
@@ -256,7 +273,10 @@ export async function importTasks({ config, mcp, tasks }) {
         jobStep(`Трекер ${space}: страница ${page + 1}`);
         const pageText = await callText(mcp, cfg, find, { ...cfg.args, space_code: space, assignee: 'me', page_size: 100, page_number: page });
         const { items, hasNext } = parseFindIssues(pageText);
-        if (!items.length && (hasNext || !/\bFound\s+0\s+issues?\b/i.test(pageText))) {
+        const pageCount = pageText.match(/^\s*(?:#+\s+)?(?:\*\*)?Found\s+(\d+)\s+issues?\b/im);
+        const rows = pageText.match(/^\s*\d+\.\s+/gm) ?? [];
+        if ((pageCount && Number(pageCount[1]) !== items.length) || rows.length !== items.length ||
+            items.some(item => !item.key) || (!items.length && (hasNext || !/\bFound\s+0\s+issues?\b/i.test(pageText)))) {
           throw Object.assign(new Error('Трекер не вернул распознаваемый список назначенных задач.'), { status: 502 });
         }
         for (const it of items) if (!found.has(it.key)) found.set(it.key, { ...it, space });
@@ -274,13 +294,14 @@ export async function importTasks({ config, mcp, tasks }) {
         trackerSpace: it.space,
         externalStatus: it.status,
         priority: priorities[it.priority?.toLowerCase()] ?? null,
-        externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key: it.key }) : null,
+        externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key: it.key }) : undefined,
       };
-      count(upsert(config, tasks, source, it.key, fields, closed.has(it.status.toLowerCase())));
+      merge(it.key, fields);
     }
     // A partial/limited scan cannot establish who owns a missing issue. An unsuccessful read returns before this point.
     for (const old of tasks.all()) {
-      if (old.source !== source || old.trackerMine !== true || !completeSpaces.has(old.trackerSpace) || found.has(old.externalId)) continue;
+      if (old.source !== source || old.trackerMine !== true || !before.get(old.externalId)?.current() ||
+          !completeSpaces.has(old.trackerSpace) || found.has(old.externalId)) continue;
       tasks.update(old.id, { trackerMine: false }, 'harness');
       counts.updated++;
     }
@@ -306,7 +327,7 @@ export async function importTasks({ config, mcp, tasks }) {
       externalStatus,
       priority: PRIORITIES.includes(priority) ? priority : null,
     };
-    count(upsert(config, tasks, source, externalId, fields, closed.has(String(externalStatus).toLowerCase())));
+    merge(externalId, fields);
   }
   return counts;
 }
@@ -319,19 +340,24 @@ export async function importIssue({ config, mcp, tasks, ref }) {
   const cfg = settings(config);
   if (!markdown(cfg)) throw disabled('Импорт по ключу доступен только для трекера onework-markdown');
   const text = String(ref ?? '').trim();
-  const key = text.match(/([A-Z][A-Z0-9_]+-\d+)/)?.[1];
+  const key = bindingTaskKey(text, cfg.urlTemplate);
   if (!key) throw Object.assign(new Error('нужен ключ задачи (PROJ-1234) или ссылка на неё в трекере'), { status: 400 });
-  const issue = await verifiedIssue(mcp, cfg, key);
-  const priorities = cfg.priorityMap || ONEWORK_PRIORITY_MAP;
   const source = cfg.source || cfg.server;
+  const existing = tasks.all().find(t => t.source === source && t.externalId === key);
+  const before = existing && priorIssue(existing);
+  const issue = await verifiedIssue(mcp, cfg, key);
+  if (before && (!before.current() || before.status !== existing.externalStatus)) {
+    throw Object.assign(new Error('Карточка изменилась во время импорта. Проверьте её перед повтором.'), { status: 409 });
+  }
+  const priorities = cfg.priorityMap || ONEWORK_PRIORITY_MAP;
   upsert(config, tasks, source, key, {
     title: issue.title || key,
     description: issue.description,
     attachments: issue.attachments,
     externalStatus: issue.fields.Status ?? null,
     priority: priorities[String(issue.fields.Priority ?? '').toLowerCase()] ?? null,
-    externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key }) : /^https?:\/\//i.test(text) ? text : null,
-  }, false);
+    externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key }) : /^https?:\/\//i.test(text) ? text : undefined,
+  }, false, { before });
   return tasks.all().find((t) => t.source === source && t.externalId === key);
 }
 
@@ -340,6 +366,25 @@ export async function importIssue({ config, mcp, tasks, ref }) {
 function trackerKey(task) {
   if (!task.externalId) throw Object.assign(new Error(`задача ${task.id} не из трекера`), { status: 400 });
   return task.externalId;
+}
+
+function trackerBinding(config, task) {
+  const key = trackerKey(task);
+  const cfg = settings(config);
+  const server = cfg.server;
+  const source = cfg.source || server;
+  const current = watchTaskBinding(task);
+  function verify(sent = false) {
+    const active = config.integrations?.tasks;
+    if (!current() || !active?.enabled || active.server !== server || (active.source || active.server) !== source ||
+        (task.source && task.source !== source)) {
+      throw Object.assign(new Error(sent
+        ? `Привязка изменилась после отправки перехода для ${key}. Проверьте статус в трекере.`
+        : 'Привязка задачи изменилась. Проверьте источник и ключ задачи.'), { status: 409 });
+    }
+  }
+  verify();
+  return { key, verify };
 }
 
 async function fetchLinks(mcp, cfg, key) {
@@ -573,19 +618,19 @@ export async function readIssueSnapshot({ config, mcp, ref }) {
 }
 
 export async function getExternal({ config, mcp, tasks, task }) {
-  const ref = trackerKey(task);
-  const source = task.source;
+  const { key: ref, verify } = trackerBinding(config, task);
+  const before = priorIssue(task);
   const snapshot = await readIssueSnapshot({ config, mcp, ref });
-  if (task.externalId !== ref || task.source !== source) {
-    throw Object.assign(new Error('Привязка задачи изменилась во время загрузки. Откройте её ещё раз.'), { status: 409 });
-  }
+  verify();
   const tracker = config.integrations.tasks;
   const imported = task.source === (tracker.source || tracker.server);
   const related = snapshot.linksStatus === 'unavailable' && task.sourceSnapshot?.related?.length
     ? task.sourceSnapshot.related.map(({ key, kind }) => ({ key, kind, status: 'unavailable' })) : snapshot.related;
   tasks.update(task.id, {
-    ...(imported ? { title: snapshot.title, description: snapshot.description, externalStatus: snapshot.fields.Status ?? null }
-      : !task.description && snapshot.description ? { description: snapshot.description } : {}),
+    ...(imported && task.title === before.title && { title: snapshot.title }),
+    ...(task.description === before.description && (imported || (!task.description && snapshot.description)) &&
+      { description: snapshot.description }),
+    ...(imported && task.externalStatus === before.status && snapshot.fields.Status && { externalStatus: snapshot.fields.Status }),
     externalFields: { ...snapshot.attributes, ...snapshot.fields }, externalLinks: snapshot.externalLinks, documentSources: snapshot.documentSources,
     attachments: snapshot.attachments,
     sourceSnapshot: { digest: snapshot.digest, authorityDigest: snapshot.authorityDigest,
@@ -598,10 +643,13 @@ export async function getExternal({ config, mcp, tasks, task }) {
 export async function importChildren({ config, mcp, tasks, task }) {
   const cfg = settings(config);
   if (!markdown(cfg)) throw disabled('Импорт подзадач доступен только для трекера onework-markdown');
-  const key = trackerKey(task);
+  const { key, verify } = trackerBinding(config, task);
   if (!cfg.tools?.links) throw disabled('не настроен integrations.tasks.tools.links');
-  const children = [...new Set((await fetchLinks(mcp, cfg, key)).filter((l) => l.type === 'decomposition' && l.from === key).map((l) => l.to))];
   const source = task.source || cfg.source || cfg.server;
+  // The key can be detached while the links or any earlier sibling are being read.
+  const previous = priorIssues(tasks, source);
+  const children = [...new Set((await fetchLinks(mcp, cfg, key)).filter((l) => l.type === 'decomposition' && l.from === key).map((l) => l.to))];
+  verify();
   const priorities = cfg.priorityMap || ONEWORK_PRIORITY_MAP;
   const counts = { imported: 0, updated: 0 };
   const failed = [];
@@ -611,7 +659,20 @@ export async function importChildren({ config, mcp, tasks, task }) {
     try {
       issue = await verifiedIssue(mcp, cfg, child);
     } catch (e) {
+      verify();
       failed.push({ key: child, error: e.message }); // one missing child must not block the others
+      continue;
+    }
+    verify();
+    const before = previous.get(child);
+    const existing = tasks.all().find(t => t.source === source && t.externalId === child);
+    if (before?.id !== existing?.id || (before && (!before.current() || before.status !== existing.externalStatus ||
+        before.parentId !== existing.parentId))) {
+      failed.push({ key: child, error: 'Подзадача изменилась во время импорта. Проверьте её перед повтором.' });
+      continue;
+    }
+    if (existing?.parentId && existing.parentId !== task.id) {
+      failed.push({ key: child, error: 'У подзадачи уже есть другой родитель на доске.' });
       continue;
     }
     const fields = {
@@ -620,22 +681,28 @@ export async function importChildren({ config, mcp, tasks, task }) {
       attachments: issue.attachments,
       externalStatus: issue.fields.Status ?? null,
       priority: priorities[String(issue.fields.Priority ?? '').toLowerCase()] ?? null,
-      externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key: child }) : null,
+      externalUrl: cfg.urlTemplate ? fillTemplate(cfg.urlTemplate, { key: child }) : undefined,
       parentId: task.id,
     };
-    const r = upsert(config, tasks, source, child, fields, false, { workspaceId: task.workspaceId, targets: [...task.targets] });
+    const r = upsert(config, tasks, source, child, fields, false, { before, createExtra: { workspaceId: task.workspaceId, targets: [...task.targets] } });
     if (r) counts[r]++;
   }
   return failed.length ? { ...counts, failed } : counts;
 }
 
-export async function getTransitions({ config, mcp, tasks, task }) {
+export async function getTransitions({ config, mcp, tasks, task, updateColumn = true }) {
   const cfg = settings(config);
   if (!markdown(cfg)) throw disabled('Переходы доступны только для трекера onework-markdown');
-  const meta = parseIssueMeta(await callText(mcp, cfg, toolOf(cfg, 'meta'), { key: trackerKey(task), include_fields: false, include_transitions: true }));
+  const { key, verify } = trackerBinding(config, task);
+  const previous = task.externalStatus;
+  const meta = parseIssueMeta(await callText(mcp, cfg, toolOf(cfg, 'meta'), { key, include_fields: false, include_transitions: true }));
+  verify();
+  if (task.externalStatus !== previous && task.externalStatus !== meta.current) {
+    throw Object.assign(new Error('Статус изменился. Загрузите переходы ещё раз.'), { status: 409 });
+  }
   if (meta.current && meta.current !== task.externalStatus) {
     const mapped = statusFor(config, meta.current);
-    tasks.update(task.id, { externalStatus: meta.current, ...(!task.statusManual && STATUSES.includes(mapped) &&
+    tasks.update(task.id, { externalStatus: meta.current, ...(updateColumn && !task.statusManual && STATUSES.includes(mapped) &&
       !(mapped === 'done' && managedDelivery(task)) ? { status: mapped } : {}) }, 'harness');
   }
   return meta;
@@ -643,23 +710,40 @@ export async function getTransitions({ config, mcp, tasks, task }) {
 
 export async function transitionTask({ config, mcp, tasks, task, transition, status, comment = '' }) {
   const cfg = settings(config);
-  const key = trackerKey(task);
+  const { key, verify } = trackerBinding(config, task);
   if (markdown(cfg)) {
-    if (!transition) {
-      // a status typed as text (the form when the list did not load): the transition into it, by its name or target
-      const want = String(status ?? '').trim().toLowerCase();
-      if (!want) throw Object.assign(new Error('Выберите переход'), { status: 400 });
-      const { transitions } = await getTransitions({ config, mcp, tasks, task });
-      const hit = transitions.find((t) => [t.label, t.target, t.id].some((x) => String(x ?? '').trim().toLowerCase() === want));
-      if (!hit) throw Object.assign(new Error(`В трекере нет перехода в «${status}»${transitions.length ? `. Доступно: ${transitions.map((t) => t.label).join(', ')}` : ' (из текущего статуса переходов нет)'}`), { status: 400 });
-      transition = hit.id;
-      status = hit.target || hit.label;
-    }
+    const want = String(status ?? '').trim().toLowerCase();
+    if (!transition && !want) throw Object.assign(new Error('Выберите переход'), { status: 400 });
     const tool = toolOf(cfg, 'transition');
-    await runMutation(config, ['tracker-transition', cfg.server, key], () =>
-      callText(mcp, cfg, tool, { key, transition, ...(comment ? { comment } : {}) }, { mutation: true }));
-    tasks.addLog(task.id, 'user', `Статус в трекере: ${status || transition}${comment ? ` (${comment})` : ''}`, 'tracker_transition', { transition, status: status ?? null });
-    await getTransitions({ config, mcp, tasks, task }); // refresh externalStatus from the tracker
+    const submit = async () => {
+      // Resolve a typed status under the same lock as an explicit transition.
+      if (!transition) {
+        try {
+          const { transitions } = await getTransitions({ config, mcp, tasks, task });
+          verify();
+          const hit = transitions.find((t) => [t.label, t.target, t.id].some((x) => String(x ?? '').trim().toLowerCase() === want));
+          if (!hit) throw Object.assign(new Error(`В трекере нет перехода в «${status}»${transitions.length ? `. Доступно: ${transitions.map((t) => t.label).join(', ')}` : ' (из текущего статуса переходов нет)'}`), { status: 400 });
+          transition = hit.id;
+          status = hit.target || hit.label;
+        } catch (error) {
+          error.mutationOutcome = 'rejected'; // Nothing sent yet.
+          throw error;
+        }
+      }
+      return callText(mcp, cfg, tool, { key, transition, ...(comment ? { comment } : {}) }, { mutation: true });
+    };
+    const afterSubmit = async () => {
+      verify(true);
+      tasks.addLog(task.id, 'user', `В трекер отправлен переход «${status || transition}»${comment ? ` (${comment})` : ''}`, 'tracker_transition', { transition, status: status ?? null });
+      try {
+        await getTransitions({ config, mcp, tasks, task });
+      } catch (error) {
+        verify(true);
+        throw Object.assign(new Error(`Переход для ${key} отправлен. Не удалось проверить новый статус: ${error.message}`), { status: error.status || 502 });
+      }
+    };
+    await runMutation(config, ['tracker-transition', cfg.server, key], submit, { afterSubmit });
+    verify(true);
     return tasks.get(task.id);
   }
   const tool = cfg.tools?.transition;
@@ -668,6 +752,7 @@ export async function transitionTask({ config, mcp, tasks, task, transition, sta
   if (!target) throw Object.assign(new Error('нужен статус'), { status: 400 });
   const args = fillTemplate(cfg.transition.args || { key: '{key}', status: '{status}' }, { key, id: task.id, status: target, comment });
   await runMutation(config, ['tracker-transition', cfg.server, key], () => mcp.callTool(cfg.server, tool, args));
+  verify(true);
   const mapped = statusFor(config, target);
   return tasks.update(task.id, {
     externalStatus: target,
@@ -679,7 +764,11 @@ export async function transitionTask({ config, mcp, tasks, task, transition, sta
 /** Board move -> tracker transition (opt-in board.moveSyncsTracker). Throws with the reason when nothing fits. */
 export async function syncColumn({ config, mcp, tasks, task, status }) {
   const column = (config.board?.columns || []).find((c) => c.status === status);
-  const meta = await getTransitions({ config, mcp, tasks, task });
+  const { verify } = trackerBinding(config, task);
+  // The current tracker column is the starting point for the move, not its destination.
+  const meta = await getTransitions({ config, mcp, tasks, task, updateColumn: false });
+  verify();
+  if (task.status !== status) throw Object.assign(new Error('Колонка задачи изменилась во время загрузки переходов.'), { status: 409 });
   const explicit = config.board?.columnTransitions?.[status];
   const pick = (explicit && meta.transitions.find((t) => t.id === explicit))
     || meta.transitions.find((t) => t.target && (column?.trackerStatuses || []).includes(t.target));

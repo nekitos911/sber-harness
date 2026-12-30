@@ -61,7 +61,8 @@ import { insidePath, samePath } from './workspace-paths.js';
 // ---------------------------------------------------------------------------------------------
 
 const asText = (v) => (typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v));
-const num = (v) => (Number.isFinite(v) ? v : 0);
+const isTokenCount = v => Number.isSafeInteger(v) && v >= 0;
+const num = v => isTokenCount(v) ? v : 0;
 
 const isEmptyInput = (v) => v == null || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
 
@@ -81,6 +82,34 @@ export function unwrapToolCall(name, input) {
   if (!inner) return { name: wrapper, input: input ?? null };
   const args = i.arguments ?? i.args ?? i.input ?? null;
   return { name: /^tool_?search$/i.test(inner) ? 'tool_search' : inner, input: isEmptyInput(args) ? null : args };
+}
+
+// The GigaCode wrapper may not name check_in until its final update. The
+// intervening permission request can identify the pending, argument-free call.
+// Never infer this from a display title, another session or a recycled call ID.
+export function gigaCheckInBindings() {
+  const pending = new Map();
+  const empty = value => value !== null && typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length;
+  return {
+    observe(update) {
+      const { toolCallId: id, _meta: meta } = update;
+      if (typeof id !== 'string' || !id) return;
+      pending.set(id, !pending.has(id) && update.sessionUpdate === 'tool_call' && update.status === 'pending' &&
+        update.kind === 'other' && meta?.toolName === 'tool_call' && meta.provenance === 'builtin' &&
+        meta.serverId === undefined && meta.parentToolCallId === undefined && empty(update.rawInput));
+    },
+    permission({ sessionId, toolCall }, current) {
+      const id = toolCall?.toolCallId;
+      if (!pending.get(id)) return;
+      pending.set(id, false);
+      const meta = toolCall._meta;
+      if (sessionId && sessionId === current && toolCall.kind === 'read' && toolCall.status === 'pending' &&
+          meta?.toolName === 'mcp__harness__check_in' && meta.serverId === undefined && meta.provenance === undefined &&
+          meta.parentToolCallId === undefined && !meta.workflowApproval && empty(toolCall.rawInput)) {
+        return { type: 'tool_input', id, name: meta.toolName, input: {} };
+      }
+    },
+  };
 }
 
 // The native shell can publish its command and background result in separate
@@ -109,6 +138,28 @@ export function gigaShellInput(calls, update) {
   if (status === 'completed') row.settled = true;
 }
 
+// On 26.11.141 both updates can omit arguments. Bind the permission to
+// the builtin call we already saw. A request alone never proves approval.
+export function gigaShellPermission(calls, { sessionId, toolCall }, currentSessionId) {
+  const id = toolCall?.toolCallId;
+  const row = calls.get(id);
+  if (!row) return;
+  const meta = toolCall._meta;
+  if (row.settled || row.permission || !sessionId || sessionId !== currentSessionId ||
+      typeof id !== 'string' || toolCall.kind !== 'execute' || meta?.toolName !== 'run_shell_command' ||
+      meta.serverId !== undefined || meta.parentToolCallId !== undefined || meta.workflowApproval ||
+      meta.provenance !== undefined && meta.provenance !== 'builtin' || toolCall.status === 'failed') {
+    calls.set(id, null);
+    return;
+  }
+  row.permission = 'pending';
+  return () => {
+    if (row.settled || calls.get(id) !== row) return;
+    gigaShellInput(calls, { toolCallId: id, _meta: meta, rawInput: toolCall.rawInput });
+    row.permission = 'approved';
+  };
+}
+
 export const GIGA_LONG_CHECK = 'Долгие сборки и тесты при разрешённом shell запускай через run_shell_command с is_background:true (если недоступно, run_in_background по схеме). Сохрани ID и лог. До завершения не запускай повторно и не запускай другие проверки в общую папку результатов. Проверяй журнал отдельным вызовом. До вывода об успехе сверь статус, код выхода и отчёт. Без поручения не меняй глобальные настройки сборки.';
 export const GIGA_CHECK_DETAILS = 'Проверь уточнения сразу после запуска и до следующей команды. Если других дел нет, закончи ход и дождись уведомления.';
 
@@ -118,10 +169,14 @@ export function gigaBackgroundFlag(input) {
 }
 
 // Read the JSON fields, never strings echoed by the command or nested output.
-export function gigaShellStatusJson(text) {
+export function gigaShellStatusJson(text, shell) {
   let data;
   try { data = JSON.parse(text); } catch { return null; }
   if (typeof data?.status !== 'string' || !/^[a-z_]+$/i.test(data.status)) return null;
+  // Older status files omit identity. An explicit contradiction invalidates the observation,
+  // never redirect a command to a PID supplied by its status file.
+  if (shell?.id != null && data.id !== undefined && data.id !== shell.id ||
+      shell?.pid != null && data.pid !== undefined && data.pid !== shell.pid && data.pid !== String(shell.pid)) return null;
   const status = data.status.toLowerCase();
   let code = data.exitCode ?? data.exit_code;
   if (code == null && status === 'failed' && typeof data.error === 'string') {
@@ -146,7 +201,7 @@ export function gigaAcpBridge(parent) {
 
 // Only request a separate OS inspection. This receipt never authorizes a signal.
 export function gigaShellReceipt(row, shell, displayed) {
-  if (!row?.settled || !gigaBackgroundFlag(row.input) || typeof row.input.command !== 'string' || !row.input.command.trim() ||
+  if (!row?.settled || row.permission === 'pending' || !gigaBackgroundFlag(row.input) || typeof row.input.command !== 'string' || !row.input.command.trim() ||
       !shell?.id || !Number.isSafeInteger(shell.pid) || shell.pid <= 4 || !shell.statusFile || !shell.outputFile ||
       !displayed || typeof displayed !== 'object' ||
       !Object.keys(displayed).every(key => key === 'description' ||
@@ -196,27 +251,35 @@ function contentText(c) {
 }
 
 /** Token counts of a whole run, from the result event only (per-step assistant usage does not add up to it). */
-function tokens(o) {
+function tokens(o, style) {
   const u = o.usage || o.stats;
   if (!u) return {};
-  // GigaCode reports input_tokens including the cached part (total_tokens = in + out); usage-style B reports cache separately.
-  const cache = u.total_tokens == null ? num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens) : 0;
+  // GigaCode's computeUsageFromMetrics can omit total_tokens. Cache is still included.
+  const cache = style !== 'gigacode' && u.total_tokens == null ? num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens) : 0;
   const tokensIn = num(u.input_tokens ?? u.input_token_count ?? u.prompt_token_count) + cache;
   const tokensOut = num(u.output_tokens ?? u.output_token_count ?? u.candidates_token_count);
-  return tokensIn || tokensOut ? { tokensIn, tokensOut } : {};
+  const cacheRead = style === 'gigacode' ? includedCache(tokensIn, u.cache_read_input_tokens) : undefined;
+  return tokensIn || tokensOut ? { tokensIn, tokensOut, ...(cacheRead !== undefined && { cacheRead }) } : {};
 }
 
-/**
- * Context size after one model step, from that step's usage. Usage-style A (GigaCode/Qwen/Gemini: input_tokens already
- * contains the cached part): input + output; usage-style B (cache reported separately): input + cache_read +
- * cache_creation + output.
- */
-export function contextUsage(u, separateCache = false) {
-  const input = num(u.input_tokens ?? u.prompt_token_count);
+/** GigaCode /context measures the last prompt. Other launchers keep their existing step size. */
+export function contextUsage(u, style = false) {
+  const prompt = u.input_tokens ?? u.prompt_token_count;
+  const input = num(prompt);
   const output = num(u.output_tokens ?? u.candidates_token_count);
+  if (style === 'gigacode') {
+    // createUsage() initializes split assistant blocks to zero before the measured block arrives.
+    if (!isTokenCount(prompt) || (!input && !output)) return null;
+    return { type: 'usage', contextTokens: input, input, output, cacheRead: includedCache(input, u.cache_read_input_tokens) };
+  }
+  const separateCache = style === true || style === 'separate-cache' || style === 'anthropic';
   const cacheRead = num(u.cache_read_input_tokens);
   const contextTokens = separateCache ? input + cacheRead + num(u.cache_creation_input_tokens) + output : input + output;
   return { type: 'usage', contextTokens, input, output, cacheRead };
+}
+
+function includedCache(input, count) {
+  if (isTokenCount(count) && count <= input) return count;
 }
 
 // Both spellings occur even within one GigaCode ACP transcript. Cache
@@ -292,7 +355,10 @@ export function normalize(o, state = {}) {
         }
       }
       // the main agent's context after this step (a built-in sub-agent's steps are its own context)
-      if (o.message?.usage && !o.parent_tool_use_id) body.push(contextUsage(o.message.usage, state.usageStyle === 'separate-cache' || state.usageStyle === 'anthropic'));
+      if (o.message?.usage && !o.parent_tool_use_id) {
+        const usage = contextUsage(o.message.usage, state.usageStyle);
+        if (usage) body.push(usage);
+      }
       break;
     }
     case 'user':
@@ -353,7 +419,7 @@ export function normalize(o, state = {}) {
     case 'result': {
       const isError = o.is_error === true || o.status === 'error' || (typeof o.subtype === 'string' && o.subtype.startsWith('error'));
       const text = typeof o.result === 'string' ? o.result : typeof o.response === 'string' ? o.response : isError && o.error ? asText(o.error.message ?? o.error) : null;
-      body.push({ type: 'result', text, isError, ...tokens(o) });
+      body.push({ type: 'result', text, isError, ...tokens(o, state.usageStyle) });
       break;
     }
   }
@@ -1089,14 +1155,20 @@ export function parseShShim(shimPath, text) {
   return { node, entry };
 }
 
-/** agents.gigacode.command null = auto: the Windows install, else gigacode on PATH, else ~/.gigacode/bin/gigacode. */
+/** Keep an existing system install or PATH choice ahead of the per-user Windows fallback. */
 export function gigacodeCommand(agentCfg, platform = process.platform, env = process.env) {
   if (agentCfg.command) return { command: agentCfg.command, reason: 'configured' };
   if (platform === 'win32') {
     const pf = 'C:/Program Files/.gigacode/bin/gigacode.cmd';
     if (fs.existsSync(pf)) return { command: pf, reason: 'auto: the default Windows install' };
     const found = locate('gigacode', env);
-    return found ? { command: found, reason: 'auto: gigacode on PATH' } : { command: pf, reason: 'auto: the default Windows install (not found)' };
+    if (found) return { command: found, reason: 'auto: gigacode on PATH' };
+    // The installer updates the user PATH, but a running desktop still has the old environment.
+    if (env.LOCALAPPDATA && path.isAbsolute(env.LOCALAPPDATA)) {
+      const local = path.join(env.LOCALAPPDATA, 'Programs', 'gigacode-cli', 'bin', 'gigacode.cmd');
+      if (fs.existsSync(local)) return { command: local, reason: 'auto: the per-user Windows install' };
+    }
+    return { command: pf, reason: 'auto: the default Windows install (not found)' };
   }
   const found = locate('gigacode', env);
   if (found) return { command: found, reason: 'auto: gigacode on PATH' };
@@ -1144,11 +1216,39 @@ export function parseShim(shimPath, text) {
   return { node, entry };
 }
 
+// The standalone Windows install has a stable forwarding shim. Never run or
+// interpret batch code. Read only the installer's adjacent numeric pointer,
+// resolving it anew for each launch and each command-index lookup.
+function installedShim(file) {
+  const root = path.dirname(path.dirname(file));
+  if (path.basename(root).toLowerCase() !== 'gigacode-cli' ||
+      !samePath(file, path.join(root, 'bin', 'gigacode.cmd'))) return file;
+  const text = fs.readFileSync(file, 'utf8');
+  if (shimIdentity(text) || !text.includes('current-version.txt') ||
+      !text.includes('%GIGACODE_CLI_ROOT%\\%GIGACODE_CLI_VERSION%\\bin\\gigacode.cmd')) return file;
+  const pointer = path.join(root, 'current-version.txt');
+  let version;
+  try {
+    const stat = fs.lstatSync(pointer);
+    if (stat.isFile() && stat.size <= 64) version = fs.readFileSync(pointer, 'utf8').trim();
+  } catch { /* Missing or unreadable version pointer. */ }
+  if (!version || !/^\d{2}\.\d{1,2}\.\d+$/.test(version)) {
+    fail('Не удалось определить версию GigaCode. Проверьте файл ' + pointer, 'AGENT_EXECUTABLE_NOT_FOUND');
+  }
+  const active = path.join(root, version, 'bin', 'gigacode.cmd');
+  if (!fs.statSync(active, { throwIfNoEntry: false })?.isFile() ||
+      !samePath(fs.realpathSync.native(active), path.join(fs.realpathSync.native(root), version, 'bin', 'gigacode.cmd'))) {
+    fail('Не найден лаунчер установленной версии GigaCode ' + version + ' в ' + root, 'AGENT_EXECUTABLE_NOT_FOUND');
+  }
+  return active;
+}
+
 /** gigacode.cmd shim -> bundled node + cli-entry.js + identity env (see header). Throws a 400 with a clear message. */
 export function resolveGigacode(agentCfg) {
   const { command } = gigacodeCommand(agentCfg);
-  const shim = typeof command === 'string' ? locate(command, process.env, { forLaunch: true }) : null;
-  if (!shim) fail(`Лаунчер GigaCode не найден: ${JSON.stringify(command)}. Укажите agents.gigacode.command — путь к gigacode.cmd (Windows) или к исполняемому gigacode.`, 'AGENT_EXECUTABLE_NOT_FOUND');
+  const found = typeof command === 'string' ? locate(command, process.env, { forLaunch: true }) : null;
+  if (!found) fail(`Лаунчер GigaCode не найден: ${JSON.stringify(command)}. Укажите agents.gigacode.command — путь к gigacode.cmd (Windows) или к исполняемому gigacode.`, 'AGENT_EXECUTABLE_NOT_FOUND');
+  const shim = installedShim(found);
   const explicit = !!(agentCfg.node || agentCfg.cliEntry);
   if (process.platform !== 'win32' && !explicit && !/\.(cmd|bat)$/i.test(shim)) {
     // POSIX: the launcher sets its own identity env and exit codes are honest: run it as is, same argv
@@ -1325,7 +1425,7 @@ export async function installedCommandPaths(agentCfg) {
     const file = !agentCfg.cliEntry && typeof command === 'string' && !/[\\/]/.test(command)
       ? locate(command) : command;
     if (typeof file !== 'string' || !path.isAbsolute(file)) return [];
-    const entry = agentCfg.cliEntry ? path.resolve(file) : path.resolve(path.dirname(file), '..', 'lib', 'cli-entry.js');
+    const entry = agentCfg.cliEntry ? path.resolve(file) : path.resolve(path.dirname(installedShim(file)), '..', 'lib', 'cli-entry.js');
     if (!/^cli-entry\.[cm]?js$/i.test(path.basename(entry)) || path.basename(path.dirname(entry)) !== 'lib') return [];
     const info = fs.lstatSync(entry);
     if (!info.isFile() || !samePath(fs.realpathSync.native(entry), entry)) return [];
@@ -1883,7 +1983,8 @@ function gigaModelNotFound(failure) {
 const gigacodeLauncher = () => {
   const base = geminiFamily('gigacode', {
     editorHint: 'Перед правкой существующего файла прочитай нужный участок через read_file в этой сессии. После отказа сверь путь и перечитай его перед повтором. Не заменяй файл целиком ради обхода отказа.',
-    acpFlag: '--experimental-acp', quickArgs: ['--safe-mode'], compressCommand: '/compress', contextCommand: '/context', command: 'gigacode', settingsEnv: GIGA_SETTINGS_ENV, firstEventTimeoutMs: 120000,
+    acpFlag: '--experimental-acp', quickArgs: ['--safe-mode'], compressCommand: '/compress', contextCommand: '/context',
+    contextDetailCommand: '/context -d', command: 'gigacode', settingsEnv: GIGA_SETTINGS_ENV, firstEventTimeoutMs: 120000,
     tasksCommand: '/tasks',
     continueArgs: ['-c'], approvalModeMap: { auto: 'auto-edit' }, allowedToolsFlag: '--allowed-tools', allowedTools: DEFAULT_ALLOWED_TOOLS, autoSandbox: null,
     partialMessagesFlag: null /* opt-in: on the target 2 of 3 tool calls then came without arguments (VERIFY) */, stripModelSuffix: true,
@@ -1907,6 +2008,7 @@ const gigacodeLauncher = () => {
   }, (cfg) => resolveGigacode(cfg));
   // a family launcher already has env/envKeys of its own: these replace them
   const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup, acpCompression: gigaCompression,
+    parse: (o, state = {}) => normalize(o, Object.assign(state, { usageStyle: 'gigacode' })),
     acpModelNotFound: gigaModelNotFound,
     acpFollowupPromptId: (result) => typeof result?.promptId === 'string' && result.promptId.trim() ? result.promptId : null };
   return Object.assign(base, own, { facilities: gigacodeFacilities, hookSnapshot: gigacodeHookSnapshot });

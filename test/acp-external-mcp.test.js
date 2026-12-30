@@ -196,12 +196,14 @@ test('Stop and explicit rejection take precedence over a previous workspace deni
   }
 });
 
-async function routedFixture(t, { approvalMode = 'auto', mcpDisabled = [], project = false,
+async function routedFixture(t, { approvalMode = 'auto', mcpDisabled = [], project = false, plain = false,
   prompt = 'Распредели работу между агентами. #end-turn' } = {}) {
   const temp = tmpDir();
   const root = path.join(temp, 'projects');
   fs.mkdirSync(root);
-  const repo = makeRepo(path.join(root, 'repo'));
+  const repo = path.join(root, 'repo');
+  if (plain) fs.mkdirSync(repo);
+  else makeRepo(repo);
   const shim = path.join(temp, 'provider.cmd');
   fs.writeFileSync(shim, '@echo off\nset "GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '"\n');
   const userSettingsPath = path.join(temp, 'settings.json');
@@ -336,6 +338,7 @@ test('adaptive project plan retains native commands for a writer and a review af
   ].map(node => ({ ...node, workspaceId: ws.id, goal: 'Check #local-permission #hold-result #end-turn', acceptance: [node.id] }));
   const started = await call('submit_plan', { nodes, scopeFromNodes: true });
   assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.ok(started.body.nodes.every(node => node.shellAvailable === undefined));
   for (const node of nodes) {
     const result = await waitFor(async () => {
       const child = (await state()).find(s => s.plan?.nodeId === node.id);
@@ -353,10 +356,68 @@ test('explicit read_only on an adaptive plan remains read only after a solo star
   const started = await call('submit_plan', { scopeFromNodes: true, nodes: [{ id: 'check', workspaceId: ws.id,
     teamRole: 'reviewer', access: 'read', read_only: true, goal: 'Inspect #hold-result #end-turn', acceptance: ['checked'] }] });
   assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.nodes[0].read_only, true);
+  assert.equal(started.body.nodes[0].shellAvailable, false);
   const child = await waitFor(async () => (await state()).find(s => s.plan?.nodeId === 'check' && s.turnCount));
   const who = await h.api('POST', '/api/agent/whoami', {}, { 'x-harness-session': child.id });
   assert.equal(who.body.shell.available, false);
   assert.equal(child.readOnly, true);
+});
+
+test('a plain folder researcher cannot retry a shell veto unchanged, but can switch to a file read', async t => {
+  const { h, ws, state, call, lead, repo, log } = await routedFixture(t, { project: true, plain: true,
+    prompt: 'Распредели работу между агентами. #local-permission #end-turn\n#fixture-choose-team' });
+  assert.equal(ws.isGit, false);
+  fs.writeFileSync(path.join(repo, 'item.txt'), 'sample');
+  const messages = async id => (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+  const shells = async id => (await messages(id)).filter(m => m.tool?.name === 'run_shell_command').map(m => m.tool);
+  assert.deepEqual((await shells(lead.id)).map(t => t.autoApproved), [true]);
+  const node = { id: 'survey', access: 'read', teamRole: 'researcher', workspaceId: ws.id,
+    goal: 'Read item.txt via shell #local-permission #hold-result #end-turn', acceptance: ['verified'] };
+  const start = await call('submit_plan', { nodes: [node] });
+  assert.equal(start.status, 200, JSON.stringify(start.body));
+  const from = (worker, tool, args) => h.api('POST', '/api/agent/' + tool, args, { 'x-harness-session': worker.id });
+  const child = async revision => waitFor(async () => (await state()).find(s => s.plan?.revision === revision && s.turnCount), { timeout: 15000 });
+  const reader = await child(1);
+  const preview = await call('inspect_context', { assignment_node: 'survey', plan_revision: 1 });
+  assert.equal(preview.body.assignmentPreview.shellAvailable, false);
+  await waitFor(async () => (await shells(reader.id))[0]?.status === 'error');
+  const areas = (await from(reader, 'workspace_ops', { action: 'areas' })).body;
+  assert.equal(areas.shellAvailable, false);
+  assert.equal(areas.checkAvailable, false);
+  const choice = await from(reader, 'ask', { question: 'Как прочитать файл?', answer_authority: 'execution' });
+  assert.equal(choice.body.state, 'continue');
+  assert.match(choice.body.note, /shell недоступен/);
+  assert.ok(!(await messages(reader.id)).some(m => m.question));
+  assert.equal((await from(reader, 'worker_done', { status: 'failed', summary: 'Unable to check',
+    attemptId: reader.plan.attemptId, criteria: [] })).status, 200);
+  const actions = await waitFor(async () => {
+    const view = (await h.api('GET', '/api/sessions/' + lead.id + '/plan-actions')).body;
+    return view.canRetire && view;
+  }, { timeout: 24000 });
+  assert.deepEqual(actions.retryable, []);
+  assert.deepEqual((await shells(reader.id)).map(t => t.workspaceDenied), [true]);
+  assert.ok(!(await messages(reader.id)).some(m => m.permission));
+  assert.equal(start.body.nodes[0].access, 'read');
+  assert.equal(start.body.nodes[0].shellAvailable, false);
+  const prompts = fs.readFileSync(log, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line).text);
+  assert.match(prompts[0], /access="read".*без shell/);
+  assert.match(prompts.find(p => p.includes(node.goal)), /shell недоступен/);
+  assert.equal((await h.api('POST', '/api/sessions/' + lead.id + '/messages', { text: 'Проверь результат #hold-result #end-turn' })).status, 200);
+  await waitFor(async () => (await state()).some(s => s.id === lead.id && s.status === 'running'));
+  const plan = (await call('plan_status', {})).body;
+  assert.equal(plan.nodes[0].retryable, false);
+  assert.equal(plan.retry, undefined);
+  assert.match(plan.nodes[0].retryHint, /revise_plan/);
+  assert.equal((await call('retry_plan_nodes', { revision: 1, node_ids: ['survey'] })).status, 409);
+  const revised = await call('revise_plan', { revision: 1, nodes: [{ ...node, goal: 'Use workspace_ops read #hold-result' }] });
+  assert.equal(revised.status, 200, JSON.stringify(revised.body));
+  const next = await child(2);
+  assert.equal(next.readOnly, true);
+  assert.equal((await from(next, 'workspace_ops', { action: 'read', path: 'item.txt' })).body.content, 'sample');
+  assert.equal((await from(next, 'worker_done', { status: 'done', summary: 'sample',
+    attemptId: next.plan.attemptId, criteria: node.acceptance })).body.state, 'accepted');
+  assert.deepEqual(await shells(next.id), []);
 });
 
 test('a full access project team retains the coordinator shell and shares enabled connections with readers and writers', async t => {
@@ -376,6 +437,7 @@ test('a full access project team retains the coordinator shell and shares enable
   ];
   const created = await call('submit_plan', { nodes: agents.map(n => ({ ...n, workspaceId: ws.id })), scopeFromNodes: true });
   assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.equal(created.body.nodes.find(n => n.id === 'check').shellAvailable, false);
   const settled = await waitFor(async () => {
     const plan = (await call('plan_status', {})).body;
     if (plan.nodes.some(n => ['failed', 'blocked'].includes(n.state) || n.waitReason === 'required_mcp')) {
@@ -389,6 +451,11 @@ test('a full access project team retains the coordinator shell and shares enable
   for (const result of settled) {
     assert.equal(result.status, 'ok');
     assert.equal(result.autoApproved, true);
+  }
+  for (const worker of (await state()).filter(s => s.parentId === lead.id)) {
+    const history = await messages(worker.id);
+    assert.equal(history.filter(m => m.tool?.autoApproved).length, 1);
+    assert.ok(!history.some(m => m.permission));
   }
   assert.ok(!(await state()).some(s => s.openQuestionCount || s.waitingFor));
 });

@@ -88,7 +88,9 @@ try {
   });
   const call = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
     const id = ++sequence;
-    const timeout = setTimeout(() => { listeners.delete(id); reject(new Error(method + ' timed out')); }, 20000);
+    // Keep the initiating scenario's location when the protocol times out.
+    const deadline = new Error(method + ' timed out after 20000 ms');
+    const timeout = setTimeout(() => { listeners.delete(id); reject(deadline); }, 20000);
     listeners.set(id, (reply) => {
       clearTimeout(timeout);
       listeners.delete(id);
@@ -2733,7 +2735,8 @@ async function verifyIdleTranscript(server, evaluate, call) {
       ...Array.from({ length: 12 }, (_, i) => ({ ...message('edit-' + i, 'tool', ''), tool: {
         id: 'edit-' + i, name: 'edit', status: 'ok', input: { file_path: 'src/report-' + i + '.ts', old_string: 'one', new_string: 'two' },
       } })),
-      ...commands, message('report', 'assistant', Array.from({ length: 6 }, (_, i) => (i + 1) + '. Проверен компонент').join('\n')),
+      // Keep overflow even with the copy/reply controls beside the answer.
+      ...commands, message('report', 'assistant', Array.from({ length: 12 }, (_, i) => (i + 1) + '. Проверен компонент').join('\n')),
       { ...commands[0], id: 'last', tool: { ...commands[0].tool, id: 'last' } },
     ].map(row => ({ ...row, sessionId: id }));
     const original = window.fetch;
@@ -2773,6 +2776,17 @@ async function verifyIdleTranscript(server, evaluate, call) {
   assert.equal(result.movement, 0, 'scroll position, size, changes and message navigator remain still');
   const [top, height, viewport, summary, marker] = result.start;
   assert.ok(top > 0 && Math.abs(height - viewport - top) <= 1 && summary > 0 && marker === '3', JSON.stringify(result));
+  // When the whole transcript fits, there is no scroll offset. Returning
+  // to the smaller window must still show the last message at the bottom.
+  for (const [windowHeight, fits] of [[1200, true], [768, false]]) {
+    await call('Emulation.setDeviceMetricsOverride', { width: 1366, height: windowHeight, deviceScaleFactor: 1, mobile: false });
+    await until(fits ? 'whole transcript fits' : 'returns to latest message', () => evaluate(fits => {
+      const el = document.querySelector('.tabpanel:not([hidden]) .chat-scroll');
+      const current = el.closest('.chat').querySelector('.msg-nav-mark[aria-current]')?.dataset.number;
+      return fits ? el.scrollHeight === el.clientHeight && el.scrollTop === 0 && current === '1' :
+        el.scrollTop > 0 && Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop) <= 1 && current === '3';
+    }, fits));
+  }
   const files = '.tabpanel:not([hidden]) .chat .latest-turn-files';
   await evaluate(sel => document.querySelector(sel + ' .turn-files-head').click(), files);
   await until('changes expand directly to files', () => evaluate(sel => {

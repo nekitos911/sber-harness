@@ -12,7 +12,7 @@ import { fullTaskCommand } from './work-routing.js';
 import { targetRequest, releaseContextReply } from './releases.js';
 import { importIssue } from './integrations/tasks.js';
 import { turnPulls } from './integrations/pr.js';
-import { check, fail, pick, notGarbled } from './route-validation.js';
+import { check, fail, pick, notGarbled, requireWindowSnapshot } from './route-validation.js';
 import { autonomyDirective } from './workspace-operations.js';
 import { ordinaryChat } from './related-chats.js';
 import { safeToolText } from './chat-diff.js';
@@ -210,21 +210,34 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
       action: 'string', planId: 'string', revision: 'number', turn: 'number', nodeIds: 'array?',
     })));
   route('GET', '/api/sessions/:id/deletion-preview', ({ params }) => sessions.deletionPreview(params.id));
-  route('POST', '/api/sessions/:id/delete-team', ({ params, body }) => {
+  route('POST', '/api/sessions/:id/delete-team', ({ params, body, req }) => {
     if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
-    const { children, force, keep } = check(body ?? {}, { force: 'boolean?', keep: 'array?' });
+    const { children, force, keep, confirmation } = check(body ?? {}, { force: 'boolean?', keep: 'array?', confirmation: 'string?' });
     if (!Array.isArray(children) || children.some(row => typeof row?.id !== 'string' ||
         !Number.isSafeInteger(row.turnCount) || row.turnCount < 0)) fail(400, 'Нужны идентификаторы чатов и номера ходов.');
-    return sessions.remove(params.id, { children, force, keep, withTeam: true });
+    requireWindowSnapshot(req, confirmation);
+    return sessions.remove(params.id, { children, force, keep, confirmation, withTeam: true });
   });
-  route('DELETE', '/api/sessions/:id', ({ params, query }) => {
+  route('DELETE', '/api/sessions/:id', ({ params, query, req }) => {
     if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
-    sessions.remove(params.id, { force: query.force === '1', withTeam: true });
+    if (sessions.get(params.id).kind === 'chat') requireWindowSnapshot(req, query.confirmation);
+    sessions.remove(params.id, { force: query.force === '1', confirmation: query.confirmation, withTeam: true });
   });
   // the transcript keeps every tool output whole; the list sends at most 64 KB of each (full text on demand)
   const OUTPUT_MAX = 64 * 1024;
   route('GET', '/api/sessions/:id/workflow', ({ params }) =>
     orch.nativeWorkflowDetail(params.id) ?? fail(404, 'Нет нативного workflow'));
+  route('POST', '/api/sessions/:id/workflow/retry', ({ params, body, req }) => {
+    if (req.harnessActor || req.headers['x-harness-session'] !== undefined ||
+        !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+      fail(403, 'Повтор проверки может запросить только локальный пользователь.');
+    }
+    if (decodeURIComponent(req.url.split('/')[3]) !== params.id) fail(409, 'Чат изменился. Откройте текущую проверку.');
+    const { attemptId, clientMessageId } = check(body ?? {}, { attemptId: 'string', clientMessageId: 'string' });
+    if (Object.keys(body).length !== 2 || !attemptId.trim()) fail(400, 'Передайте только attemptId и clientMessageId');
+    if (routing.readMessage(params.id, clientMessageId)) fail(409, 'ID уже принадлежит другой доставке');
+    return orch.retryNativeVerification(params.id, attemptId, clientMessageId);
+  });
   route('GET', '/api/sessions/:id/skill-activity', ({ params, query }) =>
     transcriptSkillActivity(sessions.messages(params.id), query.limit));
   route('GET', '/api/sessions/:id/hook-activity', ({ params }) => {

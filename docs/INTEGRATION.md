@@ -50,9 +50,12 @@ node server/index.js --print-config
    или завершается) и где хранится вход. Харнес находит ссылку в потоке (`phase: 'auth'`, карточка со
    ссылкой в чате, таймаут приостанавливается до `authTimeoutMs`); если реальный формат не распознаётся, исправьте
    регулярное выражение в `server/runner.js` / `launchers.js` и тест с моком `#auth`.
-1. `agents.gigacode.command` = `C:/Program Files/.gigacode/bin/gigacode.cmd` (по умолчанию). Харнес читает `ROOT=%~dp0..`
-   и identity из shim и запускает `ROOT\runtime\node\node.exe --max-old-space-size=6144 ROOT\lib\cli-entry.js …`
-   без оболочки. Если структура другая, задайте явную пару `agents.gigacode.node` + `agents.gigacode.cliEntry`.
+1. Оставьте `agents.gigacode.command` равным `null` для автоматического поиска. В Windows Harness проверяет
+   `C:/Program Files/.gigacode/bin/gigacode.cmd`, затем PATH, затем
+   `%LOCALAPPDATA%/Programs/gigacode-cli/bin/gigacode.cmd`. В последнем случае установщик указывает
+   версию через `current-version.txt`. Для явного выбора укажите стабильный путь к `bin/gigacode.cmd`.
+   Harness читает данные запуска из выбранной версии и запускает встроенный Node с `lib/cli-entry.js`
+   без оболочки. Для другой структуры можно задать пару `agents.gigacode.node` и `agents.gigacode.cliEntry`.
 2. Обновите список моделей в настройках. Harness сначала запрашивает каталог у работающего ACP, если он доступен.
    Для отдельного запуска GigaCode используется `/model <несуществующий-ID>`. В версии 26.11 ввод `/models`
    уходил как обычный запрос модели. Параметр `modelsDiscovery.pattern` для GigaCode не применяется.

@@ -14,6 +14,7 @@ import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
 import { useElapsed } from '../../lib/live'
 import { turnStartLabel } from '../../lib/turnStart'
 import { backgroundActivity, backgroundActivityRunning } from '../../lib/overview'
+import { pendingShellSummary } from '../../lib/backgroundProgress'
 import { answerWaitLabel, dur, reconnectLabel } from '../../lib/sessionState'
 import type { DiffLine } from '../../lib/diff'
 import type { Message, Session } from '../../types'
@@ -70,12 +71,11 @@ function ToolRunView({ msgs, cwd, live, anchor, growing = false, fresh, reveal }
     return { tools, ...header }
   }, [msgs, live, cwd, growing, mode])
   const now = Date.now()
-  const verified = connected ? pendingShells.filter((s) => !s.goneAt && backgroundActivityRunning({ verifiedAt: s.verifiedAt ?? null }, now)).length : 0
+  const { verified, waiting, waitingLabel } = pendingShellSummary(pendingShells, connected, now)
   useElapsed(now, verified > 0)
   const running = verified + liveCalls > 0
-  const unknown = uncertain + pendingShells.length - verified
   const Icon = kind && (mode === 'normal' || kind === 'shell') ? runIcons[kind] : Wrench
-  const inlineError = mode === 'normal' && failed > 0 && !growing && !running && !unknown && !skipped && !cancelled
+  const inlineError = mode === 'normal' && failed > 0 && !growing && !running && !waiting && !uncertain && !skipped && !cancelled
   const errors = failed > 0 && <OperationStatus state="error" label={`С ошибками: ${failed}`} />
   const firstOpen = useRef(false)
   if (msgs.length === 1) firstOpen.current = open
@@ -112,11 +112,12 @@ function ToolRunView({ msgs, cwd, live, anchor, growing = false, fresh, reveal }
             {!open && tools.every(m => m.tool?.autoApproved) && <AutoApproval />}
             {verified > 0 && <OperationStatus state="running" label={`${verified} в фоне`} />}
             {liveCalls > 0 && (!growing || liveCalls > 1) && <OperationStatus state="running" label={`В работе: ${liveCalls}`} />}
-            {unknown > 0 && <OperationStatus state="unknown" label={`Итог неизвестен: ${unknown}`} />}
+            {waiting > 0 && <OperationStatus state="waiting" label={`${waitingLabel}: ${waiting}`} />}
+            {uncertain > 0 && <OperationStatus state="unknown" label={`Итог неизвестен: ${uncertain}`} />}
             {!inlineError && errors}
             {skipped > 0 && <OperationStatus state="skipped" label={`Пропущено: ${skipped}`} />}
             {cancelled > 0 && <OperationStatus state="stopped" label={`Остановлено: ${cancelled}`} />}
-            {!growing && !running && !failed && !unknown && !skipped && !cancelled &&
+            {!growing && !running && !failed && !waiting && !uncertain && !skipped && !cancelled &&
               <span className="step-status" data-status="ok"><Check aria-hidden /><span className="sr-only">Готово</span></span>}
           </span>
         </>}
@@ -480,6 +481,8 @@ export function ActivityLine({ session, list, runningTurn, waitingTeam }: { sess
                     : activity.shell && session.queued ? `${activity.text} · В очереди ${session.queued}` : activity.text
   const Icon = waiting ? session.waitingFor === 'answer' ? CircleHelp : ShieldAlert : unverified ? TriangleAlert : passive ? SquareTerminal : LoaderCircle
   const showQuiet = running && !isContextCompacting(session) && !waiting && !session.waitingFor && !starting && quiet > 20
+  // The command strip already shows the running count beside its stop action.
+  if (passive && verified && !waitingTeam) return <span className="sr-only" role="status">{text}</span>
   return <div className="chat-working chat-current-activity">
     <Icon className={Icon === LoaderCircle && !queued ? 'spinner' : undefined} aria-hidden />
     <span className={unverified ? 'activity-unverified' : 'ellipsis'} role="status" data-tip={text}>{text}</span>

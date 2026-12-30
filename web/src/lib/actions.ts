@@ -1,5 +1,6 @@
 import { api } from '../api'
 import { runAction } from './jobs'
+import { expectedBinding, settleTask } from './tasks'
 import { containingWorktree, getState, openSession, setState, toast, upsert, upsertSession, wtKey } from '../store'
 import type { Session, Task, TaskStatus, Workspace } from '../types'
 
@@ -8,8 +9,8 @@ export interface Where { workspaceId?: string | null; cwd?: string | null }
 export function moveTask(task: Task, status: TaskStatus) {
   if (task.status === status) return
   return runAction(`move-task:${task.id}`, 'Меняем статус задачи', async () => {
-    const saved = await api<Task>('POST', `/tasks/${encodeURIComponent(task.id)}/move`, { status, beforeId: null })
-    setState((s) => ({ tasks: upsert(s.tasks, saved) }))
+    const saved = await api<Task>('POST', `/tasks/${encodeURIComponent(task.id)}/move`, { status, beforeId: null, ...expectedBinding(task) })
+    setState((s) => ({ tasks: settleTask(s.tasks, task, saved) }))
   })
 }
 

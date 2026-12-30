@@ -398,6 +398,37 @@ try {
   assert.ok(!await ghost());
   await open(second);
   assert.equal((await state()).files, 2);
+  // Another tab can write a draft or send while this tab has a delete
+  // confirmation open. Its outbox must never be adopted or orphaned here.
+  const protectedChat = await create('Deletion checks');
+  await waitFor(() => evaluate(id => window.store.getState().sessions.some(s => s.id === id), protectedChat));
+  assert.deepEqual(await evaluate(async id => {
+    const { deletionPreview, deleteSession } = await import('/src/lib/sessionActions.tsx');
+    const { getOutbox } = await import('/src/lib/outbox.ts');
+    const chat = window.store.getState().sessions.find(s => s.id === id);
+    const version = () => deletionPreview(chat);
+    const refused = async preview => {
+      try { await deleteSession(chat, preview, false); return false; }
+      catch { return true; }
+    };
+    const setDraft = value => {
+      const prefs = JSON.parse(localStorage.getItem('harness.ui.v2') || '{}');
+      (prefs.drafts ??= {})[id] = value;
+      localStorage.setItem('harness.ui.v2', JSON.stringify(prefs));
+    };
+    const key = 'harness.outbox.entry.other-window';
+    setDraft('first');
+    const first = await version();
+    setDraft('edited');
+    const staleDraft = await refused(first);
+    const second = await version();
+    localStorage.setItem(key, JSON.stringify({ id: 'other-window', sessionId: id, text: 'still sending' }));
+    try {
+      return [staleDraft, await refused(second), (await version()).sending,
+        !getOutbox().some(o => o.id === 'other-window'), !!localStorage.getItem(key)];
+    } finally { localStorage.removeItem(key); setDraft(''); }
+  }, protectedChat), [true, true, true, true, true]);
+  assert.ok((await app.api('GET', '/api/state')).body.sessions.some(s => s.id === protectedChat));
   console.log('Composer history passed: Home, chats, typing, replacements, file references, large paste, send, IME and focus.');
 } finally {
   socket?.close();

@@ -46,7 +46,7 @@ export function contextReading(window: ContextWindow | null, gauge: ContextGauge
   const limit = active?.limit ?? window?.limit ?? legacyLimit
   const estimated = compressed || !!gauge?.estimated || (active
     ? window?.policyPrecision === 'approximate' || window?.policyScope === 'estimate'
-    : window?.precision === 'approximate')
+    : window?.precision === 'approximate' || window?.source === 'acp')
   if (window?.stale || gauge?.estimated || !limit || limit < 0 || !Number.isSafeInteger(limit) ||
       used == null || used < 0 || !Number.isSafeInteger(used)) {
     return { percent: null, remaining: null, level: 'unknown', basis, limit, estimated }

@@ -1,0 +1,14 @@
+{
+  "_comment": "Обезличенная проекция session/new GigaCode 26.11.141 из строки MODEL. Оставлены текущая модель, её ID, имя, номинал окна и опция выбора модели. Восстановлены ключи models и configOptions, данные сессии и прочие опции исключены.",
+  "models": {
+    "currentModelId": "GigaCode",
+    "availableModels": [
+      { "modelId": "GigaCode", "name": "GigaCode", "_meta": { "contextLimit": 262144 } }
+    ]
+  },
+  "configOptions": [
+    { "id": "model", "type": "select", "currentValue": "GigaCode", "options": [
+      { "value": "GigaCode", "name": "GigaCode" }
+    ] }
+  ]
+}

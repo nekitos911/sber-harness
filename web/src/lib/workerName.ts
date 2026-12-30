@@ -4,23 +4,28 @@ type Node = SessionPlan['nodes'][number]
 
 const roleNumbers = new WeakMap<SessionPlan, Map<string, string>>()
 
-/** Repeated roles follow the plan order, independent of status groups and filters. */
+/** Live nodes and historical reports both use plan order, before grouping by status. */
+export function numberedRoles<T extends { id: string }>(steps: readonly T[], roleOf: (step: T) => string | undefined) {
+  const numbers = new Map<string, string>()
+  const roles = new Map<string, string[]>()
+  for (const step of steps) {
+    const role = roleOf(step)?.trim()
+    if (!role) continue
+    if (!roles.has(role)) roles.set(role, [])
+    roles.get(role)!.push(step.id)
+  }
+  for (const [role, ids] of roles) {
+    if (ids.length > 1) ids.forEach((id, i) => numbers.set(id, `${role} №${i + 1}`))
+  }
+  return numbers
+}
+
 export function planRole(plan: SessionPlan, node: Node) {
   const label = node.teamRoleLabel?.trim()
   if (!label) return ''
   let numbers = roleNumbers.get(plan)
   if (!numbers) {
-    numbers = new Map()
-    const roles = new Map<string, string[]>()
-    for (const step of plan.nodes) {
-      const role = step.teamRoleLabel?.trim()
-      if (!role) continue
-      if (!roles.has(role)) roles.set(role, [])
-      roles.get(role)!.push(step.id)
-    }
-    for (const [role, ids] of roles) {
-      if (ids.length > 1) ids.forEach((id, i) => numbers!.set(id, `${role} №${i + 1}`))
-    }
+    numbers = numberedRoles(plan.nodes, step => step.teamRoleLabel)
     roleNumbers.set(plan, numbers)
   }
   return numbers.get(node.id) ?? label

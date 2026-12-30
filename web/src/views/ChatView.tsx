@@ -5,7 +5,7 @@ import type { MessageReply } from '../types'
 import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, ApiError, errorText, qs, tryApi } from '../api'
 import type { TurnEditRow, TurnEditsPage } from '../../../server/turn-edits.js'
-import { desktopPanel, closeSessionTab, getState, openDialog, openScreen, openSession, openTask, setDraft, showPanel, sessionContinuityId, toast, useFeature, useStore } from '../store'
+import { desktopPanel, closeSessionTab, getDraftContents, getState, openDialog, openScreen, openSession, openTask, setDraft, setDraftReply, showPanel, sessionContinuityId, toast, useFeature, useStore } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript, takeSearchHit } from '../ws'
 import { isHistoryAsk, mergePages, pageCapacity, PAGE_SIZE, pendingMessage, prefetchEdge, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, fullTime, normPath, plural } from '../lib/format'
@@ -113,9 +113,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const hasDraft = useStore(s => !!s.drafts[id])
   const repliesOn = useFeature('assistant-reply')
   const excerptsOn = useFeature('reply-excerpt')
-  const [reply, setReply] = useState<MessageReply | null>(() => loadDraft('reply:' + id))
+  const [reply, setReply] = useState<MessageReply | null>(() => getDraftContents(id).reply)
   const changeReply = useCallback((value: MessageReply | null) => {
-    saveDraft('reply:' + id, value)
+    setDraftReply(id, value)
     setReply(value)
     requestAnimationFrame(() => chatRoot.current?.querySelector<HTMLTextAreaElement>('.composer-input')?.focus())
   }, [id])
@@ -865,13 +865,16 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         onClickCapture={e => {
           const el = e.currentTarget
           expansion.current = null
-          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, .turn-files-head, .chat-recovery-disclosure, summary')
+          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, .technical-plan-head, .turn-files-head, .chat-recovery-disclosure, summary')
           if (!button || !el.contains(button)) return
           const rect = button.getBoundingClientRect()
           const box = el.getBoundingClientRect()
           const opening = button.tagName === 'SUMMARY' ? !button.closest('details')?.open : button.ariaExpanded === 'false'
           const reading = button.closest('.turn-files, .ask-history')
-          const room = reading ? Math.min(350, el.clientHeight * .65) : Math.min(96, el.clientHeight * .25)
+          // A plan only needs room for its first step. Keep the header under
+          // the pointer when the step is already going to fit.
+          const preview = button.matches('.technical-plan-head') ? 48 : 96
+          const room = reading ? Math.min(350, el.clientHeight * .65) : Math.min(preview, el.clientHeight * .25)
           const reveal = opening && !after && (reading || stick.current)
             ? Math.max(0, room - (box.bottom - rect.bottom)) : 0
           const offset = rect.top - box.top - reveal
@@ -950,7 +953,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
                   fresh={it.m.at > shownAt.current && !(it.m.kind === 'user' && it.m.clientMessageId)} />
               case 'technical': return <TechnicalEvents key={it.key} msgs={it.msgs} diagnostic={mode === 'diagnostic'}
                 reveal={it.msgs.some((m) => m.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
-              case 'thoughts': return <div key={it.key} data-mid={it.key}>
+              case 'thoughts': return <div key={it.key} className="thought-run" data-mid={it.key}>
                 <ThoughtBlock m={it.msgs[0]} continuation={it.msgs.length > 1 ? it.msgs.slice(1) : undefined} until={it.until}
                   reveal={it.msgs.some((message) => message.id === jumpTarget?.id) ? jumpTarget?.id : undefined} />
               </div>

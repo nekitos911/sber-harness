@@ -59,7 +59,7 @@ export async function plainFolderIdentity(ws, cwd = ws?.path) {
 }
 
 function stable(a, b) {
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mode === b.mode &&
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mode === b.mode && a.nlink === b.nlink &&
     a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
@@ -68,6 +68,7 @@ export async function plainFolderEvidence(ws, cwd, exclude = [], { files = false
   const { repo: rootId } = await plainFolderIdentity(ws, cwd);
   const patterns = exclude.map(pathKey);
   const entries = [];
+  const observed = [];
   const counts = lines && Object.create(null);
   const buffers = [];
   let bytes = 0, count = 0;
@@ -98,6 +99,7 @@ export async function plainFolderEvidence(ws, cwd, exclude = [], { files = false
         left -= bytesRead;
       }
       if (!stable(stat, await handle.stat({ bigint: true }))) fail('Файл изменился при чтении: ' + rel);
+      observed.push({ file, stat });
       if (counts) counts[rel] = total === null ? null : total + trailing;
       return digest.digest('hex');
     } finally { await handle.close(); }
@@ -105,6 +107,7 @@ export async function plainFolderEvidence(ws, cwd, exclude = [], { files = false
   async function visit(dir, prefix) {
     const start = await fs.lstat(dir, { bigint: true });
     if (!start.isDirectory() || !samePath(dir, await fs.realpath(dir))) fail('Путь проекта подменён при проверке');
+    observed.push({ file: dir, stat: start });
     const names = (await fs.readdir(dir)).filter(name => {
       if (name.toLowerCase() === '.git') fail('Обнаружен Git внутри проверяемого проекта');
       return !excluded(prefix + name, patterns);
@@ -125,8 +128,18 @@ export async function plainFolderEvidence(ws, cwd, exclude = [], { files = false
     }
     if (!stable(start, await fs.lstat(dir, { bigint: true }))) fail('Папка изменилась во время проверки');
   }
-  try { await visit(ws.path, ''); }
-  catch (error) {
+  try {
+    await visit(ws.path, '');
+    // An in-place write need not touch the parent directory. Recheck every
+    // file and directory after all batches have finished, without rereading bytes.
+    for (let offset = 0; offset < observed.length; offset += 32) {
+      const batch = observed.slice(offset, offset + 32);
+      const current = await Promise.all(batch.map(({ file }) => fs.lstat(file, { bigint: true })));
+      for (const [i, { file, stat }] of batch.entries()) {
+        if (!stable(stat, current[i])) fail('Снимок изменился во время проверки: ' + (path.relative(ws.path, file) || '.'));
+      }
+    }
+  } catch (error) {
     if (error.status === 409) throw error;
     fail('Не удалось получить полный снимок проекта без Git: ' + (error.code ?? 'ошибка чтения'));
   }

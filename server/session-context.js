@@ -24,6 +24,8 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     return window ? { ...window, model: listed?.id ?? model } : null;
   }
   function compatibleContextLimit(window) {
+    // ACP reports the CLI's nominal size, which may be a built-in default.
+    if (window?.source === 'acp') return null;
     return window && !window.stale && (window.precision === 'exact' || window.source === 'configured') ? window.limit : null;
   }
   function contextLimit(s) { return compatibleContextLimit(contextWindow(s)); }
@@ -114,7 +116,9 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     const active = snapshot.cached?.source === 'cli-session' && report && !report.startup;
     const used = live ? live.tokens : active ? report.used : null;
     const estimatedUsed = !active && report ? snapshot.cached.breakdown.estimatedUsed : null;
-    return contextGauge({ used, estimatedUsed, policy });
+    const gauge = contextGauge({ used, estimatedUsed, policy });
+    if (active && !live && used != null && report.usedStep > 1) gauge.rounded = true;
+    return gauge;
   }
 
   // Один снимок на чтение. Между запросами профиль и состав инструментов могут измениться.
@@ -156,6 +160,7 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     const { model, window, live, policy, gauge, records, scope } = snapshotFor(s);
     const { cached, stale } = cachedContextReport(records, scope, detail, s.status === 'running');
     const report = cached?.report;
+    const nominalFromAcp = window?.source === 'acp' && !window.stale && report?.nominalPrecision !== 'exact';
     const active = cached?.source === 'cli-session' && !report.startup;
     const breakdown = report ? { ...cached.breakdown, used: (!stale ? live?.tokens : null) ?? (active ? report.used ?? null : null) }
       : { limit: window?.limit ?? null, used: live?.tokens ?? null, free: null, estimatedUsed: null, estimatedFree: null, items: [], partial: true, unaccounted: null };
@@ -164,11 +169,14 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
       model, detail: cached ? cached.detail : detail, source: cached?.source ?? (window ? 'catalogue' : null),
       at: cached?.at ?? window?.at ?? null, stale: !!stale || !cached && !!window?.stale,
       scope: active ? 'active' : report ? 'estimate' : 'unknown', precision: report?.precision ?? window?.precision ?? null,
-      nominal: report?.nominal ?? window?.limit ?? null, effective: report?.effective ?? policy.effective ?? null,
-      nominalPrecision: report?.nominalPrecision ?? window?.precision ?? null, policyPrecision: report?.policyPrecision ?? policy.policyPrecision ?? null,
+      nominal: nominalFromAcp ? window.limit : report?.nominal ?? window?.limit ?? null,
+      nominalPrecision: nominalFromAcp ? window.precision : report?.nominalPrecision ?? window?.precision ?? null,
+      effective: report?.effective ?? policy.effective ?? null, policyPrecision: report?.policyPrecision ?? policy.policyPrecision ?? null,
       reserve: report?.reserve ?? policy.reserve ?? null, thresholds: report?.thresholds ?? policy.thresholds ?? { warn: null, auto: null, hard: null },
       displays: report?.displays ?? policy.displays ?? {},
       gauge,
+      ...(report?.freeApproximate && { freeApproximate: true }),
+      ...(report?.cachedPrefixApproximate && { cachedPrefixApproximate: true }),
       tier: report?.tier ?? null, usageAt: (cached && stale ? null : live?.at) ?? (active && report.used != null ? cached.at : null),
       ...breakdown,
     };
@@ -183,18 +191,47 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
     while (contextReports.size > 128) contextReports.delete(contextReports.keys().next().value);
   }
 
-  function captureNativeContext(s, r, res) {
+  function nativeContextOutput(s, r) {
     const command = config.agents[s.agent]?.contextCommand ?? launchers[s.launcherId]?.defaults.contextCommand;
     const item = r.lastItems?.length === 1 && r.lastItems[0];
     const text = item?.text?.trim();
-    if (!command || item?.from !== 'user' || text !== command && text !== `${command} detail` ||
-        !s.cliModel || r.compressing || r.recoveringAcp || res.error || res.stopped || !res.sawResult ||
+    const defaults = launchers[s.launcherId]?.defaults;
+    const detail = !!text && (text === `${command} detail` || command === defaults?.contextCommand && text === defaults?.contextDetailCommand);
+    if (!command || item?.from !== 'user' || text !== command && !detail ||
+        !s.cliModel || r.compressing || r.recoveringAcp ||
         s.context?.turn === r.turn || r.cur?.tools?.size) return;
     const textOutput = r.cur?.assistant?.text ?? store.messages(s.id).findLast(m => m.kind === 'assistant' && m.turn === r.turn)?.text;
     const report = parseContextUsage(textOutput);
     if (report?.model?.toLowerCase() !== s.cliModel.toLowerCase()) return;
+    return { command, detail, report };
+  }
+
+  // A local /context response contains no model inference. Only a parsed,
+  // same-model report can explain the absent usage receipt. A real receipt wins.
+  function measurementOnly(s, r, event) {
+    if (!r.cur?.acpUsage || s.launcherId !== 'gigacode' || event.type !== 'result' ||
+        event.deliveryCompleted !== true || event.isError || event.turnLimit || event.workspaceDenied ||
+        event.tokensIn || event.tokensOut || event.tokenSteps?.length) return false;
+    const output = nativeContextOutput(s, r);
+    if (!output) return false;
+    r.cur.localMeasurement = output;
+    const { report } = output;
+    const prior = r.cur.previousMeasurement;
+    const step = report.usedStep ?? 1;
+    if (!report.startup && report.used != null && prior?.stepMeasured && prior.turn < r.turn &&
+        prior.model === s.cliModel && prior.profile && prior.profile === catalog?.windowProfile(s.agent) &&
+        prior.tokens === prior.lastTurn?.input && Math.round(prior.tokens / step) * step === report.used) {
+      s.context = prior;
+    }
+    return true;
+  }
+
+  function captureNativeContext(s, r, res) {
+    if (res.error || res.stopped || !res.sawResult) return;
+    const output = r.cur?.localMeasurement ?? nativeContextOutput(s, r);
+    if (!output) return;
+    const { detail, command, report } = output;
     const profile = catalog?.windowProfile(s.agent);
-    const detail = text === `${command} detail`;
     rememberContextReport(s, detail, contextReportScope(s, s.cliModel, profile), report, 'cli-session');
     if (command === '/context') rememberNativeContextPolicy(s, report, profile);
     if (report.nominal) catalog?.rememberWindow(s.agent, s.cliModel, {
@@ -258,5 +295,5 @@ export function createSessionContext({ config, store, catalog, followupScope }) 
   }
 
   return { contextView, contextReport, contextLimit,
-    compactionContext, captureNativeContext, prepareMeasurement };
+    compactionContext, captureNativeContext, measurementOnly, prepareMeasurement };
 }

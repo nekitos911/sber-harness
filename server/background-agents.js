@@ -162,11 +162,25 @@ export function backgroundShell(output) {
 /**
  * The status file can contain JSON, key lines or a bare status. → { status, exitCode } or null.
  */
-export function shellStatus(text) {
+export function shellStatus(text, shell) {
   const t = String(text ?? '').trim();
-  if (t.startsWith('{')) return gigaShellStatusJson(t);
-  const status = (/"?status"?\s*[:=]\s*"?([a-z_]+)/i.exec(t)?.[1] ?? /^\s*(running|completed|failed|cancelled|canceled|killed|exited)\s*$/i.exec(t)?.[1])?.toLowerCase();
-  if (!status) return null;
-  const code = /"?exit_?code"?\s*[:=]\s*"?(-?\d+)/i.exec(t)?.[1];
-  return { status, exitCode: code == null ? null : Number(code) };
+  if (t.startsWith('{')) return gigaShellStatusJson(t, shell);
+  if (/^(running|completed|failed|cancelled|canceled|killed|exited)$/i.test(t)) return { status: t.toLowerCase(), exitCode: null };
+  // Legacy key lines only. A fragment of a command or a second status cannot settle the card.
+  const fields = {};
+  for (const line of t.split(/\r?\n/)) {
+    const match = /^"?(status|id|pid|exit_?code)"?\s*[:=]\s*(.*)$/i.exec(line.trim());
+    if (!match) continue;
+    const key = match[1].toLowerCase().replace(/^exit_?code$/, 'exitCode');
+    if (Object.hasOwn(fields, key)) return null;
+    fields[key] = match[2].replace(/^"([^"]*)"$/, '$1');
+  }
+  return fields.status ? gigaShellStatusJson(JSON.stringify(fields), shell) : null;
+}
+
+/** Read the whole bounded record. A truncated JSON tail is not a legacy status file. */
+export function readShellStatus(shell) {
+  const limit = 64 * 1024;
+  const text = readTail(shell.statusFile, limit + 1);
+  return Buffer.byteLength(text) > limit ? null : shellStatus(text, shell);
 }

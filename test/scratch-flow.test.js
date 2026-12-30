@@ -338,7 +338,7 @@ async function exercise(t, area, finish = 'cancelled') {
     assert.deepEqual([state.tokensIn, state.tokensOut], [24, 4]);
     assert.deepEqual(Object.values(state.tokenDays), [{ input: 24, output: 4, activity: state.tokenActivity }]);
     assert.equal(state.liveTokenDays, undefined);
-    assert.equal(state.context.tokens, 22);
+    assert.equal(state.context.tokens, 20);
     assert.ok(!frames.some(s => s.liveTokenDays && s.tokensIn > 0));
     assert.match(records[0].prompt, /assess_work/);
     const [{ assessed, sourceId, nextAction }] = records.filter(r => r.assessed);

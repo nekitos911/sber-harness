@@ -16,15 +16,37 @@ export function shellNotices(text: string) {
   }))
 }
 
-/** Process checks come from the watcher. Log activity alone cannot prove liveness or success. */
+/** A gap between observations is not a terminal result, even if the last log line looks final. */
+export function shellObservation(shell: BackgroundShell, connected: boolean, now: number) {
+  if (shell.state !== 'running') return null
+  if (!connected) return { live: false, label: 'Нет связи', check: 'Нет связи с Harness' }
+  if (shell.goneAt != null) return { live: false, label: 'Ждём итог', check: 'Процесс не найден. Ждём итог команды.' }
+  const verifiedAt = shell.verifiedAt ?? null
+  if (verifiedAt === null || !backgroundActivityRunning({ verifiedAt }, now)) {
+    return { live: false, label: 'Уточняем статус', check: 'Выполнение пока не подтверждено. Проверим снова автоматически.' }
+  }
+  const check = shell.canStop === false ? 'Процесс активен · проверено ' : 'Процесс подтверждён '
+  return { live: true, label: 'В фоне', check: check + clock(now - verifiedAt) + ' назад' }
+}
+
+export function pendingShellSummary(shells: BackgroundShell[], connected: boolean, now: number) {
+  let verified = 0, waiting = 0, waitingLabel = ''
+  for (const shell of shells) {
+    const observation = shellObservation(shell, connected, now)
+    if (!observation) continue
+    if (observation.live) verified++
+    else {
+      waiting++
+      waitingLabel = waitingLabel && waitingLabel !== observation.label ? 'Уточняем статус' : observation.label
+    }
+  }
+  return { verified, waiting, waitingLabel }
+}
+
 export function commandOutput(shell: BackgroundShell, connected: boolean, now: number) {
   const active = shell.state === 'running'
-  const verifiedAt = shell.verifiedAt ?? null
-  const live = connected && !shell.goneAt && backgroundActivityRunning({ verifiedAt }, now)
   const since = (time: number) => clock(now - time) + ' назад'
-  const check = !active ? '' : !connected ? 'Нет связи с Harness'
-    : live && verifiedAt ? (shell.canStop === false ? 'Процесс активен · проверено ' : 'Процесс подтверждён ') + since(verifiedAt)
-      : 'Выполнение не подтверждено'
+  const check = shellObservation(shell, connected, now)?.check ?? ''
   const build = shell.buildProgress
   const lines = [build?.lines?.join('\n'), shell.tail?.trim()].filter(Boolean).join('\n').slice(-4000)
   const at = Math.max(build?.lines?.length ? build.updatedAt : 0, shell.outputAt ?? 0)

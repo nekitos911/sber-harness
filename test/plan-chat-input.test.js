@@ -5,6 +5,12 @@ import { test } from 'node:test';
 import { startServer } from '../server/index.js';
 import { makeRepo, reportGate, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
+function fixtureConfig(tmp) {
+  const file = path.join(tmp, 'harness.config.json');
+  fs.copyFileSync(new URL('../harness.config.json', import.meta.url), file);
+  return file;
+}
+
 test('a human can talk to an accepted worker before its sibling finishes, and to the stopped sibling', async t => {
   const tmp = tmpDir();
   const repo = makeRepo(path.join(tmp, 'repo'));
@@ -86,6 +92,12 @@ test('team stop retires queued conversation mail, but a fresh message after rest
   const child = async () => (await state()).sessions.find(s => s.parentId === owner.id && s.plan);
   const worker = await waitFor(async () => { const s = await child(); return s?.externalSessionId && s.pid && s; });
   const url = '/api/sessions/' + worker.id;
+  const late = { text: 'Withdrawn before admission', clientMessageId: 'withdraw-before-post', deliveryMode: 'steer' };
+  const withdrawn = await h.api('DELETE', url + '/delivery/' + late.clientMessageId);
+  assert.equal(withdrawn.body.receipt.state, 'cancelled');
+  const delayed = await h.api('POST', url + '/messages', late);
+  assert.equal(delayed.status, 200, JSON.stringify(delayed.body));
+  assert.deepEqual(delayed.body.receipt, withdrawn.body.receipt);
   const pending = { text: '#say Старый запрос', clientMessageId: 'before-stop', intent: 'conversation', deliveryMode: 'queue' };
   const queued = await h.api('POST', url + '/messages', pending);
   assert.equal(queued.body.receipt.state, 'queued');
@@ -106,6 +118,7 @@ test('team stop retires queued conversation mail, but a fresh message after rest
     return value;
   };
   const replay = await request(url + '/messages', pending);
+  assert.deepEqual((await request(url + '/messages', late)).receipt, withdrawn.body.receipt);
   assert.equal(replay.receipt.id, queued.body.receipt.id);
   assert.equal(replay.receipt.state, 'not_received');
   const restored = (await request('/api/state')).sessions.find(s => s.id === worker.id);
@@ -113,12 +126,42 @@ test('team stop retires queued conversation mail, but a fresh message after rest
   await request(url + '/messages', { text: '#say Новый ответ', clientMessageId: 'after-stop' });
   await waitFor(async () => (await request(url + '/delivery/after-stop')).receipt.state === 'completed');
   const rows = await request(url + '/messages');
+  assert.ok(!rows.some(m => m.clientMessageId === late.clientMessageId));
   assert.deepEqual(rows.filter(m => m.text === pending.text).map(m => m.deliveryState), ['not_received']);
   assert.ok(!rows.some(m => m.kind === 'assistant' && m.text.includes('Старый запрос')));
   assert.ok(rows.some(m => m.kind === 'assistant' && m.turn === worker.turnCount + 1 && m.text.includes('Новый ответ')));
   const { sessions } = await request('/api/state');
   assert.equal(sessions.find(s => s.id === worker.id).externalSessionId, worker.externalSessionId);
   assert.equal(sessions.find(s => s.id === owner.id).orchestrationPlan.nodes[0].state, 'cancelled');
+
+  // An older Runtime could inspect a completed, read-only follow-up as if
+  // the worker still had the assignment, saving a false obsolete lease.
+  await waitFor(async () => {
+    const after = (await request('/api/state')).sessions.find(s => s.id === worker.id);
+    return after.status === 'idle' && !after.pid && !after.turnClosing;
+  });
+  await reopened.close();
+  const file = path.join(h.dataDir, 'db.json');
+  const prev = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const saved = prev.sessions.find(s => s.id === worker.id);
+  assert.equal(saved.turnFlags.conversation, true);
+  saved.workerLiveness = { state: 'unverifiable', reason: 'obsolete_lease', attemptId: 'earlier-attempt' };
+  fs.writeFileSync(file, JSON.stringify(prev));
+  reopened = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides: config });
+  const unrelated = (await request('/api/state')).sessions.find(s => s.id === worker.id);
+  assert.equal(unrelated.workerLiveness?.state, 'unverifiable');
+  await reopened.close();
+  saved.workerLiveness.attemptId = saved.plan.attemptId;
+  fs.writeFileSync(file, JSON.stringify(prev));
+  reopened = await startServer({ port: 0, dataDir: h.dataDir, configFile: h.configFile, configOverrides: config });
+  const inspected = (await request('/api/state')).sessions.find(s => s.id === worker.id);
+  assert.equal(inspected.turnCount, saved.turnCount);
+  assert.equal(inspected.workerLiveness?.state, 'settled');
+  await request(url + '/messages', { text: '#say Ещё одно уточнение', clientMessageId: 'legacy-followup' });
+  await waitFor(async () => (await request(url + '/delivery/legacy-followup')).receipt.state === 'completed');
+  const final = await request('/api/state');
+  assert.equal(final.sessions.find(s => s.id === worker.id).turnCount, saved.turnCount + 1);
+  assert.equal(final.sessions.find(s => s.id === owner.id).orchestrationPlan.nodes[0].state, 'cancelled');
 });
 
 test('a standalone plan chat receives user input and records accepted notes without restarting', async (t) => {
@@ -339,6 +382,10 @@ test('after acceptance a user can ask one worker to contact a second and receive
     { intent: 'conversation', text, clientMessageId });
   assert.equal((await again('#hang 15000', 'pause-conversation')).status, 200);
   await waitFor(() => prompts(a.id).some(text => text.includes('#hang 15000')));
+  // A liveness sample can race the first event or Stop. An independent
+  // conversation has a real process but no rights over the old assignment.
+  const live = await call(owner.id, 'worker_inspect', { session_id: a.id });
+  assert.equal(live.liveness?.state, 'verified_running', JSON.stringify(live.liveness));
   const stop = await h.api('POST', '/api/sessions/' + a.id + '/stop', {});
   assert.equal(stop.status, 200);
   await waitFor(async () => (await child('author')).status === 'stopped');
@@ -347,6 +394,9 @@ test('after acceptance a user can ask one worker to contact a second and receive
   const resume = await again('Explain the final result', 'manual-resume');
   assert.equal(resume.status, 200, JSON.stringify(resume.body));
   await received(a.id, 'user', 'Explain the final result');
+  await waitFor(async () => { const w = await child('author'); return !w.pid && !w.turnClosing && w.status === 'idle'; });
+  const finished = await call(owner.id, 'worker_inspect', { session_id: a.id });
+  assert.equal(finished.liveness?.state, 'settled', JSON.stringify(finished.liveness));
   assert.ok((await call(owner.id, 'plan_status', {})).nodes.every(n => n.state === 'accepted'));
 });
 
@@ -409,7 +459,7 @@ test('after restart a retired plan, helper and ordinary reviewer answer only in 
     { ...row, id: 's_archived', archived: true },
     { ...row, id: 's_cli', origin: 'cli', externalSessionId: 'external' },
   ].map(s => ({ ...s, settingsPath: path.join(tmp, 'runs', s.id, 'settings.json') })) }));
-  const srv = await startServer({ port: 0, dataDir: tmp, configOverrides: {
+  const srv = await startServer({ port: 0, dataDir: tmp, configFile: fixtureConfig(tmp), configOverrides: {
     defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, workspaces: { repos: [cwd] },
     agents: { mock: { modelsDiscovery: null, env: { MOCK_AGENT_STATE_DIR: tmp } } },
   } });
@@ -446,7 +496,7 @@ test('virtual and independent review chats cannot receive input or have their qu
     { ...row, id: 's_blind', role: 'reviewer', parentId: 's_parent', blindReview: true, readOnly: true },
     { ...row, id: 's_verify', role: 'reviewer', parentId: 's_parent', workflowVerifier: { owner: 's_parent' }, readOnly: true },
   ] }));
-  const srv = await startServer({ port: 0, dataDir: tmp, configOverrides: {
+  const srv = await startServer({ port: 0, dataDir: tmp, configFile: fixtureConfig(tmp), configOverrides: {
     defaultAgent: 'mock', mcpServersFrom: null, history: { adopt: false }, agents: { mock: { modelsDiscovery: null } },
   } });
   t.after(async () => { await srv.close(); rmrf(tmp); });

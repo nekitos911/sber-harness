@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { CODE_ROOT } from '../server/config.js';
+import { checkSetup } from '../server/index.js';
 import { DESKTOP_FLAG, desktopArgv, electronArgs, electronBinary, isElectron, nodeCommand, npmArgs, runDesktop, sandboxSwitches } from '../scripts/desktop.js';
 import { desktopProfile, registerFolderPicker, serve } from '../scripts/desktop-app.js';
 import { desktopLifecycle } from '../scripts/desktop-lifecycle.js';
@@ -20,6 +21,56 @@ process.env.HARNESS_TEST_NO_REAL_CLI = '1'; // the harness these tests start nev
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 const scripts = { desktop: 'node scripts/ensure-bin.js && node scripts/desktop.js --ui', start: 'node server/index.js', demo: 'node server/index.js --demo' };
 const defaultRequire = createRequire(new URL('../package.json', import.meta.url));
+
+function setupCheckProfile(t) {
+  const root = tmp('setup-check-');
+  const keys = ['CONSOLE_MCP_SETTINGS', 'CONSOLE_MCP_SECRETS', 'HARNESS_MCP_SECRETS'];
+  const previous = keys.map(key => [key, process.env[key]]);
+  for (const key of keys) delete process.env[key];
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.method(os, 'homedir', () => root);
+  fs.mkdirSync(path.join(root, 'web', 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'web', 'dist', 'index.html'), '');
+  return { root, dataDir: root, agents: { mock: { launcher: 'mock' } }, mcpServersFrom: '~/.gigacode/settings.json' };
+}
+
+test('setup accepts a fresh GigaCode profile and flags invalid or explicitly missing MCP settings', t => {
+  const cfg = setupCheckProfile(t);
+  const { root } = cfg;
+  const fresh = checkSetup(cfg);
+  assert.equal(fresh.ok, true);
+  assert.match(fresh.checks.find(c => c.name === 'user MCP settings').detail, /необязател/);
+  assert.equal(checkSetup(cfg, { nodeVersion: '20.0.0' }).ok, false);
+  assert.equal(checkSetup({ ...cfg, mcpServersFrom: 'missing.json' }).ok, false);
+  const file = path.join(root, '.gigacode', 'settings.json');
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, '{invalid');
+  assert.equal(checkSetup(cfg).ok, false);
+  fs.writeFileSync(file, '{}');
+  assert.equal(checkSetup(cfg).ok, true);
+  process.env.CONSOLE_MCP_SETTINGS = path.join(root, 'override.json');
+  assert.equal(checkSetup(cfg).ok, false);
+});
+
+test('setup lists MCP transports without exposing command arguments or private URL components', t => {
+  const cfg = {
+    ...setupCheckProfile(t),
+    mcpServers: {
+      local: { command: 'node', args: ['example.js', '--token', 'example-private-value'] },
+      remote: { httpUrl: 'https://example.invalid/rpc/example-private-path?key=example-private-query', enabled: false },
+    },
+  };
+  const { checks } = checkSetup(cfg);
+  assert.ok(checks.some(c => c.name === 'mcp local' && c.detail.includes('stdio')));
+  assert.ok(checks.some(c => c.name === 'mcp remote' && c.detail.includes('HTTP') && c.detail.includes('отключён')));
+  assert.doesNotMatch(JSON.stringify(checks), /example-private/);
+});
 
 /** A stand-in for a child process: records what was started, reports exit when told. */
 function fakeChild(pid = 4242) {

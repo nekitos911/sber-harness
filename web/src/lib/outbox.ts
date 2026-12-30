@@ -94,7 +94,7 @@ function restore(o: Saved): Outgoing | null {
       ? null : 'Приём сообщения не подтверждён' }
 }
 
-function loadOutbox(): Outgoing[] {
+function loadOutbox(rememberLegacy = true): Outgoing[] {
   try {
     const entries = new Map<string, Outgoing>()
     const saved = readSaved(storageKey)
@@ -102,7 +102,7 @@ function loadOutbox(): Outgoing[] {
       if (!o?.id || localStorage.getItem(withdrawnPrefix + o.id) !== null) continue
       const item = restore(o)
       if (!item) continue
-      legacyIds.add(item.id)
+      if (rememberLegacy) legacyIds.add(item.id)
       entries.set(item.id, item)
     }
     for (let i = 0; i < localStorage.length; i++) {
@@ -232,6 +232,14 @@ function awaitingAdmission(o: Outgoing) {
   // must be able to answer it even though there is no target receipt yet.
   return !!o.localOnly || !!o.cancelling || o.routingStatus === 'pending' || o.routingStatus === 'unknown_delivery' ||
     o.receipt?.state === 'unknown_delivery' || (!o.receipt && !o.routingStatus)
+}
+
+// Other windows own their sends. Read their durable entries for destructive
+// actions only, without admitting or retrying them in this window.
+export function outboxForCleanup() {
+  const entries = new Map(list.map(item => [item.id, item]))
+  for (const item of loadOutbox(false)) if (!entries.has(item.id)) entries.set(item.id, item)
+  return Array.from(entries.values(), item => ({ item, unconfirmed: awaitingAdmission(item) }))
 }
 
 function firstPending(sessionId: string) {

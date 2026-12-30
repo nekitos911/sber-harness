@@ -1,0 +1,32 @@
+{
+  "_comment": "Обезличенные проекции ACP GigaCode 26.11.141. В context оставлены поля usage перед /context и /context -d. В background сохранены две строки USAGE из другого сеанса. Оболочки JSON-RPC, идентификаторы и текст не включены.",
+  "context": {
+    "inputTokens": 17111,
+    "outputTokens": 135,
+    "totalTokens": 17246,
+    "thoughtTokens": 70,
+    "cachedReadTokens": 64
+  },
+  "background": [
+    {
+      "event": "agent_message_chunk",
+      "fields": {
+        "inputTokens": 20539,
+        "outputTokens": 229,
+        "totalTokens": 20768,
+        "thoughtTokens": 229,
+        "cachedReadTokens": 0
+      }
+    },
+    {
+      "event": "agent_message_chunk",
+      "fields": {
+        "inputTokens": 21039,
+        "outputTokens": 36,
+        "totalTokens": 21075,
+        "thoughtTokens": 36,
+        "cachedReadTokens": 64
+      }
+    }
+  ]
+}

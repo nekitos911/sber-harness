@@ -1,7 +1,7 @@
 // Run: node --test web/src/lib/models.test.ts
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { catalogModel, compactModelName, modelChoices, modelWindowLabel, pickerModels, pickerSelection, teamModelHint } from './models.ts'
+import { catalogModel, compactModelName, modelChoices, modelWindowLabel, pickerModels, pickerSelection, singleTeamCandidate, teamModelHint } from './models.ts'
 
 test('при свежем каталоге в меню попадают только доступные ID, история и ручной ввод не обходят фильтр', () => {
   const catalog = pickerModels([{ id: 'Active-1214-262k', available: true }, { id: 'Gone-1017', available: false }], [
@@ -44,6 +44,9 @@ test('исчезновение из каталога не подменяет с�
 })
 
 test('окно в меню различает округление, источник, прежний замер и отсутствие данных', () => {
+  const nominal = modelWindowLabel({ id: 'GigaCode', contextWindow: { limit: 262144, precision: 'exact', source: 'acp' } })
+  assert.match(nominal.label, /^262\s144$/)
+  assert.match(nominal.details, /262\s144 токенов.*номинал CLI по ACP/)
   const exact = modelWindowLabel({ id: 'Known', contextWindow: { limit: 262144, precision: 'exact', source: 'context-command', detail: true } })
   assert.equal(exact.label, '≈262K')
   assert.match(exact.details, /262\s144 токенов.*\/context detail/)
@@ -62,7 +65,14 @@ test('модель чата не подменяет разрешённые мо�
   const catalog = [{ id: 'Active', available: true }, { id: 'Gone', available: false }]
   const empty = { launcher: 'gigacode', model: 'Active', modelGrades: {}, allowedGrades: [] }
   assert.match(teamModelHint(empty, catalog)!, /Выберите модель/)
+  assert.equal(singleTeamCandidate(empty, catalog)?.id, 'Active')
+  assert.equal(singleTeamCandidate(empty, [{ id: 'Active' }]), null)
+  assert.equal(singleTeamCandidate(empty, [...catalog, { id: 'Second', available: true }]), null)
+  assert.equal(singleTeamCandidate({ ...empty, modelGradeFallbacks: { review: ['Gone'] } }, catalog), null)
+  assert.equal(singleTeamCandidate({ ...empty, launcher: 'mock' }, catalog), null)
+  assert.equal(singleTeamCandidate({ ...empty, allowedGrades: ['fast'] }, catalog), null)
   const grades = { ...empty, modelGrades: { strong: 'Active', fast: 'Gone' } }
+  assert.equal(singleTeamCandidate(grades, catalog), null)
   assert.match(teamModelHint(grades, catalog)!, /Разрешите/)
   assert.match(teamModelHint({ ...grades, allowedGrades: ['fast'] }, catalog)!, /недоступн/)
   assert.equal(teamModelHint({ ...grades, allowedGrades: ['strong'] }, catalog), null)

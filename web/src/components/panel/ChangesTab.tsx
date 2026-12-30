@@ -30,7 +30,7 @@ const generatedCache = new Map<string, { title: string; body: string }>()
 
 const STATUS_LABEL: Record<GitFile['status'], string> = { M: 'изменён', A: 'добавлен', D: 'удалён', R: 'переименован', '?': 'новый, не в git', U: 'конфликт' }
 const TITLE_MAX = 72
-const isNewFile = (f: GitFile) => f.x === '?' || f.x === 'A'
+const isNewFile = (f: GitFile) => f.status === '?' || f.status === 'A'
 
 /** The message box holds title and body as one text: the first line is the title. */
 const split = (msg: string) => { const [t = '', ...rest] = msg.split('\n'); return { title: t.trim(), body: rest.join('\n').trim() } }
@@ -53,6 +53,8 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
   const [choice, setChoice] = useState<{ cwd: string; preview: CommitPreview; andPush: boolean; message: string; staged: boolean } | null>(null)
   useEffect(() => { setChoice(null) }, [cwd])
   const preparing = useRef(false)
+  const discardRequest = useRef<AbortController | null>(null)
+  useEffect(() => () => discardRequest.current?.abort(), [cwd])
   const projectFolder = useStore(st => st.workspaces.some(ws => !ws.isGit && wtKey(ws.path) === wtKey(cwd)))
   useGitWatch(inline ? cwd : null) // a worktree shown inside a folder chat: App watches only the view's own folder
   const now = useNow()
@@ -80,6 +82,7 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
     return saved === true ? 'folders' : saved === 'kind' ? 'kind' : 'list'
   })
   const [query, setQuery] = useState<string | null>(null) // null = the search field is closed
+  const searchRef = useRef<HTMLButtonElement>(null)
   const [showExcluded, setShowExcluded] = useState(false)
   const [collapsedAt, setCollapsedAt] = useState('')
   const [menu, setMenu] = useState<'more' | 'split' | null>(null)
@@ -227,32 +230,43 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
       toast(on ? 'Файлы добавлены в индекс' : 'Файлы убраны из индекса', 'ok')
     }, { onError: setOperationError })
   }
-  const discardPaths = async (paths: string[]) => {
+  const discardPaths = async (paths: string[], snapshot: string) => {
     const ok = await runAction(gitActionKey(cwd), 'Отменяем изменения', async () => {
-      await api('POST', '/git/discard', { cwd, paths, confirm: true })
+      await api('POST', '/git/discard', { cwd, paths, confirm: true, snapshot })
       refreshGit(cwd)
       toast('Изменения отменены', 'ok')
       return true
     }, { inline: true, confirmOutcome: true, onError: (message) => { throw new Error(message) } })
     return ok === true
   }
-  const discard = (f: GitFile) => openDialog({
-    kind: 'confirm', title: `Отменить изменения в ${splitPath(f.path).name}?`, danger: true, ok: 'Отменить изменения',
-    text: isNewFile(f) ? `Новый файл ${f.path} будет удалён.` : `Изменения в ${f.path} будут потеряны.`,
-    // confirm: true only after this dialog — the server refuses a discard without it
-    wait: true, onConfirm: () => discardPaths([f.path]),
-  })
+  const confirmDiscard = async (list: GitFile[], title: string, text: string, ok: string) => {
+    if (gitBlocked) return
+    const paths = list.map(f => f.path)
+    const request = new AbortController()
+    discardRequest.current = request
+    setOperationError('')
+    await runAction(gitActionKey(cwd), 'Проверяем файлы', async () => {
+      const { snapshot, files } = await api<{ snapshot: string; files: GitFile[] }>('POST', '/git/discard-preview',
+        { cwd, paths }, { signal: request.signal })
+      if (request.signal.aborted || getState().dialog) return
+      if (!snapshot || files.length !== list.length || files.some((f, i) =>
+        f.path !== list[i].path || f.x !== list[i].x || f.y !== list[i].y)) {
+        void refreshGit(cwd)
+        throw new Error('Состояние файлов изменилось. Проверьте список перед отменой.')
+      }
+      openDialog({ kind: 'confirm', title, text, danger: true, ok, wait: true, onConfirm: () => discardPaths(paths, snapshot) })
+    }, { inline: true, onError: message => { if (!request.signal.aborted) setOperationError(message) } })
+  }
+  const discard = (f: GitFile) => void confirmDiscard([f], `Отменить изменения в ${splitPath(f.path).name}?`,
+    isNewFile(f) ? `Новый файл ${f.path} будет удалён.` : `Изменения в ${f.path} будут потеряны.`, 'Отменить изменения')
   // a group's «↶» (as in Orca): new files are deleted, changed ones go back to the last commit
   const discardAll = (list: GitFile[], excluded = false) => {
     const fresh = list.filter(isNewFile).length
     const removeOnly = fresh === list.length
     const action = removeOnly ? 'Удалить файлы' : 'Сбросить изменения'
     const scope = excluded ? 'Исключены из коммита' : 'Изменения'
-    openDialog({
-      kind: 'confirm', title: `${action} из группы «${scope}» (${list.length})?`, danger: true, ok: action,
-      text: [fresh && `Новые файлы будут удалены: ${fresh}.`, list.length - fresh && `Изменённые файлы вернутся к последнему коммиту: ${list.length - fresh}.`].filter(Boolean).join(' '),
-      wait: true, onConfirm: () => discardPaths(list.map((f) => f.path)),
-    })
+    const text = [fresh && `Новые файлы будут удалены: ${fresh}.`, list.length - fresh && `Изменённые файлы вернутся к последнему коммиту: ${list.length - fresh}.`].filter(Boolean).join(' ')
+    void confirmDiscard(list, `${action} из группы «${scope}» (${list.length})?`, text, action)
   }
   const createPr = () => openDialog({ kind: 'pr', cwd, base: suggest?.pr.base ?? undefined })
 
@@ -381,26 +395,31 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           { value: 'folders', label: <><ListTree aria-hidden /><span className="sr-only">По папкам</span></>, hint: 'По папкам' },
           { value: 'kind', label: <><Layers aria-hidden /><span className="sr-only">По типу</span></>, hint: 'По типу файлов' },
         ]} onChange={(v) => { setGrouping(v); saveDraft(groupModeKey, v === 'folders' ? true : v === 'kind' ? 'kind' : null) }} />}
-        {(hasChanges || query !== null) && <button type="button" className="icon-btn icon-btn-sm" aria-label="Искать файл" aria-pressed={query !== null} data-tip="Искать в изменённых файлах" onClick={() => setQuery(query === null ? '' : null)}><Search /></button>}
+        {(hasChanges || query !== null) && <button ref={searchRef} type="button" className="icon-btn icon-btn-sm" aria-label="Искать файл" aria-pressed={query !== null} data-tip="Искать в изменённых файлах" onClick={() => setQuery(query === null ? '' : null)}><Search /></button>}
         <button ref={moreRef} type="button" className="icon-btn icon-btn-sm" aria-label="Ещё" aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')}><Ellipsis /></button>
         <Menu anchor={moreRef} open={menu === 'more'} onClose={() => setMenu(null)} items={moreItems} label="Изменения" placement="bottom-end" />
       </div>
 
       {query !== null && (
         <input className="input scm-search" autoFocus placeholder="Найти файл" aria-label="Найти в изменённых файлах" value={query}
-          onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setQuery(null)} />
+          onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => {
+            if (e.key !== 'Escape' || e.nativeEvent.isComposing) return
+            e.preventDefault()
+            setQuery(null)
+            searchRef.current?.focus()
+          }} />
       )}
       {!status.files.length && log?.length === 0 && !logError && <div className="scm-first">
         <p>Добавьте файл в папку проекта, чтобы создать первый коммит.</p>
         {!inline && <Button size="sm" icon={<FolderOpen />} onClick={() => showPanel('files')}>Открыть файлы</Button>}
       </div>}
       {staged.length > 0 && (
-        <FileGroup label="Проиндексировано" files={q ? staged.filter(match) : staged} total={staged.length} grouping={q ? 'list' : grouping} cwd={cwd} staged stageOn={stageOn} blocked={gitBlocked}
+        <FileGroup label="Проиндексировано" query={q} files={q ? staged.filter(match) : staged} total={staged.length} grouping={q ? 'list' : grouping} cwd={cwd} staged stageOn={stageOn} blocked={gitBlocked}
           stats={stagedStats}
           onAll={() => void stage('all', false)} onStage={(f) => void stage([f.path], false)} onDiscard={discard} />
       )}
       {unstaged.length > 0 && (
-        <FileGroup label="Изменения" files={q ? unstaged.filter(match) : unstaged} total={unstaged.length} grouping={q ? 'list' : grouping} cwd={cwd} stageOn={stageOn} blocked={gitBlocked}
+        <FileGroup label="Изменения" query={q} files={q ? unstaged.filter(match) : unstaged} total={unstaged.length} grouping={q ? 'list' : grouping} cwd={cwd} stageOn={stageOn} blocked={gitBlocked}
           stats={unstagedStats}
           onAll={() => void stage('all', true)} onStage={(f) => void stage([f.path], true)} onDiscard={discard} onDiscardAll={() => discardAll(unstaged)} />
       )}
@@ -494,12 +513,17 @@ function saveVia(v: GitVia) {
 }
 
 /** «ПРОИНДЕКСИРОВАНО n» / «ИЗМЕНЕНИЯ n»: collapsible, «＋/− всё» and «Просмотреть всё» in the header. */
-function FileGroup({ label, files, total, stats, grouping, cwd, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
+function FileGroup({ label, query, files, total, stats, grouping, cwd, staged = false, stageOn, blocked, onAll, onStage, onDiscard, onDiscardAll }: {
   stats: { added?: number; removed?: number; partial: boolean }
-  label: string; files: GitFile[]; total: number; grouping: string; cwd: string; staged?: boolean; stageOn: boolean; blocked: boolean
+  label: string; query: string; files: GitFile[]; total: number; grouping: string; cwd: string; staged?: boolean; stageOn: boolean; blocked: boolean
   onAll: () => void; onStage: (f: GitFile) => void; onDiscard: (f: GitFile) => void; onDiscardAll?: () => void
 }) {
-  const [open, setOpen] = useState(true)
+  const [unfolded, setUnfolded] = useState(true)
+  // A search can be folded independently. Clearing it restores the original file group.
+  const [foldedQuery, setFoldedQuery] = useState('')
+  useEffect(() => { setFoldedQuery('') }, [query])
+  const open = query ? foldedQuery !== query : unfolded
+  const toggle = () => query ? setFoldedQuery(open ? query : '') : setUnfolded(!open)
   const folderKey = `scm-folders:${normPath(cwd)}:${staged ? 'staged' : 'unstaged'}`
   const [expanded, setExpanded] = useState(() => loadDraft<string[]>(folderKey) ?? [])
   const grouped = useMemo(() => grouping === 'kind' ? changesByKind(files) : grouping === 'folders' ? changedFolders(files) : null, [grouping, files])
@@ -517,9 +541,9 @@ function FileGroup({ label, files, total, stats, grouping, cwd, staged = false, 
   return (
     <section className="scm-group">
       <div className="scm-group-head-row">
-        <button type="button" className="scm-group-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <ChevronRight className="chev" aria-hidden />{label}<span className="num muted">{total}</span>
-          <LineCounts {...stats} />
+        <button type="button" className="scm-group-head" aria-expanded={open} onClick={toggle}>
+          <ChevronRight className="chev" aria-hidden />{label}<span className="num muted">{query ? `${files.length} из ${total}` : total}</span>
+          {!query && <LineCounts {...stats} />}
         </button>
         <span className="scm-group-actions">
           {stageOn && onDiscardAll && <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить все изменения" data-tip="Отменить все изменения" disabled={blocked} onClick={onDiscardAll}><RotateCcw /></button>}

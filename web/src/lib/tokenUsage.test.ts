@@ -31,6 +31,15 @@ test('Нет статистики и частичная статистика р�
   assert.deepEqual(mixed.total, { value: 125, partial: true })
 })
 
+test('Открытие пустого чата не делает подтверждённый итог неполным', () => {
+  const unused = chat('new', { status: 'idle', tokensIn: 0, tokensOut: 0, createdAt: 123, tokenTrackingSince: 123 })
+  const known = chat('measured')
+  assert.deepEqual(tokenTotals([known, unused]), tokenTotals([known]))
+  for (const other of [{ turnCount: 1 }, { externalSessionId: 'continued' }, { tokenUsagePartial: true }]) {
+    assert.equal(tokenTotals([known, { ...unused, ...other }]).total.partial, true)
+  }
+})
+
 test('Команда одинакова из чата исполнителя и виртуального чата, включает вложенные и связанные по маршруту сессии', () => {
   const rows = [
     chat('a', { role: 'coordinator', routingId: 'run' }), chat('b', { parentId: 'a' }),

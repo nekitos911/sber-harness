@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { createAcp } from '../server/acp.js';
 import { acpModelCatalogue, catalogueHit, createModelCatalog } from '../server/models.js';
 import { rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
 
@@ -14,7 +15,7 @@ const small = 'Wide-70B-128k';
 const large = 'Wide-70B-262k';
 const legacyAlias = 'New-35B-262k';
 
-async function setup(t, transport, { defaultId = undefined, configured = [], discovery = {}, gradeSettings = {} } = {}) {
+async function setup(t, transport, { defaultId = undefined, configured = [], discovery = {}, gradeSettings = {}, firstEventTimeoutMs } = {}) {
   const root = tmpDir();
   const stateFile = path.join(root, 'provider.json');
   const log = path.join(root, 'provider.ndjson');
@@ -25,6 +26,7 @@ async function setup(t, transport, { defaultId = undefined, configured = [], dis
   const h = await startTestServer({ defaultAgent: 'fixture', agents: { fixture: {
     launcher: 'gigacode', command, node: process.execPath, cliEntry: fileURLToPath(new URL('./fixtures/model-catalog-agent.mjs', import.meta.url)),
     transport, approvalMode: 'default', approvalModes: ['default', 'plan'], model: defaultId ?? null, quickArgs: [],
+    ...(firstEventTimeoutMs && { firstEventTimeoutMs }),
     models: configured, modelsDiscovery: { prompt: '/models', maxAgeHours: 24, timeoutMs: 2000, ...discovery },
     settings: { agents: { modelGrades: { default: defaultId ?? old, fast: old, explore: old }, allowedGrades: ['default', 'fast', 'explore'],
       modelGradeFallbacks: { default: [bare], fast: [bare], explore: [bare] }, ...gradeSettings } },
@@ -52,6 +54,153 @@ async function setup(t, transport, { defaultId = undefined, configured = [], dis
   }, { what: 'fixture response' });
   return { h, root, set, api, open, get, session, requests, prompt, info, refresh, done };
 }
+
+const { models, configOptions } = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.acp-models-26.11.141.live.json', import.meta.url), 'utf8'));
+const main = models.currentModelId;
+// Extend the captured one-model response only in the emulator.
+function selectable(ids, current = main) {
+  return { ...configOptions[0], currentValue: current, options: ids.map(value => ({ value, name: value })) };
+}
+function modelFrame(ids, current = main) {
+  return { models: { currentModelId: current, availableModels: ids.map(modelId =>
+    modelId === main ? models.availableModels[0] : { modelId, name: modelId }) }, configOptions: [selectable(ids, current)] };
+}
+
+test('a new user coordinator can start with the CLI default before any grades are assigned', async t => {
+  const f = await setup(t, 'acp', { gradeSettings: { modelGrades: {}, modelGradeFallbacks: {}, allowedGrades: [] } });
+  f.set([main], main, { frame: { models, configOptions } });
+  const { id } = await f.open({ role: 'coordinator' });
+  await f.prompt(id, 'current-default');
+  const chat = await f.done(id);
+  assert.equal(chat.cliModel, main);
+  assert.equal(chat.role, 'coordinator');
+  assert.equal(chat.queue.length, 0);
+  assert.equal(f.requests().filter(row => row.method === 'session/prompt').length, 1);
+  assert.ok(!f.requests().some(row => ['session/set_model', 'session/set_config_option'].includes(row.method)));
+});
+
+test('disabled configured grades still prevent an automatic coordinator selection', async t => {
+  const f = await setup(t, 'acp', { gradeSettings: { allowedGrades: [] } });
+  f.set([main], main, { frame: { models, configOptions } });
+  const { id } = await f.open({ role: 'coordinator' });
+  await f.prompt(id, 'no-grades-enabled');
+  const chat = await waitFor(async () => { const s = await f.session(id); return s.modelBlocked && s; });
+  assert.equal(chat.queue.length, 1);
+  assert.ok(!f.requests().some(row => row.method === 'session/prompt'));
+});
+
+test('real ACP model projection reports the CLI nominal without load or a trusted context limit', async t => {
+  const f = await setup(t, 'acp', { defaultId: main });
+  f.set([main], main, { frame: { models, configOptions } });
+  const { id } = await f.open({});
+  await f.prompt(id, 'nominal');
+  const chat = await f.done(id);
+  assert.equal(chat.contextWindow?.nominal, 262144);
+  assert.equal(chat.contextWindow.source, 'acp');
+  assert.equal(chat.contextLimit, null);
+  const entry = (await f.refresh()).models.find(m => m.id === main);
+  assert.equal(entry.contextWindow.limit, 262144);
+  assert.equal(entry.load.level, 'unknown');
+  assert.equal(entry.modalities, undefined);
+  assert.deepEqual(f.requests().map(row => row.method), ['initialize', 'session/new', 'session/prompt', 'session/new']);
+});
+
+for (const optionsOnly of [false, true]) test('ACP session option switches exact IDs on new, warm and loaded sessions, options only=' + optionsOnly, async t => {
+  const f = await setup(t, 'acp');
+  const ids = [main, small, large];
+  const frame = modelFrame(ids);
+  if (optionsOnly) delete frame.models;
+  f.set(ids, main, { frame });
+  const { id } = await f.open({ model: small });
+  await f.prompt(id, 'new');
+  assert.equal((await f.done(id)).cliModel, small);
+  await f.api('PATCH', '/api/sessions/' + id, { model: large });
+  await f.prompt(id, 'warm');
+  assert.equal((await f.done(id, 2)).cliModel, large);
+  const dir = path.join(f.root, 'new-root');
+  fs.mkdirSync(dir);
+  await f.api('PATCH', '/api/sessions/' + id, { includeDirs: [dir] });
+  await f.prompt(id, 'loaded');
+  assert.equal((await f.done(id, 3)).cliModel, large);
+  const requests = f.requests();
+  assert.equal(requests.filter(row => row.method === 'session/load').length, 1);
+  assert.deepEqual(requests.filter(row => row.method.startsWith('session/set')).map(row => [row.method, row.configId, row.model]),
+    [small, large, large].map(model => ['session/set_config_option', 'model', model]));
+  assert.deepEqual(requests.filter(row => row.method === 'session/prompt').map(row => row.model), [small, large, large]);
+});
+
+for (const [reason, extra] of [
+  ['different value', { configReply: { configOptions: [selectable([main, old, bare])] } }],
+  ['no confirmation', { configReply: {} }],
+  ['unsupported advertised method', { configUnsupported: true }],
+  ['ambiguous reply', { configReply: { configOptions: [selectable([old], old), selectable([old], old)] } }],
+  ['contradictory notification', { selectedModel: main }],
+  ['timeout', { configTimeout: true }],
+]) test('ACP holds the original receipt without retrying an uncertain session option switch: ' + reason, async t => {
+  const f = await setup(t, 'acp', { defaultId: old, firstEventTimeoutMs: 6000 });
+  const ids = [main, old, bare];
+  f.set(ids, main, { frame: modelFrame(ids), ...extra });
+  const { id } = await f.open({});
+  const sent = await f.prompt(id, 'held');
+  await waitFor(async () => (await f.session(id)).modelBlocked || f.requests().some(r => r.method === 'session/prompt'),
+    { what: 'model selection outcome' });
+  assert.deepEqual(f.requests().map(r => r.method), ['initialize', 'session/new', 'session/set_config_option']);
+  const held = await f.session(id);
+  assert.equal(held.queue[0].id, sent.receipt.id);
+  assert.ok(!held.startRetryAt);
+  assert.notEqual(held.cliModel, old);
+  if (reason === 'different value') {
+    f.set(ids, main, { frame: modelFrame(ids) });
+    await f.api('PATCH', '/api/sessions/' + id, { model: bare });
+    const receipt = async () => (await f.api('GET', '/api/sessions/' + id + '/delivery/message-held')).receipt;
+    await waitFor(async () => (await receipt()).state === 'completed', { what: 'manual selection after a failed switch' });
+    assert.equal((await receipt()).id, sent.receipt.id);
+    assert.equal((await f.done(id)).cliModel, bare);
+    assert.deepEqual(f.requests().filter(row => row.method === 'session/prompt').map(row => row.model), [bare]);
+  }
+});
+
+test('conflicting model projections never trigger the legacy method or send the prompt', async t => {
+  const f = await setup(t, 'acp');
+  const ids = [main, small];
+  const frame = modelFrame(ids);
+  frame.configOptions = [selectable(ids, small)];
+  f.set(ids, main, { frame });
+  const { id } = await f.open({ model: small });
+  const sent = await f.prompt(id, 'conflict');
+  await waitFor(async () => (await f.session(id)).modelBlocked, { what: 'conflicting projection' });
+  assert.deepEqual(f.requests().map(row => row.method), ['initialize', 'session/new']);
+  assert.equal((await f.session(id)).queue[0].id, sent.receipt.id);
+});
+
+test('a helper switches just its own session and verifies the returned option before prompting', async t => {
+  const root = tmpDir();
+  const acp = createAcp();
+  t.after(async () => { await acp.close(); rmrf(root); });
+  const state = path.join(root, 'state.json');
+  const log = path.join(root, 'calls.ndjson');
+  const ids = [main, small];
+  const configure = extra => fs.writeFileSync(state, JSON.stringify({ models: ids, current: main, frame: modelFrame(ids), ...extra }));
+  configure();
+  const o = {
+    sid: 'catalog-test', agent: 'catalog-test', launcher: { acpArgs: () => ['--acp'] },
+    ctx: { harnessMcp: { url: 'http://127.0.0.1:9/mcp' } },
+    command: { file: process.execPath, args: [fileURLToPath(new URL('./fixtures/model-catalog-agent.mjs', import.meta.url))] },
+    cwd: root, env: { ...process.env, CATALOG_FIXTURE_STATE: state, CATALOG_FIXTURE_LOG: log },
+    logFile: path.join(root, 'acp.log'), roots: [root], prompt: 'main', onEvent() {},
+  };
+  assert.equal((await acp.turn(o).done).sawResult, true);
+  const helper = () => acp.helperPrompt(o.agent, 'helper', 3000, false, { sid: o.sid, model: small });
+  assert.match(String(await helper()), /Wide-70B-128k/);
+  configure({ configReply: {} });
+  await assert.rejects(helper(), /не подтвердил/);
+  configure({ selectedModel: main });
+  await assert.rejects(helper(), /не подтвердил/);
+  assert.equal((await acp.turn(o).done).sawResult, true);
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.ok(!calls.some(row => row.method === 'session/set_model'));
+  assert.deepEqual(calls.filter(row => row.method === 'session/prompt').map(row => row.model), [main, small, main]);
+});
 
 test('a provider model switch cannot silently change the next pinned prompt on warm ACP', async t => {
   const f = await setup(t, 'acp');
@@ -340,14 +489,15 @@ async function fallbackWarnings(f, id) {
   return rows.filter(m => m.kind === 'system' && /^⚠.*резервн/iu.test(m.text));
 }
 
-for (const mode of ['unlisted', 'set-model', 'refusal', 'explicit-default']) {
+for (const mode of ['unlisted', 'set-model', 'set-option', 'refusal', 'explicit-default']) {
   test('ACP selects the first configured reserve and warns once: ' + mode, async t => {
     const f = await setup(t, 'acp', { defaultId: old,
       gradeSettings: { allowedGrades: ['default'], modelGradeFallbacks: { default: [bare, large] } } });
     const reject = mode === 'refusal' || mode === 'explicit-default';
     const s = await f.open(mode === 'explicit-default' ? { model: old } : {});
     f.set(mode === 'unlisted' ? [large, bare] : [large, old, bare], large, {
-      rejectSelection: mode === 'set-model' ? old : undefined,
+      frame: mode === 'set-option' ? modelFrame([large, old, bare], large) : undefined,
+      rejectSelection: mode === 'set-model' || mode === 'set-option' ? old : undefined,
       refusals: reject ? { [old]: missing404 } : {},
     });
     const sent = await f.prompt(s.id, 'fallback-' + mode);

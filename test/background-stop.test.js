@@ -89,6 +89,15 @@ test('owner stops exactly one #bgcmd 30 by message id, with one honest wake', {
     const sh = (await card(id)).tool.bgShell;
     return sh.canStop && sh.verifiedAt > m.tool.bgShell.verifiedAt && (await session(id)).status === 'idle';
   }, { timeout: 13000, what: 'watcher confirms same command after parent exit' });
+  const shell = m.tool.bgShell;
+  const status = { status: 'running', id: shell.id, pid: shell.pid };
+  for (const mismatch of [{ pid: process.pid }, { id: 'bg_other' }]) {
+    fs.writeFileSync(shell.statusFile, JSON.stringify({ ...status, ...mismatch }));
+    assert.equal((await stop(id, m.id)).status, 409);
+    process.kill(shell.pid, 0);
+  }
+  fs.writeFileSync(shell.statusFile, JSON.stringify(status));
+  await waitFor(async () => (await card(id)).tool.bgShell.canStop);
   const attempts = await Promise.all([stop(id, m.id), stop(id, m.id)]);
   assert.deepEqual(attempts.map(a => a.status).sort(), [200, 409], JSON.stringify(attempts));
   assert.deepEqual(attempts.find(a => a.status === 200).body, { ok: true, sessionId: id, messageId: m.id, state: 'cancelled' });
@@ -112,7 +121,7 @@ test('a surviving demo command remains observable after restart, but its saved c
     const cwd = tmpDir();
     let second;
     t.after(async () => { await second?.close(); await first.close(); rmrf(cwd); });
-    const sid = (await first.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: '#bgcmd 9' })).body.id;
+    const sid = (await first.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, prompt: '#bgcmd 16' })).body.id;
     const base = '/api/sessions/' + sid;
     const card = async () => {
       const srv = second ?? first.srv;
@@ -130,10 +139,24 @@ test('a surviving demo command remains observable after restart, but its saved c
     const restored = await card();
     assert.equal(restored.id, original.id);
     assert.equal(restored.tool.bgShell.canStop, false);
+    assert.equal(restored.tool.bgShell.verifiedAt, null);
     const response = await fetch(second.url + base + '/background/' + original.id + '/stop', {
       method: 'POST', headers: { 'x-harness-token': second.token, 'content-type': 'application/json' }, body: '{}',
     });
     assert.equal(response.status, 409);
+    // A persisted observation cannot stop the child or declare success while it still runs.
+    fs.appendFileSync(original.tool.bgShell.outputFile, 'after restart\n');
+    fs.writeFileSync(original.tool.bgShell.statusFile, 'status: completed\nexit_code: 0\n');
+    const observed = await waitFor(async () => {
+      const sh = (await card()).tool.bgShell;
+      return sh.tail.includes('after restart') && sh;
+    }, { timeout: 10000, what: 'first observation after restart' });
+    process.kill(original.tool.bgShell.pid, 0);
+    assert.equal(observed.state, 'running');
+    assert.equal(observed.verifiedAt, null);
+    assert.equal(observed.canStop, false);
+    assert.match(observed.stopReason, /только наблюдение/);
+    fs.writeFileSync(original.tool.bgShell.statusFile, 'status: running\n');
     await waitFor(async () => (await card()).tool.bgShell.state === 'completed' &&
       (await (await fetch(second.url + '/api/state', { headers: { 'x-harness-token': second.token } })).json())
         .sessions.find(s => s.id === sid)?.status === 'idle', { timeout: 20000 });

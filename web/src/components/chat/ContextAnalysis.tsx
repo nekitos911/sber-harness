@@ -14,6 +14,8 @@ interface Report {
   nominalPrecision?: 'exact' | 'approximate' | null; policyPrecision?: 'exact' | 'approximate' | null
   scope: 'estimate' | 'unknown' | 'active'; precision: 'exact' | 'approximate' | null
   used: number | null; usageAt?: number | null; estimatedUsed: number | null; free?: number | null; estimatedFree?: number | null
+  cachedPrefix?: number | null
+  gauge?: { rounded?: boolean }; freeApproximate?: boolean; cachedPrefixApproximate?: boolean
   effective: number | null; nominal: number | null; reserve: number | null
   thresholds?: { warn?: number | null; auto?: number | null; hard?: number | null } | null
   displays?: Partial<Record<'nominal' | 'effective' | 'reserve' | 'warn' | 'auto' | 'hard', string>>
@@ -22,6 +24,8 @@ interface Report {
 
 const savedReportTimeoutMs = 3000
 const num = new Intl.NumberFormat('ru-RU')
+const metric = (value: number, original?: string | null, estimated = false) =>
+  (estimated || /[kmкм]$/iu.test(original ?? '') ? '≈' : '') + num.format(value)
 const sorted = (rows: ContextRow[]) => [...rows].sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
 
 const colors = ['#9d90be', '#739bbb', '#c39d64', '#76aa97', '#bb8d9f', '#91a5a9']
@@ -59,7 +63,7 @@ function Category({ row, total, searching, color, approximate }: { color?: strin
   const header = <>
     {color && <span className="ctx-key" style={{ backgroundColor: color }} aria-hidden />}
     <span className="ctx-category-name" title={row.label}>{labelOf(row.label)}</span>
-    <span className="num">{approximate && '≈ '}{row.display ?? num.format(row.tokens)}</span>
+    <span className="num">{metric(row.tokens, row.display, approximate)}</span>
     {total != null && total > 0 && <span className="ctx-share num">{usagePercent(100 * row.tokens / total)}</span>}
   </>
   if (!hasChildren) return <li className="ctx-category"><div>{header}</div></li>
@@ -163,7 +167,7 @@ export function ContextAnalysis({ sessionId, model, running, profileRunning, blo
   const total = stale ? null : estimate ? report.effective ?? report.nominal : limit ?? report?.nominal ?? null
   const denominator = estimate && report.effective ? 'Эффективное окно' : estimate || !limit ? 'Полное окно' : basis
   const source = report?.source === 'cli-helper' ? 'Оценка CLI в отдельной сессии' :
-    report?.source === 'cli-session' ? estimate ? 'Оценка CLI при запуске' : 'Снимок чата' : 'Каталог модели'
+    report?.source === 'cli-session' ? estimate ? 'Оценка CLI' : 'Снимок чата' : 'Каталог модели'
   const filter = local ? '' : query.trim().toLocaleLowerCase()
   const filtered = filter ? filterRows(rows, filter) : rows
   const free = estimate ? report.estimatedFree : report?.free
@@ -184,7 +188,7 @@ export function ContextAnalysis({ sessionId, model, running, profileRunning, blo
       <LocalContext sessionId={sessionId} compressedThrough={compressedThrough} />
     </details>}
     {(!local || supportsRefresh && !error) && <div className="ctx-analysis-head">
-      <strong>{local || estimate ? 'Начальный контекст CLI' : 'Расход по категориям'}</strong>
+      <strong>{local || report?.source === 'cli-helper' ? 'Начальный контекст CLI' : 'Состав контекста'}</strong>
       {!local && <button className="icon-btn icon-btn-sm" type="button" aria-label="Поиск по категориям"
         aria-expanded={search} onClick={() => { setSearch(!search); setQuery('') }}>{search ? <X /> : <Search />}</button>}
       {supportsRefresh && !error && <Button size="sm" icon={<RefreshCw />} busy={busy} disabled={!canRefresh}
@@ -202,12 +206,13 @@ export function ContextAnalysis({ sessionId, model, running, profileRunning, blo
       <summary>Пороги и резерв</summary>
       {!!rows.length && !!total && <p className="muted">{denominator} · одна ячейка ≈ 1% ({num.format(Math.round(total / 100))} токенов)</p>}
       <dl className="ctx-rows">{([
-      [estimate ? 'Занято по оценке CLI' : 'Занято', amount, null],
+      [estimate ? 'Занято по оценке CLI' : 'Занято', amount, null, estimate || report.gauge?.rounded],
+      ['Из них в кэше', report.cachedPrefix != null && amount != null && report.cachedPrefix <= amount ? report.cachedPrefix : null, null, report.cachedPrefixApproximate],
       ['Эффективное окно', report?.effective, report?.displays?.effective],
-      ['Резерв', report?.reserve, report?.displays?.reserve], [estimate ? 'Свободно по оценке CLI' : 'Свободно', free, null],
-      ['Без разбивки', report?.unaccounted, null],
-    ] as const).map(([label, amount, display]) => amount != null && <div key={label} className="ctx-stat"><dt>{label}</dt><dd className="num">{display ?? num.format(amount)}</dd></div>)}</dl>
-      <dl className="ctx-rows">{limits.map(([label, n], index) => n != null && <div className="ctx-stat" key={label}><dt>{label}</dt><dd className="num">{report?.displays?.[(['warn','auto','hard'] as const)[index]] ?? num.format(n)}</dd></div>)}</dl>
+      ['Резерв', report?.reserve, report?.displays?.reserve], ['Свободно по данным CLI', free, null, report.freeApproximate],
+      ['Без разбивки', report?.unaccounted, null, true],
+    ] as const).map(([label, value, display, rounded]) => value != null && <div key={label} className="ctx-stat"><dt>{label}</dt><dd className="num">{metric(value, display, rounded)}</dd></div>)}</dl>
+      <dl className="ctx-rows">{limits.map(([label, n], index) => n != null && <div className="ctx-stat" key={label}><dt>{label}</dt><dd className="num">{metric(n, report.displays?.[(['warn','auto','hard'] as const)[index]])}</dd></div>)}</dl>
     </details>}
   </section>
 }

@@ -11,9 +11,9 @@ import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, v
 import { CSS } from '@dnd-kit/utilities'
 import { Columns3, GripVertical, ListFilter, RefreshCw, Search } from 'lucide-react'
 import { api, errorText } from '../api'
-import { openScreen, openTask, setState, toast, upsert, useFeature, useStore } from '../store'
+import { getState, openScreen, openTask, setState, toast, upsert, useFeature, useStore } from '../store'
 import { COLUMNS, statusLabel } from '../lib/format'
-import { boardScope, byOrder, inBoardScope, type BoardScope } from '../lib/tasks'
+import { boardScope, byOrder, expectedBinding, inBoardScope, settleTask, type BoardScope } from '../lib/tasks'
 import type { Task, TaskStatus } from '../types'
 import { TaskCard, type BoardCtx } from '../components/board/TaskCard'
 import { batchOwners } from '../lib/taskBatch'
@@ -83,7 +83,7 @@ export function BoardView() {
   const setRepo = (value: string) => { setRepoState(value); saveDraft('board:repo', value || null) }
   const [showHidden, setShowHiddenState] = useState(() => !!loadDraft<boolean>('board:showHidden'))
   const setShowHidden = (value: boolean) => { setShowHiddenState(value); saveDraft('board:showHidden', value || null) }
-  const [drag, setDrag] = useState<{ id: string; cols: Cols; from: TaskStatus } | null>(null)
+  const [drag, setDrag] = useState<{ task: Task; cols: Cols } | null>(null)
   const batchOn = useStore(s => s.features.includes('handoff-task-ids'))
   const [batchOpen, setBatchOpen] = useState(false)
   const [trackerTarget, setTrackerTarget] = useState<string | null>(null)
@@ -125,13 +125,12 @@ export function BoardView() {
     for (const id of ids) {
       const t = byId.get(id)
       const p = next[id]
-      const note = notifications.find((n) => n.taskId === id && n.at >= p.at && (n.kind === 'error' || n.kind === 'failed' || n.kind === 'info'))
-      if (t && t.externalStatus !== p.from && !p.text.endsWith('✓')) { next[id] = { ...p, text: `трекер: ${t.externalStatus} ✓` }; changed = true }
-      else if (note && !p.text.endsWith('✓')) { toast(note.text, 'error'); delete next[id]; changed = true }
-      else if (Date.now() - p.at > 20_000) { delete next[id]; changed = true }
+      const note = notifications.find((n) => n.taskId === id && n.at >= p.at && (n.kind === 'error' || n.kind === 'failed'))
+      if (note) toast(note.text, 'error')
+      if (note || !t || t.externalStatus !== p.from || Date.now() - p.at > 20_000) { delete next[id]; changed = true }
     }
     if (changed) setTrackerSync(next)
-    const t = window.setTimeout(() => setTrackerSync((m) => Object.fromEntries(Object.entries(m).filter(([, v]) => !v.text.endsWith('✓') && Date.now() - v.at < 20_000))), 4000)
+    const t = window.setTimeout(() => setTrackerSync((m) => Object.fromEntries(Object.entries(m).filter(([, v]) => Date.now() - v.at < 20_000))), 4000)
     return () => window.clearTimeout(t)
   }, [byId, notifications, trackerSync])
   const ctx = useMemo<BoardCtx>(() => {
@@ -187,7 +186,8 @@ export function BoardView() {
 
   const onDragStart = ({ active }: DragStartEvent) => {
     const id = String(active.id)
-    setDrag({ id, cols, from: byId.get(id)!.status })
+    const task = byId.get(id)
+    if (task) setDrag({ task, cols })
   }
 
   const onDragOver = ({ active, over }: DragOverEvent) => {
@@ -224,27 +224,28 @@ export function BoardView() {
     }
     const at = list.indexOf(id)
     const beforeId = list[at + 1] ?? null
-    if (col === d.from && cols[col][cols[col].indexOf(id) + 1] === (beforeId ?? undefined)) return
-    void move(id, col, beforeId, list[at - 1] ?? null)
+    if (col === d.task.status && cols[col][cols[col].indexOf(id) + 1] === (beforeId ?? undefined)) return
+    void move(d.task, col, beforeId, list[at - 1] ?? null)
   }
 
   /** Optimistic move; the server's answer (or the WS echo) settles the final order. */
-  const move = (id: string, status: TaskStatus, beforeId: string | null, afterId: string | null) => runAction(`move-task:${id}`, 'Перемещаем задачу', async () => {
-    const original = byId.get(id)
-    if (!original) return
+  const move = (original: Task, status: TaskStatus, beforeId: string | null, afterId: string | null) => runAction(`move-task:${original.id}`, 'Перемещаем задачу', async () => {
+    const { id } = original
     const prev = afterId ? byId.get(afterId)?.order : undefined
     const next = beforeId ? byId.get(beforeId)?.order : undefined
     const order = prev !== undefined && next !== undefined ? (prev + next) / 2 : prev !== undefined ? prev + 1 : next !== undefined ? next - 1 : 0
-    setState((s) => ({ tasks: upsert(s.tasks, { ...original, status, order }) }))
+    const pending = { ...original, status, order }
+    const at = Date.now()
+    setState((s) => ({ tasks: settleTask(s.tasks, original, pending) }))
     try {
-      const saved = await api<Task>('POST', `/tasks/${encodeURIComponent(id)}/move`, { status, beforeId })
-      setState((s) => ({ tasks: upsert(s.tasks, saved) }))
+      const saved = await api<Task>('POST', `/tasks/${encodeURIComponent(id)}/move`, { status, beforeId, ...expectedBinding(original) })
+      setState((s) => ({ tasks: settleTask(s.tasks, pending, saved) }))
       // The harness moves the tracker on its own; show it on the card until the tracker status changes or a warning comes.
-      if (board?.moveSyncsTracker && original.externalId && status !== original.status) {
-        setTrackerSync((m) => ({ ...m, [id]: { text: 'трекер: перевод…', from: original.externalStatus, at: Date.now() } }))
+      if (syncEnabled && board?.moveSyncsTracker && original.externalId && status !== original.status) {
+        setTrackerSync((m) => ({ ...m, [id]: { text: 'трекер: перевод…', from: original.externalStatus, at } }))
       }
     } catch (e) {
-      setState((s) => ({ tasks: s.tasks.map((t) => t.id === id && t.status === status && t.order === order ? { ...t, status: original.status, order: original.order } : t) }))
+      setState((s) => ({ tasks: settleTask(s.tasks, pending, original) }))
       throw e
     }
   })
@@ -268,7 +269,7 @@ export function BoardView() {
     onDragCancel: ({ active }) => `Перемещение задачи ${active.id} отменено.`,
   }
 
-  const dragged = drag ? byId.get(drag.id) : undefined
+  const dragged = drag?.task
 
   if (!loaded) return <div className="board-view"><div className="board-loading"><Skeleton rows={8} label="Загрузка задач…" /></div></div>
 
@@ -429,9 +430,16 @@ function ImportPopover({ anchor, open, onClose, onImported }: { anchor: RefObjec
     setBusy(true)
     setError(null)
     try {
+      const before = getState().tasks
       const t = await api<Task>('POST', '/tasks/import', { ref: ref.trim() })
-      setState((s) => ({ tasks: upsert(s.tasks, t) }))
-      toast(`Добавлена ${t.externalId ?? t.id}: ${t.title}`, 'ok')
+      const previous = before.find(row => row.id === t.id)
+      const current = getState().tasks.find(row => row.id === t.id)
+      if (current !== previous && (!current || current.externalId !== t.externalId || current.source !== t.source)) {
+        setError('Привязка задачи изменилась. Проверьте карточку на доске.')
+        return
+      }
+      if (current === previous) setState((s) => ({ tasks: upsert(s.tasks, t) }))
+      if ((current ?? t).hidden) toast(`${t.externalId ?? t.id} скрыта с доски`, 'info')
       setRef('')
       onClose()
       onImported(t.id)
@@ -499,7 +507,7 @@ const SortableCard = memo(function SortableCard({ task, ctx }: { task: Task; ctx
       onPointerDown={e => {
         if (e.pointerType !== 'touch') listeners?.onPointerDown?.(e)
       }}
-      aria-label={`${task.id}: ${task.title}`}
+      aria-label={`${task.externalId || task.id}: ${task.title}`}
       onClick={() => ctx.onOpen(task.id)}
     >
       <TaskCard task={task} ctx={ctx} handle={

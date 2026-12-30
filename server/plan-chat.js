@@ -178,7 +178,8 @@ export function createPlanChat({ store, sessions, scheduler, native, nativeWork,
     const prior = sessions.readDelivery(worker.id, clientMessageId);
     const eventId = mailId('user-clarification', worker.id, clientMessageId, meta.attemptId);
     if (prior) {
-      sessions.recordUserRequest(worker.id, { ...args, replayOnly: true });
+      const replay = sessions.recordUserRequest(worker.id, { ...args, replayOnly: true });
+      if (replay.receipt.state === 'cancelled') return replay;
       const plan = db.orchestrationPlans[meta.planId];
       const event = intent === 'clarification' && plan?.clarifications?.[eventId];
       if (event) forwardPlanClarification(plan, event);

@@ -92,7 +92,7 @@ test('no move through system, agent, recovery, command or reserved input', t => 
   const { s, move, request } = setup(t, [item('a'), barrier, item('b')]);
   for (const patch of [{ from: 'harness' }, { from: 'worker' }, { cut: true }, { answerTo: 'q' },
     { steer: { checkpoint: true } }, { interruptTurn: 7 }, { recoveryReadOnly: true },
-    { recorded: true }, { text: ' /compress' }, { planUserInput: 'info' }]) {
+    { recorded: true }, { text: ' /compress' }, { planUserInput: 'info' }, { verificationRetry: 'attempt' }]) {
     s.queue[1] = item('fixed', patch);
     for (const id of ['a', 'fixed']) assert.throws(() => move(request(id, 'b')), { status: 409 });
     assert.deepEqual(ids(s), ['a', 'fixed', 'b']);

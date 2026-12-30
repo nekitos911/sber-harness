@@ -14,6 +14,8 @@ description: >-
 
 ## Продолжение работы в том же чате
 
+- До `submit_plan` посмотри `isGit` в `workspace_list`. При `access="read"` исследователь работает без shell. В обычной папке без Git это относится ко всем шагам чтения. В Git только `reviewer`, `auditor` и `tester` могут получить команды для проверки снимка. Явное `read_only:true` исключает их. Для чтения, поиска и сверки файлов используй `workspace_ops` и `file_sha256`. Не выдавай запись ради shell.
+- В `plan_status` учитывай `shellAvailable:false` и `retryHint`. Отсутствие поля не подтверждает доступ. При отказе из-за роли измени способ через `revise_plan`, сохрани границы и критерии. Если нужна именно команда, проверь, кто уже вправе выполнить её в нужной копии. При отсутствии такого доступа укажи непроверенный пункт.
 - Для вопроса активному коллеге по плану вызови `send_message` с его ID в `to`, текстом в `body` и `expect_reply: true`. Заверши независимые действия. Если ждёшь ответ, закончи ход без отчёта. Harness оставит назначение открытым до пяти минут. Получив вопрос, ответь прямо автору через `send_message` с `to` из `senderSessionId` и `reply_to` из `requestId`. Затем сдай свой отчёт. При `input_pending` учти сообщение в ответе инструмента или один раз вызови `check_in`. Если сообщение осталось в очереди, закончи ход и прочитай его в следующем.
 
 - План из документа или навыка описывает шаги работы. Сопоставь их с текущими назначениями и результатами. Не создавай второй план, исполнителей или рабочие деревья для тех же шагов. Для длинной задачи сохраняй краткую запись о принятых решениях, проверенных файлах и следующем незавершённом шаге.
@@ -101,9 +103,9 @@ printf '%s' '{"question":"Какую ветку проверить?","blocking":
 
 Follow the stage and next action returned by Harness. Retain the user's wording through scoped source references. For each requirement, register the expected observation with `workflow_expect` before using the tool and reference the actual tool message in the verification report. After a substantive failure, the responsible writer receives the finding. Repeat that check on the corrected snapshot. An appointed verifier submits `workflow_verify_report`; the coordinator checks the combined result and open findings before final acceptance.
 
-If another session assigned you a part, you are a **worker**: follow "If you are a worker". To ask your
-coordinator, call `ask`: the call waits for the answer and returns it. If it returns without one, end your turn; the
-harness wakes you with the answer.
+If another session assigned you a part, you are a **worker**. For coordination within the agreed scope use
+`ask(answer_authority:"coordination")`. A receipt without an answer leaves the question open. Finish independent
+work and end the turn without repeating the request.
 
 In Harness mode, delegate through `mcp__harness__agent` or `worker_start`. If the MCP connection is down,
 report the connection problem and keep the existing worker IDs. After reconnect, check `worker_list`,
@@ -142,7 +144,7 @@ worker_start(task_id | spec, worktree?: "current" | "new-child" | "new-top-level
 - Hand independent nodes to the plan scheduler. Continue your own available work. If only dependencies remain, wait for their results.
 - В плане сверяйте `inspect_context.team.revision`. Вызов `worktree_peers()` показывает работающих соседей в физическом дереве. Область `scope="team"` показывает участников плана из разных деревьев и репозиториев. В `scope="related"` входят координатор, прямые зависимости и потребители, участники общей интеграции и адресаты общих решений. Продолжайте с `offset=nextOffset`, пока нужны следующие участники.
 - Для наблюдения одного дерева передайте `scope="team", session_id`. Поле `planned` содержит назначенные пути, `granted` — действующую физическую резервацию. В `git.changes` находятся записи статуса Git, в `git.committed` — пути между подтверждённой базой и HEAD, в `accepted` — сохранённые снимки принятой попытки. У каждого списка есть предел выдачи. Сверяйте `total`, `observedAt` и ревизию. Значение `null` означает отсутствие подтверждённых сведений. Совпадающий путь в разных деревьях сам по себе допускает параллельную работу.
-- Для просмотра прав будущего исполнителя вызовите `inspect_context(include_facilities=true, workspace_id=…, role="worker", read_only=false, mcp_query=…)`. При необходимости добавьте точное имя установленного `profile`. Для исследования или ревью выберите `role="researcher"` или `role="reviewer"` и `read_only=true`. Предпросмотр возвращает расчёт разрешений, подключение подтверждает только наблюдение в фактическом чате.
+- Для предпросмотра MCP узла плана вызови `inspect_context(include_facilities=true, workspace_id=…, role="worker", read_only=true, mcp_query=…)`. В этом запросе `read_only=true` соответствует `access="read"`, а `false` соответствует записи. Добавь точный `profile`, если он задан. Для отдельного исследователя или ревьюера есть роли `researcher` и `reviewer`. Фактическое подключение проверь в чате исполнителя.
 - Пользуйтесь discovery для любых корпоративных источников. В `facilities.mcp` проверяйте `direct` и `permissionReason`, отдельно `connectionState` и `connectionReason`; разрешённые вызовы через Harness перечислены в `scopedOperations`. Для READ передайте зарегистрированный ID и связанный адрес в workflow_read_source; VALIDATE использует `mode="verify"`, фиксированные аргументы оператора и проверку булева `passed`. При отказе изучите `alternatives` и `next`; имя MCP-инструмента само по себе не подтверждает возможность проверки. Если запрос заблокирован, сохраните `factId` и причину. Вернитесь к нему после изменения факта с `known_fact`; `unchanged` означает, что повторять диагностику или читать личные конфиги не требуется.
 - Найдите читателя через `inspect_context(mcp_query=...)` в `facilities.peerReads`. Запросите чтение у действующего участника через `send_message(to=sessionId, subtype="read_request", body, plan_revision)`. Получатель использует разрешённое ему средство чтения и возвращает вывод через `dependency_result`. Передавайте краткий факт и ссылку на его источник. Для повторной отправки используйте тот же `client_op_id`. Служебное сообщение сохраняет исходные права участников.
 - Изменение контракта предложите координатору через `send_message(to="parent", subtype="contract_proposal", plan_revision, issue_kind, evidence, producer_ids, consumer_ids, body)`. Допустимы `functional`, `api`, `semantic`. Укажите точные ID узлов и наблюдаемый факт. Подтверждение вызывает координатор через `send_message(to="affected", subtype="contract_confirmation", proposal_id, plan_revision, body)`. Актуальное решение доступно по `inspect_context.team.contracts`. Активные адресаты получают квитанции. Повтор того же факта в ревизии возвращает прежнюю квитанцию. Противоречащие друг другу пользовательские требования по-прежнему требуют адресного `ask`.
@@ -193,8 +195,9 @@ worktrees. **Several repositories:** one subtask per repo (`task_create(parent_i
 ## If you are a worker (or a helper started with `agent`)
 
 - Выполняй своё задание. При полном доступе сохраняй дополнительные результаты рядом с основным отчётом или по указанному пользователем пути. Отдельно запрашивать папку не нужно. Сверяй фактический путь после записи.
-- Check the task, repository and accepted decisions before asking. Use `ask(question, options?)` to send a
-  blocking question to the coordinator. Include the missing decision, viable options and your recommendation.
+- Check the task, repository and accepted decisions before asking. For work allocation use
+  `ask(question, answer_authority:"coordination")`. For missing requirements or consent use `answer_authority:"user"`.
+  Include the missing decision, viable options and your recommendation.
   Continue the affected work only after an addressed reply. If the question expires or is cancelled, report the
   blocker. If the call ends and the question is still open, end the turn so the reply can arrive in the chat.
 - Need input while independent work can continue? Use `ask({ question, options, blocking: false })`. It returns
@@ -230,7 +233,8 @@ worktrees. **Several repositories:** one subtask per repo (`task_create(parent_i
 | `whoami`, `workspace_list` | your session/role/task/cwd; registered repositories |
 | `task_list` / `task_get` / `task_create` / `task_update` / `task_port` | the board, DAG, subtasks, ports |
 
-Managed questions require user confirmation by default. Keep approvals and unresolved requirements with the user.
+Keep approvals and unresolved requirements with the user. Resolve known coordination questions directly with
+`answer_question` using the matching `reply` from `question_list`. A pending receipt never grants approval.
 For a bounded technical question, the asking worker calls `ask` with `answer_authority: "technical"`, a `fact_key`,
 and `source_nodes` from independent read nodes in its plan. Each source reports one literal `key: value` line in its
 accepted `worker_done` summary. Inspect these results through `worker_inspect`. Only consistent evidence can authorize

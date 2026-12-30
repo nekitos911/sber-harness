@@ -62,17 +62,16 @@ export function settleTokenUsage(db, session, event, activity, now = Date.now())
     addTokenUsage(meter, event, now);
   }
   if (activity && Object.keys(activity).length) {
-    const day = localDay(new Date(now));
     meter.tokenActivity = mergeActivity(meter.tokenActivity, activity);
-    const days = meter.tokenDays ??= {};
-    const entry = days[day] ?? { input: 0, output: 0 };
+    const [days, day] = dailyBucket(meter, now);
+    const entry = days[day];
     days[day] = { ...entry, activity: mergeActivity(entry.activity, activity) };
   }
 }
 
-function legacyMonth(row, start) {
+function legacyMonth(row, start, today) {
   if (!row || row.month) return row?.month;
-  const known = row.week?.start >= start ? row.week : row.day?.start >= start ? row.day : null;
+  const known = [row.week, row.day].find(part => part?.start >= start && part.start <= today);
   return known ? { ...known, start, partial: true } : undefined;
 }
 
@@ -85,7 +84,7 @@ export function retainDeletedUsage(db, session, now = Date.now()) {
     session = { ...session.tokenMeter, workspaceId: session.workspaceId, lastActivityAt: session.lastActivityAt,
       createdAt: Math.max(since, session.createdAt || 0) };
   }
-  if (!(tokens(session.tokensIn) || tokens(session.tokensOut) || session.tokenActivity)) return;
+  if (!(tokens(session.tokensIn) || tokens(session.tokensOut) || session.tokenActivity || session.tokenUsagePartial)) return;
   const workspaceId = session.workspaceId || null;
   const rows = db.deletedTokenUsage ??= [];
   const index = rows.findIndex(row => row.workspaceId === workspaceId);
@@ -121,7 +120,7 @@ export function retainDeletedUsage(db, session, now = Date.now()) {
     return result;
   }
   const row = { workspaceId, all: accumulate(old?.all), day: accumulate(old?.day, today), week: accumulate(old?.week, monday),
-    month: accumulate(legacyMonth(old, localDay(month)), month) };
+    month: accumulate(legacyMonth(old, localDay(month), localDay(today)), month) };
   if (index < 0) rows.push(row);
   else rows[index] = row;
   return row;
@@ -138,7 +137,7 @@ export function tokenSnapshot(db, now = Date.now()) {
   for (const period of ['day', 'week', 'month', 'all']) {
     const total = result[period] = { input: 0, output: 0 };
     for (const row of copy.deletedTokenUsage) {
-      const entry = period === 'month' ? legacyMonth(row, keys.month) : row[period];
+      const entry = period === 'month' ? legacyMonth(row, keys.month, keys.day) : row[period];
       if (!entry || entry.start !== keys[period]) continue;
       total.input += entry.input;
       total.output += entry.output;
@@ -178,10 +177,15 @@ export function turnTokenUsage() {
     if (!confirmed) return observed();
     // Both totals must match before step receipts can supply missing cache
     // coverage. Unscoped fallback telemetry cannot establish that coverage.
-    if (confirmed.cacheRead === undefined && steps.length &&
-        steps.reduce((sum, step) => sum + step.tokensIn, 0) === confirmed.tokensIn &&
-        steps.reduce((sum, step) => sum + step.tokensOut, 0) === confirmed.tokensOut) return steps;
-    return [confirmed];
+    if (!steps.length || steps.reduce((sum, step) => sum + step.tokensIn, 0) !== confirmed.tokensIn ||
+        steps.reduce((sum, step) => sum + step.tokensOut, 0) !== confirmed.tokensOut) return [confirmed];
+    if (confirmed.cacheRead === undefined || steps.every(step => step.cacheRead !== undefined) &&
+        steps.reduce((sum, step) => sum + step.cacheRead, 0) === confirmed.cacheRead) return steps;
+    // The total confirms the input/output split. If the cache totals disagree,
+    // keep the final cache once for the prompt, never guess its share per day.
+    const day = localDay(new Date(confirmed.at));
+    if (steps.every(step => localDay(new Date(step.at)) === day)) return [confirmed];
+    return [{ ...confirmed, parts: steps.map(({ tokensIn, tokensOut, at }) => ({ tokensIn, tokensOut, at })) }];
   };
   return {
     // Compression and the continuation have separate session/prompt totals.
@@ -192,7 +196,7 @@ export function turnTokenUsage() {
       fallback = undefined;
       boundary = false;
       completed = { tokensIn: 0, tokensOut: 0 };
-      for (const step of previous) record(completed, step.tokensIn, step.tokensOut, step.at, false, step.cacheRead);
+      for (const step of previous) recordStep(completed, step);
     },
     get reported() { return steps.length > 0; },
     // Non-message telemetry is only a fallback for providers without step receipts.
@@ -250,14 +254,18 @@ export function turnTokenUsage() {
 // steps that finished before midnight in a still-running turn.
 export function addTokenUsage(session, event, now = Date.now()) {
   if (event.tokenSteps?.length) {
-    for (const step of event.tokenSteps) record(session, tokens(step.tokensIn), tokens(step.tokensOut), step.at, false, step.cacheRead);
+    for (const step of event.tokenSteps) recordStep(session, step);
     if (event.partialUsage) record(session, 0, 0, now, true);
     return;
   }
   record(session, tokens(event.tokensIn), tokens(event.tokensOut), now, event.partialUsage, event.cacheRead);
 }
 
-function record(session, input, output, now, partial, cacheRead) {
+function recordStep(session, step) {
+  record(session, tokens(step.tokensIn), tokens(step.tokensOut), step.at, false, step.cacheRead, step.parts);
+}
+
+function record(session, input, output, now, partial, cacheRead, parts) {
   if (!input && !output && !partial) return;
   session.tokensIn += input;
   session.tokensOut += output;
@@ -265,7 +273,14 @@ function record(session, input, output, now, partial, cacheRead) {
     session.tokensCacheInput = (session.tokensCacheInput ?? 0) + input;
     session.tokensCacheRead = (session.tokensCacheRead ?? 0) + cacheRead;
   }
-  session.tokenTrackingSince ??= now;
+  session.tokenTrackingSince ??= parts?.[0]?.at ?? now;
+  if (partial) session.tokenUsagePartial = true;
+  if (parts) {
+    for (const part of parts) recordDay(session, part.tokensIn, part.tokensOut, part.at, false);
+  } else recordDay(session, input, output, now, partial, cacheRead);
+}
+
+function dailyBucket(session, now) {
   const date = new Date(now);
   const day = localDay(date);
   const days = session.tokenDays ??= {};
@@ -275,8 +290,12 @@ function record(session, input, output, now, partial, cacheRead) {
     for (const key of Object.keys(days)) if (key < oldest) delete days[key];
     days[day] = { input: 0, output: 0 };
   }
+  return [days, day];
+}
+
+function recordDay(session, input, output, now, partial, cacheRead) {
+  const [days, day] = dailyBucket(session, now);
   const prev = days[day];
   days[day] = { ...prev, input: prev.input + input, output: prev.output + output,
     ...cacheFields(prev, input, cacheRead), ...(partial && { partial: true }) };
-  if (partial) session.tokenUsagePartial = true;
 }

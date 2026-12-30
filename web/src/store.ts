@@ -1,5 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { loadDraft } from './lib/draft.ts'
+import { loadDraft, saveDraft } from './lib/draft.ts'
+import type { DraftFile } from './components/chat/composerHistory.ts'
+import type { MessageReply } from './types'
+import { pasteIds, restorePasteIds, type PasteIds } from './lib/composerPastes.ts'
+import { sameReply } from './lib/composerDraft.ts'
 import { isClipboardDirectory } from './lib/attachments.ts'
 import { canKeepWorker, protectWorker, showFinishedSubagents } from './lib/finishedSubagents.ts'
 import type { PrItem, PrKey, PrListState } from './lib/prsMine'
@@ -65,6 +69,10 @@ export interface Job { id: string; label: string; step: string | null; started: 
 export interface GitInfo { status: GitStatus | null; error: string | null; files: DiffFile[] | null; accessBlocked?: boolean; scanId?: string }
 
 type Theme = 'dark' | 'light'
+type DraftContents = {
+  reply: MessageReply | null; files: DraftFile[]; pasteIds: PasteIds
+  sourceText?: string; detached?: boolean
+}
 
 interface Prefs {
   view: View
@@ -79,6 +87,7 @@ interface Prefs {
   queueFollowups: boolean
   theme: Theme | null // null follows the operating system
   drafts: Record<string, string> // unsent composer text per chat session
+  draftContents: Record<string, DraftContents>
 }
 
 const settingsCategories = ['Рабочее место', 'Ресурсы', 'Агенты', 'Субагенты', 'MCP', 'Проекты', 'Задачи и Git', 'pr-connection', 'tasks-connection', 'Безопасность', 'Диагностика'] as const
@@ -188,10 +197,12 @@ export { wtKey, containingWorktree } from './lib/workContext.ts'
 export const tabDomId = (cwd: string, key: string) => encodeURIComponent(JSON.stringify([wtKey(cwd), key]))
 
 const PREFS_KEY = 'harness.ui.v2'
+const DRAFT_RETRY_KEY = 'harness.ui.unsaved-drafts'
 const TAB_NAV_KEY = 'harness.ui.navigation'
 const HISTORY_KEY = 'harness.navigation.v1'
 const defaultPrefs: Prefs = {
   queueFollowups: false,
+  draftContents: {},
   view: { kind: 'screen', screen: 'home' }, wt: {}, sidebar: true, sidebarWidth: 288, panelWidth: 300, panel: true, sharedPanel: null, panelTabs: {}, theme: null, motion: 'auto', drafts: {},
 }
 
@@ -245,12 +256,104 @@ function saveTabNavigation({ view, wt, settingsCategory, settingsModelAgent }: T
   try { sessionStorage.setItem(TAB_NAV_KEY, JSON.stringify({ view, wt, settingsCategory, settingsModelAgent })) } catch { /* storage unavailable */ }
 }
 
+type SharedPrefs = Partial<Prefs>
+type DraftEdit = { before: string | null; beforeContents?: DraftContents; text: string | null; contents?: DraftContents }
+const pendingDrafts = new Map<string, DraftEdit>()
+const legacyDrafts = new Map<string, DraftContents>()
+
+function legacyContents(id: string): DraftContents {
+  return { reply: loadDraft('reply:' + id), files: loadDraft('chat-attachments:' + id) ?? [], pasteIds: {} }
+}
+
+// Версия 0.1.114 меняет drafts и оставляет незнакомый ей draftContents.
+// Нельзя выбирать между двумя списками файлов только по номерам в тексте.
+function sameFiles(a: DraftFile[], b: DraftFile[]) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+    a.every((file, i) => file?.path === b[i]?.path && file?.name === b[i]?.name && file?.image === b[i]?.image)
+}
+
+function matchingContents(id: string, contents: DraftContents | undefined, text: string | null) {
+  if (!contents) return
+  const legacy = legacyContents(id)
+  if ((contents.sourceText === undefined || contents.sourceText === (text ?? '')) &&
+      sameReply(contents.reply, legacy.reply) && sameFiles(contents.files, legacy.files)) return contents
+  return text ? { reply: null, files: [], pasteIds: {}, detached: true } : undefined
+}
+
+function sharedPrefs(): SharedPrefs {
+  // Ошибка чтения не означает, что весь профиль пуст и его можно перезаписать.
+  const raw = localStorage.getItem(PREFS_KEY)
+  try { return JSON.parse(raw ?? 'null') ?? {} } catch { return {} }
+}
+
+function mergeDrafts(shared: SharedPrefs, fresh = new Set<string>()) {
+  const drafts = shared.drafts ??= {}
+  for (const [id, edit] of pendingDrafts) {
+    const saved = drafts[id] ?? null
+    // Новое редактирование явно меняет этот чат. Очистка после отправки
+    // и повтор после нехватки места не должны затирать чужую версию.
+    const savedContents = matchingContents(id, shared.draftContents?.[id], saved)
+    if (fresh.has(id) && edit.text !== null) {
+      edit.before = saved
+      edit.beforeContents = savedContents
+    }
+    if (saved !== edit.before || savedContents && JSON.stringify(savedContents) !== JSON.stringify(edit.beforeContents)) {
+      pendingDrafts.delete(id)
+      continue
+    }
+    if (edit.text === null) delete drafts[id]
+    else drafts[id] = edit.text
+    if (edit.contents) (shared.draftContents ??= {})[id] = edit.contents
+    else if (shared.draftContents) delete shared.draftContents[id]
+  }
+}
+
+function commitPrefs(shared: SharedPrefs) {
+  localStorage.setItem(PREFS_KEY, JSON.stringify(shared))
+  // Старые окна читают цитату и файлы отдельно. Обновляем их только для
+  // действительно записанной версии, никогда для чужого черновика.
+  for (const [id, { contents }] of pendingDrafts) {
+    const legacy = legacyContents(id)
+    if (!sameReply(legacy.reply, contents?.reply ?? null)) saveDraft('reply:' + id, contents?.reply ?? null)
+    if (!sameFiles(legacy.files, contents?.files ?? [])) saveDraft('chat-attachments:' + id, contents?.files.length ? contents.files : null)
+  }
+  pendingDrafts.clear()
+}
+
 function readPrefs(): Prefs & Pick<State, 'settingsCategory' | 'settingsModelAgent'> {
   // A new window inherits the latest worktree. Reloads restore this window's own navigation.
-  let shared: Partial<Prefs> = {}
+  let shared: SharedPrefs = {}
   let own: Partial<TabNavigation> = {}
   let reload = false
-  try { shared = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null') ?? {} } catch { /* storage unavailable */ }
+  let readable = false
+  try { shared = sharedPrefs(); readable = true } catch { /* storage unavailable */ }
+  try {
+    const retry = JSON.parse(sessionStorage.getItem(DRAFT_RETRY_KEY) ?? 'null')
+    if (retry) {
+      for (const [id, edit] of Object.entries<DraftEdit>(retry)) {
+        if (!edit || (edit.text !== null && typeof edit.text !== 'string')) continue
+        pendingDrafts.set(id, edit)
+        if (!readable && edit.before) (shared.drafts ??= {})[id] = edit.before
+      }
+      mergeDrafts(shared)
+      if (readable) {
+        if (pendingDrafts.size) commitPrefs(shared)
+        sessionStorage.removeItem(DRAFT_RETRY_KEY)
+      }
+    }
+  } catch { /* storage unavailable */ }
+  const contents = shared.draftContents ??= {}
+  for (const [id, item] of Object.entries(contents)) {
+    if (pendingDrafts.has(id)) continue // восстановление при переполненном localStorage
+    const matched = matchingContents(id, item, shared.drafts?.[id] ?? null)
+    if (matched) contents[id] = matched
+    else delete contents[id]
+  }
+  for (const [id, text] of Object.entries(shared.drafts ?? {})) {
+    if (typeof text !== 'string') continue
+    restorePasteIds(id, text, contents[id]?.pasteIds)
+    if (!contents[id]) contents[id] = { ...legacyContents(id), pasteIds: pasteIds(id, text) }
+  }
   try {
     reload = sessionStorage.getItem('harness:tab') === '1'
     sessionStorage.setItem('harness:tab', '1')
@@ -336,15 +439,41 @@ export function batch(fn: () => void) {
 function savePrefs(prev: State) {
   const keys = Object.keys(defaultPrefs) as (keyof Prefs)[]
   if (keys.every((k) => prev[k] === state[k])) return
+  const retrying = pendingDrafts.size > 0
+  const fresh = new Set<string>()
+  if (prev.drafts !== state.drafts || prev.draftContents !== state.draftContents) {
+    const ids = new Set([...Object.keys(prev.drafts), ...Object.keys(state.drafts),
+      ...Object.keys(prev.draftContents), ...Object.keys(state.draftContents)])
+    for (const id of ids) {
+      const changed = prev.drafts[id] !== state.drafts[id]
+      if (!changed && prev.draftContents[id] === state.draftContents[id]) continue
+      const previous = pendingDrafts.get(id)
+      const text = state.drafts[id] ?? null
+      const before = previous ? previous.before : prev.drafts[id] ?? null
+      const beforeContents = previous ? previous.beforeContents : prev.draftContents[id]
+      const contents = changed && !text && prev.draftContents === state.draftContents ? undefined : state.draftContents[id]
+      pendingDrafts.set(id, { before, beforeContents, text, contents })
+      if (changed) fresh.add(id)
+    }
+  }
   try {
-    let out: Record<string, unknown> = {}
-    try { out = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null') ?? {} } catch { /* replace an unreadable snapshot */ }
+    const out = sharedPrefs()
+    mergeDrafts(out, fresh)
     const moved = prev.view !== state.view || prev.wt !== state.wt
     for (const k of keys) {
-      if (!(k in out) || prev[k] !== state[k] || (moved && (k === 'view' || k === 'wt'))) out[k] = state[k]
+      if (k === 'drafts' || k === 'draftContents') continue
+      if (!(k in out) || prev[k] !== state[k] || (moved && (k === 'view' || k === 'wt'))) Object.assign(out, { [k]: state[k] })
     }
-    localStorage.setItem(PREFS_KEY, JSON.stringify(out))
-  } catch { /* storage unavailable: prefs stay in memory */ }
+    commitPrefs(out)
+  } catch { /* ниже сохраняем изменения в этом окне */ }
+  if (retrying || pendingDrafts.size) {
+    try {
+      if (pendingDrafts.size) sessionStorage.setItem(DRAFT_RETRY_KEY, JSON.stringify(Object.fromEntries(pendingDrafts)))
+      else sessionStorage.removeItem(DRAFT_RETRY_KEY)
+    } catch { /* последнее доступное место — память окна */ }
+    if (!retrying && pendingDrafts.size) window.setTimeout?.(() =>
+      toast('Не удалось сохранить черновик в общем хранилище. Скопируйте текст перед закрытием окна.', 'error'), 0)
+  }
 }
 
 export const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l) } }
@@ -769,12 +898,43 @@ export function showPanel(tab: PanelTab) {
   setState((s) => ({ ...choosePanelTab(s, tab), ...panelState(s, true), panelOverlay: true }))
 }
 
-export function setDraft(sessionId: string, text: string) {
+export function getDraftContents(sessionId: string) {
+  if (state.draftContents[sessionId]) return state.draftContents[sessionId]
+  if (!legacyDrafts.has(sessionId)) {
+    // Вкладка могла открыться позже окна. Отдельные старые ключи нельзя
+    // забирать у появившегося за это время черновика другого окна.
+    let contents: DraftContents = { files: [], reply: null, pasteIds: {} }
+    try {
+      const disk = sharedPrefs()
+      if (!disk.drafts?.[sessionId] && !disk.draftContents?.[sessionId]) contents = legacyContents(sessionId)
+    } catch { /* Нет связи с сохранённым текстом. */ }
+    legacyDrafts.set(sessionId, contents)
+  }
+  return legacyDrafts.get(sessionId)!
+}
+
+export function setDraftReply(sessionId: string, reply: MessageReply | null) {
+  setDraft(sessionId, state.drafts[sessionId] ?? '', getDraftContents(sessionId).files, reply)
+}
+
+export function setDraft(sessionId: string, text: string, files?: DraftFile[], reply?: MessageReply | null) {
   setState((s) => {
     const drafts = { ...s.drafts }
+    const draftContents = { ...s.draftContents }
+    const current = getDraftContents(sessionId)
+    const next: DraftContents = { reply: reply === undefined ? current.reply : reply, files: files ?? current.files, pasteIds: pasteIds(sessionId, text) }
+    if (next.reply || next.files.length || Object.keys(next.pasteIds).length) next.sourceText = text
     if (text) drafts[sessionId] = text
     else delete drafts[sessionId]
-    return { drafts }
+    if (text || next.files.length || next.reply) draftContents[sessionId] = next
+    else {
+      delete draftContents[sessionId]
+      if (!s.draftContents[sessionId] && (current.reply || current.files.length)) {
+        pendingDrafts.set(sessionId, { before: null, beforeContents: current, text: null })
+      }
+      legacyDrafts.set(sessionId, next)
+    }
+    return { drafts, draftContents }
   })
 }
 

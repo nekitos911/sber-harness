@@ -3,15 +3,17 @@
 // one turn. Diagnoses «ACP session/new: нет ответа за 120 с» without the harness in between.
 //   node scripts/acp-probe.js [--cwd <dir>] [--settings <run settings.json>] [--prompt "<text>"] [--timeout <s>]
 //   --settings   the file the harness wrote for a chat (data/runs/<id>/settings.json): passed as GIGACODE_SYSTEM_SETTINGS_PATH
-//   --command    the CLI to run (default: gigacode from PATH, the bundled node + lib/cli-entry.js when it is a .cmd shim)
+//   --command    the CLI to run (default: Harness discovery, including the per-user Windows launcher)
 //   --grep <s>   instead of a run: print where <s> appears in the CLI's own lib/*.js (±400 characters), e.g. a method name
-//   --flag <f>   the ACP switch to pass (default --acp; try --experimental-acp: 26.11 treats only --acp as «managed»)
-//   --home <dir> run with QWEN_HOME=<dir> (a home of its own, as the harness did before 2026-11-25 12:46: a fresh one signs in in the browser)
+//   --flag <f>   the ACP switch to pass (default: the Harness GigaCode launcher switch)
+//   --home <dir> set both GIGACODE_HOME and QWEN_HOME (a fresh home needs its own login)
 //   --no-browser set NO_BROWSER (the CLI prints the sign-in link instead of opening it)
 //   --no-auth    do not answer session/requestCredentialsRefresh with `authenticate` (to see the hang as it is)
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gigacodeCommand, launchers, resolveGigacode } from '../server/launchers.js';
+import { endChild, spawnOptions } from '../server/runner.js';
 
 const arg = (name, dflt = null) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : dflt; };
 const cwd = path.resolve(arg('--cwd', process.cwd()));
@@ -25,30 +27,18 @@ const log = (s) => console.log(`${at()}  ${s}`);
 /** gigacode.cmd can't be spawned without a shell: run what it runs (bundled node + lib/cli-entry.js). */
 function command() {
   const explicit = arg('--command');
-  if (explicit) return /\.[cm]?js$/i.test(explicit) ? [process.execPath, [explicit]] : [explicit, []];
-  if (process.platform !== 'win32') return ['gigacode', []];
-  const dirs = (process.env.PATH || '').split(path.delimiter);
-  for (const d of dirs) {
-    const cmd = path.join(d, 'gigacode.cmd');
-    if (!fs.existsSync(cmd)) continue;
-    const root = path.dirname(d);
-    const node = path.join(root, 'runtime', 'node', 'node.exe');
-    const entry = path.join(root, 'lib', 'cli-entry.js');
-    // the shim's own identity: without it cli-entry.js refuses any launch but --acp («identities do not match»)
-    const identity = /GIGACODE_PACKAGE_IDENTITY=["']?([0-9a-f]{64})/i.exec(fs.readFileSync(cmd, 'utf8'))?.[1];
-    const shimEnv = identity ? { GIGACODE_PACKAGE_IDENTITY: identity, GIGACODE_PACKAGE_LAUNCHER: cmd } : {};
-    if (fs.existsSync(node) && fs.existsSync(entry)) return [node, ['--max-old-space-size=6144', entry], shimEnv];
-    return [cmd, []];
-  }
-  for (const d of dirs) if (fs.existsSync(path.join(d, 'gigacode.exe'))) return [path.join(d, 'gigacode.exe'), []];
-  throw new Error('gigacode не найден в PATH — укажите --command <путь>');
+  if (explicit && /\.[cm]?js$/i.test(explicit)) return [process.execPath, [explicit]];
+  const file = explicit || gigacodeCommand({}).command;
+  if (!/\.(cmd|bat)$/i.test(file)) return [file, []];
+  const resolved = resolveGigacode({ command: file, nodeArgs: ['--max-old-space-size=6144'] });
+  return [resolved.file, resolved.args, resolved.env];
 }
 
 /** Values that look like secrets (tokens, keys, long hex/base64) are cut, the shape stays. */
 const mask = (v) => JSON.stringify(v, (k, x) => (typeof x === 'string' && (/token|secret|password|authorization|key/i.test(k) || /^[A-Za-z0-9_\-.=+/]{32,}$/.test(x)) ? `<${x.length} симв.>` : x));
 
 const [cmd, pre, shimEnv = {}] = command();
-const acpFlag = arg('--flag', '--acp');
+const acpFlag = arg('--flag', launchers.gigacode.defaults.acpFlag);
 const grep = arg('--grep');
 if (grep) {
   const js = pre.find((x) => /\.[cm]?js$/.test(x));
@@ -77,11 +67,11 @@ if (grep) {
 const env = { ...process.env, ...shimEnv };
 if (process.argv.includes('--no-browser')) env.NO_BROWSER = 'true';
 const home = arg('--home');
-if (home) { fs.mkdirSync(path.resolve(home), { recursive: true }); env.QWEN_HOME = path.resolve(home); }
+if (home) { fs.mkdirSync(path.resolve(home), { recursive: true }); env.GIGACODE_HOME = env.QWEN_HOME = path.resolve(home); }
 if (settings) env.GIGACODE_SYSTEM_SETTINGS_PATH = path.resolve(settings);
 log(`запуск: ${cmd} ${[...pre, acpFlag].join(' ')}`);
 log(`cwd: ${cwd}${settings ? `; настройки запуска: ${env.GIGACODE_SYSTEM_SETTINGS_PATH}` : '; без настроек харнеса'}${home ? `; QWEN_HOME: ${env.QWEN_HOME}` : ''}${env.NO_BROWSER ? '; NO_BROWSER' : ''}`);
-const child = spawn(cmd, [...pre, acpFlag], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+const child = spawn(cmd, [...pre, acpFlag], spawnOptions({ cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }, { group: true }));
 
 let buf = '';
 let seq = 0;
@@ -122,7 +112,7 @@ child.stdout.on('data', (chunk) => {
 });
 child.stderr.setEncoding('utf8');
 child.stderr.on('data', (s) => s.split(/\r?\n/).filter((l) => l.trim()).forEach((l) => log(`stderr: ${l.slice(0, 300)}`)));
-child.on('exit', (code, signal) => { log(`процесс завершился: code=${code} signal=${signal}`); process.exit(code ?? 1); });
+child.on('exit', (code, signal) => { log(`процесс завершился: code=${code} signal=${signal}`); process.exit(process.exitCode ?? code ?? 1); });
 
 function request(method, params) {
   const id = ++seq;
@@ -154,7 +144,6 @@ try {
   log(`СБОЙ: ${e.message}`);
   process.exitCode = 1;
 } finally {
-  child.kill();
-  setTimeout(() => process.exit(process.exitCode ?? 0), 500).unref();
+  endChild(child);
 }
 

@@ -112,6 +112,70 @@ test('обычный и подробный живые отчёты GLM 26.11.141
   assert.equal(detail.items[3].children.at(-1).tokens, 0);
 });
 
+// Совпадающие проекции строк ACP /context и /context -d после ответа CodeAgent.
+const contextAcp = fs.readFileSync(new URL('./fixtures/gigacode-context-acp-26.11.141.live.txt', import.meta.url), 'utf8');
+
+test('GigaCode 26.11.141 отделяет округлённый номинал от точного эффективного окна с резервом', () => {
+  const report = parseContextUsage(contextAcp);
+  assert.equal(report.model, 'GigaCode');
+  assert.deepEqual([report.nominal, report.nominalPrecision], [262100, 'approximate']);
+  assert.deepEqual([report.limit, report.effective, report.reserve], [242144, 242144, 20000]);
+  assert.deepEqual([report.precision, report.policyPrecision], ['exact', 'exact']);
+  assert.deepEqual(report.displays, { nominal: '262.1k', effective: '242,144', reserve: '20,000' });
+  assert.deepEqual([report.used, report.free, report.tier, report.startup], [17100, 205700, 'safe', false]);
+  assert.equal(report.nativeAuto, null);
+  assert.equal(report.items.length, 6);
+  assert.deepEqual(parseContextUsage(contextAcp + '\n' + contextAcp), report);
+  assert.deepEqual(parseContextUsage(contextAcp.replace('−', '-')), report);
+  assert.equal(parseContextUsage(contextAcp + '\nEffective window: 245000'), null);
+  const conflict = parseContextUsage(contextAcp + '\nReserve: 19956');
+  assert.equal(conflict.reserve, null);
+  assert.equal(conflict.partial, true);
+  const invalid = parseContextUsage(contextAcp.replace('20,000 reserve', '1.5 reserve'));
+  assert.equal(invalid.reserve, null);
+  assert.equal(invalid.partial, true);
+  // Free already excludes a buffer. Its complement cannot recover a missing Used.
+  assert.equal(parseContextUsage(contextAcp.replace(/^Used.*$/mu, '')).used, null);
+});
+
+// Дополнительные строки из formatContextUsageText 26.11.141, числа для границ синтетические.
+test('Cached prefix входит в Used, заголовок разбивки и повторные строки не расходуют токены', () => {
+  const text = [
+    '## Context Usage', 'Model: GigaCode  Context window: 262.1k tokens',
+    'Used    900 tokens (0.3%)', '  └ Cached prefix    500 tokens (0.2%)', 'Free    220.0k tokens (83.9%)',
+    '**Usage by category**', 'Built-in tools    600 tokens (0.2%)', 'Messages    200 tokens (0.1%)',
+    '**Built-in tools**', '  └ read_file    123 tokens (0.0%)',
+  ].join('\n');
+  const report = parseContextUsage(text);
+  assert.deepEqual(report.items.map(row => row.label), ['Built-in tools', 'Messages']);
+  assert.equal(report.items[0].children[0].tokens, 123);
+  assert.equal(report.cachedPrefix, 500);
+  const view = contextBreakdown(report, null);
+  assert.equal(view.cachedPrefix, 500);
+  assert.equal(view.unaccounted, 100);
+  assert.deepEqual(parseContextUsage(text + '\n' + text), report);
+  assert.equal(parseContextUsage(text.replace('500 tokens', '901 tokens')).cachedPrefix, null);
+  assert.equal(parseContextUsage(text.replace('500 tokens', '0 tokens')).cachedPrefix, 0);
+  const conflict = parseContextUsage(text + '\nCached prefix: 501\nUsed: 901');
+  assert.equal(conflict.partial, true);
+  assert.equal(conflict.cachedPrefix, null);
+  assert.equal(conflict.used, null);
+});
+
+test('оценка CLI возможна и с перепиской, и при наличии строки Used', () => {
+  const estimate = parseContextUsage([
+    '*No provider usage yet. These are local estimates, including the conversation.*',
+    '**Estimated usage, including the conversation**',
+    'Model: GigaCode  Context window: 262.1k tokens', 'Messages    312 tokens (0.1%)',
+  ].join('\n'));
+  assert.equal(estimate.startup, true);
+  assert.equal(estimate.items[0].label, 'Messages');
+  assert.equal(contextBreakdown(estimate, null).estimatedUsed, 312);
+  const pending = parseContextUsage('*Token usage is estimated until provider usage is received.*\n' + contextAcp);
+  assert.equal(pending.startup, true);
+  assert.equal(contextBreakdown(pending, null).estimatedUsed, 17100);
+});
+
 test('в живых карточках моделей точное число отделено от округлённого суффикса', () => {
   const projection = fs.readFileSync(new URL('./fixtures/gigacode-model-cards-26.11.141.live.txt', import.meta.url), 'utf8');
   const displayed = [...projection.matchAll(/^\d+\. ([\w.-]+-262k) \(([\w.-]+)\)$/gmu)];

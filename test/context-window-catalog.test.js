@@ -2,6 +2,25 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createModelCatalog, parseCatalogue } from '../server/models.js';
 
+test('ACP accepts only a positive integer nominal from the matching row and ignores unrelated metadata', () => {
+  const config = { agents: { fixture: { launcher: 'mock' } } };
+  const store = { db: { agentMeta: {} }, save() {} };
+  const catalog = createModelCatalog({ config, store });
+  const observe = limit => catalog.observe('fixture', 'new')({ currentModelId: 'A', availableModels: [
+    { modelId: 'A', _meta: { contextLimit: limit, status: 'GREEN', modalities: ['video'] } },
+    { modelId: 'B', contextLimit: 16000, _meta: { contextLimit: 32000 } },
+  ] });
+  for (const limit of [100000, null, 0, -1, 0.1, '262144', Number.MAX_SAFE_INTEGER + 1, undefined]) {
+    assert.equal(observe(limit), true);
+    const [a, b] = catalog.merged('fixture');
+    assert.equal(a.contextWindow?.limit, limit === 100000 ? 100000 : undefined);
+    assert.equal(a.load.level, 'unknown');
+    assert.equal(b.contextWindow.limit, 32000);
+    assert.equal(a.modalities, undefined);
+    assert.equal(a.acpNominal, undefined);
+  }
+});
+
 test('таблица CLI связывает размер с указанным ID, включая точные и округлённые значения', () => {
   assert.deepEqual(parseCatalogue('Доступные модели:\n\n| ID | Контекст |\n|---|---|\n| Qwen4-35B | 262\u202f144 |\n| GLM-5.3-Flash | 1,2 M |\n| GigaChat-4 | |'), [
     { id: 'Qwen4-35B', reportedWindow: { limit: 262144, precision: 'exact' } },

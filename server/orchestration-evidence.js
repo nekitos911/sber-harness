@@ -7,6 +7,7 @@ import { redactHistory } from './acp-recovery.js';
 import { resolveInside } from './fs.js';
 import { inspectToolResult } from './required-mcp.js';
 import { checkShellName, commandName } from './command-tools.js';
+import { mutationTool } from './turn-mutations.js';
 
 export function reviewVerdict({ status, summary, verdict, findings }) {
   if (status !== 'done') return 'INCONCLUSIVE';
@@ -296,7 +297,7 @@ export function applyObservedFindings(outcomes, findings) {
   for (const finding of findings) {
     if (!['HIGH', 'CRITICAL'].includes(finding.severity) || typeof finding.quote !== 'string' || !finding.quote.trim() ||
       finding.quote.length > 300 || redactHistory(finding.quote) !== finding.quote) continue;
-    const outcome = outcomes.find((probe) => probe.key === finding.probeId && probe.requirementId === finding.requirementId &&
+    const outcome = outcomes.find((probe) => (probe.ref ?? probe.key) === finding.probeId && probe.requirementId === finding.requirementId &&
       probe.observation === finding.observation && typeof probe.text === 'string' && probe.text.includes(finding.quote));
     if (!outcome || outcome.state === 'unavailable') continue;
     Object.assign(outcome, { state: 'failed', quote: finding.quote, actual: finding.quote });
@@ -520,6 +521,97 @@ export function unboundNegativeResults(messages, verification, actor, outcomes) 
     calls.set(digest([tool.name, canonical(tool.input ?? {})]), { id, failed });
   }
   return [...calls.values()].filter(({ id, failed }) => failed && !bound.has(id)).map(({ id }) => id);
+}
+
+const reportName = name => /^(?:mcp__harness__|harness\.)(workflow_verify|worker_done)$/.exec(name)?.[1];
+function reportConflict(tool) {
+  const name = reportName(tool.name);
+  if (!name || tool.mcpCall && reportName(tool.mcpCall) !== name || !tool.evidenceLease || tool.status !== 'error' ||
+      tool.mcpIdentityConflict || tool.unconfirmed || tool.outputTruncated || tool.timedOut || typeof tool.output !== 'string') return;
+  try {
+    let response;
+    const output = tool.output.startsWith('"') ? JSON.parse(tool.output) : tool.output;
+    const prefix = "MCP tool '" + name + "' reported tool error for function call: ";
+    if (output.startsWith(prefix)) {
+      const separator = ' with response: ';
+      const split = output.lastIndexOf(separator + '[');
+      if (split < prefix.length) return;
+      const call = JSON.parse(output.slice(prefix.length, split));
+      const result = JSON.parse(output.slice(split + separator.length));
+      const reply = result?.length === 1 && result[0]?.functionResponse;
+      const error = reply?.response?.error;
+      if (call.name !== name || call.args?.id !== tool.input?.id || reply?.name !== name ||
+          error?.isError !== true || error.content?.[0]?.type !== 'text') return;
+      response = JSON.parse(error.content[0].text);
+    } else response = JSON.parse(output);
+    if (response?.code === 'STATE_CONFLICT' && [undefined, 'not_executed', 'unconfirmed'].includes(response.execution) &&
+        (!response.tool || response.tool === name) &&
+        typeof response.error === 'string') return response.error;
+  } catch { /* Missing or truncated receipts never authorize a retry. */ }
+}
+
+export const UNFINISHED_TOOL = 'Ход закончился без результата этого вызова.';
+
+function missingResult(tool) {
+  return !tool || tool.stillRunning || tool.timedOut || tool.unconfirmed || tool.mcpIdentityConflict ||
+    !['ok', 'error'].includes(tool.status) || tool.status === 'error' && tool.output === UNFINISHED_TOOL;
+}
+
+function unsettledCall(message) {
+  const { tool } = message;
+  if (missingResult(tool) || mutationTool(tool)) return true;
+  if (tool.execution || commandName(tool.name)) return !observedShell(message);
+  return tool.status === 'error' && !reportConflict(tool);
+}
+
+// Old runtimes discarded the registrations on restart. Only refusals
+// issued before the project command can distinguish this case from a check
+// interrupted while running. Neither a generic 409 nor prose is sufficient.
+export function rejectedChecklist(messages, actorId, attemptId, before) {
+  const calls = messages.filter(m => m.kind === 'tool' && m.sessionId === actorId);
+  const last = calls.findLast(m => reportName(m.tool?.name) === 'workflow_verify' || reportName(m.tool?.mcpCall) === 'workflow_verify');
+  if (!last || !Number.isFinite(before) || !Number.isFinite(last.at) || last.at > before ||
+      !Number.isInteger(last.turn) || last.tool.input?.id !== attemptId ||
+      !/^(?:Проверьте каждый обязательный пункт|Чужое, устаревшее или неподтверждённое наблюдение пункта |Результат пункта \S+ не подтверждён наблюдением)/u.test(reportConflict(last.tool))) return false;
+  // Later calls may have changed the outcome. A refused completion report
+  // doesn't start a new check.
+  return !calls.some(m => m.turn === last.turn && unsettledCall(m)) && calls.slice(calls.indexOf(last) + 1).every(({ tool }) =>
+    reportName(tool.name) === 'worker_done' && tool.evidenceLease === last.tool.evidenceLease && reportConflict(tool));
+}
+
+// Evaluate the abandoned registrations against their original turns only to
+// retain negative evidence. None of these observations can pass the new run.
+export function inspectChecklist(attempt, actor, messages) {
+  const failures = [];
+  let unresolved = false;
+  const turns = new Set();
+  // Old attempts have no turn stamp. The transcript includes the user
+  // message opening the turn even when no probes have been registered.
+  const start = attempt.turn ?? messages.findLast(m => m.sessionId === actor.id && m.at <= attempt.at && m.turn)?.turn;
+  if (start) turns.add(start);
+  for (const probe of Object.values(attempt.probes ?? {})) {
+    if (probe.actor !== actor.id || !probe.lease || !Number.isInteger(probe.turn) ||
+        probe.after && !messages.some(m => m.id === probe.after)) unresolved = true;
+    turns.add(probe.turn);
+  }
+  for (const message of messages) {
+    if (message.sessionId !== actor.id || message.kind !== 'tool') continue;
+    if (message.at < attempt.at) {
+      // An unfinished write can straddle beginVerify. Only inspect its
+      // disposition here. The original observation window stays unchanged.
+      if (turns.has(message.turn) && missingResult(message.tool)) unresolved = true;
+      continue;
+    }
+    if (unsettledCall(message)) unresolved = true;
+    turns.add(message.turn);
+  }
+  for (const turnCount of turns) {
+    const owner = { id: actor.id, cwd: actor.cwd, turnCount };
+    const outcomes = outcomeOfProbes(attempt, owner, messages);
+    if (unboundNegativeResults(messages, attempt, owner, outcomes).length) unresolved = true;
+    failures.push(...outcomes.filter(item => item.state === 'failed' || item.state === 'unavailable'));
+  }
+  return { failures, unresolved };
 }
 
 // Compare only bound observations for the same requirement and exact probe. Text similarity is insufficient.

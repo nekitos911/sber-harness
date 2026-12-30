@@ -33,7 +33,7 @@
   min-width: 0; grid-template-columns: minmax(0, 1fr); background: transparent; padding: 0; border: 0;
 }
 .task-layout .subtask > .chip { max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.task-layout .subtask .mono { flex: none; }
+.task-layout .subtask .mono { flex: none; max-width: 40%; }
 .task-layout .dp-events { padding-block-start: 16px; border-top: 1px solid var(--rule); }
 .task-facts {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; min-width: 0;
@@ -77,6 +77,8 @@
 .task-detail .dp-title-text { margin: 0; }
 .task-detail .dp-primary > .btn-ghost:first-child { border-color: var(--rule-strong); color: var(--ink); }
 .task-detail .task-status-trigger { max-width: 100%; height: auto; min-height: 28px; white-space: normal; overflow-wrap: anywhere; }
+.task-detail .task-status-trigger > span { white-space: nowrap; }
+.task-detail .task-status-trigger > strong { min-width: 0; text-align: left; }
 .task-transition { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
 .task-transition .disclosure-toggle { min-height: 28px; color: var(--ink-2); }
 .task-transition .textarea { margin-top: 6px; width: 100%; }

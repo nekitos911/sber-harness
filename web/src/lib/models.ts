@@ -46,8 +46,19 @@ export function pickerSelection(catalog: readonly ModelEntry[], reported: string
   return { id, entry: catalogModel(id, catalog), hint, next }
 }
 
+type TeamSettings = Pick<AgentSettings, 'launcher' | 'allowedGrades' | 'modelGrades' | 'modelGradeFallbacks'>
+
+// A single confirmed option can be offered for an explicit first assignment.
+// Never silently change a selection, a disabled assignment or its reserves.
+export function singleTeamCandidate(a: TeamSettings, catalog: readonly ModelEntry[]) {
+  if (a.launcher !== 'gigacode' || a.allowedGrades.length && !a.allowedGrades.includes('default') ||
+      Object.values(a.modelGrades).some(Boolean) || Object.values(a.modelGradeFallbacks ?? {}).some(list => list?.length)) return null
+  const available = catalog.filter(m => m.available === true)
+  return available.length === 1 ? available[0] : null
+}
+
 /** A chat default is not a worker assignment. Unknown availability is not a failure. */
-export function teamModelHint(a: Pick<AgentSettings, 'launcher' | 'allowedGrades' | 'modelGrades' | 'modelGradeFallbacks'>, catalog: readonly ModelEntry[]) {
+export function teamModelHint(a: TeamSettings, catalog: readonly ModelEntry[]) {
   if (a.launcher !== 'gigacode') return null
   const grades = Object.keys({ ...a.modelGrades, ...a.modelGradeFallbacks }) as Grade[]
   const assigned = grades.filter(g => a.modelGrades[g]?.trim() || a.modelGradeFallbacks?.[g]?.length)
@@ -119,17 +130,18 @@ export function modelWindowLabel(model: ModelEntry) {
       : { label: 'Нет данных', details: 'Размер окна контекста неизвестен' }
   }
   const source = {
-    catalogue: 'из каталога CLI', 'catalogue-label': 'из названия модели',
+    catalogue: 'из каталога CLI', acp: 'номинал CLI по ACP', 'catalogue-label': 'из названия модели',
     'context-command': info.detail ? 'замер /context detail' : 'замер /context',
     configured: 'из настроек модели', 'global-fallback': 'из общих настроек',
   }[info.source]
   const unit = size >= 1_000_000 ? 1_000_000 : size >= 1_000 ? 1_000 : 1
   const scaled = Number((size / unit).toPrecision(3))
   const approximate = info.precision === 'approximate'
-  const label = (approximate || scaled * unit !== size ? '≈' : '') + scaled.toLocaleString('ru-RU') +
+  const compact = (approximate || scaled * unit !== size ? '≈' : '') + scaled.toLocaleString('ru-RU') +
     (unit === 1_000_000 ? 'M' : unit === 1_000 ? 'K' : '')
-  const details = [`Окно контекста ${approximate ? '≈' : ''}${size.toLocaleString('ru-RU')} токенов`, source,
+  const full = (approximate ? '≈' : '') + size.toLocaleString('ru-RU')
+  const details = [`Окно контекста ${full} токенов`, source,
     info.displays?.nominal, info.stale && 'данные устарели']
     .filter(Boolean).join(' · ')
-  return { label, details }
+  return { label: info.source === 'acp' ? full : compact, details }
 }

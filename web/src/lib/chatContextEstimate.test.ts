@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { contextBlocked, contextBusy, contextCommandBlock, contextPresentation, contextWindowRequest, displayWindow, estimateChatContext, profileBusy } from './chatContextEstimate.ts'
+import { chatDetailCommand, contextBlocked, contextBusy, contextCommandBlock, contextPresentation, contextWindowRequest, displayWindow, estimateChatContext, profileBusy } from './chatContextEstimate.ts'
 import type { Message, Session } from '../types.ts'
 
 test('an open chat reads the profile fallback without waiting for another turn or a catalogue revision', () => {
@@ -98,6 +98,19 @@ test('a command can improve a missing, stale or fallback window', () => {
   }
   assert.equal(contextWindowRequest({ source: 'configured' }, 262144), null)
   assert.equal(contextWindowRequest({ source: 'configured', stale: true }, 262144), null)
+})
+
+test('only an existing live ACP chat can offer the advertised detail command', () => {
+  const chat = { kind: 'chat', agent: 'giga', transport: 'acp', cliModel: 'GigaCode', warm: true, role: 'solo', externalSessionId: 'live' } as Session
+  const profile = { launcher: 'gigacode', contextCommand: '/context', contextDetailCommand: '/context -d' }
+  assert.equal(chatDetailCommand(chat, profile), '/context -d')
+  for (const change of [{ warm: false }, { externalSessionId: null }, { transport: 'headless' }, { cliModel: null },
+    { parentId: 'lead' }, { taskId: 't' }, { archived: true }, { virtual: true }]) {
+    assert.equal(chatDetailCommand({ ...chat, ...change } as Session, profile), null)
+  }
+  assert.equal(chatDetailCommand(chat, { ...profile, contextDetailCommand: '/other' }), null)
+  assert.equal(chatDetailCommand(chat, { ...profile, contextCommand: '/custom' }), null)
+  assert.equal(chatDetailCommand(chat, { launcher: 'gigacode' }), null)
 })
 
 test('requesting the context window requires an available completed chat and delivery channel', () => {

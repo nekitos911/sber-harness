@@ -36,6 +36,17 @@ test('deletion preserves only settled usage per project, day, Monday-based week 
   }
 });
 
+test('a known gap stays a gap when the provider supplied no numbers and that chat is removed', () => {
+  const now = new Date(2027, 0, 3, 10).getTime();
+  const s = { kind: 'chat', tokensIn: 0, tokensOut: 0, createdAt: now };
+  const db = { sessions: [s, { ...s, tokensIn: 44, tokensOut: 6 }] };
+  settleTokenUsage(db, s, { partialUsage: true }, null, now);
+  const before = tokenSnapshot(db, now);
+  for (const key of ['day', 'week', 'month', 'all']) assert.deepEqual(before[key], { input: 44, output: 6, partial: true });
+  retainDeletedUsage(db, db.sessions.shift(), now);
+  assert.deepEqual(tokenSnapshot(db, now), before);
+});
+
 test('removing a chat publishes an absolute usage snapshot once with session.del', async t => {
   const dataDir = tmpDir();
   const store = createStore(dataDir);
@@ -105,6 +116,52 @@ test('real ACP samples keep both cache spellings inside input and do not charge 
   assert.deepEqual([actual.tokensCacheInput, actual.tokensCacheRead], [126194, 82944]);
   assert.equal(actual.tokensIn - actual.tokensCacheRead, 43250);
   assert.deepEqual(Object.values(actual.tokenDays), Object.values(meter.liveDays));
+});
+
+test('a matching prompt total with cache cannot move earlier steps across midnight or a reset snapshot', () => {
+  const before = new Date(2026, 11, 31, 23, 59).getTime();
+  const after = before + 60000;
+  for (const [cacheRead, known] of [[15, true], [8, false]]) {
+    const meter = turnTokenUsage();
+    meter.observe({ type: 'usage', input: 20, output: 1, cacheRead: 10 }, before);
+    meter.observe({ type: 'tool_result' });
+    meter.observe({ type: 'usage', input: 10, output: 2, cacheRead: 5 }, after);
+    const session = { kind: 'chat', tokensIn: 0, tokensOut: 0, createdAt: before, tokenTrackingSince: before };
+    const db = { sessions: [session] };
+    settleTokenUsage(db, session, meter.total({ inputTokens: 30, outputTokens: 3, cacheRead }), null, after);
+    const snapshot = tokenSnapshot(db, after);
+    assert.deepEqual(snapshot.all, { input: 30, output: 3, cacheInput: 30, cacheRead });
+    assert.deepEqual(snapshot.month, { input: 10, output: 2, ...(known && { cacheInput: 10, cacheRead: 5 }) });
+    assert.deepEqual(snapshot.day, snapshot.month);
+    assert.equal(session.tokenDays['2026-12-31'].input, 20);
+    retainDeletedUsage(db, session, after);
+    db.sessions = [];
+    assert.deepEqual(tokenSnapshot(db, after), snapshot);
+  }
+});
+
+test('activity without token receipts respects the same 31-day limit before and after reset', () => {
+  const s = { kind: 'chat', tokensIn: 0, tokensOut: 0, createdAt: 1 };
+  const db = { sessions: [s] };
+  const activity = { text: { count: 1, chars: 2 } };
+  for (const month of [0, 1]) {
+    if (month) db.tokenResetHistory = [tokenSnapshot(db, new Date(2028, 1, 1).getTime())];
+    for (let day = 1; day <= 33; day++) {
+      settleTokenUsage(db, s, {}, activity, new Date(2028, month, day, 12).getTime());
+    }
+    const meter = month ? s.tokenMeter : s;
+    assert.equal(Object.keys(meter.tokenDays).length, 31);
+    assert.equal(meter.tokenActivity.text.count, 33);
+  }
+});
+
+test('older deleted aggregates outside the current month-to-date cannot inflate a reset', () => {
+  const db = { sessions: [], deletedTokenUsage: [{ workspaceId: null, all: { input: 100, output: 20 },
+    week: { start: '2027-01-11', input: 80, output: 15 }, day: { start: '2027-01-12', input: 40, output: 5 } }] };
+  const now = new Date(2027, 0, 7).getTime();
+  assert.deepEqual(tokenSnapshot(db, now).month, { input: 0, output: 0 });
+  retainDeletedUsage(db, { kind: 'chat', createdAt: now, tokensIn: 3, tokensOut: 1 }, now);
+  assert.deepEqual(tokenSnapshot(db, now).month, { input: 3, output: 1 });
 });
 
 test('one model prompt can replace its own steps, not the steps before a compression retry', () => {

@@ -395,3 +395,62 @@ test('REST refuses omitted paths for a one-unknown receipt and leaves HEAD uncha
   assert.equal(approved.status, 200, JSON.stringify(approved.body));
   assert.equal(gitIn(cwd, 'show', 'HEAD:only.log'), 'manually selected');
 });
+
+test('panel status consumes both names of an unstaged rename; the reviewed commit preserves other staged paths', async t => {
+  const dir = tmpDir('rename-preview-');
+  const cwd = makeRepo(path.join(dir, 'переименование'));
+  const h = await startTestServer({ integrations: { pr: { enabled: false } } });
+  t.after(async () => { await h.close(); rmrf(dir); });
+  const post = (route, body = {}) => h.api('POST', '/api/git/' + route, { cwd, ...body });
+  const from = 'README.md', to = 'новое имя [я].md';
+  fs.renameSync(path.join(cwd, from), path.join(cwd, to));
+  gitIn(cwd, 'add', '-N', '--', to);
+  const status = await h.api('GET', '/api/git/status?cwd=' + encodeURIComponent(cwd));
+  assert.deepEqual(status.body.files.map(f => [f.path, f.x, f.y]), [[to, ' ', 'R']]);
+  const { snapshot, files } = (await post('commit-preview')).body;
+  assert.deepEqual(files.map(f => f.path).sort(), [from, to]);
+  put(cwd, 'foreign', 'other staged');
+  gitIn(cwd, 'add', 'foreign');
+  put(cwd, 'foreign', 'other pending');
+  const request = { snapshot, paths: [from, to], message: 'переименовать', staged: false };
+  const lock = path.join(cwd, '.git', 'index.lock');
+  const before = indexBytes(cwd);
+  fs.writeFileSync(lock, 'busy');
+  assert.equal((await post('commit', request)).status, 409);
+  assert.deepEqual(indexBytes(cwd), before);
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'busy');
+  fs.unlinkSync(lock);
+  const result = await post('commit', request);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(gitIn(cwd, 'diff-tree', '--no-commit-id', '-r', '-M', '--name-status', '-z', 'HEAD'), 'R100\0' + from + '\0' + to + '\0');
+  assert.equal(gitIn(cwd, 'show', ':foreign'), 'other staged');
+  assert.equal(fs.readFileSync(path.join(cwd, 'foreign'), 'utf8'), 'other pending');
+  assert.equal((await post('commit', request)).status, 409);
+});
+
+test('panel can review the first partial commit in a SHA-256 repository before and after submission', async t => {
+  const cwd = tmpDir('commit-sha256-');
+  const h = await startTestServer({ integrations: { pr: { enabled: false } } });
+  t.after(async () => { await h.close(); rmrf(cwd); });
+  gitIn(cwd, 'init', '-q', '--object-format=sha256');
+  const file = 'первая версия.txt';
+  put(cwd, file, 'selected\n');
+  put(cwd, 'other', 'staged\n');
+  gitIn(cwd, 'add', '-A');
+  put(cwd, file, 'pending\nline two\n');
+  const bytes = indexBytes(cwd);
+  const query = '?cwd=' + encodeURIComponent(cwd);
+  const status = await h.api('GET', '/api/git/status' + query);
+  const preview = await h.api('POST', '/api/git/commit-preview', { cwd });
+  const result = await h.api('POST', '/api/git/commit', {
+    cwd, snapshot: preview.body.snapshot, paths: [file], message: 'первый', staged: true,
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.hash.length, 64);
+  const diff = await h.api('GET', '/api/git/diff' + query + '&rev=' + result.body.hash);
+  assert.deepEqual([status.status, diff.status], [200, 200], JSON.stringify([status.body, diff.body]));
+  assert.deepEqual(status.body.totals, { added: 3, removed: 0 });
+  assert.match(diff.body.diff, /\+selected/);
+  assert.doesNotMatch(diff.body.diff, /pending|staged/);
+  assert.deepEqual(indexBytes(cwd), bytes);
+});

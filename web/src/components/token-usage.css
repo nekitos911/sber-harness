@@ -78,6 +78,7 @@
 .token-activity[open] .token-top { display: none; }
 .token-table { width: 100%; margin-top: 3px; font-size: var(--fs-sm); border-collapse: collapse; text-align: end; }
 .token-table th, .token-table td { padding: 2px 0 2px 6px; text-align: end; font-weight: 400; }
+.token-table td { white-space: nowrap; }
 .token-table th:first-child { padding-left: 0; text-align: start; }
 .token-table thead, .token-table tbody th { color: var(--ink-2); }
 .token-table tbody tr:hover { background: var(--deck-2); }
@@ -96,5 +97,14 @@
 @media (max-width: 379px) {
   .popover.sb-mcp-pop.token-pop { padding-inline: 10px; }
   .token-pop .segmented button { font-size: var(--fs-sm); }
-  .token-table th, .token-table td { padding-inline-start: 4px; }
+  /* Keep the label and the result together, with exact component counts below. */
+  .token-table, .token-table tbody, .token-table tfoot { display: block; }
+  .token-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .token-table tr { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 1px 5px; padding-block: 4px; }
+  .token-table th, .token-table td { padding: 0; }
+  .token-table td:last-child { grid-column: 2; grid-row: 1; font-weight: 550; }
+  .token-table td:nth-child(2) { text-align: start; }
+  .token-table td[data-label] { font-size: 11px; color: var(--ink-2); }
+  .token-table td[data-label]::before { content: attr(data-label) ' '; font-weight: 400; color: var(--ink-3); }
+  .token-activity-title .num, .token-record > summary .num { white-space: nowrap; }
 }

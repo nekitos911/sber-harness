@@ -62,19 +62,30 @@ test('Windows shortcut selects Node 22+ for preparation and desktop', { skip: pr
   const bundled = path.join(bin, 'node.exe');
   mkdirSync(bin, { recursive: true });
   copyFileSync(process.execPath, bundled);
+  const localAppData = path.join(dir, 'Local AppData');
+  const localLauncher = path.join(localAppData, 'Programs', 'gigacode-cli');
+  const perUser = path.join(localLauncher, '26.11.141', 'runtime', 'node', 'node.exe');
+  mkdirSync(path.dirname(perUser), { recursive: true });
+  copyFileSync(process.execPath, perUser);
 
   const system32 = path.join(process.env.SystemRoot, 'System32');
-  for (const [name, onPath, inBundle, expected, hidden] of [
+  for (const [name, onPath, inBundle, expected, hidden, version] of [
     ['keeps supported PATH unchanged', 22, 26, process.execPath],
     ['hidden launch uses system GigaCode with spaces and no Node on PATH', null, 22, bundled, true],
     ['replaces outdated Node on PATH', 21, 26, bundled],
     ['rejects outdated GigaCode Node', null, 21, null],
     ['reports missing Node', null, null, null],
+    ['per-user launcher is available without a new PATH', null, null, perUser, true, '26.11.141'],
+    ['system installation has precedence over the per-user one', 20, 26, bundled, false, '26.11.141'],
+    ['rejects invalid version pointers', null, null, null, false, '26.11.141\\..\\26.11.141'],
+    ['rejects multiple version pointers', null, null, null, false, '26.11.141\r\n26.11.141'],
   ]) await t.test(name, () => {
+    if (version) writeFileSync(path.join(localLauncher, 'current-version.txt'), version);
     const PATH = onPath ? path.dirname(process.execPath) + ';' + system32 : system32;
     const env = {
       SystemRoot: process.env.SystemRoot, PATH, TEMP: dir, TMP: dir, ProgramFiles: inBundle ? programFiles : dir,
       NODE_OPTIONS: '--require=./version.cjs', BUNDLED: bundled, BUNDLED_MAJOR: inBundle || '', PATH_MAJOR: onPath || '',
+      ...(version && { LOCALAPPDATA: localAppData }),
     };
     const args = hidden ? ['--run'] : ['--console', 'two words'];
     const result = spawnSync(process.env.ComSpec, ['/d', '/c', 'run-harness.cmd', ...args], {
@@ -86,7 +97,7 @@ test('Windows shortcut selects Node 22+ for preparation and desktop', { skip: pr
     if (!expected) return assert.match(output, /Не найден Node\.js 22/);
     const [prepare, desktop] = output.trim().split(/\r?\n/);
     assert.equal(prepare, expected);
-    const expectedPath = expected === bundled ? bin + ';' + PATH : PATH;
+    const expectedPath = expected === process.execPath ? PATH : path.dirname(expected) + ';' + PATH;
     assert.deepEqual(JSON.parse(desktop), [expected, expectedPath, '--ui', ...(hidden ? [] : args)]);
   });
 });

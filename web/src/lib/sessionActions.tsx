@@ -1,5 +1,5 @@
 import { Archive, ArchiveRestore, Pencil, Pin, PinOff, Square, Trash2 } from 'lucide-react'
-import { api, ApiError, errorText, tryApi, type ApiOpts } from '../api'
+import { api, ApiError, errorText, qs, tryApi, type ApiOpts } from '../api'
 import { activeTabOfView, closeSessionTab, closeTab, dirtyKey, getState, hasFeature, openDialog, openSession, setState, tabKey, toast, updateExistingSession, upsertSession, useStore, wtKey, type Tab } from '../store'
 import { runAction, useActionJob } from './jobs'
 import { diagnosticText } from './errorDiagnostic'
@@ -9,7 +9,7 @@ import { Button, type MenuItem } from '../components/ui'
 import type { Session } from '../types'
 import { cliLive } from './sessionState'
 import { canKeepWorker, hasLocalWork, selectChildren, showFinishedSubagents, workerAction, type ChildTurn } from './finishedSubagents'
-import { getOutbox, outboxSessionId } from './outbox'
+import { outboxForCleanup, outboxSessionId } from './outbox'
 import { descendants } from './overview'
 import { useCountdown } from './live'
 
@@ -116,35 +116,52 @@ export function tryPatchSession(id: string, patch: Record<string, unknown>, opts
 /** Seen: out of «Ждут вас» (its answer, error or cut turn); the chat itself stays. */
 export const dismissSession = (s: Session) => tryPatchSession(s.id, { dismissed: true })
 
-type Preview = { eligible: ChildTurn[]; protectedCount: number }
+type Preview = { eligible: ChildTurn[]; protectedCount: number; confirmation?: string; queued?: number }
 
-function pendingChats() {
+function pendingChats(watched?: string) {
   const pending = new Set<string>()
-  for (const item of getOutbox()) {
-    pending.add(item.sessionId)
-    pending.add(outboxSessionId(item))
-    if (item.targetId) pending.add(item.targetId)
+  const inputs: unknown[] = []
+  let sending = false
+  for (const { item, unconfirmed } of outboxForCleanup()) {
+    const ids = [item.sessionId, outboxSessionId(item), item.targetId]
+    for (const id of ids) if (id) pending.add(id)
+    if (watched && ids.includes(watched)) {
+      inputs.push(item.id)
+      if (unconfirmed) sending = true
+    }
   }
   try {
-    const saved = JSON.parse(localStorage.getItem('harness.ui.v2') ?? 'null')?.drafts
-    for (const id of Object.keys(saved ?? {})) if (saved[id]) pending.add(id)
+    const saved = JSON.parse(localStorage.getItem('harness.ui.v2') ?? 'null')
+    for (const id of Object.keys(saved?.drafts ?? {})) if (saved.drafts[id]) pending.add(id)
+    for (const id of Object.keys(saved?.draftContents ?? {})) {
+      const contents = saved.draftContents[id]
+      if (contents?.reply || contents?.files?.length) pending.add(id)
+    }
+    if (watched) inputs.push(saved?.drafts?.[watched], saved?.draftContents?.[watched])
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i)
-      if (key?.startsWith('harness.draft.question:')) pending.add(JSON.parse(key.slice('harness.draft.question:'.length))[0])
+      if (key?.startsWith('harness.draft.question:')) {
+        const id = JSON.parse(key.slice('harness.draft.question:'.length))[0]
+        pending.add(id)
+        if (watched && id === watched) inputs.push(key, localStorage.getItem(key))
+      }
     }
   } catch { /* Storage can be disabled. In-memory drafts are checked separately. */ }
   const tab = activeTabOfView(getState())
   if (tab?.startsWith('s:') && document.querySelector('.chat [data-unsent-input="true"]')) pending.add(tab.slice(2))
-  return pending
+  // The confirmation stays in memory. Never send local drafts to the server.
+  if (watched) inputs.push(getState().drafts[watched], getState().draftContents[watched], loadDraft('reply:' + watched),
+    loadDraft('chat-attachments:' + watched), loadDraft('chat-queue-draft:' + watched))
+  return { pending, sending, version: watched ? JSON.stringify(inputs) : '' }
 }
 
 function childChats(s: Session) {
   return s.kind === 'chat' ? descendants(getState().sessions, s.id).map(n => n.s).filter(child => !child.archived && !child.virtual) : []
 }
 
-function teamSelection(s: Session, requested: ChildTurn[] = []) {
+function teamSelection(s: Session, requested: ChildTurn[] = [], pending?: Set<string>) {
   const chats = childChats(s)
-  return chats.length ? selectChildren(chats, requested, getState(), pendingChats()) : { keep: [], children: [] }
+  return chats.length ? selectChildren(chats, requested, getState(), pending ?? pendingChats().pending) : { keep: [], children: [] }
 }
 
 function archiveBody(s: Session, stop = false) {
@@ -153,10 +170,12 @@ function archiveBody(s: Session, stop = false) {
 }
 
 export async function deletionPreview(s: Session) {
-  if (!childChats(s).length) return { children: [], remaining: 0, kept: 0 }
   const preview = await api<Preview>('GET', `/sessions/${encodeURIComponent(s.id)}/deletion-preview`)
-  const { children, keep } = teamSelection(s, preview.eligible)
-  return { children, remaining: preview.protectedCount + preview.eligible.length - children.length, kept: keep.length }
+  const { pending, sending, version } = pendingChats(s.id)
+  const { children, keep } = teamSelection(s, preview.eligible, pending)
+  return { confirmation: preview.confirmation, queued: preview.queued ?? s.queue?.length ?? 0,
+    localWork: s.kind === 'chat' && hasLocalWork(s.id, getState(), pending), sending, version,
+    children, remaining: preview.protectedCount + preview.eligible.length - children.length, kept: keep.length }
 }
 
 /**
@@ -191,7 +210,7 @@ function archiveSkipReason(s: Session) {
   if (cliLive(s)) return CLI_LIVE_TIP
   if (isLive(s)) return 'Чат ещё работает'
   if (s.parentId && (s.pinnedAt || s.workerKeepOpen)) return 'Исполнитель закреплён или оставлен открытым'
-  if (s.parentId && hasLocalWork(s.id, getState(), pendingChats())) return 'У исполнителя есть несохранённая работа'
+  if (s.parentId && hasLocalWork(s.id, getState(), pendingChats().pending)) return 'У исполнителя есть несохранённая работа'
 }
 
 /** A parent may archive its children. Check the latest state before each PATCH and again before reporting. */
@@ -265,11 +284,18 @@ export function StopSessionButton({ sessionId, danger }: { sessionId: string; da
 }
 
 /** Delete with its history. Called from the confirm dialog, so a working one is stopped by the server (?force=1). */
-export async function deleteSession(s: Session, children: ChildTurn[] = []) {
+export async function deleteSession(s: Session, preview: Awaited<ReturnType<typeof deletionPreview>>, include: boolean) {
   const current = getState().sessions.find(x => x.id === s.id)
   if (!current) return false
   if (cliLive(current)) throw new Error(CLI_LIVE_TIP)
-  const selection = teamSelection(current, children)
+  const { pending, sending, version } = pendingChats(s.id)
+  if (sending) throw new Error('Приём сообщения не подтверждён. Проверьте исходящие сообщения в чате.')
+  if (s.kind === 'chat' && (preview.version !== version || !preview.localWork && hasLocalWork(s.id, getState(), pending))) {
+    throw new Error('Ввод в чате изменился. Проверьте чат и откройте подтверждение заново.')
+  }
+  const { confirmation } = preview
+  const children = include ? preview.children : []
+  const selection = teamSelection(current, children, pending)
   if (selection.children.length !== children.length) {
     throw new Error('Состояние исполнителей изменилось. Откройте диалог заново и проверьте список.')
   }
@@ -278,11 +304,11 @@ export async function deleteSession(s: Session, children: ChildTurn[] = []) {
   let removed = [s.id]
   if (children.length || keep.length) {
     const result = await api<{ removed: string[] }>('POST', url + '/delete-team', {
-      force: isLive(s), children, ...(keep.length && { keep }),
+      force: isLive(s), confirmation, children, ...(keep.length && { keep }),
     })
     removed = result.removed
   } else {
-    await api('DELETE', url + '?force=1')
+    await api('DELETE', url + qs({ force: isLive(s) ? 1 : undefined, confirmation }))
   }
   for (const id of removed) closeSessionTab(id)
   const ids = new Set(removed)

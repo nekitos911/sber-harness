@@ -167,6 +167,47 @@ test('Stop settles the same headless receipt after reattaching the running proce
   assert.equal(f.calls(), 'original\n');
 });
 
+test('withdrawing the only input sent during ACP Stop does not wake earlier queued work', async t => {
+  const f = await fixture(t, 'acp', 'running-read');
+  const sid = f.target.id;
+  await waitFor(() => f.tool('operation')?.status === 'running');
+  const pending = f.sessions.deliver(sid, next).receipt;
+  f.stop();
+  const late = { text: 'Withdraw this correction', clientMessageId: 'late-during-stop', deliveryMode: 'steer' };
+  const sent = f.sessions.deliver(sid, late);
+  assert.equal(sent.wait, 'stop');
+  f.sessions.unqueue(sid, sent.receipt.id);
+  assert.equal(f.sessions.deliver(sid, late).receipt.state, 'cancelled');
+  await waitFor(() => !f.sessions.isRunning(sid));
+  assert.equal(f.sessions.executionQueued(sid), false);
+  assert.equal(f.calls(), 'original\n');
+  assert.equal(f.state().status, 'stopped');
+  assert.deepEqual(f.read(sid, next.clientMessageId).receipt, pending);
+  await f.restart();
+  assert.equal(f.state().status, 'stopped');
+  assert.deepEqual(f.read(sid, next.clientMessageId).receipt, pending);
+  assert.equal(f.read(sid, late.clientMessageId).receipt.state, 'cancelled');
+});
+
+test('a remaining input sent during ACP Stop still starts once after cancellation', async t => {
+  const f = await fixture(t, 'acp', 'running-read');
+  const sid = f.target.id;
+  await waitFor(() => f.tool('operation')?.status === 'running');
+  f.stop();
+  const keep = { ...next, deliveryMode: 'steer' };
+  const pending = f.sessions.deliver(sid, keep);
+  assert.equal(pending.wait, 'stop');
+  const remove = f.sessions.deliver(sid, { text: 'Withdraw this one', clientMessageId: 'other-during-stop' });
+  f.sessions.cancelDelivery(sid, remove.receipt.clientMessageId);
+  await waitFor(() => !f.sessions.isRunning(sid) && f.read(sid, keep.clientMessageId).receipt.state === 'completed',
+    { what: 'the remaining correction to finish' });
+  const done = f.sessions.deliver(sid, keep).receipt;
+  assert.equal(done.id, pending.receipt.id);
+  assert.equal(done.state, 'completed');
+  assert.equal(f.calls(), 'original\nnext\n');
+  assert.equal(f.history().filter(m => m.clientMessageId === keep.clientMessageId).length, 1);
+});
+
 test('Stop before ACP dispatch keeps the same input queued across a cold restart', async t => {
   const f = await fixture(t, 'acp', 'before-send');
   await waitFor(() => f.calls() === 'initializing\n');

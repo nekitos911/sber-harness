@@ -7,11 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CODE_ROOT } from '../server/config.js';
-import { ROOT_EDITORS, rootNativeTools } from '../server/launchers.js';
+import { ROOT_EDITORS, installedCommandPaths, rootNativeTools } from '../server/launchers.js';
 import { shimIdentity, resolveGigacode, parseShim, parseShShim, agentMcpServersFor, roleMcpExclusions, canRequestMcp, cliReadsMcpFile, gigacodeCommand, launchers, runMcpNames, sessionSettings, startupNote } from '../server/launchers.js';
 import { resolveShell } from '../server/config.js';
 import { SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE } from '../server/orchestration.js';
-import { SKILLS } from '../server/agent-instructions.js';
+import { GIGA_PLAN_ROLES, SKILLS } from '../server/agent-instructions.js';
 import { TEST_POLICY_HINT } from '../server/check-policy.js';
 import { startTestServer, makeRepo, tmpDir, rmrf, gitIn, waitFor, waitPidGone } from './helpers.js';
 
@@ -99,6 +99,50 @@ after(async () => {
 const runs = () => fs.readFileSync(argvFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 const state = async () => (await h.api('GET', '/api/state')).body;
 
+test('Windows per-user installer uses the selected package for launch and commands, including after an update', async () => {
+  const local = path.join(root, 'Данные пользователя');
+  const install = path.join(local, 'Programs', 'gigacode-cli');
+  const outer = path.join(install, 'bin', 'gigacode.cmd');
+  const pointer = path.join(install, 'current-version.txt');
+  fs.mkdirSync(path.dirname(outer), { recursive: true });
+  fs.writeFileSync(outer, [
+    '@echo off',
+    'set "GIGACODE_CLI_ROOT=%LOCALAPPDATA%\\Programs\\gigacode-cli"',
+    'set /p GIGACODE_CLI_VERSION=<"%GIGACODE_CLI_ROOT%\\current-version.txt"',
+    'call "%GIGACODE_CLI_ROOT%\\%GIGACODE_CLI_VERSION%\\bin\\gigacode.cmd" %*',
+  ].join('\r\n'));
+  const cfg = giga(outer);
+  for (const [version, command, identity] of [['26.11.141', 'first', IDENTITY], ['27.1.1', 'second', 'cd'.repeat(32)]]) {
+    const base = path.join(install, version);
+    const launcher = path.join(base, 'bin', 'gigacode.cmd');
+    const node = path.join(base, 'runtime', 'node', 'node.exe');
+    const js = path.join(base, 'lib', 'cli-entry.js');
+    const bundle = path.join(base, 'lib', 'chunks', 'commands.js');
+    for (const file of [launcher, node, js, bundle]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(launcher, shimText(identity));
+    fs.writeFileSync(node, 'do not execute');
+    fs.writeFileSync(js, 'throw Error("do not run")');
+    fs.writeFileSync(bundle, 'const root={name:"delta",kind:1,subCommands:[{name:"' + command + '"}]}');
+    fs.writeFileSync(pointer, version + '\r\n');
+    const resolved = resolveGigacode(cfg);
+    assert.deepEqual(resolved, { file: node, args: ['--max-old-space-size=6144', js],
+      env: { GIGACODE_PACKAGE_IDENTITY: identity, GIGACODE_PACKAGE_LAUNCHER: launcher } });
+    assert.deepEqual(await installedCommandPaths(cfg), ['delta ' + command]);
+  }
+  if (!fs.existsSync('C:/Program Files/.gigacode/bin/gigacode.cmd')) {
+    assert.equal(gigacodeCommand({}, 'win32', { PATH: '', LOCALAPPDATA: local }).command, outer);
+  }
+  for (const value of ['../26.11.141', '..\\26.11.141', '27.1.1\n26.11.141', 'unrelated', '']) {
+    fs.writeFileSync(pointer, value);
+    assert.throws(() => resolveGigacode(cfg), /current-version\.txt/);
+    assert.deepEqual(await installedCommandPaths(cfg), []);
+  }
+  fs.writeFileSync(pointer, '27.1.2');
+  assert.throws(() => resolveGigacode(cfg), /27\.1\.2/);
+  fs.unlinkSync(pointer);
+  assert.throws(() => resolveGigacode(cfg), /current-version\.txt/);
+});
+
 test('shim parsing: ROOT=%~dp0.. resolves to the bundled node + cli-entry next to bin; identity; explicit pair wins', () => {
   assert.equal(shimIdentity(shimText(IDENTITY)), IDENTITY);
   assert.equal(shimIdentity(shimText(null)), null);
@@ -139,7 +183,7 @@ test('exact argv on new and resumed turns; settings.json without permissions; id
   const tail = ['--approval-mode', 'auto', '--output-format', 'stream-json', '--include-directories', sent];
   assert.deepEqual(fs.readdirSync(sent), [], 'no uploads have been sent to this chat');
   // orchestration.subagents "harness" (default): the sub-agent context block leads the first prompt of a CLI session
-  const prompt = [TEST_POLICY_HINT, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE, SKILLS, 'hello'].join('\n\n');
+  const prompt = [TEST_POLICY_HINT, SUBAGENT_CONTEXT, DELEGATION, TEMP_FILES, WORKTREE_RULE, SKILLS, GIGA_PLAN_ROLES, 'hello'].join('\n\n');
   assert.deepEqual(first.argv, ['--max-old-space-size=6144', entry, '-p', prompt, ...tail]);
   assert.deepEqual(second.argv, ['--max-old-space-size=6144', entry, '--resume', ext, '-p', 'again\n\n[harness] ' + SKILLS, ...tail]);
   assert.deepEqual(first.env, {

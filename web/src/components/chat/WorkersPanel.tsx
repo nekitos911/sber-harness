@@ -177,6 +177,8 @@ export const WorkersPanel = memo(function WorkersPanel({ sessionId, chatRoot }: 
           <ChevronUp aria-hidden className="chat-activity-chevron" />
         </Button>
       )}
+      {singleCommand?.owner === sessionId && currentShell?.canStop && runningCommands === 1 && panel !== 'commands' &&
+        <StopCommand owner={sessionId} id={singleCommand.id} compact />}
       <Popover anchor={workersButton} open={panel === 'workers' && workerCount > 0} onClose={close}
         placement="top-center" preferAbove label="Исполнители" className="chat-activity-pop" initialFocus={workers.length ? undefined : workersList}>
         <p className="activity-summary">{workerStatus}</p>

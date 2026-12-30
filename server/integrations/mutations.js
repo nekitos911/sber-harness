@@ -54,24 +54,34 @@ export async function runMutation(config, key, call, details = {}) {
   let fd;
   try { fd = fs.openSync(file, 'wx', 0o600); }
   catch (error) {
-    if (error.code === 'EEXIST') fail(409, 'Результат предыдущей операции неизвестен. Проверьте состояние во внешнем сервисе.', { receipt: readReceipt(file, id) });
+    if (error.code === 'EEXIST') {
+      const receipt = readReceipt(file, id);
+      fail(409, receipt?.active ? 'Предыдущая операция ещё выполняется. Дождитесь её завершения.'
+        : 'Результат предыдущей операции неизвестен. Проверьте состояние во внешнем сервисе.', { receipt });
+    }
     throw error;
   }
   active.add(file);
-  let submitted = false;
+  let unconfirmed = false;
   try {
     fs.writeFileSync(fd, JSON.stringify({ attempt: randomUUID(), startedAt: new Date().toISOString(), operation: details.operation || key[0], target: details.target || key.slice(2) }));
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
-    submitted = true;
+    unconfirmed = true;
     const value = await call();
+    // Keep the exclusive receipt through readback. A failed read does not
+    // turn an acknowledged write into an unknown submission.
+    if (details.afterSubmit) {
+      unconfirmed = false;
+      await details.afterSubmit(value);
+    }
     fs.rmSync(file, { force: true });
     return value;
   } catch (error) {
     if (fd !== undefined) fs.closeSync(fd);
     active.delete(file);
-    if (!submitted || error.mutationOutcome === 'rejected') fs.rmSync(file, { force: true });
+    if (!unconfirmed || error.mutationOutcome === 'rejected') fs.rmSync(file, { force: true });
     else error.details = { ...error.details, receipt: readReceipt(file, id) };
     throw error;
   } finally { active.delete(file); }

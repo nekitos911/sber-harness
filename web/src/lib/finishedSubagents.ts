@@ -11,15 +11,18 @@ export function canKeepWorker(s: Session) {
 
 export const workerAction = (s: Session) => `worker-keep:${s.id}`
 
-export function hasLocalWork(id: string, local: Pick<State, 'drafts' | 'jobs'>, pending?: ReadonlySet<string>) {
-  return !!(local.drafts[id] || pending?.has(id) || local.jobs.some(job => job.actionKey?.split(':').includes(id)) ||
+type LocalWork = Pick<State, 'drafts' | 'jobs'> & Partial<Pick<State, 'draftContents'>>
+
+export function hasLocalWork(id: string, local: LocalWork, pending?: ReadonlySet<string>) {
+  const contents = local.draftContents?.[id]
+  return !!(local.drafts[id] || contents?.reply || contents?.files.length || pending?.has(id) || local.jobs.some(job => job.actionKey?.split(':').includes(id)) ||
     loadDraft('reply:' + id) || loadDraft('chat-queue-draft:' + id) || loadDraft<unknown[]>('chat-attachments:' + id)?.length)
 }
 
 export type ChildTurn = { id: string; turnCount: number }
 
 /** Descendants arrive parent-first. Keep the chain to a draft intact, even after restart. */
-export function selectChildren(chats: Session[], requested: ChildTurn[], local: Pick<State, 'drafts' | 'jobs'>, pending: ReadonlySet<string>) {
+export function selectChildren(chats: Session[], requested: ChildTurn[], local: LocalWork, pending: ReadonlySet<string>) {
   const turns = new Map(requested.map(child => [child.id, child.turnCount]))
   const children: ChildTurn[] = []
   const keep: string[] = []
@@ -41,7 +44,7 @@ export function selectChildren(chats: Session[], requested: ChildTurn[], local: 
 }
 
 // An automatic hide is shared. Drafts and the last answer seen in this browser are local.
-export function protectWorker(s: Session, local: Pick<State, 'drafts' | 'messages' | 'jobs'>) {
+export function protectWorker(s: Session, local: LocalWork & Pick<State, 'messages'>) {
   if (s.workerKeepOpen || s.pinnedAt || activeChat(s) || s.openQuestionRefs?.length || s.stopping || s.pid ||
       s.workerLiveness?.state === 'verified_running' || s.startRetryAt || s.queue?.length || hasLocalWork(s.id, local)) return true
   const seen = loadDraft<number>('seen:' + s.id)

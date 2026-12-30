@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { evidenceDigest, mcpResultReceipt, requiredMcpFacts } from '../server/required-mcp.js';
-import { makeEvidenceProbe, outcomeOfProbes, unboundNegativeResults } from '../server/orchestration-evidence.js';
+import { inspectChecklist, makeEvidenceProbe, outcomeOfProbes, rejectedChecklist, unboundNegativeResults, UNFINISHED_TOOL } from '../server/orchestration-evidence.js';
 
 const call = 'mcp__fixture__validate';
 const expect = { path: ['valid'], op: 'equals', value: true };
@@ -11,6 +11,52 @@ const key = evidenceDigest(file);
 const binding = { key, proof: 'snapshot', resultPath: expect.path };
 const receipt = (event) => mcpResultReceipt([req, file], call, event, 'passed', [binding]);
 const block = (text) => ({ type: 'text', text });
+
+test('legacy checklist recovery requires a confirmed item rejection for this exact attempt', () => {
+  const refusal = { code: 'STATE_CONFLICT', error: 'Проверьте каждый обязательный пункт', execution: 'unconfirmed' };
+  const call = { name: 'workflow_verify', args: { id: 'attempt', outcome: 'passed', items: [] } };
+  const error = { isError: true, content: [block(JSON.stringify(refusal))] };
+  const result = [{ functionResponse: { name: call.name, response: { error } } }];
+  const output = "MCP tool 'workflow_verify' reported tool error for function call: " + JSON.stringify(call) +
+    ' with response: ' + JSON.stringify(result);
+  const tool = { name: 'mcp__harness__workflow_verify', evidenceLease: 'lease', status: 'error', input: call.args, output };
+  const row = { kind: 'tool', turn: 3, at: 9, sessionId: 'owner', tool };
+  const accepted = messages => rejectedChecklist(messages, 'owner', 'attempt', 10);
+  for (const raw of [output, JSON.stringify(output), JSON.stringify(refusal)]) {
+    assert.equal(accepted([{ ...row, tool: { ...tool, output: raw } }]), true);
+  }
+  for (const patch of [{ name: 'mcp__other__workflow_verify' }, { mcpCall: 'mcp__other__workflow_verify' },
+    { mcpIdentityConflict: true }, { evidenceLease: undefined }, { unconfirmed: true }, { timedOut: true },
+    { input: { id: 'different' } }, { output: output.replace('attempt', 'different') }, { outputTruncated: true },
+    { status: 'ok' }, { output: 'STATE_CONFLICT' }, { output: JSON.stringify({ ...refusal, execution: 'unknown' }) },
+    { output: JSON.stringify({ ...refusal, error: 'Проверка уже запущена' }) }]) {
+    assert.equal(accepted([{ ...row, tool: { ...tool, ...patch } }]), false, JSON.stringify(patch));
+  }
+  assert.equal(accepted([{ ...row, sessionId: 'another' }]), false);
+  assert.equal(accepted([{ ...row, at: 11 }]), false);
+  assert.equal(accepted([row, { ...row, tool: { ...tool, status: 'ok' } }]), false);
+  for (const pending of [{ name: 'write_file', status: 'running' }, { name: 'git_create_pull_request', status: 'error' },
+    { name: 'run_shell_command', status: 'ok', output: 'started' }, { name: 'write_file', status: 'error', unconfirmed: true }]) {
+    const messages = [{ ...row, tool: pending }, row];
+    assert.equal(accepted(messages), false);
+    assert.equal(inspectChecklist({ at: 8 }, { id: 'owner' }, messages).unresolved, true);
+  }
+});
+
+test('only an unconfirmed earlier call from the verification turn blocks a checklist retry', () => {
+  const actor = { id: 'owner', turnCount: 6 };
+  const start = { at: 12, turn: 4 };
+  const call = { kind: 'tool', turn: 4, sessionId: actor.id, at: 10,
+    tool: { name: 'write_file', status: 'error', output: UNFINISHED_TOOL } };
+  const inspect = (message, attempt = start) => inspectChecklist(attempt, actor, [message]);
+  assert.equal(inspect(call).unresolved, true);
+  assert.equal(inspect(call, { at: 12 }).unresolved, true);
+  for (const valid of [{ ...call, turn: 3 }, { ...call, sessionId: 'other' },
+    { ...call, tool: { name: 'read_file', status: 'error', output: 'File does not exist' } },
+    { ...call, tool: { name: 'write_file', status: 'ok', output: 'saved' } }]) {
+    assert.deepEqual(inspect(valid), { unresolved: false, failures: [] });
+  }
+});
 
 test('transport success and a matching selector cannot hide business or batch failures', () => {
   for (const error of [

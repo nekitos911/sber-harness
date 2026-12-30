@@ -8,6 +8,7 @@ const perTab = new Map<string, string>()
 const storage = (entries: Map<string, string>) => ({
   getItem: (key: string) => entries.get(key) ?? null,
   setItem: (key: string, value: string) => entries.set(key, value),
+  removeItem: (key: string) => entries.delete(key),
 })
 Object.defineProperty(globalThis, 'localStorage', { value: storage(saved), configurable: true })
 Object.defineProperty(globalThis, 'sessionStorage', { value: storage(perTab), configurable: true })
@@ -215,6 +216,238 @@ test('reload restores this window after another window changes the shared worksp
   assert.deepEqual(restored.getState().view, { kind: 'wt', cwd: root })
   assert.equal(restored.getState().wt[restored.wtKey(root)].active, 'f:README.md')
   assert.equal(restored.getState().wt[restored.wtKey(sibling)], undefined)
+})
+
+test('windows opened before typing preserve other chats on disk, including edits and removals', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const first = await boot()
+  const second = await boot()
+  first.setDraft('x', 'План')
+  second.setDraft('y', 'Вопрос')
+  assert.deepEqual((await boot()).getState().drafts, { x: 'План', y: 'Вопрос' })
+  const stale = await boot()
+  first.setDraft('x', 'Новый план')
+  stale.setDraft('y', 'Уточнение')
+  assert.deepEqual((await boot()).getState().drafts, { x: 'Новый план', y: 'Уточнение' })
+  first.setDraft('x', '')
+  stale.setDraft('y', 'Продолжение')
+  stale.setState({ panel: false })
+  assert.deepEqual((await boot()).getState().drafts, { y: 'Продолжение' })
+  assert.equal(stale.getState().drafts.x, 'План', 'the other window keeps its own editor')
+})
+
+test('a session removal and a batch of edits touch only changed IDs in an older profile', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  saved.set('harness.ui.v2', JSON.stringify({ drafts: { x: 'A', y: 'B', z: 'C' }, other: 'keep' }))
+  const first = await boot()
+  const second = await boot()
+  first.setDraft('y', 'B2')
+  second.setState({ drafts: { y: 'B', z: 'C2', w: 'D' } })
+  const disk = JSON.parse(saved.get('harness.ui.v2')!)
+  assert.deepEqual(disk.drafts, { y: 'B2', z: 'C2', w: 'D' })
+  assert.equal(disk.other, 'keep')
+  saved.set('harness.ui.v2', JSON.stringify({ theme: 'dark' }))
+  second.setState({ sidebar: false })
+  assert.deepEqual((await boot()).getState().drafts, {})
+})
+
+test('quota failure survives reload and retries only pending edits against the latest storage', async t => {
+  saved.clear()
+  perTab.clear()
+  const write = localStorage.setItem
+  t.after(() => { localStorage.setItem = write; saved.clear(); perTab.clear() })
+  saved.set('harness.ui.v2', JSON.stringify({ drafts: { drop: 'Удалить', peer: 'Сосед' } }))
+  const first = await boot()
+  localStorage.setItem = () => { throw new DOMException('Full', 'QuotaExceededError') }
+  first.setDraft('mine', 'Черновик')
+  first.setDraft('mine', 'Черновик 2')
+  first.setDraft('drop', '')
+  assert.deepEqual(first.getState().drafts, { peer: 'Сосед', mine: 'Черновик 2' })
+  const reload = await boot()
+  assert.deepEqual(reload.getState().drafts, first.getState().drafts)
+  saved.set('harness.ui.v2', JSON.stringify({ drafts: { drop: 'Удалить', peer: 'Ещё', extra: 'Другой' } }))
+  localStorage.setItem = write
+  reload.setState({ panel: false })
+  const expected = { mine: 'Черновик 2', peer: 'Ещё', extra: 'Другой' }
+  assert.deepEqual(JSON.parse(saved.get('harness.ui.v2')!).drafts, expected)
+  assert.deepEqual((await boot()).getState().drafts, expected)
+})
+
+test('failed edits cannot resurrect a cleared draft or delete a newer one when storage recovers', async t => {
+  saved.clear()
+  perTab.clear()
+  const write = localStorage.setItem
+  t.after(() => { localStorage.setItem = write; saved.clear(); perTab.clear() })
+  saved.set('harness.ui.v2', JSON.stringify({ drafts: { x: 'A', y: 'B' } }))
+  const stale = await boot()
+  localStorage.setItem = () => { throw new DOMException('Full', 'QuotaExceededError') }
+  stale.setDraft('x', 'A2')
+  stale.setDraft('y', '')
+  saved.set('harness.ui.v2', JSON.stringify({ drafts: { y: 'B2' } }))
+  localStorage.setItem = write
+  stale.setDraft('z', 'C')
+  assert.deepEqual((await boot()).getState().drafts, { y: 'B2', z: 'C' })
+})
+
+test('a late send clears only the submitted version, including the IDs behind identical paste labels', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const text = '[Вставленный текст №1]'
+  const shared = (x: string, id: string) => JSON.stringify({ drafts: { x, paste: text },
+    draftContents: { paste: { reply: null, files: [], pasteIds: { 1: id } } } })
+  saved.set('harness.ui.v2', shared('Первая версия', 'first'))
+  const stale = await boot()
+  saved.set('harness.ui.v2', shared('Другая версия', 'second'))
+  stale.setDraft('x', '')
+  stale.setDraft('paste', '')
+  const disk = JSON.parse(saved.get('harness.ui.v2')!)
+  assert.deepEqual(disk.drafts, { x: 'Другая версия', paste: text })
+  assert.equal(disk.draftContents.paste.pasteIds[1], 'second')
+})
+
+test('a transient read failure never replaces preferences with a partial snapshot and reload commits the pending edit', async t => {
+  saved.clear()
+  perTab.clear()
+  const read = localStorage.getItem
+  t.after(() => { localStorage.getItem = read; saved.clear(); perTab.clear() })
+  const original = JSON.stringify({ drafts: { x: 'Другой чат' }, extra: 'keep' })
+  saved.set('harness.ui.v2', original)
+  const first = await boot()
+  localStorage.getItem = () => { throw new DOMException('Unavailable', 'SecurityError') }
+  first.setDraft('y', 'Новый текст')
+  assert.equal(saved.get('harness.ui.v2'), original)
+  localStorage.getItem = read
+  await boot()
+  assert.deepEqual(JSON.parse(saved.get('harness.ui.v2')!), { drafts: { x: 'Другой чат', y: 'Новый текст' },
+    draftContents: { y: { reply: null, files: [], pasteIds: {} } }, extra: 'keep' })
+  assert.equal(perTab.has('harness.ui.unsaved-drafts'), false)
+})
+
+test('ordinary reload pairs the text with this editor’s reply even after another window selects another quote', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const first = await boot()
+  const second = await boot()
+  const reply = { id: 'm1', text: 'FIRST', author: 'user' as const, turn: 1 }
+  const other = { ...reply, id: 'm2', text: 'SECOND' }
+  first.getDraftContents('x')
+  second.getDraftContents('x')
+  first.setDraftReply('x', reply)
+  first.setDraft('x', 'DRAFT FOR FIRST')
+  second.setDraftReply('x', other)
+  assert.deepEqual(second.getDraftContents('x').reply, other)
+  const reload = await boot()
+  assert.equal(reload.getState().drafts.x, 'DRAFT FOR FIRST')
+  assert.deepEqual(reload.getDraftContents('x').reply, reply)
+  reload.setDraftReply('x', null)
+  assert.equal((await boot()).getDraftContents('x').reply, null)
+})
+
+test('the last text edit preserves its files even when another draft uses the same numbered placeholder', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const first = await boot()
+  const second = await boot()
+  const file = (name: string) => ({ name, path: 'attachments/' + name, image: false })
+  const alpha = [file('alpha.txt')]
+  const beta = [file('beta.txt')]
+  const text = '[Файл №1]'
+  first.getDraftContents('x')
+  second.getDraftContents('x')
+  first.setDraft('x', text, alpha)
+  second.setDraft('x', text, beta)
+  first.setDraft('x', text + ' READ ALPHA')
+  second.setDraft('x', '', [])
+  const reload = await boot()
+  assert.equal(reload.getState().drafts.x, text + ' READ ALPHA')
+  assert.deepEqual(reload.getDraftContents('x').files, alpha)
+  assert.deepEqual(second.getDraftContents('x').files, [])
+  // An old client can still update only the separate file list.
+  saved.set('harness.draft.chat-attachments:x', JSON.stringify(beta))
+  const mixed = await boot()
+  assert.equal(mixed.getDraftContents('x').detached, true)
+  assert.deepEqual(mixed.getDraftContents('x').files, [])
+})
+
+test('an old client changing only the quote invalidates the association even with unchanged text', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const first = await boot()
+  const reply = { id: 'm1', text: 'FIRST', author: 'user' as const, turn: 1 }
+  first.setDraft('x', 'Одинаковый текст', [], reply)
+  saved.set('harness.draft.reply:x', JSON.stringify({ ...reply, id: 'm2', text: 'SECOND' }))
+  const mixed = await boot()
+  assert.equal(mixed.getDraftContents('x').detached, true)
+  assert.equal(mixed.getDraftContents('x').reply, null)
+  assert.equal(mixed.getState().drafts.x, 'Одинаковый текст')
+})
+
+test('a legacy draft keeps its reply and attachment during quota recovery and after migration', async t => {
+  saved.clear()
+  perTab.clear()
+  const write = localStorage.setItem
+  t.after(() => { localStorage.setItem = write; saved.clear(); perTab.clear() })
+  const reply = { id: 'm1', text: 'FIRST', author: 'user', turn: 1 }
+  const files = [{ name: 'a.txt', path: 'attachments/a.txt', image: false }]
+  saved.set('harness.ui.v2', JSON.stringify({ drafts: { x: '[Файл №1]' } }))
+  saved.set('harness.draft.reply:x', JSON.stringify(reply))
+  saved.set('harness.draft.chat-attachments:x', JSON.stringify(files))
+  const first = await boot()
+  localStorage.setItem = () => { throw new DOMException('Full', 'QuotaExceededError') }
+  first.setDraft('x', '[Файл №1] Проверь')
+  saved.delete('harness.draft.reply:x')
+  saved.delete('harness.draft.chat-attachments:x')
+  localStorage.setItem = write
+  const reload = await boot()
+  assert.equal(reload.getState().drafts.x, '[Файл №1] Проверь')
+  const expected = { files, reply, pasteIds: {}, sourceText: '[Файл №1] Проверь' }
+  assert.deepEqual(reload.getDraftContents('x'), expected)
+  assert.deepEqual((await boot()).getDraftContents('x'), expected)
+})
+
+test('opening a chat late never imports files or a quote saved by another window without its text', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const first = await boot()
+  const second = await boot()
+  first.setDraft('x', 'READ ALPHA', [{ name: 'alpha.txt', path: 'alpha.txt', image: false }],
+    { id: 'm1', text: 'FIRST', author: 'user', turn: 1 })
+  assert.deepEqual(second.getDraftContents('x'), { files: [], reply: null, pasteIds: {} })
+  saved.set('harness.draft.reply:old', JSON.stringify({ id: 'm2', text: 'old', author: 'user', turn: 1 }))
+  assert.equal(second.getDraftContents('old').reply?.id, 'm2')
+  second.setDraftReply('old', null)
+  assert.equal((await boot()).getDraftContents('old').reply, null)
+})
+
+test('a 0.1.114 text change invalidates a newer file and quote snapshot until the draft is reviewed', async t => {
+  saved.clear()
+  perTab.clear()
+  t.after(() => { saved.clear(); perTab.clear() })
+  const first = await boot()
+  const alpha = { name: 'alpha.txt', path: 'alpha.txt', image: false }
+  const beta = { name: 'beta.txt', path: 'beta.txt', image: false }
+  first.setDraft('x', 'ALPHA [Файл №1]', [alpha], { id: 'm1', text: 'FIRST', author: 'user', turn: 1 })
+  const disk = JSON.parse(saved.get('harness.ui.v2')!)
+  disk.drafts.x = 'BETA [Файл №1]'
+  saved.set('harness.ui.v2', JSON.stringify(disk))
+  saved.set('harness.draft.chat-attachments:x', JSON.stringify([beta]))
+  const reload = await boot()
+  assert.equal(reload.getState().drafts.x, disk.drafts.x)
+  assert.deepEqual(reload.getDraftContents('x'), { files: [], reply: null, pasteIds: {}, detached: true })
+  reload.setDraft('x', 'BETA «Файл №1»')
+  const reviewed = await boot()
+  assert.equal(reviewed.getDraftContents('x').detached, undefined)
+  assert.deepEqual(reviewed.getDraftContents('x').files, [])
+  assert.equal(reviewed.getDraftContents('x').reply, null)
 })
 
 test('older saved buckets merge aliases, restore the active tab and reconcile deleted and moved chats', async () => {

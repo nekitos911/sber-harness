@@ -77,4 +77,11 @@ test('reload safety rejects drafts, risky tabs, unresolved work and interrupted 
   assert.ok(reloadBlock(active, true, true, false))
   assert.ok(reloadBlock(active, true, false, true))
   assert.ok(reloadBlock({ ...active, drafts: { ongoing: 'pending' } }, true, false, false))
+  const contents = { files: [], reply: null, pasteIds: {} }
+  const reply = { id: 'm1', author: 'assistant' as const, turn: 1, text: 'Уточнить' }
+  const files = [{ path: '/draft/file', name: 'file', image: false }]
+  assert.equal(reloadBlock({ ...active, draftContents: { other: contents } }, true, false, false), null)
+  for (const draft of [{ ...contents, reply }, { ...contents, files }]) {
+    assert.match(reloadBlock({ ...active, draftContents: { other: draft } }, true, false, false)!, /черновики/)
+  }
 })

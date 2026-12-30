@@ -7,7 +7,34 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { deriveMcpToken } from '../server/mcp-lease.js';
 import { canCallTool } from '../server/orchestration-policy.js';
+import { gigaCheckInBindings } from '../server/launchers.js';
 import { makeRepo, rmrf, startTestServer, tmpDir, waitFor } from './helpers.js';
+
+test('a late check_in identity requires a unique builtin wrapper and a matching grant in this session', () => {
+  const { start, permission, finish } = JSON.parse(fs.readFileSync(
+    new URL('./fixtures/gigacode.acp-check-in-26.11.141.live.json', import.meta.url), 'utf8'));
+  function resolve(updates, toolCall = permission, sessionId = 'same') {
+    const calls = gigaCheckInBindings();
+    for (const update of updates) calls.observe(update);
+    const response = calls.permission({ sessionId, toolCall }, 'same');
+    assert.equal(calls.permission({ sessionId: 'same', toolCall: permission }, 'same'), undefined);
+    return response;
+  }
+  assert.deepEqual(resolve([start]), { type: 'tool_input', name: 'mcp__harness__check_in', id: start.toolCallId, input: {} });
+  for (const frames of [[], [start, start], [start, finish], [finish, start], [{ ...start, rawInput: { tool: 'check_in' } }],
+    [{ ...start, _meta: { ...start._meta, provenance: 'mcp' } }], [{ ...start, _meta: { ...start._meta, parentToolCallId: 'parent' } }]]) {
+    assert.equal(resolve(frames), undefined);
+  }
+  for (const meta of [{ toolName: 'mcp__other__check_in' }, { ...permission._meta, serverId: 'other' },
+    { ...permission._meta, provenance: 'builtin' }, { ...permission._meta, parentToolCallId: 'parent' }, {}]) {
+    assert.equal(resolve([start], { ...permission, _meta: meta, title: 'mcp__harness__check_in' }), undefined);
+  }
+  assert.equal(resolve([start], permission, 'different'), undefined);
+  assert.equal(resolve([start], { ...permission, rawInput: { message: 'not empty' } }), undefined);
+  const calls = gigaCheckInBindings();
+  calls.observe(start);
+  assert.equal(calls.permission({ sessionId: 'same', toolCall: { ...permission, toolCallId: 'other' } }, 'same'), undefined);
+});
 
 test('check_in is scoped to the agent and does not widen plan permissions', () => {
   const agent = { kind: 'chat', role: 'worker', readOnly: true, plan: { access: 'read' } };
@@ -143,14 +170,20 @@ test('ACP: Enter during shell A changes B via one stdio reply, without cancellat
   assert.equal((await call(current)).status, 401);
 });
 
-test('submit_plan: Enter during A changes B through check_in on the same ACP turn and lease', { timeout: 30000 }, async t => {
+for (const wrapped of [false, true]) test('submit_plan: Enter during A changes B through check_in on the same ACP turn and lease, wrapped=' + wrapped, { timeout: 30000 }, async t => {
   const root = tmpDir('steer-plan-');
   const repo = makeRepo(path.join(root, 'repo'));
   const provider = fileURLToPath(new URL('./fixtures/steer-check-in.mjs', import.meta.url));
+  const shim = path.join(root, 'fixture.cmd');
+  if (wrapped) fs.writeFileSync(shim, 'set GIGACODE_PACKAGE_IDENTITY=' + 'ab'.repeat(32) + '\n');
+  const agent = wrapped ? {
+    launcher: 'gigacode', command: shim, node: process.execPath, cliEntry: provider, userHooks: false,
+    settings: { agents: { modelGrades: { default: 'GigaCode' } } },
+  } : { launcher: 'mock', command: [process.execPath, provider] };
   const h = await startTestServer({ workspaces: { repos: [repo] }, recovery: { autoResume: false },
     integrations: { pr: { enabled: false } },
-    agents: { fixture: { launcher: 'mock', transport: 'acp', command: [process.execPath, provider], modelsDiscovery: null,
-      env: { MOCK_CHECK_IN_DIR: root } } } });
+    agents: { fixture: { ...agent, transport: 'acp', modelsDiscovery: null,
+      env: { MOCK_CHECK_IN_DIR: root, MOCK_CHECK_IN_WRAPPER: wrapped ? '1' : '0' } } } });
   t.after(async () => { await h.close(); rmrf(root); });
   const state = async () => (await h.api('GET', '/api/state')).body;
   const { body: owner } = await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'fixture', cwd: repo });
@@ -187,6 +220,9 @@ test('submit_plan: Enter during A changes B through check_in on the same ACP tur
   const input = sent.body.receipt;
   assert.equal(input.state, 'queued');
   assert.equal(input.coordinatorSessionId, owner.id);
+  const replay = () => h.api('POST', route + '/messages', { text, clientMessageId, deliveryMode: 'steer', manualSend: true });
+  assert.deepEqual((await replay()).body.receipt, input);
+  assert.equal((await h.api('POST', route + '/messages', { text: 'другое B', clientMessageId })).status, 409);
   assert.ok(a.at <= input.at);
   assert.deepEqual(steps(), ['prompt']);
   const queued = (await sameAttempt()).queue.find(item => item.id === input.id);
@@ -198,6 +234,7 @@ test('submit_plan: Enter during A changes B through check_in on the same ACP tur
   assert.equal((await receipt()).state, 'queued');
   gate('check-in');
   await waitFor(async () => (await receipt()).state === 'dispatching', { what: 'MCP reservation' });
+  assert.deepEqual((await replay()).body.receipt, { ...input, state: 'dispatching', via: 'mcp' });
   await sameAttempt();
   assert.ok(!(await history()).some(m => m.tool?.id === 'B'));
   const echoAt = Date.now();
@@ -236,4 +273,6 @@ test('submit_plan: Enter during A changes B through check_in on the same ACP tur
   await waitFor(async () => !(await worker()).mcpLease, { what: 'plan turn closed' });
   assert.equal((await worker()).turnCount, a.turn);
   assert.deepEqual(await receipt(), done);
+  assert.deepEqual((await replay()).body.receipt, done);
+  assert.equal((await worker()).queued, 0);
 });

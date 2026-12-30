@@ -4,6 +4,75 @@ import test from 'node:test';
 import { createModelCatalog } from '../server/models.js';
 import { createSessionContext } from '../server/session-context.js';
 
+test('ACP CLI nominal is display-only, profile scoped, and never replaces an exact measurement', t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { models } = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.acp-models-26.11.141.live.json', import.meta.url), 'utf8'));
+  const agent = 'fixture';
+  const config = { agents: { fixture: { launcher: 'mock', contextCommand: '/context', modelsDiscovery: { maxAgeHours: 1 } } } };
+  const store = { db: { agentMeta: {} }, save() {} };
+  const catalog = createModelCatalog({ config, store });
+  const context = createSessionContext({ config, store, catalog, followupScope: () => 'test' });
+  const cliModel = models.currentModelId;
+  const profile = catalog.windowProfile(agent);
+  const chat = { id: 'test', agent, cliModel, context: { model: cliModel, profile, tokens: 255000, stepMeasured: true } };
+  const view = () => context.contextView(chat);
+  assert.equal(catalog.observe(agent, 'new')(models), true);
+  assert.equal(view().contextWindow.nominal, 262144);
+  assert.equal(view().contextLimit, null);
+  assert.equal(view().contextGauge.limit, null);
+  assert.deepEqual(context.compactionContext(chat, true), { limit: null, nativeAuto: false, checkpoint: false, high: false });
+  now += 3600000;
+  assert.equal(view().contextWindow.stale, true);
+  assert.equal(catalog.observe(agent, 'load')(models), true);
+  assert.equal(view().contextWindow.stale, false);
+  context.captureNativeContext(chat, {
+    turn: 2, lastItems: [{ from: 'user', text: '/context' }],
+    cur: { assistant: { text: 'Model: GigaCode  Context window: 262.1k tokens' } },
+  }, { sawResult: true });
+  assert.equal(context.contextReport(chat).source, 'cli-session');
+  assert.equal(context.contextReport(chat).nominal, 262144);
+  assert.equal(context.contextReport(chat).nominalPrecision, 'exact');
+  assert.equal(view().contextWindow.nominal, 262144);
+  assert.equal(catalog.rememberWindow(agent, cliModel, { limit: 260000, precision: 'exact' }, profile), true);
+  assert.equal(catalog.observe(agent, 'new')(models), true);
+  assert.equal(view().contextWindow.source, 'context-command');
+  assert.equal(view().contextLimit, 260000);
+  assert.equal(context.compactionContext(chat, true).high, true);
+  config.agents.fixture.env = { PROFILE: 'second' };
+  assert.equal(view().contextWindow, null);
+});
+
+test('a manual /context -d report belongs to this GigaCode chat and preserves free space reported by the CLI', () => {
+  const { models } = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.acp-models-26.11.141.live.json', import.meta.url), 'utf8'));
+  const text = fs.readFileSync(new URL('./fixtures/gigacode-context-acp-26.11.141.live.txt', import.meta.url), 'utf8');
+  const config = { agents: { fixture: { launcher: 'gigacode', command: 'not-run', transport: 'acp' } } };
+  const store = { db: { agentMeta: {} }, save() {} };
+  const catalog = createModelCatalog({ config, store });
+  const context = createSessionContext({ config, store, catalog, followupScope: () => 'test' });
+  const chat = { id: 'chat', agent: 'fixture', launcherId: 'gigacode', cliModel: models.currentModelId, turnCount: 2, status: 'idle' };
+  assert.equal(catalog.observe(chat.agent, 'new')(models), true);
+  const observe = input => context.captureNativeContext(chat, {
+    turn: chat.turnCount, lastItems: [{ from: 'user', text: input }], cur: { assistant: { text } },
+  }, { sawResult: true });
+  observe('/context -d extra');
+  assert.equal(context.contextReport(chat, true).items.length, 0);
+  observe('/context -d');
+  const report = context.contextReport(chat, true);
+  assert.equal(report.source, 'cli-session');
+  assert.equal(report.detail, true);
+  assert.equal(report.scope, 'active');
+  assert.equal(report.nominal, 262144);
+  assert.equal(report.effective, 242144);
+  assert.equal(report.reserve, 20000);
+  assert.equal(report.free, 205700);
+  assert.equal(report.freeApproximate, true);
+  assert.equal(report.gauge.rounded, true);
+  assert.equal(report.gauge.remaining, 225044);
+  assert.equal(report.items.find(item => item.label === 'Skills').tokens, 2000);
+  assert.equal(context.contextReport({ ...chat, id: 'other' }, true).items.length, 0);
+});
+
 test('a confirmed window survives an unambiguous catalogue spelling change on the first ACP turn', () => {
   const agent = 'fixture';
   const bare = 'Sample-7';

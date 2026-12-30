@@ -137,7 +137,7 @@ function fileStatus(x, y) {
   if (x === '?') return '?';
   if (x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')) return 'U';
   if (x === 'R' || y === 'R') return 'R';
-  if (x === 'A') return 'A';
+  if (x === 'A' || (x === ' ' && y === 'A')) return 'A'; // git add -N is new but not staged
   if (x === 'D' || y === 'D') return 'D';
   return 'M';
 }
@@ -173,7 +173,7 @@ export async function status(cwd, exclude = []) {
       continue;
     }
     const [x, y] = p;
-    if (x === 'R' || x === 'C') i++; // -z puts the original path of a rename in the next field
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') i++; // -z puts the original path in the next field
     const file = p.slice(3);
     // staged: the index side changed (git add was done for it)
     res.files.push({ path: file, x, y, status: fileStatus(x, y), staged: x !== ' ' && x !== '?', ...(isService(file, exclude) ? { service: true } : {}) });
@@ -182,7 +182,8 @@ export async function status(cwd, exclude = []) {
 }
 
 const hasHead = async (cwd) => (await git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], { ok: [0, 1, 128] })).code === 0;
-const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+// Before the first commit the empty tree ID depends on the repository's object format.
+const emptyTree = async cwd => (await git(cwd, ['hash-object', '-t', 'tree', '--stdin'], { input: '' })).stdout.trim();
 const UNTRACKED_MAX = { files: 200, bytes: 1024 * 1024 };
 const diffSlot = limiter(4);
 const readSlot = limiter(8);
@@ -231,7 +232,7 @@ function parseNumstat(stdout) {
 export async function lineStats(cwd, st) {
   const args = ['--numstat', '-z', '--'];
   const stdout = st.files.some(f => f.x !== '?')
-    ? await diffHead(cwd, args) ?? (await git(cwd, ['diff', EMPTY_TREE, ...args])).stdout
+    ? await diffHead(cwd, args) ?? (await git(cwd, ['diff', await emptyTree(cwd), ...args])).stdout
     : '';
   const counts = parseNumstat(stdout);
   let budget = UNTRACKED_MAX.files;
@@ -290,33 +291,106 @@ async function unstageFiles(cwd, { paths, all = false }) {
   else await git(cwd, ['rm', '--cached', '-r', '-q', '--', ...spec], { ok: [0, 128] });
 }
 
-/**
- * Throws away the changes of paths: tracked → back to HEAD (index and worktree), added → out of the index and
- * deleted, untracked → deleted. `files` = the current status files (decides which is which); `remove(path)` deletes one
- * file (the caller guards it inside cwd).
- */
-async function discardFiles(cwd, paths, files, remove, checkWriter) {
+const discardChanged = () => fail(409, 'Состояние файлов изменилось. Обновите список перед отменой.');
+
+const discardStat = name => {
+  const st = fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
+  if (!st) return null;
+  if (!st.isFile() || !samePath(fs.realpathSync.native(name), name)) fail(409, 'На месте файла другой объект. Проверьте путь перед отменой.');
+  return [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(':');
+};
+
+function discardIndex(index, wanted) {
+  // Even a literal pathspec matches a directory recursively. An entry can exist only in
+  // the index while the working directory is gone, in either side of a file/directory swap.
+  const parents = new Set();
+  for (const p of wanted) {
+    for (let i = p.indexOf('/'); i >= 0; i = p.indexOf('/', i + 1)) parents.add(p.slice(0, i));
+  }
+  const conflict = () => fail(409, 'Путь пересекается с другими записями индекса. Проверьте замену файла или папки.');
+  return index.split('\0').filter(line => {
+    const file = line.slice(line.indexOf('\t') + 1);
+    if (parents.has(file)) conflict();
+    for (let i = file.indexOf('/'); i >= 0; i = file.indexOf('/', i + 1)) if (wanted.has(file.slice(0, i))) conflict();
+    return wanted.has(file);
+  });
+}
+
+// Porcelain paths are always relative to the repository root. Bind confirmation to the selected
+// index entries and raw working bytes, including ignored replacements and edits with unchanged XY.
+async function inspectDiscard(cwd, paths) {
+  const tree = localWorktree(cwd);
+  if (!tree || !samePath(tree.root, fs.realpathSync.native(cwd))) fail(409, 'Откройте корень рабочего дерева для отмены изменений.');
   const current = await status(cwd);
-  const byPath = new Map(current.files.map((f) => [f.path, f]));
-  const confirmed = new Map(files.map((f) => [f.path, f]));
-  for (const p of paths) {
-    const now = byPath.get(p);
-    const before = confirmed.get(p);
-    if (now?.x !== before?.x || now?.y !== before?.y) fail(409, 'Состояние файлов изменилось. Обновите список перед отменой.');
+  const wanted = new Set(paths);
+  const rows = new Map();
+  for (const f of current.files) {
+    if (!wanted.has(f.path)) continue;
+    if (rows.has(f.path)) fail(409, 'На месте удалённого файла есть новая копия. Сначала проверьте индекс.');
+    rows.set(f.path, f);
   }
-  checkWriter?.();
-  const tracked = [];
-  for (const p of paths) {
-    const f = byPath.get(p);
-    if (!f) continue;
-    if (f.x === '?') remove(p);
-    else if (f.x === 'A') {
-      await git(cwd, ['rm', '--cached', '-q', '--', p]);
-      remove(p);
-    } else tracked.push(p);
+  if (rows.size !== paths.length) discardChanged();
+  const files = paths.map(p => rows.get(p));
+  const digest = createHash('sha256');
+  const versions = new Map();
+  for (const f of files) {
+    if (f.status === 'R' || f.x === 'C' || f.y === 'C') fail(409, 'Для отмены переименования или копирования проверьте оба пути в Git. Отмена одного пути недоступна.');
+    if (f.status === 'U') fail(409, 'Сначала разрешите конфликт в Git.');
+    const name = path.join(tree.root, f.path);
+    const version = discardStat(name);
+    versions.set(name, version);
+    if (!version) {
+      if (f.x !== 'D' && f.y !== 'D') discardChanged();
+      // Restoring a deleted child must not remove a new file standing in for its parent.
+      let dir = path.dirname(name);
+      while (!fs.existsSync(dir)) {
+        if (dir === tree.root || path.dirname(dir) === dir) discardChanged();
+        dir = path.dirname(dir);
+      }
+      if (!fs.statSync(dir).isDirectory() || !samePath(fs.realpathSync.native(dir), dir)) discardChanged();
+      continue;
+    }
+    if (f.x === 'D' || f.y === 'D') discardChanged();
+    const hash = createHash('sha256');
+    for await (const chunk of fs.createReadStream(name)) hash.update(chunk);
+    digest.update(version).update(hash.digest());
   }
-  // «Отменить все»: hundreds of paths would pass Windows' 32K command line, so in batches
-  for (let i = 0; i < tracked.length; i += 100) await git(cwd, ['restore', '--source=HEAD', '--staged', '--worktree', '--', ...tracked.slice(i, i + 100)]);
+  // Status (including clean filters) and hashing can take a while. Read the actual staged
+  // objects after them so an intervening index-only edit cannot hide behind unchanged XY.
+  const [head, index] = await Promise.all([resolveCommit(cwd, 'HEAD'), git(cwd, ['ls-files', '--stage', '-z'])]);
+  const entries = discardIndex(index.stdout, wanted);
+  if (!head && files.some(f => f.status !== 'A' && f.status !== '?')) discardChanged();
+  digest.update(JSON.stringify([tree, head, files, entries]));
+  const verify = f => {
+    const name = path.join(tree.root, f.path);
+    if (discardStat(name) !== versions.get(name)) discardChanged();
+  };
+  files.forEach(verify);
+  return { snapshot: digest.digest('hex'), files, head, verify };
+}
+
+export async function discardPreview(cwd, paths) {
+  const { snapshot, files } = await inspectDiscard(cwd, paths);
+  return { snapshot, files };
+}
+
+async function discardFiles(cwd, paths, snapshot, remove, checkWriter) {
+  const current = await inspectDiscard(cwd, paths);
+  if (snapshot !== current.snapshot) discardChanged();
+  checkWriter();
+  const added = current.files.filter(f => f.status === 'A');
+  const tracked = current.files.filter(f => f.status !== '?' && f.status !== 'A');
+  // Pass exact names, even for brackets, pathspec magic and long lists on Windows.
+  const apply = (args, files) => git(cwd, ['--literal-pathspecs', ...args, '--pathspec-from-file=-', '--pathspec-file-nul'],
+    { input: files.map(f => f.path + '\0').join('') });
+  if (added.length) await apply(['rm', '--cached', '-q'], added);
+  if (tracked.length) {
+    if (added.length) tracked.forEach(current.verify);
+    await apply(['restore', '--source=' + current.head, '--staged', '--worktree'], tracked);
+  }
+  const deleted = current.files.filter(f => f.status === '?' || f.status === 'A');
+  deleted.forEach(current.verify);
+  for (const f of deleted) remove(f.path);
 }
 
 /** A commit's own changes (its first parent's view for a merge), as the diff of a working tree: { diff }. */

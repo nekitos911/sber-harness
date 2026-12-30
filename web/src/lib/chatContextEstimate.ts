@@ -1,4 +1,4 @@
-import type { ContextWindow, Message, Session } from '../types.ts'
+import type { AgentInfo, ContextWindow, Message, Session } from '../types.ts'
 
 export interface ContextRow { label: string; tokens: number; display?: string; children?: ContextRow[] }
 
@@ -61,6 +61,14 @@ export function contextWindowRequest(window: Pick<ContextWindow, 'source' | 'sta
   if (window.source === 'configured') return null
   if (window.stale) return 'stale'
   return window.source === 'global-fallback' || window.source === 'catalogue-label' ? 'fallback' : null
+}
+
+// Do not start a new provider conversation, wake a worker or alter a task for a measurement.
+export function chatDetailCommand(chat: Session, profile?: Pick<AgentInfo, 'launcher' | 'contextCommand' | 'contextDetailCommand'>) {
+  if (chat.kind !== 'chat' || chat.transport !== 'acp' || !chat.warm || !chat.cliModel || !chat.externalSessionId ||
+      chat.parentId || chat.taskId || chat.plan || chat.nativeWorkflow || chat.origin === 'cli' || chat.virtual || chat.archived) return null
+  return profile?.launcher === 'gigacode' && profile.contextCommand === '/context' &&
+    profile.contextDetailCommand === '/context -d' ? profile.contextDetailCommand : null
 }
 
 export function contextCommandBlock(session: Session, options: {

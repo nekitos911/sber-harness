@@ -176,7 +176,7 @@ test('mapping helpers: session/update -> events, MCP servers in ACP shape', () =
   assert.deepEqual(acpEvents({ sessionUpdate: 'current_model_update' }), []);
   // the per-step usage rides in _meta of the agent's own chunks: it becomes the ring's «последний ход»
   assert.deepEqual(acpEvents({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' }, _meta: { usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 4 } } }),
-    [{ type: 'usage', contextTokens: 12, input: 10, output: 2, cacheRead: 4 }, { type: 'text', text: 'x', delta: true }]);
+    [{ type: 'usage', contextTokens: 10, input: 10, output: 2, cacheRead: 4 }, { type: 'text', text: 'x', delta: true }]);
   // only the harness server: a chat's own MCP list is the CLI's settings.json, and the agent waits for every server it
   // is given before it answers session/new; `timeoutMs` (mcp.acpStartTimeoutMs) is where a dead one gives way
   assert.deepEqual(acpMcpServers({ command: 'node', args: ['h.js'], env: { A: '1' } }, { timeoutMs: 5000 }),
@@ -1377,6 +1377,7 @@ test('cancel during the ACP start slot cancels only that message and new input r
     { timeout: 10000, what: 'the new prompt after slot cancellation' });
   assert.equal((await h.api('GET', path + '/delivery/' + cancelled.clientMessageId)).body.receipt.state, 'cancelled');
   assert.equal((await messages(id)).filter((m) => m.clientMessageId === next.clientMessageId).length, 1);
+  assert.ok(!(await messages(id)).some(m => m.kind === 'error' && /завершился без результата/.test(m.text)));
   assert.equal((await session(id)).cancellableDeliveryIds, undefined);
   assert.ok(!(await said(id)).some((text) => text.includes(cancelled.text)));
 });
@@ -1503,7 +1504,7 @@ test('automatic ACP compression from the threshold or overflow drains later inpu
     if (trigger === 'threshold') {
       await h.api('POST', route, { text: '#context-fill' });
       await waitFor(async () => { const s = await session(id); return s.turnCount === 1 && s.status === 'idle'; }, { what: 'high usage reported' });
-      assert.equal((await session(id)).context.tokens, 120001);
+      assert.equal((await session(id)).context.tokens, 120000);
       assert.equal((await h.api('GET', `/api/sessions/${id}/context?refresh=1`)).status, 200);
       const measured = await session(id);
       assert.equal(measured.contextWindow.source, 'context-command');

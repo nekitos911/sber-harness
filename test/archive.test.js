@@ -67,6 +67,43 @@ test('team deletion preview and submit reject a foreign, stale or pinned child b
   for (const id of ['s_draft', 's_wait', 's_pinned', 's_elsewhere']) assert.ok(!(await by(id)).archived, id);
 });
 
+test('a stale deletion confirmation cannot stop a later turn or discard a new queued message', async t => {
+  const h = await startTestServer();
+  t.after(() => h.close());
+  const { id } = (await h.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd: root })).body;
+  const url = '/api/sessions/' + id;
+  const preview = async () => (await h.api('GET', url + '/deletion-preview')).body;
+  const state = async () => (await h.api('GET', '/api/state')).body.sessions.find(s => s.id === id);
+  const remove = confirmation => h.api('DELETE', url + '?force=1&confirmation=' + confirmation);
+  const before = await preview();
+  assert.equal((await h.api('POST', url + '/messages', { text: '#hang 30000' })).status, 200);
+  await waitFor(async () => (await state()).pid);
+  assert.equal((await remove(before.confirmation)).status, 409);
+  const active = await preview();
+  assert.equal((await h.api('POST', url + '/messages', { text: 'future-message', deliveryMode: 'queue',
+    clientMessageId: 'queue-after-preview' })).status, 200);
+  assert.equal((await remove(active.confirmation)).status, 409);
+  assert.equal((await state()).queue[0].text, 'future-message');
+  const latest = await preview();
+  assert.equal(latest.queued, 1);
+  assert.doesNotMatch(JSON.stringify(latest), /future-message|queue-after-preview/);
+  assert.equal((await remove(latest.confirmation)).status, 200);
+  assert.equal(await state(), undefined);
+});
+
+test('a changed parent cancels the whole deletion before any selected child is removed', async t => {
+  const { api, by } = await teamFixture(t);
+  const url = 'sessions/s_parent';
+  const preview = (await api('GET', url + '/deletion-preview')).body;
+  const remove = confirmation => api('POST', url + '/delete-team', { children: preview.eligible, confirmation });
+  assert.equal((await api('PATCH', url, { pinned: true })).status, 200);
+  assert.equal((await remove(preview.confirmation)).status, 409);
+  for (const { id } of preview.eligible) assert.ok(await by(id));
+  assert.ok((await by('s_parent')).pinnedAt);
+  const latest = (await api('GET', url + '/deletion-preview')).body;
+  assert.equal((await remove(latest.confirmation)).status, 200);
+});
+
 test('a late pin cancels the group confirmation and a draft-only request preserves the worker', async t => {
   const { api, by } = await teamFixture(t);
   const { eligible } = (await api('GET', 'sessions/s_parent/deletion-preview')).body;

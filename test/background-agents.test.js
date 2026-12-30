@@ -2,8 +2,36 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { backgroundResult, backgroundSteps } from '../server/background-agents.js';
+import { backgroundResult, backgroundShell, backgroundSteps, readShellStatus, shellStatus } from '../server/background-agents.js';
 import { tmpDir, rmrf } from './helpers.js';
+
+test('a background status must not contradict its launch receipt', () => {
+  const fixture = name => fs.readFileSync(new URL('./fixtures/gigacode.background-shell' + name, import.meta.url), 'utf8');
+  const shell = backgroundShell(fixture('.txt'));
+  const shape = JSON.parse(fixture('-fields.json'));
+  const data = { id: shell.id, status: shape.status, command: 'check', cwd: 'C:\\repo', startTime: 1, updatedAt: 2, pid: shell.pid };
+  assert.deepEqual(Object.keys(data), shape.statusKeys);
+  const read = fields => shellStatus(JSON.stringify({ ...data, ...fields }), shell);
+  assert.deepEqual(read({}), { status: 'running', exitCode: null });
+  assert.deepEqual(read({ pid: String(shell.pid) }), { status: 'running', exitCode: null });
+  assert.deepEqual(shellStatus(fixture('-failed.json'), shell), { status: 'failed', exitCode: 1 });
+  assert.deepEqual(shellStatus('status: completed\r\nexit_code: 3', shell), { status: 'completed', exitCode: 3 });
+  for (const fields of [{ pid: shell.pid + 1 }, { id: 'bg_other' }, { pid: [shell.pid] },
+    { status: 'completed', exitCode: 0, pid: shell.pid + 1 }]) assert.equal(read(fields), null);
+  for (const text of ['{"status":"running"', 'echo status: completed', 'status: running\nstatus: failed',
+    'status: completed2', 'output", "status":"completed","exitCode":0}']) assert.equal(shellStatus(text, shell), null);
+});
+
+test('a long command cannot turn a truncated status tail into a successful result', t => {
+  const dir = tmpDir();
+  t.after(() => rmrf(dir));
+  const shell = { statusFile: path.join(dir, 'timer.status'), pid: 123 };
+  const record = { status: 'failed', command: 'x'.repeat(5000) + ' echo status: completed', exitCode: 2 };
+  fs.writeFileSync(shell.statusFile, JSON.stringify(record));
+  assert.deepEqual(readShellStatus(shell), { status: 'failed', exitCode: 2 });
+  fs.writeFileSync(shell.statusFile, 'x'.repeat(65536) + '\nstatus: completed\n');
+  assert.equal(readShellStatus(shell), null);
+});
 
 test('фоновая квитанция читается после дописывания строки и только при явном исходе', t => {
   const dir = tmpDir();

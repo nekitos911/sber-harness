@@ -8,7 +8,7 @@ import { Input, Select } from '../ui'
 const number = new Intl.NumberFormat('ru-RU')
 const presets = [128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]
 const sourceNames = {
-  catalogue: 'Каталог CLI', 'catalogue-label': 'Оценка из названия CLI', 'context-command': 'Замер CLI',
+  catalogue: 'Каталог CLI', acp: 'Номинал CLI по ACP', 'catalogue-label': 'Оценка из названия CLI', 'context-command': 'Замер CLI',
   configured: 'Резерв модели', 'global-fallback': 'Общий резерв',
 }
 const quantity = (n?: number | null, approximate = false) => n != null ? (approximate ? '≈' : '') + number.format(n) : '—'

@@ -44,9 +44,40 @@ const fixture = `
   })
   const notice = () => document.querySelector('.sb-ui-versions')
 
+  function checkTokenCounters(root) {
+    const activity = {
+      agents: { count: 70090, chars: 2484365315 },
+      tools: { count: 28525, chars: 2431644595 },
+      files: { count: 45640, chars: 817219245 },
+    }
+    const period = { input: 72874137820, output: 10853327840, partial: true, activity }
+    update({ loaded: true, conn: 'open', version: server('0.1.59'),
+      sessions: [{ id: 'scale', kind: 'chat', status: 'idle', cwd: '/fixture', tokensIn: 5961950755,
+        tokensOut: 356710015, tokenActivity: activity, tokenMeter: { since: 1, tokensIn: 5961950755, tokensOut: 356710015, tokenActivity: activity } }],
+      tokenResetHistory: [{ at: 1, all: period, day: period, week: period, month: period }],
+    })
+    flushSync(() => root.render(React.createElement(StatusBar)))
+    flushSync(() => document.querySelector('.token-trigger').click())
+    const panel = document.querySelector('.token-pop:popover-open')
+    check(panel, 'usage dialog')
+    const history = panel.querySelector('.token-history')
+    flushSync(() => { history.open = true; history.dispatchEvent(new Event('toggle')) })
+    panel.querySelectorAll('.token-activity').forEach(section => { section.open = true })
+    check(panel.querySelectorAll('table').length >= 3, 'all-time categories, history and saved categories')
+    check(panel.scrollWidth <= panel.clientWidth + 1, 'usage fits narrow window')
+    for (const cell of panel.querySelectorAll('td')) {
+      const range = document.createRange()
+      range.selectNodeContents(cell)
+      const lines = [...range.getClientRects()].filter(r => r.width > 0).map(r => Math.round(r.top))
+      check(new Set(lines).size === 1, 'split counter ' + cell.textContent)
+    }
+    report('passed')
+  }
+
   async function exercise() {
     connect()
     const root = createRoot(document.querySelector('.app'))
+    if (width === 320) return checkTokenCounters(root)
     update({ loaded: true, conn: 'open', version: server('0.1.59') })
     flushSync(() => root.render(React.createElement(StatusBar)))
     check(!notice() && document.querySelector('.sb-version').textContent === 'v0.1.59', 'matching layout')
@@ -159,7 +190,8 @@ try {
   const styles = await Promise.all(['tokens', 'base', 'layout', 'ui', 'design-review'].map(name =>
     fs.readFile(path.join(root, 'web/src/styles', name + '.css'), 'utf8')));
   styles.push(await fs.readFile(path.join(root, 'web/src/components/token-usage.css'), 'utf8'));
-  const frames = [390, 1280].map(width => {
+  const widths = [320, 390, 1280];
+  const frames = widths.map(width => {
     const html = `<!doctype html><meta charset="utf-8"><meta name="fixture-width" content="${width}">
       <meta name="harness-ui-version" content="0.1.59"><style>${styles.join('\n')}</style>
       <textarea style="position:absolute"></textarea><main class="app"></main>
@@ -181,7 +213,7 @@ try {
     '--host-resolver-rules=MAP * ~NOTFOUND', '--window-size=1400,600', '--virtual-time-budget=3000',
     `--user-data-dir=${path.join(temp, 'profile')}`, '--dump-dom', pathToFileURL(page).href,
   ], { maxBuffer: 8 * 1024 * 1024, timeout: 25_000 });
-  for (const width of [390, 1280]) {
+  for (const width of widths) {
     const result = new RegExp(`<output id="result-${width}">([^<]+)</output>`).exec(stdout)?.[1];
     assert.equal(result, 'passed', `DOM fixture at ${width}px`);
     console.log(`DOM fixture at ${width}px passed`);

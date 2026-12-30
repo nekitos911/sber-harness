@@ -8,6 +8,16 @@ import { wtKey } from './workContext.ts'
 // the harness's own paragraphs in a message (adopt.js cliTitle drops the same ones)
 const HARNESS_BLOCK = /^\s*(\[harness\]|Ты работаешь внутри harness|Субагенты не запускают своих субагентов)/
 
+/** Only Runtime can offer another attempt. The transcript alone cannot authorize it. */
+export function verificationRetry(s: Session) {
+  const id = s.nativeWorkflow?.retryAttemptId
+  if (typeof id === 'string' && id.trim() && s.status === 'idle' && !s.archived && !s.readOnly && !s.turnClosing && !s.stopping &&
+      !s.startWait && !s.executionQueued && !s.queued && !s.waitingFor && !s.openQuestionCount &&
+      !s.deferredQuestionCount && !s.pendingPlanQuestions?.length && !s.delegatedPermissionId &&
+      !s.bgShells?.length && !s.interrupted && !s.acpRecovery && !s.startBlocked && !s.sandboxBlocked &&
+      !s.continuedTo && !s.report && s.approvalMode !== 'plan' && s.workerLiveness?.state !== 'unverifiable') return id
+}
+
 /** Keep an approved review distinct from a rejected final report. */
 export function rejectedVerification(s: Session, messages: Message[]) {
   const workflow = s.nativeWorkflow

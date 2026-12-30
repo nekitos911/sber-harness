@@ -1,6 +1,5 @@
-import { lazy, memo, Suspense, useEffect, useRef, useState } from 'react'
-
-const MarkdownBody = lazy(() => import('./MarkdownBody'))
+import { memo, useEffect, useRef, useState } from 'react'
+import MarkdownBody from './MarkdownBody'
 
 /**
  * A text that keeps changing (an answer being written) is shown at most every `ms`; the last version always shows.
@@ -23,7 +22,8 @@ export const Markdown = memo(function Markdown({ text: live, contextCompactions 
   const text = useSettled(live, 300)
   return (
     <div className="md">
-      <Suspense fallback={text}><MarkdownBody text={files ? live : text} files={files} contextCompactions={contextCompactions} /></Suspense>
+      {/* Measure the final paragraph and list layout from the first paint. Only syntax colouring can arrive later. */}
+      <MarkdownBody text={files ? live : text} files={files} contextCompactions={contextCompactions} />
     </div>
   )
 })

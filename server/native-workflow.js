@@ -5,7 +5,7 @@ import { expandHome } from './config.js';
 import { baseId } from './models.js';
 import { MAX_TEXT, resolveInside } from './fs.js';
 import { git, isService, lineStats, resolveCommit, status as gitStatus } from './git.js';
-import { applyObservedFindings, applyObservedResolutions, attemptToolMessages, candidateEvidence, installedVerificationOutcome, isOpenSpecValidate, makeEvidenceProbe, openVerificationIssues, outcomeOfProbes, unboundNegativeResults, updateVerificationIssues } from './orchestration-evidence.js';
+import { applyObservedFindings, applyObservedResolutions, attemptToolMessages, candidateEvidence, inspectChecklist, installedVerificationOutcome, isOpenSpecValidate, makeEvidenceProbe, openVerificationIssues, outcomeOfProbes, rejectedChecklist, unboundNegativeResults, updateVerificationIssues } from './orchestration-evidence.js';
 import { documentObservation } from './document-observation.js';
 import { redactHistory } from './acp-recovery.js';
 import { reviewForChanges, taskIntakeMethod, taskMethod } from './task-method.js';
@@ -29,13 +29,15 @@ import { resolveExternalSdd } from './external-sdd.js';
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 const conflictPrefix = 'Противоречие между требованиями: ';
+const interruptedCheck = 'Исход проверки перед перезапуском неизвестен; требуется сверка';
+const reconcileHint = 'Не удалось подтвердить, где прервалась проверка. Сверьте действия в ленте, файлы и внешние операции. После сверки отдельным сообщением уточните, что можно проверить заново.';
 const clarificationDigest = (text) => sha(text.trim().replace(/\s+/gu, ' '));
 
 export const nativeWork = (session) => session?.workflow?.harness === true;
 export const needsDifferentModel = record => !!(record?.independentModel || record?.change || record?.method?.guidance?.mode === 'sdd');
 export const nativeLead = (session) => nativeWork(session) && (!!session.atRoot || session.role === 'coordinator');
 
-export function createNativeWorkflow({ store, sessions, config, workspaces, taskFor, refreshTask, checkFor, recordCheck, planFor = () => null, planNodeFor = () => null, childrenFor }) {
+export function createNativeWorkflow({ store, sessions, config, workspaces, taskFor, refreshTask, checkFor, recordCheck, planFor = () => null, planNodeFor = () => null, childrenFor, assertRetryScope, retryReviewDigest }) {
   const runtimeSourceFloor = Date.now();
   const state = store.db.nativeWorkflows ||= {};
   const liveInput = store.db.nativeWorkflowLiveInput ||= {};
@@ -172,14 +174,34 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     }[record.phase];
     return [phase, progress, record.reason, record.warning].filter(Boolean).join(' ');
   }
+  function retryOffer(s, record) {
+    if (!nativeWork(s) || nativeLead(s) || s.plan || s.workflowVerifier || s.workflow?.documentAction || record.change || record.verifyRequired ||
+        record.validateRequired || record.conflict || !record.requirements.length || !record.sessionScope || !record.preparedScope) return;
+    const interrupted = record.phase === 'blocked' && record.needsReconciliation && record.reason === interruptedCheck;
+    const attempt = interrupted ? record.interruptedChecklist : record.phase === 'verifying' && !record.needsReconciliation && record.verification;
+    if (attempt?.id && !attempt.verifier && !attempt.resource && !attempt.compatibility && !attempt.checking && !attempt.stopped &&
+        !attempt.passed && !attempt.procedures?.length && !attempt.trees && attempt.candidate?.fingerprint &&
+        attempt.revision === record.revision && !attempt.planAttemptId) return { retryAttemptId: attempt.id };
+    // Older runtimes kept only the tree digest. A new review is mandatory.
+    const last = record.lastVerification;
+    if (interrupted && !Object.hasOwn(record, 'interruptedChecklist') && !record.verification &&
+        last?.outcome === 'unknown' && last.reason === interruptedCheck && last.revision === record.revision &&
+        last.actorId === s.id && !last.planAttemptId && last.tree && last.attemptId && !checkFor(s.workspaceId) &&
+        record.reviewRequired && record.review?.approved && record.reviewCount && record.methodFingerprint &&
+        rejectedChecklist(sessions.messages(s.id), s.id, last.attemptId, last.at)) {
+      return { retryAttemptId: last.attemptId, retryRequiresReview: true };
+    }
+  }
   const publish = (s, record) => {
     const previous = v(s);
-    state[s.id] = record;
     const review = record.review;
     const reports = review && review.revision === record.revision && review.candidate?.fingerprint === record.methodFingerprint
       && review.policy === reviewPolicy(s, record) ? review.completed : [];
     const verify = record.verification?.procedures?.find(p => p.stage === 'verify');
+    const retry = retryOffer(s, record);
+    const reason = record.needsReconciliation && record.reason === interruptedCheck && !retry ? reconcileHint : record.reason;
     const nativeWorkflow = {
+      ...retry,
       phase: record.phase, profile: record.profile, revision: record.revision, required: record.requirements.length,
       methodRevision: record.methodRevision ?? 0,
       verified: record.verification?.passed ? record.verification.items.length : 0, openIssues: openVerificationIssues(record).length, reviewRequired: record.reviewRequired === true,
@@ -188,8 +210,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       ...(record.change ? { change: record.change, verifyName: verify?.name ?? record.verifyProcedure } : {}),
       ...(record.verification?.passed ? { trust: record.verification.trust } : {}),
       ...(record.warning ? { warning: record.warning } : {}),
-      ...(record.reason ? { reason: record.reason } : {}), ...(record.missingResource ? { missingResource: record.missingResource } : {}),
+      ...(reason ? { reason } : {}), ...(record.missingResource ? { missingResource: record.missingResource } : {}),
     };
+    state[s.id] = record;
     try { store.commitDb(); }
     catch (error) {
       if (previous) state[s.id] = previous;
@@ -215,7 +238,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     if (ws?.isGit === false) fail(403, 'Для управляемой работы выберите зарегистрированный проект');
     return null;
   }
-  async function snapshot(s, files = false) {
+  async function snapshot(s, files = false, { preserve = false } = {}) {
     const record = v(s);
     try {
       const ws = plainWorkspace(s);
@@ -226,7 +249,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (expected.some(id => id && id !== result.rootId)) fail(409, 'Физический корень проекта без Git изменился');
       return result;
     } catch (error) {
-      if (record?.verification && v(s) === record) {
+      if (!preserve && record?.verification && v(s) === record) {
         publish(s, { ...record, phase: 'blocked', reason: error.message, verification: null, review: null, carried: null });
       }
       throw error;
@@ -245,6 +268,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     } catch { return undefined; }
   }
   async function riskFloor(s, record, candidate) {
+    if ((record.retryOf || record.verification?.retryOf) && candidate.fingerprint !== record.methodFingerprint) {
+      fail(409, 'Снимок изменился после запроса повтора. Сверьте изменения перед новой проверкой.');
+    }
     if (!record.method?.guidance.scope || candidate.fingerprint === record.methodFingerprint) return record;
     if (record.verification?.checking || record.verification?.verifier) fail(409, 'Финальная проверка уже выполняется');
     const root = record.method.guidance.scope.root;
@@ -740,7 +766,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       try { await refreshTask(taskFor(s)); }
       catch { fail(409, 'Не удалось обновить задачу и её источники в OneWork'); }
     }
-    if ((record.sessionScope && record.sessionScope !== sessionScope(s)) ||
+    if ((record.verification?.retryOf && record.verification.taskProof !== authorityProof(taskFor(s))) ||
+      (record.sessionScope && record.sessionScope !== sessionScope(s)) ||
       (record.authorityProof && record.authorityProof !== authorityProof(taskFor(s)))) fail(409, 'Область задачи изменилась после подготовки');
     if (record.externalSdd) await externalSource(s, record);
     if (record.wholeChange) {
@@ -764,6 +791,120 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
   function verifyScope(s, record, attempt, actor) {
     return { revision: record.revision, attemptId: attempt.id, planAttemptId: s.plan?.attemptId ?? null,
       tree: treeProof(attempt.candidate, attempt.trees), actorId: actor.id, at: Date.now() };
+  }
+
+  const retryKey = attemptId => 'workflow-retry:' + attemptId;
+  function assertTaskCurrent(s, record, attempt) {
+    const task = taskFor(s);
+    if (s.taskId && (!task || task.assigneeSessionId !== s.id || task.hidden || task.status === 'done' ||
+        ['running', 'interrupted'].includes(task.checks?.state))) fail(409, 'Сначала сверьте состояние задачи и назначение исполнителя');
+    const authority = authorityProof(task);
+    if (attempt?.taskProof !== undefined && attempt.taskProof !== authority ||
+        record.authorityProof && record.authorityProof !== authority ||
+        record.sessionScope && record.sessionScope !== sessionScope(s)) fail(409, 'Область задачи изменилась после подготовки');
+    if (record.reviewRequired && record.review?.approved && s.taskId && !nativeLead(s)) {
+      const round = task.review;
+      const last = record.review.completed?.at(-1);
+      if (!last || round?.state !== 'approved' || round.workerSessionId !== s.id || round.nativePolicy !== record.review.policy ||
+          round.attempt !== last.attempt || round.reviewerSessionId !== last.id ||
+          attempt?.reviewInput && attempt.reviewInput !== round.inputDigest) fail(409, 'Раунд независимого ревью изменился');
+    }
+  }
+
+  function assertFinishCurrent(s, record) {
+    assertLiveInput(s);
+    if (v(s) !== record || !record.verification?.passed || s.stopping || s.status === 'stopped' || s.archived ||
+        (record.verification.planAttemptId ?? null) !== (s.plan?.attemptId ?? null)) fail(409, 'Попытка изменилась во время приёмки');
+    assertTaskCurrent(s, record, record.verification);
+    const command = !nativeLead(s) && checkFor(s.workspaceId);
+    if (record.verification.checkPolicy !== undefined && record.verification.checkPolicy !== (command ? sha(command) : null)) {
+      fail(409, 'Настроенная проверка проекта изменилась после проверки');
+    }
+    if (!nativeLead(s) && record.reviewRequired && record.review?.policy !== reviewPolicy(s, record)) {
+      fail(409, 'Независимое ревью результата устарело');
+    }
+  }
+
+  function retainFailures(s, record, attempt, failures) {
+    const issues = updateVerificationIssues(record.issues, failures, verifyScope(s, record, attempt, s));
+    for (const issue of openVerificationIssues(record)) issues[issue.key] = issue;
+    return issues;
+  }
+
+  function assertRetryReady(s, record, attemptId, item) {
+    if (sessions.find(s.id) !== s || v(s) !== record || !nativeWork(s) || retryOffer(s, record)?.retryAttemptId !== attemptId) {
+      fail(409, 'Попытка проверки устарела или требует отдельной сверки');
+    }
+    assertRetryScope(s);
+    assertLiveInput(s);
+    assertTaskCurrent(s, record, record.interruptedChecklist ?? record.verification);
+    if (s.kind !== 'chat' || s.archived || s.readOnly || s.stopping || s.turnClosing || s.waitingFor || s.openQuestionCount ||
+        s.deferredQuestionCount || s.pendingPlanQuestions?.length || s.startWait || s.startRetryAt > Date.now() ||
+        s.pendingQuestion || s.acpRecovery || s.interrupted || s.reconciliation || s.startBlocked || s.modelBlocked ||
+        s.sandboxBlocked || s.workerLiveness?.state === 'unverifiable' || s.bgShells?.length || s.investigationOnly ||
+        s.approvalMode === 'plan' || config.orchestration?.strategy === 'plan' || s.continuedTo || s.report || s.queue.length ||
+        Object.values(store.db.deliveryBySession?.[s.id] ?? {}).some(row => row.state === 'unknown_delivery' && !row.retiredAcp)) {
+      fail(409, 'Сначала завершите текущую работу и сверьте неподтверждённые действия и сообщения');
+    }
+    if (item) {
+      const receipt = sessions.readDelivery(s.id, item.clientMessageId, retryKey(attemptId))?.receipt;
+      if (!receipt || receipt.id !== item.id || !['queued', 'dispatching'].includes(receipt.state)) fail(409, 'Доставка повтора изменилась');
+    } else if (s.status !== 'idle' || sessions.isRunning(s.id) || sessions.executionQueued(s.id)) fail(409, 'Дождитесь простоя чата');
+  }
+
+  // Admission is read-only. Revalidate at the queue boundary, then replace
+  // only the checklist. No command, tool result or success is replayed.
+  async function retryChecklist(s, attemptId, item) {
+    const record = current(s);
+    assertRetryReady(s, record, attemptId, item);
+    const attempt = record.interruptedChecklist ?? record.verification;
+    const legacy = !attempt;
+    const task = taskFor(s);
+    const authority = authorityProof(task);
+    const goalDigest = sha(JSON.stringify(record.requirements));
+    const candidate = attempt?.candidate ?? { ...record.review.candidate, cwd: s.cwd };
+    if (!record.requirements.every(r => record.requirementKeys?.[r.id]) || candidate.cwd !== s.cwd ||
+        candidate.fingerprint !== record.methodFingerprint || attempt && attempt.goalDigest !== goalDigest) fail(409, 'Задача, критерии или область проверки изменились');
+    if (record.needsReconciliation && (record.lastVerification?.attemptId !== attemptId ||
+        record.lastVerification.tree !== treeProof(candidate))) fail(409, 'Прерванная попытка не соответствует снимку');
+    const review = record.review;
+    const round = task?.review;
+    if (record.reviewRequired || record.reviewCount || record.reviewRequested || review) {
+      if (!record.reviewRequired || !record.reviewCount || !review?.approved || review.revision !== record.revision ||
+          review.policy !== reviewPolicy(s, record) || review.candidate?.fingerprint !== candidate.fingerprint ||
+          review.completed?.length !== record.reviewCount || !review.completed.every(reviewer => reviewer.id && reviewer.id !== s.id &&
+            reviewer.policy === review.policy && record.requirements.every(({ id }) =>
+              reviewer.criteria?.some(c => c.id === id && c.key === record.requirementKeys[id]))) ||
+          !round?.inputDigest || await retryReviewDigest(s, candidate).catch(() => null) !== round.inputDigest) {
+        fail(409, 'Независимое ревью не подтверждает текущие требования и снимок');
+      }
+    }
+    await unchanged(s, record);
+    const live = await snapshot(s, false, { preserve: true });
+    const command = checkFor(s.workspaceId);
+    if (!live || live.fingerprint !== candidate.fingerprint || live.rootId !== candidate.rootId ||
+        sessionScope(s) !== record.sessionScope || authorityProof(taskFor(s)) !== authority || taskFor(s)?.review !== round ||
+        (command ? sha(command) : null) !== (attempt?.checkPolicy ?? null)) {
+      fail(409, 'Снимок, область или команда проверки изменились. Сверьте результат и начните новую проверку.');
+    }
+    assertRetryReady(s, record, attemptId, item);
+    const observations = legacy ? null : inspectChecklist(attempt, s, sessions.messages(s.id));
+    if (observations?.unresolved) fail(409, 'Сначала сверьте незавершённые вызовы и несопоставленные отрицательные результаты');
+    if (!item) return legacy;
+    const old = record.lastVerification?.attemptId === attemptId ? record.lastVerification :
+      { ...verifyScope(s, record, attempt, s), outcome: 'unknown', reason: 'Пользователь запросил повтор итоговой проверки' };
+    const next = { ...record, needsReconciliation: undefined, interruptedChecklist: undefined, reason: undefined, carried: undefined,
+      lastVerification: old, verification: null };
+    if (legacy) {
+      publish(s, { ...next, phase: 'implementing', revision: record.revision + 1, review: null, reviewRequested: true,
+        authorityProof: authority, retryOf: attemptId });
+      return;
+    }
+    const issues = retainFailures(s, record, attempt, observations.failures);
+    const verification = { id: randomUUID(), retryOf: attemptId, revision: record.revision, planAttemptId: null, turn: s.turnCount,
+      reviewInput: round?.inputDigest,
+      goalDigest, taskProof: authority, candidate, at: Date.now(), checkPolicy: attempt.checkPolicy, procedures: [], resource: null, trees: null };
+    publish(s, { ...next, phase: 'verifying', verification, issues });
   }
 
   function failure(s, record, attempt, outcomes, actor, reason, findings = []) {
@@ -790,6 +931,35 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
 
   return {
     workAreaFor,
+    assertFinishCurrent,
+    async retryVerification(s, attemptId, clientMessageId) {
+      const routeKey = retryKey(attemptId);
+      const replay = () => {
+        if (!sessions.readDelivery(s.id, clientMessageId)) return;
+        return sessions.readDelivery(s.id, clientMessageId, routeKey) ?? fail(409, 'ID уже принадлежит другой доставке');
+      };
+      const prior = replay();
+      if (prior) return prior;
+      const record = current(s);
+      let legacy;
+      try { legacy = await retryChecklist(s, attemptId); }
+      catch (error) {
+        const concurrent = replay();
+        if (concurrent) return concurrent;
+        throw error;
+      }
+      const concurrent = replay();
+      if (concurrent) return concurrent;
+      assertRetryReady(s, record, attemptId);
+      const text = legacy ? 'Повтори независимое ревью и итоговую проверку по прежним требованиям.' :
+        'Повтори итоговую проверку по прежним требованиям.';
+      return sessions.deliver(s.id, { from: 'user', text, clientMessageId, deliveryMode: 'queue', routeKey,
+        verificationRetry: attemptId, executionText: [text,
+          'Не редактируй файлы и не повторяй операции с побочными эффектами. Если исход действия неизвестен, остановись и сообщи об этом.',
+          'Требования уже подготовлены. Вызови workflow_begin_verify. Если назначено независимое ревью, дождись одобрения и снова вызови workflow_begin_verify.',
+          'Зарегистрируй новые workflow_expect для всех пунктов. Выполни только безопасные проверки на текущем снимке. Передай в workflow_verify все пункты со свежими результатами этого хода. Только после passed сдай worker_done.',
+        ].join('\n') });
+    },
     assertLiveInput,
     liveInputClear,
     noteSteer(s, items) {
@@ -845,6 +1015,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         updated = true;
       }
       if (!updated) return { revision: record.revision, pending: list(), duplicate: true };
+      if (record.verification?.checking) fail(409, 'Дождитесь результата выполняемой проверки и повторите разбор сообщений');
       if (accepted.length) {
         const addresses = accepted.map(({ text }) => sddAddresses(text));
         const targets = addresses.flatMap(item => item.files);
@@ -888,7 +1059,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         return { ...item, observedAt: current.readAt };
       });
       const fromTracker = (taskFor(s)?.documentSources ?? s.workflow?.taskSnapshot?.documentSources ?? []).map((item) => ({ ...item, classification: 'required' }));
-      return { ...facts, profile: record.profile, mode: record.method?.guidance.mode, risks: record.method?.guidance.risks,
+      return { ...facts, ...retryOffer(s, record), profile: record.profile, mode: record.method?.guidance.mode, risks: record.method?.guidance.risks,
         change: record.change ?? s.workflow?.change, authority: record.authority === 'user' ? null : record.authority,
         sources: [...inventory, ...fromTracker.filter((item) => !inventory.some(({ path, kind }) => path === item.path && kind === item.kind)),
           ...listed.filter((item) => !inventory.some(({ path }) => path === item.path))],
@@ -936,6 +1107,16 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       return context;
     },
     async beginTurn(s, items) {
+      const retry = items.find(item => item.verificationRetry);
+      if (retry) {
+        try {
+          if (items.length !== 1 || retry.from !== 'user') fail(409, 'Проверку нужно начать отдельным ходом');
+          await retryChecklist(s, retry.verificationRetry, retry);
+        } catch (error) {
+          return 'Повтор проверки не запущен. ' + (error.status === 409 ? error.message : 'Не удалось сверить состояние задачи.');
+        }
+        return;
+      }
       if (!nativeWork(s)) {
         if (s.workflow?.intent === 'draft-sdd' && !v(s)) publish(s, { ...blank(), profile: 'STANDARD',
           method: taskIntakeMethod(methodRequest(s, { mode: 'draft-sdd' })),
@@ -951,6 +1132,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         simpleWorkQuestion(item.requestText ?? item.text ?? '')));
       const local = previous && items.length && items.every(statusIntent);
       const onlyStatus = local && items.every((item) => statusIntent(item) === 'status');
+      if (local && previous.needsReconciliation) {
+        return retryOffer(s, previous) ? statusReply(previous) + ' Сверьте действия и запустите повторную проверку в разделе «Обзор».' : reconcileHint;
+      }
       const conflict = unresolved(s, previous, fresh);
       const answered = conflict && humanAnswer(s, conflict);
       if (conflict && !answered && (conflict.questionId || !requirements.some((item) => !item.answerTo && item.text?.trim() &&
@@ -978,6 +1162,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         }
         if (v(s) !== previous || sessionScope(s) !== scope) return this.beginTurn(s, items);
         if (!drift) {
+          if (local && retryOffer(s, previous)) return 'Итоговая проверка не завершена. Сверьте действия в ленте и выберите «Повторить проверку» в разделе «Обзор».';
           return local && (onlyStatus || ['done', 'verifying', 'reviewing'].includes(previous.phase)) ? statusReply(previous) : undefined;
         }
       }
@@ -1024,10 +1209,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           publish(session, { ...record, phase: 'blocked', reason, verification: null, previousVerification: previousVerification(record),
             lastVerification: { ...verifyScope(session, record, record.verification, session), outcome: 'unknown', reason } });
         } else if (session && (record.verification?.checking || (record.phase === 'verifying' && record.verification && !sessions.isRunning(record.verification.verifier ?? session.id)))) {
-          const reason = 'Исход проверки перед перезапуском неизвестен; требуется сверка';
+          const reason = interruptedCheck;
           publish(session, { ...record, phase: 'blocked', reason, needsReconciliation: true, verification: null,
+            interruptedChecklist: retryOffer(session, record) ? record.verification : null,
             lastVerification: { ...verifyScope(session, record, record.verification, session), outcome: 'unknown', reason } });
-        } else if (session && (session.nativeWorkflow?.phase !== record.phase || session.nativeWorkflow?.revision !== record.revision)) publish(session, record);
+        } else if (session) {
+          const retry = retryOffer(session, record);
+          const summary = session.nativeWorkflow;
+          if (summary?.phase !== record.phase || summary?.revision !== record.revision ||
+              record.needsReconciliation && summary?.reason === interruptedCheck && !retry ||
+              summary?.retryAttemptId !== retry?.retryAttemptId) publish(session, record);
+        }
       }
     },
     holdConflict(s, question, expectedRevision) {
@@ -1040,6 +1232,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     async prepare(s, args) {
       assertLiveInput(s);
       let record = current(s);
+      if (record.needsReconciliation) fail(409, 'Сначала сверьте исход прерванной проверки');
       const preparationBaseline = record.liveReprepare && record.baseline && !nativeLead(s) ? await snapshot(s) : record.baseline;
       const conflict = unresolved(s, record);
       if (conflict) {
@@ -1759,10 +1952,11 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       const configured = !nativeLead(s) && checkFor(s.workspaceId);
       const checkPolicy = configured ? sha(configured) : null;
       const pinned = procedures.map(pin);
-      const verification = { checkPolicy, goalDigest: sha(JSON.stringify(record.requirements)), id: randomUUID(), revision: record.revision, planAttemptId: s.plan?.attemptId ?? null, at: Date.now(), ...(planStamp ? { plan: planStamp } : {}), ...(compatibility ? { compatibility } : {}), candidate: verifyTree, trees,
-        procedures: pinned, resource: pinned[0] ?? null };
+      const verification = { checkPolicy, taskProof: authorityProof(taskFor(s)), turn: s.turnCount, reviewInput: taskFor(s)?.review?.inputDigest,
+        goalDigest: sha(JSON.stringify(record.requirements)), id: randomUUID(), revision: record.revision, planAttemptId: s.plan?.attemptId ?? null, at: Date.now(), ...(planStamp ? { plan: planStamp } : {}), ...(compatibility ? { compatibility } : {}), candidate: verifyTree, trees,
+        procedures: pinned, resource: pinned[0] ?? null, ...(record.retryOf && { retryOf: record.retryOf }) };
       if (v(s) !== record) fail(409, 'Ревизия изменилась до проверки');
-      publish(s, { ...record, ...status, phase: 'verifying', reason: undefined, verification });
+      publish(s, { ...record, ...status, phase: 'verifying', reason: undefined, verification, retryOf: undefined });
       const candidates = !configured && !nativeLead(s) ? (record.method?.checks ?? []).filter((check) => check.command) : [];
       const discovered = !configured && !nativeLead(s) && !candidates.some(({ name }) => name.startsWith('ts-')) && suggestCheck(s.cwd);
       return { id: verification.id, ...(discovered || candidates.length ? { suggestedChecks: {
@@ -1854,10 +2048,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         'Укажите точный вызов и проверяемое значение требования. Технический успех инструмента не подходит. ' +
         'Для run_shell_command проверяйте expect.path=["$text"] и строку результата теста. Для mcp__harness__workspace_ops укажите input={action:"read",path:"…"} и expect.path=["content"]. После регистрации выполните тот же вызов.');
       const probes = attempt.probes ?? {};
-      if (probes[probe.key]) return { id: probe.key, requirementId: probe.requirementId, duplicate: true };
+      if (!attempt.resource && !contract && !nativeLead(s) && !s.plan &&
+          Object.values(probes).some(old => old.turn !== probe.turn || old.lease !== probe.lease)) {
+        fail(409, 'Регистрации остались в другом ходе. Сверьте действия и запустите повторную проверку в разделе «Обзор».');
+      }
+      // The stable key links repairs across attempts. A retry's public
+      // registration ID must not resolve an old report against new evidence.
+      if (attempt.retryOf) probe.ref = sha(JSON.stringify([attempt.id, probe.key]));
+      if (probes[probe.key]) return { id: probe.ref ?? probe.key, requirementId: probe.requirementId, duplicate: true };
       if (Object.keys(probes).length >= 120) fail(409, 'Слишком много проверок в попытке');
       publish(s, { ...record, verification: { ...attempt, probes: { ...probes, [probe.key]: probe } } });
-      return { id: probe.key, requirementId: probe.requirementId };
+      return { id: probe.ref ?? probe.key, requirementId: probe.requirementId };
     },
     async verify(s, args, actor = s) {
       assertLiveInput(s);
@@ -1955,7 +2156,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         if (!Array.isArray(refs) || refs.some((ref) => typeof ref !== 'string')) fail(400, 'evidence: нужны ID наблюдений');
         // A probe is only a reference. Resolve it against this actor, lease,
         // requirement and snapshot. An expectation alone proves nothing.
-        const ids = refs.map(ref => outcomes.find(p => p.requirementId === id && p.key === ref && p.state === 'passed')?.observation ?? ref);
+        const ids = refs.map(ref => outcomes.find(p => p.requirementId === id && (p.ref ?? p.key) === ref && p.state === 'passed')?.observation ?? ref);
         const matched = outcomes.filter((entry) => entry.state === 'passed' && entry.requirementId === id && ids.includes(entry.observation) &&
           !validationObservations.has(entry.observation) && !specificationOnly(verification, entry.input, record.sources) &&
           !(specification && shellMetadata(entry)));
@@ -1978,7 +2179,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           }
         }
         if (ids.length !== new Set([...reads, ...[...matched, ...supporting].map((entry) => entry.observation)]).size) {
-          const current = outcomes.filter(p => p.requirementId === id && refs.includes(p.key));
+          const current = outcomes.filter(p => p.requirementId === id && refs.includes(p.ref ?? p.key));
           const hint = current.some(p => p.state === 'unknown' && !p.observation)
             ? 'Нет совпадающего вызова после workflow_expect в этом ходе. Сверьте имя инструмента и все параметры. Повторять можно только безопасную проверку без побочных эффектов.'
             : current.some(p => p.state === 'unknown')
@@ -2063,15 +2264,21 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         throw error;
       }
       if (v(s) !== checking) fail(409, 'Ревизия изменилась во время проверки');
-      if (!liveInputClear(s)) {
-        publish(s, record);
-        assertLiveInput(s);
-      }
       if (result) recordCheck?.(s.workspaceId, { cwd: s.cwd, command: check, code: result.code, ms: result.ms,
         ok: result.ok, scope: 'worktree', head: verification.candidate?.head ?? null, fingerprint: verification.candidate?.fingerprint, timedOut: result.timedOut, at: Date.now(),
         state: result.ok ? 'passed' : result.timedOut ? 'cancelled' : 'failed' });
-      if (result) outcomes.push({ key: sha(JSON.stringify(['project-check', check])), observation: `project-check:${verification.id}:${result.code}`,
-        tool: 'project-check', actual: result.code, state: result.ok ? 'passed' : result.timedOut || result.code == null ? 'unknown' : 'failed' });
+      const projectResult = result && { key: sha(JSON.stringify(['project-check', check])), observation: `project-check:${verification.id}:${result.code}`,
+        tool: 'project-check', actual: result.code, state: result.ok ? 'passed' : result.timedOut || result.code == null ? 'unknown' : 'failed' };
+      if (!liveInputClear(s)) {
+        // A pending message blocks acceptance, not the already observed exit
+        // code. Do not schedule repair or resolve prior defects from this run.
+        if (projectResult?.state === 'failed') publish(s, { ...record, issues: retainFailures(s, record, verification, [projectResult]) });
+        else if (projectResult?.state === 'unknown') publish(s, { ...record, phase: 'blocked', needsReconciliation: true,
+          verification: null, reason: 'Исход команды проверки неизвестен. Сверьте результат перед продолжением.' });
+        else publish(s, record);
+        assertLiveInput(s);
+      }
+      if (projectResult) outcomes.push(projectResult);
       if (result && !result.ok) return failure(s, record, verification, outcomes, actor, 'Настроенная проверка проекта не пройдена', findings);
       const issues = updateVerificationIssues(record.issues, outcomes, scope);
       if (openVerificationIssues({ issues }).length) return failure(s, record, verification, outcomes, actor, 'Для открытых замечаний нужна сопоставленная проверка после исправления', findings);
@@ -2111,6 +2318,17 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (!record || record.phase === 'done') return;
       const repair = record.repair && { ...record.repair, paused: true };
       if (!repair && record.phase !== 'verifying') return;
+      const attempt = record.phase === 'verifying' && record.verification;
+      if (attempt && !attempt.verifier && !attempt.resource && !attempt.compatibility && !nativeLead(s)) {
+        const { failures, unresolved } = inspectChecklist(attempt, s, sessions.messages(s.id));
+        const issues = retainFailures(s, record, attempt, failures);
+        const pending = unresolved || attempt.checking;
+        const reason = pending ? 'Проверка остановлена. Сверьте незавершённые вызовы перед продолжением.' : 'Остановлено пользователем';
+        publish(s, { ...record, repair, issues, phase: 'blocked', reason, verification: null,
+          ...(pending && { needsReconciliation: true }),
+          lastVerification: { ...verifyScope(s, record, attempt, s), outcome: failures.some(f => f.state === 'failed') ? 'failed' : 'unknown', reason } });
+        return;
+      }
       publish(s, { ...record, repair, phase: 'blocked', reason: 'Остановлено пользователем', verification: null });
     },
     async readyToFinish(s) {
@@ -2172,6 +2390,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
         publish(s, { ...record, phase: 'blocked', reason, previousVerification: previousVerification(record), verification: null });
         fail(409, reason);
       }
+      assertFinishCurrent(s, record);
       return record;
     },
     mark(s, phase, reason) {

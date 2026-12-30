@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, type HTMLAttributes, type KeyboardEvent, type RefObject, type TextareaHTMLAttributes } from 'react'
 import { Image, Plus, X } from 'lucide-react'
 import { tryApi } from '../../api'
-import { toast } from '../../store'
+import { getDraftContents, toast } from '../../store'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { PROJECT_FILE, projectFileDrop } from '../../lib/mention'
 import { ChatAttachment } from './ChatAttachment'
@@ -36,7 +36,7 @@ export function useComposerFiles({ ref, session, draftText, readText, writeText,
   session: { id: string; cwd: string }
   draftText: string
   readText: () => string
-  writeText: (value: string) => void
+  writeText: (value: string, files: Att[]) => void
   discardFollowup?: () => void
   disabled?: boolean
   uploadUrl?: string
@@ -45,7 +45,7 @@ export function useComposerFiles({ ref, session, draftText, readText, writeText,
   const [scroll, setScroll] = useState(0)
   const fileInput = useRef<HTMLInputElement>(null) // «+»: the system's file dialog
   const attDraftKey = `chat-attachments:${session.id}`
-  const [atts, setAtts] = useState(() => loadDraft<Att[]>(attDraftKey) ?? [])
+  const [atts, setAtts] = useState(() => uploadUrl ? loadDraft<Att[]>(attDraftKey) ?? [] : getDraftContents(session.id).files)
   const text = useMemo(() => displayRefs(draftText, atts), [draftText, atts])
   const previews = atts.length ? atts.map((file, i) => ({ file, number: i + 1 }))
     .filter(({ file, number }) => file.image || !draftText.includes(attRef(number, false))) : []
@@ -53,7 +53,7 @@ export function useComposerFiles({ ref, session, draftText, readText, writeText,
   const setAttachments = (next: Att[]) => {
     attachments.current = next
     setAtts(next)
-    saveDraft(attDraftKey, next.length ? next : null)
+    if (uploadUrl) saveDraft(attDraftKey, next.length ? next : null)
   }
   const pastes = draftPastes(session.id, text)
   const composing = useRef(false)
@@ -61,7 +61,7 @@ export function useComposerFiles({ ref, session, draftText, readText, writeText,
   const [uploads, setUploads] = useState(0)
   const history = useComposerHistory(ref, session.id, text, (value, files) => {
     if (files !== attachments.current) setAttachments(files)
-    writeText(files.length ? plainRefs(value) : value)
+    writeText(files.length ? plainRefs(value) : value, files)
   }, setCaret, atts)
 
   /**

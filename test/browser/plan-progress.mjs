@@ -280,7 +280,7 @@ try {
   await waitFor(() => evaluate(() => !!document.querySelector('.ov .plan-progress .disclosure-toggle')), { what: 'overview plan' });
   await evaluate(() => document.querySelector('.ov .plan-progress .disclosure-toggle').click());
   await waitFor(() => evaluate(() => document.querySelectorAll('.ov .plan-native-row').length === 4), { what: 'overview steps' });
-  await evaluate(() => window.store.setState({ panel: false }));
+  await evaluate(() => window.store.togglePanel(false, false));
   const cause = 'Не прошла проверка схемы каталога';
   const failed = { ...team, nodes: [
     { ...team.nodes[0], state: 'failed', reason: cause },
@@ -378,7 +378,120 @@ try {
   assert.match((await read()).text, /Повтор запланирован/);
   await key('Escape', 27);
 
-  console.log('Plan progress passed: current errors and historical reasons, pending work, native and team steps, keyboard, 320px and 125%.');
+  // The compact notice keeps reports folded, including long, untrusted worker text.
+  await resize(320, 640);
+  const reports = ['Проверено <b>первое</b>', 'Второе ' + 'в'.repeat(360)];
+  await evaluate((id, summaries) => window.store.setState(s => ({
+    sessions: s.sessions.map(row => row.id === id ? { ...row, status: 'idle', turnCount: 3 } : row),
+    messages: { ...s.messages, [id]: [
+      ...Array.from({ length: 28 }, (_, i) => ({ id: 'earlier-' + i, sessionId: id, turn: 2,
+        at: Date.now() - 15000 + i, kind: 'assistant', text: 'Предыдущий ответ ' + i })),
+      { id: 'reading', sessionId: id, turn: 3, at: Date.now() - 100, kind: 'tool', text: 'read_file',
+        tool: { id: 'read', name: 'read_file', input: { file_path: 'file.txt' }, status: 'ok', autoApproved: true } },
+      { id: 'notice', sessionId: id, turn: 3, at: Date.now(), kind: 'user', from: 'harness',
+        text: 'План: принято 2 из 2.\n- a: accepted\n- b: accepted',
+        planTasks: summaries.map((summary, i) => ({ id: i ? 'b' : 'a', role: 'Исследователь',
+          title: 'Проверить файл ' + (i + 1) + '. Подробности поручения и порядок проверки указаны в описании задачи.', summary })) },
+      { id: 'thinking', sessionId: id, turn: 3, at: Date.now(), kind: 'thought', text: 'Сверка отчётов' },
+      { id: 'answer', sessionId: id, turn: 3, at: Date.now(), kind: 'assistant', text: 'Оба файла проверены.' },
+    ] },
+  })), fixture.id, reports);
+  await waitFor(() => evaluate(() => !!document.querySelector('.technical-plan-head')), { what: 'plan outcome' });
+  assert.ok(await evaluate(() => document.querySelector('.plan-result-details').hidden));
+  assert.ok(await evaluate(() => {
+    const outcome = document.querySelector('.technical-message[data-plan]');
+    const head = outcome.querySelector('.technical-plan-head');
+    return head.ariaExpanded === 'false' && outcome.offsetHeight === head.offsetHeight && head.offsetHeight <= 32 &&
+      !outcome.innerText.includes('Исследователь') && !outcome.innerText.includes('Проверено');
+  }), 'a closed plan occupies just one line, including on a phone');
+  await evaluate(() => document.querySelector('.technical-plan-head').focus());
+  assert.ok(await evaluate(() => document.activeElement.matches('.technical-plan-head')));
+  await key('Enter', 13);
+  await waitFor(() => evaluate(() => document.querySelector('.plan-result-details').offsetHeight > 0),
+    { what: 'accepted reports visible' });
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll('.result-step .ellipsis')].map(e => e.textContent)),
+    ['Исследователь №1', 'Исследователь №2']);
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll('.plan-result-summary')].map(e => e.textContent)), reports);
+  assert.ok(await evaluate(() => {
+    const body = document.querySelector('.technical-message[data-plan]');
+    return !body.querySelector('.plan-result-summary b') && body.scrollWidth <= body.clientWidth + 1 &&
+      !body.innerText.includes('accepted') && !body.innerText.includes('Подробности поручения') &&
+      [...body.querySelectorAll('.technical-tasks li')].every(row => row.querySelector('.plan-result-summary'));
+  }));
+  await evaluate(() => document.querySelector('.plan-result-details .disclosure-toggle').focus());
+  await key('Enter', 13);
+  await waitFor(() => evaluate(() => document.querySelector('.plan-result-details pre')?.textContent.includes('a: accepted')),
+    { what: 'assignment and raw statuses on request' });
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll('.plan-result-details strong')].map(e => e.textContent)),
+    ['Исследователь №1', 'Исследователь №2']);
+  assert.ok(await evaluate(() => {
+    const body = document.querySelector('.plan-result-details');
+    return body.scrollWidth <= body.clientWidth + 1;
+  }));
+  const settle = () => evaluate(async () => {
+    for (let frame = 0; frame < 5; frame++) await new Promise(requestAnimationFrame);
+  });
+  const toggleOutcome = async () => {
+    await evaluate(() => document.querySelector('.technical-plan-head').focus({ preventScroll: true }));
+    await key('Enter', 13);
+    await settle();
+  };
+  await toggleOutcome();
+  const measure = () => evaluate(() => {
+    const plan = document.querySelector('.technical-plan-head');
+    const scroller = plan.closest('.chat-scroll');
+    const tool = scroller.querySelector('[data-mid="reading"]');
+    const thought = scroller.querySelector('[data-mid="thinking"]');
+    const message = scroller.querySelector('[data-mid="answer"]');
+    const text = message.querySelector('.msg-assistant');
+    const actions = message.querySelector('.msg-actions');
+    const labels = [plan.querySelector('.plan-result-text'), tool.querySelector('.step-text, .tool-run-text'),
+      thought.querySelector('.thought-label'), text].map(el => el.getBoundingClientRect().left);
+    return {
+      x: Math.max(...labels) - Math.min(...labels),
+      y: plan.getBoundingClientRect().top,
+      overflow: scroller.scrollWidth - scroller.clientWidth,
+      open: plan.ariaExpanded,
+      extraHeight: message.offsetHeight - text.offsetHeight,
+      heights: [plan.offsetHeight, thought.offsetHeight, tool.offsetHeight],
+      overlap: text.getBoundingClientRect().right > actions.getBoundingClientRect().left,
+    };
+  });
+  for (const width of [320, 1366]) {
+    await resize(width, width === 320 ? 640 : 768);
+    await settle();
+    await evaluate(() => {
+      const el = document.querySelector('.technical-plan-head').closest('.chat-scroll');
+      el.scrollTop = el.scrollHeight;
+    });
+    await settle();
+    const before = await measure();
+    assert.ok(before.x <= 1 && before.overflow <= 1 && !before.overlap, JSON.stringify(before));
+    assert.ok(before.extraHeight <= 4 && before.heights.every(height => height <= 30), JSON.stringify(before));
+    assert.equal(before.open, 'false');
+    await toggleOutcome();
+    const shown = await measure();
+    assert.equal(shown.open, 'true');
+    assert.ok(Math.abs(before.y - shown.y) <= 1, JSON.stringify({ width, before, shown }));
+    await toggleOutcome();
+    await evaluate(() => document.querySelector('[data-mid="answer"] .msg-actions button').focus({ preventScroll: true }));
+    await settle();
+    assert.deepEqual(await measure(), before, 'copy/reply controls reserve no additional row or text movement');
+  }
+  // Reading earlier messages must win over the arrival of another response.
+  await evaluate(() => {
+    const el = document.querySelector('.technical-plan-head').closest('.chat-scroll');
+    el.scrollTop -= 155;
+  });
+  await settle();
+  const reading = await measure();
+  await evaluate(id => window.store.setState(s => ({
+    messages: { ...s.messages, [id]: [...s.messages[id],
+      { id: 'next', sessionId: id, turn: 3, at: Date.now(), kind: 'assistant', text: 'Продолжение. '.repeat(40) }] },
+  })), fixture.id);
+  await settle();
+  assert.ok(Math.abs((await measure()).y - reading.y) <= 1, 'appending a reply preserves the reading position');
+  console.log('Plan progress passed: one-line outcome, stable transcript, compact actions, historical errors, keyboard, 320px and 125%.');
 } finally {
   socket?.close();
   if (chrome?.pid) {

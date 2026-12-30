@@ -1,24 +1,25 @@
 import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react'
 import { ArrowRight, Bot, Check, ChevronRight, Circle, CircleHelp, ExternalLink, GitCommitHorizontal, MessageSquare, ShieldAlert, TriangleAlert, User, Workflow } from 'lucide-react'
-import { openSession, openTask, openWorktree, openWorktreeOverview, showPanel, useStore, wtKey, type RecordedEditRef } from '../../store'
+import { getState, openDialog, openSession, openTask, openWorktree, openWorktreeOverview, showPanel, useStore, wtKey, type RecordedEditRef } from '../../store'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, normPath, plural, ROLE, statusLabel, subTitle } from '../../lib/format'
 import { checkStatusLabels } from '../../lib/agentChip'
 import { api, errorText, qs } from '../../api'
 import { gsLetter, openChatFile, openChatFileDiff, openRecordedFileDiff, splitPath, useGit, useRelatedWorktrees } from '../../lib/git'
-import { fileEdit, fileEditPath } from '../../lib/toolcall'
-import { answerWaitLabel, dur, teamProgress, sessionVisualState, workflowStage } from '../../lib/sessionState'
+import { runAction, useActionJob } from '../../lib/jobs'
+import { chatDiff } from '../../lib/chatDiff'
+import { activeWorkerIssue, answerWaitLabel, dur, teamProgress, sessionVisualState, workflowStage } from '../../lib/sessionState'
+import { standaloneRegistryAgents } from '../../lib/sidebarAgents'
 import { useStateLine } from '../../lib/live'
 import { useNow } from '../../lib/useNow'
 import { splitAttachments } from '../../lib/attachments'
-import { bucket, descendants, firstTask, gotoMessage, places, rejectedVerification, taskHead, taskText, timeline, workerGroup, workerResult, workSnapshot, type ChatEvent, type TreeNode } from '../../lib/overview'
+import { bucket, descendants, firstTask, gotoMessage, places, rejectedVerification, taskHead, taskText, timeline, verificationRetry, workerGroup, workerResult, workSnapshot, type ChatEvent, type TreeNode } from '../../lib/overview'
 import type { GitStatus, Message, Session, SubAgent, Task } from '../../types'
 import { Branch, Skeleton, StatusIcon, SubStateIcon, subStateLabel } from '../bits'
 import { Disclosure } from '../ui'
 import { DiffLines } from '../DiffLines'
-import type { DiffLine } from '../../lib/diff'
 import { Markdown } from '../Markdown'
-import { editLines, SERVICE_FILE } from '../chat/Turn'
+import { localEdit } from '../chat/turnItems'
 import { TeamTreeList } from './TeamTrees'
 import { planRole, workerName, workerPlan } from '../../lib/workerName'
 import { planHeadline } from '../../lib/planCaption'
@@ -170,13 +171,40 @@ function WorkflowSkills({ skills }: { skills: Method[] }) {
   </section>
 }
 
+function RetryVerification({ sessionId, attemptId, review }: { sessionId: string; attemptId: string; review: boolean }) {
+  const key = `workflow-retry:${sessionId}:${attemptId}`
+  const job = useActionJob(key)
+  const [sent, setSent] = useState(false)
+  const label = review ? 'Повторить с ревью' : 'Повторить проверку'
+  const confirm = () => openDialog({
+    kind: 'confirm', title: label + '?', ok: label,
+    text: 'В этом чате начнётся новый ход на текущем снимке проекта. Требования останутся прежними.' +
+      (review ? ' Для повторной проверки потребуется новое независимое ревью.' : ''),
+    onConfirm: () => void runAction(key, 'Отправляем запрос на повторную проверку', async () => {
+      const current = getState().sessions.find(s => s.id === sessionId)
+      if (!current || verificationRetry(current) !== attemptId || !!current.nativeWorkflow?.retryRequiresReview !== review) {
+        throw new Error('Состояние чата изменилось. Сверьте последнюю проверку.')
+      }
+      await api('POST', `/sessions/${encodeURIComponent(sessionId)}/workflow/retry`, {
+        attemptId, clientMessageId: crypto.randomUUID(),
+      })
+      setSent(true)
+    }, { confirmOutcome: true }),
+  })
+  return sent ? <p role="status" className="ov-stage-reason">Запрос на проверку отправлен.</p>
+    : <button type="button" className="btn btn-sm ov-retry" disabled={!!job} onClick={confirm}>{label}</button>
+}
+
 function WorkflowProgress({ session, workflow }: { session: Session; workflow: NativeWorkflow }) {
   const sessionId = session.id
+  const attempt = verificationRetry(session)
   const [open, setOpen] = useState(false)
   const [retry, setRetry] = useState(0)
   const [details, setDetails] = useState<WorkflowDetails | null>(null)
   const [error, setError] = useState('')
   const { phase, revision, required, verified, reason, reviewProgress, change, verifyName } = workflow
+  const reviewed = !workflow.retryRequiresReview && reviewProgress && reviewProgress.required > 0 &&
+    reviewProgress.models.length === reviewProgress.required
   const sourceReceipt = useStore((state) => state.messages[sessionId]?.findLast((message) => message.tool?.name === 'workflow_read_source')?.id)
   useEffect(() => {
     if (!open) return
@@ -187,15 +215,15 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
       .then((result) => { if (active) setDetails(result) })
       .catch((e) => { if (active) setError(errorText(e)) })
     return () => { active = false }
-  }, [open, sessionId, phase, revision, required, verified, workflow.methodRevision, workflow.openIssues, retry, sourceReceipt])
+  }, [open, sessionId, phase, revision, required, verified, workflow.methodRevision, workflow.openIssues, workflow.retryAttemptId, retry, sourceReceipt])
   const items = details?.requirements
   const issues = details?.issues?.filter((issue) => issue.state === 'open') ?? []
   return <>
     {reason && <p className="ov-stage-reason">{reason}</p>}
     {(reviewProgress || change) && <div className="ov-checks" role="group" aria-label="Проверки результата">
       {reviewProgress && <div>
-        {reviewProgress.models.length === reviewProgress.required ? <Check aria-label="Пройдено" role="img" /> : <Circle aria-hidden />}
-        <span>Ревью {reviewProgress.models.length} из {reviewProgress.required}</span>
+        {reviewed ? <Check aria-label="Пройдено" role="img" /> : <Circle aria-hidden />}
+        <span>{workflow.retryRequiresReview ? 'Прошлое ревью' : 'Ревью'} <span className="nowrap">{reviewProgress.models.length} из {reviewProgress.required}</span></span>
         <span className="muted">{reviewProgress.models.join(' · ') || (phase === 'reviewing' ? 'Идёт ревью' : 'Нет одобрений')}</span>
       </div>}
       {change && <div>
@@ -204,6 +232,7 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
         <span className="muted">{workflow.missingResource === 'verify' ? 'Недоступна' : change}</span>
       </div>}
     </div>}
+    {attempt && <RetryVerification key={attempt} sessionId={sessionId} attemptId={attempt} review={!!workflow.retryRequiresReview} />}
     {phase === 'blocked' && workflow.documentationAlternative?.kind === 'markdown' && <p className="ov-plan-row">
       <span>Можно продолжить в этом чате</span><code>{workflow.documentationAlternative.prompt}</code>
     </p>}
@@ -214,7 +243,7 @@ function WorkflowProgress({ session, workflow }: { session: Session; workflow: N
     </>}>
     {required > 0 && <div className="ov-proof-summary">
       {verified > 0 && <progress className="plan-meter" aria-label="Подтверждено требований" value={verified} max={required} />}
-      {verified < required && reviewProgress && reviewProgress.required > 0 && reviewProgress.models.length === reviewProgress.required &&
+      {verified < required && reviewed &&
         <span>Ревью пройдено. Для приёмки нужны результаты проверок по каждому пункту.</span>}
     </div>}
     {issues.length > 0 && <ScrollList size={5} items={issues} render={(issue) => {
@@ -275,8 +304,9 @@ function ReviewFindings({ review }: { review: NonNullable<Task['review']> }) {
 function Attention({ session, nodes, messages }: { session: Session; nodes: TreeNode[]; messages?: Message[] }) {
   const state = sessionVisualState(session)
   const awaiting = state === 'waiting_answer' || state === 'waiting_permission' || state === 'auth'
-  const waiting = nodes.find(({ s }) => (s.waitingFor || s.phase === 'auth') && !s.waitingForCoordinator && !s.pendingPlanQuestions?.length && !s.delegatedPermissionId)
-  const failed = nodes.find(({ s }) => workerGroup(s, sessionVisualState(s)) === 'fail')
+  const waiting = nodes.find(({ s }) => !s.archived && (s.waitingFor || s.phase === 'auth') && !s.waitingForCoordinator && !s.pendingPlanQuestions?.length && !s.delegatedPermissionId)
+  const failed = nodes.find(({ s }) => !s.archived && workerGroup(s, sessionVisualState(s)) === 'fail' &&
+    (!s.plan || s.parentId !== session.id || activeWorkerIssue(s, session.orchestrationPlan)))
   const ownError = state === 'error' || state === 'interrupted'
   const helper = awaiting ? undefined : (waiting ?? (ownError ? undefined : failed))?.s
   const target = helper || session
@@ -321,13 +351,13 @@ function registryGroup(state: SubAgent['state']): (typeof GROUPS)[number][0] {
 function WorkerSections({ nodes, session, registry }: {
   nodes: TreeNode[]; session: Session; registry?: { items: SubAgent[]; problems: string[] }
 }) {
-  const items = registry?.items ?? []
+  const items = registry?.items.length ? standaloneRegistryAgents(registry.items, [session, ...nodes.map(n => n.s)]) : []
   if (!nodes.length && !items.length && !registry?.problems.length) return null
   const home = normPath(session.worktreePath || session.cwd)
   const total = nodes.length + items.length
   const { summary } = teamProgress(nodes.map(n => n.s))
   return <section className="wpanel-section ov-workers">
-    <Disclosure defaultOpen={!session.orchestrationPlan && (nodes.some(({ s }) => !['done', 'stop'].includes(workerGroup(s, sessionVisualState(s)))) ||
+    <Disclosure defaultOpen={!session.orchestrationPlan && (nodes.some(({ s }) => !s.archived && !['done', 'stop'].includes(workerGroup(s, sessionVisualState(s)))) ||
       items.some((s) => registryGroup(s.state) !== 'done'))} summary={<><strong>Команда</strong>
       <span className="muted ov-section-end num" data-tip={summary || undefined}>{total}</span>
     </>}>
@@ -400,18 +430,18 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
     // archived (a settled one-off helper leaves the sidebar): still here, muted, its chat opens read-only
     <div className="ov-sub" data-archived={s.archived || undefined} style={{ '--depth': compact ? 0 : n.depth } as CSSProperties}>
       <div className="ov-sub-row">
-        <button type="button" className="ov-fold" aria-expanded={open} aria-label={open ? 'Скрыть отчёт' : 'Показать отчёт'} onClick={fold}><ChevronRight className="chev" aria-hidden /></button>
+        <button type="button" className="ov-fold" aria-expanded={open} aria-label={`${open ? 'Скрыть' : 'Показать'} отчёт: ${name.primary}`} onClick={fold}><ChevronRight className="chev" aria-hidden /></button>
         <StatusIcon session={s} />
         <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)} data-tip={name.details}>
           {!compact && role && <span className="role-tag">{role}</span>}{plan ? name.primary : compact ? subTitle(s.title)?.[1] ?? s.title : s.title}{!compact && s.archived && <span className="muted"> · в архиве</span>}
         </button>
-        <span className="muted num nowrap">{status || dur(Math.max(0, end - s.createdAt))}</span>
+        <span className="muted num nowrap">{status || dur(Math.max(0, end - s.createdAt))}{compact && s.archived && ' · в архиве'}</span>
       </div>
       {open && (
         <div className="ov-sub-body">
           <div className="ov-meta muted">
             {model && <span className="mono">{model}</span>}
-            <span className="num">{dur(Math.max(0, end - s.createdAt))}</span>
+            {status && <span className="num">{dur(Math.max(0, end - s.createdAt))}</span>}
             {normPath(place) !== home && <button type="button" className="link-file mono" onClick={() => openWorktree(place)} data-tip={place}>{basename(place)}</button>}
             {s.branch && <Branch name={s.branch} />}
             <span className="grow" />
@@ -503,24 +533,12 @@ function FileLabel({ file }: { file: string }) {
 
 const PREVIEW_ROWS = 6
 
-type RecordedFile = { file: string; path: string; edits: (RecordedEditRef & { input: unknown })[] }
+type RecordedFile = { file: string; path: string; added: number; removed: number; edits: (RecordedEditRef & { tool: NonNullable<Message['tool']> })[] }
 
 function FileHistory({ entry, cwd }: { entry: RecordedFile; cwd: string }) {
-  const { file, path, edits } = entry
+  const { file, path, edits, added, removed } = entry
   const [open, setOpen] = useState(false)
-  const { added, removed, lines } = useMemo(() => {
-    const lines: DiffLine[] = []
-    let added = 0
-    let removed = 0
-    for (const { input } of edits) {
-      const edit = fileEdit(input)
-      if (!edit) continue
-      added += edit.added
-      removed += edit.removed
-      for (const line of editLines(edit.lines)) lines.push(line)
-    }
-    return { added, removed, lines }
-  }, [edits])
+  const lines = useMemo(() => open ? edits.flatMap(({ tool }) => chatDiff(tool)?.lines ?? []) : [], [edits, open])
   const count = `${lines.length} ${plural(lines.length, 'строка', 'строки', 'строк')}`
   return <div className="ov-history-file" data-open={open}>
     <div className="ov-history-row">
@@ -537,13 +555,14 @@ function FileHistory({ entry, cwd }: { entry: RecordedFile; cwd: string }) {
       </span>}
     </div>
     {open && <div className="ov-history-preview">
-      {lines.length > 0 && <DiffLines lines={lines.slice(0, PREVIEW_ROWS)} numbers={false} label={file} />}
-      <div className="ov-history-more">
+      {lines.length ? <DiffLines lines={lines.slice(0, PREVIEW_ROWS)} numbers={false} label={file} />
+        : <span className="muted">Превью недоступно.</span>}
+      {lines.length > 0 && <div className="ov-history-more">
         <span className="muted num">{lines.length > PREVIEW_ROWS ? `${PREVIEW_ROWS} из ${count}` : count}</span>
         <button type="button" className="link-file" onClick={() => void openRecordedFileDiff(cwd, path, edits.map(({ sessionId, messageId }) => ({ sessionId, messageId })))}>
           Дифф на момент правки
         </button>
-      </div>
+      </div>}
     </div>}
   </div>
 }
@@ -554,14 +573,16 @@ export function Changes({ list, cwd, sessions, standalone = false }: { list: Mes
     const dirs = new Map(sessions?.map((s) => [s.id, s.cwd]))
     const root = normPath(cwd)
     for (const m of list) {
-      const input = m.kind === 'tool' && m.tool?.status !== 'error' ? m.tool?.input : null
-      const name = fileEditPath(input)
-      if (!name || SERVICE_FILE.test(name)) continue
+      const local = localEdit(m)
+      if (!local || !m.tool) continue
+      const { file: name, edit } = local
       const absolute = /^(?:[A-Za-z]:|[\\/])/.test(name) ? name : `${dirs.get(m.sessionId) ?? cwd}/${name}`
       const key = normPath(absolute)
       const file = key.startsWith(`${root}/`) ? absolute.slice(cwd.replace(/[\\/]+$/, '').length + 1) : absolute
-      const entry = map.get(key) ?? { file, path: absolute, edits: [] }
-      entry.edits.push({ input, sessionId: m.sessionId, messageId: m.id })
+      const entry = map.get(key) ?? { file, path: absolute, added: 0, removed: 0, edits: [] }
+      entry.added += edit?.added ?? 0
+      entry.removed += edit?.removed ?? 0
+      entry.edits.push({ tool: m.tool, sessionId: m.sessionId, messageId: m.id })
       map.set(key, entry)
     }
     return [...map.values()]

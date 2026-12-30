@@ -4,7 +4,7 @@ import { ArrowUp, ShieldCheck, Square } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { getState, setDraft, toast, updateExistingSession, useFeature, useStore } from '../../store'
 import { useComposerFiles, uploadDraftText } from './useComposerFiles'
-import { clearDraftPastes, draftPastes, draftPasteSpans, pasteTag, saveDraftPaste } from '../../lib/pastedText'
+import { clearDraftPastes, detachPasteLabels, draftPastes, draftPasteSpans, pasteTag, saveDraftPaste } from '../../lib/pastedText'
 import { ReplyPreview } from './MessageActions'
 import type { Session, MessageReply } from '../../types'
 import { Select } from '../ui'
@@ -18,6 +18,8 @@ import { deliver, OutboxStorageError } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
+import { sameComposerDraft, sameDraftBody, sameReply, separateQueueDraft } from '../../lib/composerDraft'
+import { completeDraftPastes } from '../../lib/composerPastes'
 import { stopSession, stopTeam, tryPatchSession } from '../../lib/sessionActions'
 import { descendants } from '../../lib/overview'
 import { useActionJob } from '../../lib/jobs'
@@ -37,11 +39,6 @@ type QueueDraft = DraftContents & {
 }
 type QueueDrafts = { active: DraftContents | null; alternate: QueueDraft | null }
 
-function sameReply(a: MessageReply | null, b: MessageReply | null) {
-  if (!a || !b) return a === b
-  return a.id === b.id && a.author === b.author && a.turn === b.turn && a.text === b.text && !!a.excerpt === !!b.excerpt
-}
-
 /** `force`: the person took over a chat GigaCode writes in a terminal — its messages go even so. */
 export const Composer = memo(function Composer({ session, active, force = false, reply, onReply }: { reply?: MessageReply | null; onReply?: (value: MessageReply | null) => void; session: Session; active: boolean; force?: boolean }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
@@ -49,6 +46,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const agentSettings = settings?.agents[session.agent]
   // Draft lives in the store: survives tab switches, remounts and reloads.
   const draftText = useStore((s) => s.drafts[session.id] ?? '')
+  const detached = useStore(s => s.draftContents[session.id]?.detached)
   const submitted = useRef(false)
   const [pendingModel, setPendingModel] = useState<{ value: string | null } | null>(null)
   const queueFollowups = useStore(s => s.queueFollowups === true)
@@ -63,7 +61,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const returningQueueDraftRef = useRef(false)
   const repliesOn = useFeature('assistant-reply')
   const files = useComposerFiles({ ref, session, draftText, readText: () => getState().drafts[session.id] ?? '',
-    writeText: value => setDraft(session.id, value), discardFollowup: () => discardFollowup() })
+    writeText: (value, files) => setDraft(session.id, value, files), discardFollowup: () => discardFollowup() })
   const { text, atts, attachments, setAttachments, history, caret, pastes, ime, composing, uploads } = files
   const [dismissedFollowup, setDismissedFollowup] = useState<string | null>(() => dismissedFollowups.get(session.id) ?? null)
   const connected = useStore((s) => s.conn === 'open')
@@ -106,11 +104,18 @@ export const Composer = memo(function Composer({ session, active, force = false,
     onInsert: (start, end, value) => history.edit(text.slice(0, start) + value + text.slice(end), start + value.length),
   })
 
+  const readDraft = (): DraftContents => ({
+    text: getState().drafts[session.id] ?? '', files: attachments.current, reply: reply ?? null,
+  })
   const send = async (clarification = false, alternate = false) => {
-    if (submitted.current || sendingPastes.current || uploads || pendingModel) return
-    const original = getState().drafts[session.id] ?? ''
-    let draft = original.trim()
-    const clips = draftPastes(session.id, draft)
+    if (detached || submitted.current || sendingPastes.current || uploads || pendingModel) return
+    const original = readDraft()
+    let draft = original.text.trim()
+    const clips = completeDraftPastes(session.id, draft)
+    if (!clips) {
+      toast('Вставка недоступна. Вставьте текст заново или уберите его метку.', 'error')
+      return
+    }
     const leadingClip = clips[0] && draft.startsWith(pasteTag(clips[0].slot)) ? clips[0] : undefined
     const slashCommand = (leadingClip?.text.trimStart() ?? draft).startsWith('/')
     if (reply && slashCommand) {
@@ -123,7 +128,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
       try {
         const uploaded = await uploadDraftText(session.id, draft, clips)
         if (!uploaded) return
-        if ((getState().drafts[session.id] ?? '') !== original) {
+        if (!sameComposerDraft(original, currentRestore.current.readDraft()) || !completeDraftPastes(session.id, draft)) {
           toast('Черновик изменился. Нажмите «Отправить» ещё раз', 'info')
           return
         }
@@ -147,15 +152,11 @@ export const Composer = memo(function Composer({ session, active, force = false,
       toast(error.message + ' Черновик остался в поле ввода.', 'error')
       return
     }
-    clearDraftPastes(session.id)
     if (reply) onReply?.(null)
     history.reset()
+    clearDraftPastes(session.id)
   }
 
-  const draftSnapshot = (): DraftContents => {
-    const text = getState().drafts[session.id] ?? ''
-    return { text, files: attachments.current, reply: loadDraft('reply:' + session.id) ?? reply ?? null }
-  }
   const occupied = (draft: DraftContents) => !!(draft.text || draft.files.length || draft.reply)
   const rememberQueueDrafts = (active: DraftContents | null, alternate: QueueDraft | null) => {
     const next = active || alternate ? { active, alternate } : null
@@ -168,17 +169,22 @@ export const Composer = memo(function Composer({ session, active, force = false,
     setQueueDraft(alternate)
     return true
   }
-  useLayoutEffect(() => {
-    const saved = queueDrafts.current?.active
-    if (!saved || getState().drafts[session.id]) return
-    setAttachments(saved.files)
-    setDraft(session.id, saved.text)
-    if (!sameReply(reply ?? null, saved.reply)) onReply?.(saved.reply)
-  }, [session.id])
+  const restoring = useRef(!!initialQueueDrafts?.active)
   useLayoutEffect(() => {
     const saved = queueDrafts.current
-    if (!saved?.active) return
-    const current = draftSnapshot()
+    if (!saved?.active || detached) return
+    const current = readDraft()
+    if (restoring.current) {
+      restoring.current = false
+      // Общую цитату могло изменить другое окно. Восстанавливаем пару из очереди,
+      // только если поле пусто или в нём остался именно этот черновик.
+      if (!current.text && !current.files.length) {
+        setAttachments(saved.active.files)
+        setDraft(session.id, saved.active.text, saved.active.files, saved.active.reply)
+      } else if (!sameDraftBody(current, saved.active)) return
+      if (!sameReply(current.reply, saved.active.reply)) onReply?.(saved.active.reply)
+      return
+    }
     if (JSON.stringify(current) !== JSON.stringify(saved.active)) {
       rememberQueueDrafts(occupied(current) ? current : null, saved.alternate)
     }
@@ -189,8 +195,8 @@ export const Composer = memo(function Composer({ session, active, force = false,
       toast('Включите ответы с цитатой, чтобы открыть черновик с цитатой.', 'info')
       return
     }
-    const current = draftSnapshot()
-    if (merge && occupied(current) && !sameReply(current.reply, next.reply)) return
+    const current = readDraft()
+    if (merge && separateQueueDraft(current, next)) return
     const currentSlots = new Map(draftPastes(session.id, next.text).map(clip => [clip.slot, clip.text]))
     let restored = next.text
     try {
@@ -215,8 +221,8 @@ export const Composer = memo(function Composer({ session, active, force = false,
     history.edit(value, value.length, ordered.files)
     if (!sameReply(current.reply, next.reply)) onReply?.(next.reply)
   }
-  const currentRestore = useRef({ draftSnapshot, openQueueDraft })
-  useLayoutEffect(() => { currentRestore.current = { draftSnapshot, openQueueDraft } })
+  const currentRestore = useRef({ readDraft, openQueueDraft })
+  useLayoutEffect(() => { currentRestore.current = { readDraft, openQueueDraft } })
   const restoreQueued = async (id: string, body: string, previousReply: MessageReply | undefined, cancel: () => Promise<boolean>) => {
     if (!ref.current || returningQueueDraftRef.current) return
     if (previousReply && (!getState().features.includes('assistant-reply') || !onReply)) {
@@ -232,8 +238,8 @@ export const Composer = memo(function Composer({ session, active, force = false,
     const files = paths.map(path => ({ path, name: attachmentName(path), image: isImagePath(path) }))
     const restored = detachedRefs(text, files)
     const next: QueueDraft = { text: restored, files, reply: previousReply ?? null, clips: draftPastes(session.id, restored) }
-    const current = currentRestore.current.draftSnapshot()
-    const separate = occupied(current) && !sameReply(current.reply, next.reply)
+    const current = currentRestore.current.readDraft()
+    const separate = separateQueueDraft(current, next)
     if (separate && !window.confirm('У сообщений разные цитаты или цитата есть только у одного из них. Вернуть сообщение отдельно и сохранить текущий черновик?')) return
     if (!rememberQueueDrafts(occupied(current) ? current : null, { ...next, pendingId: id })) return
     returningQueueDraftRef.current = true
@@ -356,6 +362,12 @@ export const Composer = memo(function Composer({ session, active, force = false,
       </button>}
     <div className="composer" data-unsent-input={!!(uploads || sendingPasteFiles || pendingModel || reply || atts.length || queueDraft) || undefined}
       {...files.dragProps}>
+      {detached && <div className="composer-policy" role="alert">
+        Черновик изменился в другом окне. Проверьте цитату и добавьте нужные вложения заново.{' '}
+        <button type="button" className="link-btn" onClick={() => history.edit(detachPasteLabels(detachedRefs(text), ''))}>
+          Оставить только текст
+        </button>
+      </div>}
       {reply && <ReplyPreview sessionId={session.id} reply={reply} remove={() => onReply?.(null)} />}
       {files.preview}
       <div className="composer-field">
@@ -414,7 +426,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
             </button>
           )}
           {(!showStop || hasDraft) && (
-            <button type="button" className="composer-send" onClick={() => void send()} disabled={!!uploads || sendingPasteFiles || !hasDraft || !!pendingModel}
+            <button type="button" className="composer-send" onClick={() => void send()} disabled={!!detached || !!uploads || sendingPasteFiles || !hasDraft || !!pendingModel}
               aria-label={sendLabel} aria-busy={sendingPasteFiles || undefined}
               data-tip={pendingModel ? 'Сохраняем выбор модели' : sendingPasteFiles ? 'Сохраняем вставленный текст' : keyboardTip}>
               <ArrowUp aria-hidden />

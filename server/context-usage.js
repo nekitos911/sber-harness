@@ -8,6 +8,7 @@ const TOTAL_RE = new RegExp(String.raw`^(?:${MODEL}\s+)?(?:Context window|Кон
 const MODEL_RE = new RegExp(String.raw`^${MODEL}\s*$`, 'iu');
 const SIZE_RE = new RegExp(String.raw`^${NUMBER}$`, 'u');
 const COUNT_RE = new RegExp(String.raw`^${NUMBER}(?:\s*${TOKENS})?(?:\s*\((\d+(?:[.,]\d+)?)\s*%\))?\s*$`, 'iu');
+const WINDOW_RESERVE_RE = new RegExp(String.raw`\(window\s*[−-]\s*${NUMBER}\s+reserve\)$`, 'iu');
 const ROW_RE = new RegExp(String.raw`^(.+?)(?:\s{2,}|\s*[.…]{2,}\s*|\s*:\s*(?=\d)|\s+(?=${NUMBER}\s*${TOKENS}))(.+)$`, 'iu');
 const METRICS = {
   nominal: /^(?:nominal (?:context )?window|nominal context limit|номинальное (?:контекстное )?окно|номинальный (?:размер|лимит))$/iu,
@@ -17,6 +18,7 @@ const METRICS = {
   auto: /^(?:auto[- ]?compact(?:ion)? threshold|auto threshold|порог авто(?:компакции|сжатия)|порог автоматического сжатия)$/iu,
   hard: /^(?:hard (?:limit|threshold)|ж[её]сткий (?:предел|лимит))$/iu,
   used: /^(?:used(?: tokens| space)?|total (?:used|usage)|context usage|занято(?: токенов)?|использовано(?: токенов)?|итого расход)$/iu,
+  cachedPrefix: /^cached prefix$/iu,
   free: /^(?:free(?: space| tokens)?|available(?: tokens)?|remaining (?:space|tokens)|свободно(?: токенов)?|свободное место|доступно(?: токенов)?)$/iu,
 };
 const TIER_RE = /^(?:tier|(?:current|context|model) tier|(?:текущий )?уровень(?: контекста| модели)?)$/iu;
@@ -53,6 +55,7 @@ export function parseContextUsage(text) {
   let model = null;
   let tier = null;
   let autoSwitch;
+  let hasInlineReserve = false;
   let group = null;
   let partial = false;
   let count = 0;
@@ -66,6 +69,8 @@ export function parseContextUsage(text) {
   }
 
   function metric(key, value) {
+    const inlineReserve = key === 'effective' && WINDOW_RESERVE_RE.exec(value);
+    if (inlineReserve) value = value.slice(0, inlineReserve.index).trimEnd();
     if (key === 'auto') {
       autoMode(value);
       const state = AUTO_SUFFIX_RE.exec(value);
@@ -87,6 +92,10 @@ export function parseContextUsage(text) {
       return;
     }
     metrics[key] = { tokens, precision, display: parsed[1] + parsed[2] };
+    if (inlineReserve) {
+      hasInlineReserve = true;
+      if (!metric('reserve', inlineReserve[1] + inlineReserve[2])) partial = true;
+    }
     return true;
   }
 
@@ -112,6 +121,9 @@ export function parseContextUsage(text) {
     }
     if (total) {
       if (metric('nominal', total[2] + total[3]) === false) return null;
+      // A repeated report can follow a detail section in the same response.
+      group = null;
+      stack.length = 0;
       continue;
     }
     const field = /^([^:]+):\s*(.+)$/u.exec(plain.replace(/^[-•]\s+/u, ''));
@@ -137,7 +149,7 @@ export function parseContextUsage(text) {
       if (knownGroup || (heading || treeHeading) && !field || /^compaction thresholds$/iu.test(plain)) {
         stack.length = 0;
         const label = cleanLabel(heading?.[1] ?? plain);
-        group = /^(?:context usage|estimated pre-conversation overhead|compaction thresholds|оценка расхода|расход контекста|разбивка)$/iu.test(label)
+        group = /^(?:context usage|usage by category|estimated usage, including the conversation|estimated pre-conversation overhead|compaction thresholds|оценка расхода|расход контекста|разбивка)$/iu.test(label)
           ? null : knownGroup ?? items.find(item => normalizedLabel(item.label) === normalizedLabel(label))
           ?? { label, tokens: null, share: null, children: [] };
       }
@@ -167,9 +179,14 @@ export function parseContextUsage(text) {
   const limit = effective ?? nominal;
   if (!limit) return null;
   const free = metrics.free?.tokens <= limit ? metrics.free.tokens : null;
-  const used = metrics.used?.tokens ?? (free == null ? null : limit - free);
+  // In the inline format Free also excludes a buffer and the nominal window is rounded.
+  // Keep the old derivations only for legacy reports without contradictory measurements.
+  const used = metrics.used?.tokens ?? (!hasInlineReserve && !metrics.used && free != null ? limit - free : null);
+  const reserve = metrics.reserve?.tokens ?? (!hasInlineReserve && !metrics.reserve &&
+    nominal != null && effective != null && nominal >= effective ? nominal - effective : null);
+  // Cached prefix is a subset of Used. Keep it out of both the category sum and the model policy.
+  const cachedPrefix = used != null && metrics.cachedPrefix?.tokens <= used ? metrics.cachedPrefix.tokens : null;
   const thresholds = { warn: metrics.warn?.tokens ?? null, auto: metrics.auto?.tokens ?? null, hard: metrics.hard?.tokens ?? null };
-  const reserve = metrics.reserve?.tokens ?? (nominal != null && effective != null && nominal >= effective ? nominal - effective : null);
   const limits = [metrics.effective, metrics.reserve, metrics.warn, metrics.auto, metrics.hard,
     reserve != null && !metrics.reserve ? metrics.nominal : null].filter(value => value?.precision);
   const policyPrecision = limits.length ? limits.some(value => value.precision === 'approximate') ? 'approximate' : 'exact' : null;
@@ -182,13 +199,22 @@ export function parseContextUsage(text) {
   fillGroups(items);
   const displays = Object.fromEntries(['nominal', 'effective', 'reserve', 'warn', 'auto', 'hard']
     .filter(key => metrics[key]?.display).map(key => [key, metrics[key].display]));
+  // Precision of decimal CLI abbreviations, e.g. 17.1k is rounded to hundreds.
+  const step = metric => {
+    const match = /^(?:\d+)(?:[.,](\d+))?([kкmм])$/iu.exec(metric?.display);
+    if (!match) return 1;
+    return Math.max(1, (/[kк]/iu.test(match[2]) ? 1000 : 1000000) / 10 ** (match[1]?.length ?? 0));
+  };
   return { model, limit, precision: (metrics.effective ?? metrics.nominal).precision,
     nominal, nominalPrecision: metrics.nominal?.precision ?? null, effective, reserve,
     thresholds,
     nativeAuto: autoSwitch !== undefined ? autoSwitch : thresholds.auto > 0 ? true : thresholds.auto === 0 ? false : null,
     nativeAutoReported: autoSwitch !== undefined || !!metrics.auto,
-    displays, tier, policyPrecision, used, free, items, partial,
-    startup: /no api response yet|estimated pre-conversation overhead|пока нет ответа от api|оценочные накладные расходы перед беседой/iu.test(plainText) };
+    displays, tier, policyPrecision, used, cachedPrefix, free, items, partial,
+    ...(metrics.used?.precision === 'approximate' && { usedStep: step(metrics.used) }),
+    ...(metrics.free?.precision === 'approximate' && { freeApproximate: true }),
+    ...(metrics.cachedPrefix?.precision === 'approximate' && { cachedPrefixApproximate: true }),
+    startup: /no api response yet|no provider usage yet|token usage is estimated|estimated usage, including the conversation|estimated pre-conversation overhead|пока нет ответа от api|оценочные накладные расходы перед беседой/iu.test(plainText) };
 }
 
 const accountedTokens = (items) => items.reduce((sum, item) => sum + (item.tokens ?? accountedTokens(item.children)), 0);
@@ -197,6 +223,7 @@ export function contextBreakdown(report, total) {
   const accounted = accountedTokens(report.items);
   const unaccounted = !report.partial && report.used != null && report.used >= accounted ? report.used - accounted : null;
   return { limit: report.limit, used: total ?? null, free: null, items: report.items,
+    cachedPrefix: report.cachedPrefix,
     estimatedUsed: report.used ?? (report.items.length ? accounted : null), estimatedFree: report.free,
     partial: unaccounted !== 0, unaccounted };
 }

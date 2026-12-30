@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { acpEvents, createAcp } from '../server/acp.js';
 import { loadConfig } from '../server/config.js';
-import { normalize } from '../server/launchers.js';
+import { launchers } from '../server/launchers.js';
 import { createModelCatalog } from '../server/models.js';
 import { createStore } from '../server/store.js';
 import { addTokenUsage, turnTokenUsage } from '../server/token-usage.js';
@@ -68,19 +68,64 @@ for (const complete of [true, false]) test('recorded headless steps survive ' + 
   const { s, push, finish } = transcript(t);
   for (const row of fixture('./fixtures/gigacode.stream-tool.ndjson')) {
     if (row.type === 'result' && !complete) break;
-    for (const event of normalize(row)) push(event);
+    for (const event of launchers.gigacode.parse(row)) push(event);
   }
   if (!complete) finish();
   assert.deepEqual([s.tokensIn, s.tokensOut, s.tokensCacheInput, s.tokensCacheRead], [108400, 49, 108400, 35328]);
   assert.equal(!!s.tokenUsagePartial, !complete);
-  assert.equal(s.context.tokens, 54309);
+  assert.equal(s.context.tokens, 54300);
+});
+
+test('GigaCode headless keeps the final cache even when the last step has a different input', t => {
+  const { s, push } = transcript(t);
+  for (const row of fixture('./fixtures/gigacode.stream.ndjson')) {
+    for (const event of launchers.gigacode.parse(row)) push(event);
+  }
+  assert.deepEqual([s.tokensIn, s.tokensOut, s.tokensCacheInput, s.tokensCacheRead], [124394, 133, 124394, 512]);
+  assert.equal(s.context.tokens, 54989);
+  assert.deepEqual(s.context.lastTurn, { input: 54989, output: 2, cacheRead: 0 });
+});
+
+test('ACP 26.11.141 uses the last main prompt for context while charging each step once', () => {
+  // Реальные поля usage из двух сеансов. Оболочка, граница шагов и вложенный вызов синтетические.
+  const { context, background } = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.acp-usage-26.11.141.live.json', import.meta.url), 'utf8'));
+  const chunk = (usage, extra = {}, sessionUpdate = 'agent_message_chunk') =>
+    acpEvents({ sessionUpdate, content: { type: 'text', text: '' }, _meta: { usage, ...extra } });
+  assert.deepEqual(chunk(context)[0], { type: 'usage', contextTokens: 17111, input: 17111, output: 135, cacheRead: 64 });
+  assert.equal(chunk({ ...context, cacheReadTokens: 64 })[0].cacheRead, 64);
+  assert.equal(chunk({ ...context, cacheReadTokens: 16 })[0].cacheRead, undefined);
+  assert.equal(chunk({ inputTokens: 0, outputTokens: 0 }).some(event => event.type === 'usage'), false);
+  const meter = turnTokenUsage();
+  for (const [index, { event, fields }] of background.entries()) {
+    if (index) meter.observe({ type: 'tool_result' });
+    const [sample] = chunk(fields, {}, event);
+    assert.equal(sample.contextTokens, fields.inputTokens);
+    assert.equal(sample.cacheRead, fields.cachedReadTokens);
+    meter.observe(sample);
+    meter.observe(sample);
+  }
+  const child = chunk(context, { parentToolCallId: 'child' });
+  assert.ok(child.every(event => event.type !== 'usage'));
+  assert.equal(child.at(-1).type, 'text');
+  const total = meter.total();
+  assert.deepEqual([total.tokensIn, total.tokensOut], [41578, 265]);
+  assert.deepEqual(total.tokenSteps.map(step => step.cacheRead), [0, 64]);
+  for (const inputTokens of [-1, 0.1, '12', Number.MAX_SAFE_INTEGER + 1, null]) {
+    assert.equal(chunk({ ...context, inputTokens }).some(event => event.type === 'usage'), false);
+  }
+  for (const outputTokens of [-1, 0.1, '12', Number.MAX_SAFE_INTEGER + 1]) {
+    const [sample] = chunk({ ...context, outputTokens });
+    assert.equal(sample.contextTokens, 17111);
+    assert.equal(sample.output, 0);
+  }
 });
 
 test('recorded ACP steps fill cache coverage only for a matching synthetic final total', () => {
   const meter = turnTokenUsage();
-  for (const row of fixture('./fixtures/gigacode.acp-toolcall.ndjson')) {
-    if (row.params?.update) for (const event of acpEvents(row.params.update)) meter.observe(event);
-  }
+  const events = fixture('./fixtures/gigacode.acp-toolcall.ndjson').flatMap(row => acpEvents(row.params?.update));
+  assert.deepEqual(events.findLast(event => event.type === 'usage'),
+    { type: 'usage', contextTokens: 42846, input: 42846, output: 121, cacheRead: 41472 });
+  for (const event of events) meter.observe(event);
   for (const [inputTokens, outputTokens, cacheRead, expected] of [
     [126194, 276, undefined, 82944], [126195, 276, undefined, undefined],
     [126194, 277, undefined, undefined], [126194, 276, 0, 0],
@@ -95,6 +140,41 @@ test('recorded ACP steps fill cache coverage only for a matching synthetic final
   const continued = { tokensIn: 0, tokensOut: 0 };
   addTokenUsage(continued, meter.total({ inputTokens: 20, outputTokens: 1 }));
   assert.deepEqual([continued.tokensIn, continued.tokensOut, continued.tokensCacheRead], [126214, 277, 82949]);
+});
+
+test('a local ACP /context -d answer keeps the exact input and does not create missing usage or inflate activity', t => {
+  const { s, r, profile, push } = transcript(t);
+  const report = fs.readFileSync(new URL('./fixtures/gigacode-context-acp-26.11.141.live.txt', import.meta.url), 'utf8');
+  const sample = { model: 'GigaCode', turn: 1, profile, stepMeasured: true, tokens: 17111, lastTurn: { input: 17111, output: 135, cacheRead: 64 } };
+  Object.assign(s, { transport: 'acp', launcherId: 'gigacode', cliModel: 'GigaCode', context: sample, turnCount: 2, tokensIn: 17111, tokensOut: 135 });
+  r.turn = 2;
+  r.lastItems = [{ from: 'user', text: '/context -d' }];
+  r.cur.acpUsage = true;
+  r.cur.assistant = { turn: 2, text: report };
+  r.cur.promptChars = 11;
+  push({ type: 'usage', contextTokens: null });
+  push({ type: 'result', deliveryCompleted: true, ...turnTokenUsage().total() });
+  assert.deepEqual(s.context, sample);
+  assert.deepEqual([s.tokensIn, s.tokensOut], [17111, 135]);
+  assert.equal(s.tokenUsagePartial, undefined);
+  assert.equal(s.tokenActivity, undefined);
+  assert.equal(s.tokenDays, undefined);
+});
+
+for (const kind of ['not-command', 'stale', 'failure', 'billed']) test('ACP measurement respects other receipts: ' + kind, t => {
+  const { s, r, profile, push } = transcript(t);
+  Object.assign(s, { transport: 'acp', launcherId: 'gigacode', cliModel: 'GigaCode', turnCount: 2,
+    context: { model: 'GigaCode', turn: 1, profile, stepMeasured: true, tokens: kind === 'stale' ? 10000 : 17111 } });
+  r.turn = 2;
+  r.lastItems = [{ from: 'user', text: kind === 'not-command' ? 'Проверь данные' : '/context' }];
+  r.cur.acpUsage = true;
+  r.cur.assistant = { turn: 2, text: fs.readFileSync(new URL('./fixtures/gigacode-context-acp-26.11.141.live.txt', import.meta.url), 'utf8') };
+  push({ type: 'usage', contextTokens: null });
+  const final = kind === 'billed' ? { inputTokens: 2, outputTokens: 1 } : undefined;
+  push({ type: 'result', deliveryCompleted: kind !== 'failure', ...turnTokenUsage().total(final) });
+  assert.equal(s.context, undefined);
+  assert.equal(s.tokensIn, kind === 'billed' ? 2 : 0);
+  assert.equal(!!s.tokenUsagePartial, ['not-command', 'failure'].includes(kind));
 });
 
 test('synthetic ACP transport separates context, spend and repeated inspect_context sections', async t => {
@@ -172,10 +252,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
     onEvent(event) { events.push(event); if (event.type === 'usage') push(event); } }).done;
   await t.test('aggregate-only receipt invalidates the previous window sample', async () => {
     await run('steps');
-    assert.equal(s.context.tokens, 60001);
+    assert.equal(s.context.tokens, 60000);
     assert.equal(s.context.profile, profile);
     await run('high');
-    assert.equal(s.context.tokens, 120002);
+    assert.equal(s.context.tokens, 120001);
     assert.equal(s.context.stepMeasured, true);
     await run('total-only');
     assert.equal(s.context, undefined);
@@ -239,9 +319,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
       await send('total-only');
       assert.equal(chat.context, undefined);
       await send('next-after-total', 'steps');
-      assert.equal(chat.context.tokens, 60001);
+      assert.equal(chat.context.tokens, 60000);
       await send('high');
-      assert.equal(chat.context.tokens, 120002);
+      assert.equal(chat.context.tokens, 120001);
       await send('next-after-high');
       assert.deepEqual(prompts(), ['total-only', 'steps', 'high', '/compress', 'next-after-high']);
       await send('manual-compression', '/compress');

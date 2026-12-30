@@ -1,0 +1,15 @@
+{
+  "_comment": "Обезличенные поля трёх последовательных кадров GigaCode 26.11.141. Вывод, заголовки, точное время и опции исключены, ID заменён. Вызов MCP в журнале пришёл после разрешения и до завершения без промежуточного tool_call_update.",
+  "start": {
+    "sessionUpdate": "tool_call", "toolCallId": "wrapped", "kind": "other", "status": "pending", "rawInput": {},
+    "_meta": { "toolName": "tool_call", "provenance": "builtin" }
+  },
+  "permission": {
+    "toolCallId": "wrapped", "kind": "read", "status": "pending", "rawInput": {},
+    "_meta": { "toolName": "mcp__harness__check_in" }
+  },
+  "finish": {
+    "sessionUpdate": "tool_call_update", "toolCallId": "wrapped", "status": "completed",
+    "_meta": { "toolName": "mcp__harness__check_in", "provenance": "mcp", "serverId": "harness" }
+  }
+}

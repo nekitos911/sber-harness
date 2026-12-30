@@ -156,7 +156,11 @@ function sumTokens(sessions: Session[], range: TokenRange | undefined, removed: 
       received += stepIn
       sent += stepOut
     }
-    if ((range || since) && !received && !sent && !hasActivity) continue
+    // A newly created local chat has not requested any tokens. Imported
+    // history and turns with missing measurements remain explicitly partial.
+    const unused = !s.turnCount && !s.externalSessionId && !s.origin && !s.tokenUsagePartial &&
+      s.createdAt > 0 && s.tokenTrackingSince === s.createdAt
+    if ((range || since || unused) && !received && !sent && !hasActivity) continue
     count++
     input += received
     output += sent

@@ -1,10 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, ChevronDown, Copy, Ellipsis, FileText, GitBranch, ExternalLink, EyeOff, GitMerge, History, Link2, Lock, Paperclip, Pencil, Play, Plus, Send, Settings2, SquareArrowOutUpRight, Trash2, User, UserPlus, Wrench, X } from 'lucide-react'
 import { api, ApiError, errorText, tryApi } from '../../api'
-import { closeDetail, getState, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession, wtKey } from '../../store'
+import { closeDetail, openDialog, openPr, openSession, openTask, openWorktree, setState, toast, upsert, useFeature, useStore, without, upsertSession, wtKey } from '../../store'
 import { AgentGitLine } from '../AgentGit'
 import { COLUMNS, fullTime, PRIORITY, relTime, statusLabel } from '../../lib/format'
-import { cardKey, hidesOnDelete, isImported, pendingDeps, taskKey } from '../../lib/tasks'
+import { cardKey, expectedBinding, hidesOnDelete, isImported, pendingDeps, settleTask, taskKey, trackerReference } from '../../lib/tasks'
 import { useNow } from '../../lib/useNow'
 import { loadDraft, saveDraft } from '../../lib/draft'
 import { openChatFile } from '../../lib/git'
@@ -37,35 +37,34 @@ import { listedChat, taskAttentionChat } from '../../lib/pending'
 import { DetailBar } from '../DetailPage'
 import { materialUrl, taskMaterials, type TrackerCard } from './taskMaterials'
 
-/** Optimistic: the change shows at once; the server's answer settles it, a failure rolls back (with a toast). */
-async function patchTask(id: string, fields: Partial<Task> & { comment?: string }) {
-  const before = getState().tasks.find((t) => t.id === id)
-  const { comment: _c, ...shown } = fields
-  if (before) setState((s) => ({ tasks: upsert(s.tasks, { ...before, ...shown }) }))
-  const t = await tryApi<Task>('PATCH', `/tasks/${encodeURIComponent(id)}`, fields)
-  if (t) setState((s) => ({ tasks: upsert(s.tasks, t) }))
-  else if (before) setState((s) => ({ tasks: upsert(s.tasks, before) }))
+async function patchTask(task: Task, fields: Partial<Task>, optimistic = true) {
+  const pending = optimistic ? { ...task, ...fields } : task
+  if (optimistic) setState((s) => ({ tasks: settleTask(s.tasks, task, pending) }))
+  const t = await tryApi<Task>('PATCH', `/tasks/${encodeURIComponent(task.id)}`, { ...fields, ...expectedBinding(task) })
+  setState((s) => ({ tasks: settleTask(s.tasks, pending, t ?? task) }))
   return t
 }
 
-/**
- * Local edit buffer that follows the server value until the user starts typing. Typed text is also kept in
- * localStorage under `key` until it is saved (the server value changes) or typed back, so a reload loses nothing.
- */
-function useDraft(value: string, key: string) {
-  const [draft, setDraftState] = useState(() => loadDraft<string>(key) ?? value)
-  const prev = useRef(value)
-  useEffect(() => {
-    if (prev.current === value) return
-    prev.current = value
-    setDraftState(value)
-    saveDraft(key, null)
-  }, [value, key])
+/** Only an acknowledged save of this edit may clear it. A refresh can arrive while typing. */
+function useDraft(task: Task, field: 'title' | 'branch' | 'description') {
+  const key = `task:${task.id}:${field}`
+  const value = task[field] ?? ''
+  const [draft, setDraftState] = useState(() => loadDraft<string>(key))
   const set = (v: string) => {
-    setDraftState(v)
-    saveDraft(key, v === value ? null : v)
+    const next = v === value ? null : v
+    setDraftState(next)
+    saveDraft(key, next)
   }
-  return [draft, set] as const
+  const save = async (v: string) => {
+    if (draft === null) return
+    set(v)
+    if (v === value) return
+    const result = await patchTask(task, { [field]: field === 'branch' && !v ? null : v }, false)
+    if (!result || (result[field] ?? '') !== v) return
+    if (loadDraft(key) === v) saveDraft(key, null)
+    setDraftState(current => current === v ? null : current)
+  }
+  return [draft ?? value, set, save] as const
 }
 
 /** The tracker's status and the local board column have separate actions. */
@@ -126,7 +125,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
   const [pop, setPop] = useState<'start' | 'rework' | 'handoff' | null>(null)
   const startRef = useRef<HTMLButtonElement>(null)
   const primaryRef = useRef<HTMLButtonElement>(null)
-  const patch = (fields: Partial<Task>) => patchTask(task.id, fields)
+  const patch = (fields: Partial<Task>) => patchTask(task, fields)
   const statusKey = `move-task:${task.id}`
   const statusJob = useActionJob(statusKey)
   const syncsTracker = board?.moveSyncsTracker && trackerOn && !!task.externalId
@@ -140,8 +139,8 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
   const removeKey = `remove-task:${task.id}`
   const removeJob = useActionJob(removeKey)
   const remove = () => runAction(removeKey, hide ? 'Скрываем задачу' : 'Удаляем задачу', async () => {
-    await api('DELETE', `/tasks/${encodeURIComponent(task.id)}`)
-    setState((s) => ({ tasks: hide ? upsert(s.tasks, { ...task, hidden: true }) : without(s.tasks, task.id) }))
+    await api('DELETE', `/tasks/${encodeURIComponent(task.id)}`, expectedBinding(task))
+    setState((s) => ({ tasks: hide ? settleTask(s.tasks, task, { ...task, hidden: true }) : without(s.tasks, task.id) }))
     closeDetail()
     toast(hide ? 'Задача скрыта' : 'Задача удалена', 'ok')
   }, { confirmOutcome: true })
@@ -187,7 +186,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
             {imported && (trackerOn && task.externalId ?
               <Button size="sm" className="task-status-trigger" onClick={() => setTrackerOpen((open) => !open)}
                 aria-haspopup="dialog" aria-label={`Изменить статус в трекере · ${task.externalStatus ?? 'Неизвестен'}`}>
-                В трекере <strong>{task.externalStatus || 'Неизвестен'}</strong> <ChevronDown aria-hidden />
+                <span>В трекере</span> <strong>{task.externalStatus || 'Неизвестен'}</strong> <ChevronDown aria-hidden />
               </Button>
               : <span className="muted">Трекер не подключён{task.externalStatus && ` · Последний статус — ${task.externalStatus}`}</span>)}
             {imported && <span className="muted">{syncsTracker ? 'Доска и трекер' : 'На доске'}</span>}{column}
@@ -213,7 +212,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
               <Lock aria-hidden /><strong>Ждёт завершения</strong>
               {blocked.map((id) => {
                 const dependency = ctx.byId.get(id)
-                return dependency && <Button key={id} size="sm" variant="ghost" tip={dependency.title} onClick={() => ctx.onOpen(id)}>{taskKey(dependency, ctx.byId)}</Button>
+                return dependency && <Button key={id} size="sm" variant="ghost" tip={dependency.title} onClick={() => ctx.onOpen(id)}>{cardKey(dependency)}</Button>
               })}
             </div>}
           </div>
@@ -265,9 +264,10 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
               {((panel === 'send' && !owner) || panel === 'link') && <SendForm key={panel} task={task} linkOnly={panel === 'link'} onDone={closePanel} />}
               {panel === 'edit' && <section className="task-edit-panel dp-card">
                 <h2 className="dp-card-head">Изменить задачу <Button size="sm" onClick={closePanel}>Готово</Button></h2>
+                {task.source && <p className="field-hint">При синхронизации название и приоритет обновятся из трекера.</p>}
                 <label htmlFor={titleId}>Название</label>
                 <TitleField id={titleId} task={task} />
-                {!imported && <DescriptionField task={task} />}
+                {!task.source && <DescriptionField task={task} />}
                 <div className="props">
                   <Prop label="Приоритет"><Select size="sm" label="Приоритет" value={task.priority ?? ''} onChange={(v) => void patch({ priority: (v || null) as Task['priority'] })}
                     options={[{ value: '', label: 'Без приоритета' }, ...(['high', 'medium', 'low'] as const).map((p) => ({ value: p, label: PRIORITY[p] }))]} /></Prop>
@@ -291,7 +291,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
                 )}
               </section>}
             </div>}
-            {(panel !== 'edit' || imported) && <TaskDescription task={task} card={card} loading={loading} />}
+            {(panel !== 'edit' || task.source) && <TaskDescription task={task} card={card} loading={loading} />}
             <Subtasks task={task} ctx={ctx} editing={panel === 'edit'} />
             {!!task.worktrees?.length && <TaskWorktrees task={task} />}
             {(gitRoot || task.pr || task.ports.some(p => p.pull)) && <TaskPrs task={task} mainCwd={gitRoot} />}
@@ -317,7 +317,7 @@ function TaskBody({ task, ctx, openTracker = false }: { task: Task; ctx: BoardCt
                 {task.branch && <Prop label="Ветка"><span className="mono">{task.branch}</span></Prop>}
                 {task.labels.length > 0 && <Prop label="Метки">{task.labels.join(', ')}</Prop>}
                 {task.deps.length > 0 && <Prop label="Зависимости">{task.deps.map(id =>
-                  <button key={id} type="button" className="link" disabled={!ctx.byId.has(id)} data-tip={ctx.byId.get(id)?.title} onClick={() => ctx.onOpen(id)}>{id}</button>)}</Prop>}
+                  <button key={id} type="button" className="link" disabled={!ctx.byId.has(id)} data-tip={ctx.byId.get(id)?.title} onClick={() => ctx.onOpen(id)}>{ctx.byId.get(id)?.externalId || id}</button>)}</Prop>}
                 <Prop label="Создана">{fullTime(task.createdAt)}</Prop>
               </div>
             </section>
@@ -351,12 +351,7 @@ function Prop({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function TitleField({ id, task }: { id: string; task: Task }) {
-  const [v, setV] = useDraft(task.title, `task:${task.id}:title`)
-  const save = () => {
-    const title = v.trim() || task.title
-    if (title !== v) setV(title)
-    if (title !== task.title) void patchTask(task.id, { title })
-  }
+  const [v, setV, save] = useDraft(task, 'title')
   return (
     <textarea
       id={id}
@@ -365,7 +360,7 @@ function TitleField({ id, task }: { id: string; task: Task }) {
       rows={1}
       value={v}
       onChange={(e) => setV(e.target.value.replace(/\n/g, ' '))}
-      onBlur={save}
+      onBlur={() => void save(v.trim() || task.title)}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return
         if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() }
@@ -381,7 +376,7 @@ function TitleField({ id, task }: { id: string; task: Task }) {
 }
 
 function BranchField({ task }: { task: Task }) {
-  const [v, setV] = useDraft(task.branch ?? '', `task:${task.id}:branch`)
+  const [v, setV, save] = useDraft(task, 'branch')
   return (
     <input
       className="input mono"
@@ -390,23 +385,19 @@ function BranchField({ task }: { task: Task }) {
       data-tip={task.branch ?? undefined}
       value={v}
       onChange={(e) => setV(e.target.value)}
-      onBlur={() => {
-        const branch = v.trim().replace(/\s/g, '-')
-        if (branch !== v) setV(branch)
-        if (branch !== (task.branch ?? '')) void patchTask(task.id, { branch: branch || null })
-      }}
+      onBlur={() => void save(v.trim().replace(/\s/g, '-'))}
       onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
     />
   )
 }
 
 function DescriptionField({ task }: { task: Task }) {
-  const [v, setV] = useDraft(task.description, `task:${task.id}:description`)
+  const [v, setV, save] = useDraft(task, 'description')
   return <label className="field">Описание
     <textarea className="textarea" rows={8} aria-label="Описание задачи (markdown)" value={v}
       placeholder="Что сделать, критерии готовности, ссылки. Поддерживается Markdown."
       onChange={e => setV(e.target.value)}
-      onBlur={() => { if (v !== task.description) void patchTask(task.id, { description: v }) }} />
+      onBlur={() => void save(v)} />
   </label>
 }
 
@@ -427,7 +418,7 @@ function WorkSummary({ task }: { task: Task }) {
   const key = taskKey(task, new Map(tasks.map((t) => [t.id, t])))
   const branch = task.branch ?? (settings?.git.branchTemplate || 'feature/{key}').replaceAll('{key}', key)
   const agent = agents.find((a) => a.id === defaultAgent)?.label ?? defaultAgent ?? ''
-  const patch = (fields: Partial<Task>) => patchTask(task.id, fields)
+  const patch = (fields: Partial<Task>) => patchTask(task, fields)
   return (
     <div className="work-summary">
       <div className="work-line">
@@ -483,7 +474,7 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
 
   const toggle = (id: string) => onChange(task.deps.includes(id) ? task.deps.filter((d) => d !== id) : [...task.deps, id])
   const needle = q.trim().toLowerCase()
-  const options = [...ctx.byId.values()].filter((t) => t.id !== task.id && (!needle || `${t.id} ${t.title}`.toLowerCase().includes(needle)))
+  const options = [...ctx.byId.values()].filter((t) => t.id !== task.id && (!needle || `${t.id} ${cardKey(t)} ${t.title}`.toLowerCase().includes(needle)))
 
   return (
     <div className="deps">
@@ -494,8 +485,8 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
           return (
             <span key={d} className={waiting ? 'chip chip-fail' : 'chip chip-done'} data-tip={dep ? `${dep.title} (${statusLabel(dep.status, board)})` : 'задача удалена'}>
               {waiting && <Lock aria-hidden />}
-              <button type="button" className="chip-link mono" onClick={() => dep && ctx.onOpen(d)}>{d}</button>
-              <button type="button" className="chip-x" aria-label={`Убрать зависимость ${d}`} onClick={() => toggle(d)}><X /></button>
+              <button type="button" className="chip-link mono" onClick={() => dep && ctx.onOpen(d)}>{dep ? cardKey(dep) : d}</button>
+              <button type="button" className="chip-x" aria-label={`Убрать зависимость ${dep ? cardKey(dep) : d}`} onClick={() => toggle(d)}><X /></button>
             </span>
           )
         })}
@@ -510,7 +501,7 @@ function DepsField({ task, ctx, onChange }: { task: Task; ctx: BoardCtx; onChang
             {options.map((t) => (
               <div key={t.id} className="deps-option">
                 <Checkbox checked={task.deps.includes(t.id)} onChange={() => toggle(t.id)}>
-                  <span className="mono muted">{t.id}</span> {t.title}
+                  <span className="mono muted">{cardKey(t)}</span> {t.title}
                 </Checkbox>
               </div>
             ))}
@@ -569,10 +560,11 @@ function TrackerStatus({ task, onClose }: { task: Task; onClose: () => void }) {
     const body = transitions ? { transition: status } : { status: status.trim() }
     try {
       const res = await api<Task | { ok: true }>('POST', `/tasks/${encodeURIComponent(task.id)}/tracker-status`, {
-        ...body, comment: withComment && comment.trim() || undefined,
+        ...body, ...expectedBinding(task), comment: withComment && comment.trim() || undefined,
       })
-      if (res && 'id' in res) setState((s) => ({ tasks: upsert(s.tasks, res) }))
-      toast(res && 'externalStatus' in res && res.externalStatus ? `Статус в трекере · ${res.externalStatus}` : 'Переход отправлен в трекер', 'ok')
+      if (res && 'id' in res) setState((s) => ({ tasks: settleTask(s.tasks, task, res) }))
+      if (res && 'externalStatus' in res && res.externalStatus && res.externalStatus !== current) toast(`Статус в трекере · ${res.externalStatus}`, 'ok')
+      else toast('Переход отправлен. Новый статус пока не подтверждён.', 'info')
       onClose()
     } catch (e) { setError(errorText(e)) }
     finally { setBusy(false) }
@@ -627,24 +619,30 @@ function useTrackerCard(task: Task, enabled: boolean) {
       try {
         const result = await api<TrackerCard>('GET', `/tasks/${encodeURIComponent(task.id)}/external`, undefined, { signal: controller.signal })
         if (controller.signal.aborted) return
-        if (result && typeof result === 'object' && !Array.isArray(result)) setCard(result)
+        if (result && typeof result === 'object' && 'key' in result && result.key !== task.externalId) {
+          setFailure('Привязка задачи изменилась. Откройте её ещё раз.')
+        } else if (result && typeof result === 'object' && !Array.isArray(result)) setCard(result)
         else setFailure('Трекер не вернул карточку.')
       } catch (e) { if (!controller.signal.aborted) setFailure(errorText(e)) }
     })
     return () => controller.abort()
-  }, [task.id, enabled, attempt])
+  }, [task.id, task.externalId, enabled, attempt])
   return { card, failure, loading: enabled && !card && !failure, retry: () => setAttempt(n => n + 1) }
 }
 
 function TaskDescription({ task, card, loading }: { task: Task; card?: TrackerCard; loading: boolean }) {
   const trackerDescription = typeof card?.description === 'string' && card.description.trim()
-  const description = trackerDescription || task.description?.trim()
+  const local = !task.source && task.description?.trim()
+  const description = local || trackerDescription || task.description?.trim()
   const fields = card?.fields && typeof card.fields === 'object' ? Object.entries(card.fields).filter(([, v]) => v != null && v !== '') : []
   return <section className="task-description">
-    <h2><FileText aria-hidden />Описание{isImported(task) && description && <span>{trackerDescription ? 'Из трекера' : 'Сохранённая копия'}</span>}</h2>
+    <h2><FileText aria-hidden />Описание{!local && isImported(task) && description && <span>{trackerDescription ? 'Из трекера' : 'Сохранённая копия'}</span>}</h2>
     <div className="task-document">
       {description ? <Markdown text={description} />
         : loading ? <Skeleton rows={2} label="Загрузка описания…" /> : <p className="muted">{isImported(task) ? 'Описание недоступно.' : 'Описание пока не добавлено.'}</p>}
+      {local && trackerDescription && local !== trackerDescription && <Disclosure summary="Описание из трекера">
+        <Markdown text={trackerDescription} />
+      </Disclosure>}
       {fields.length > 0 && <Disclosure summary="Данные из трекера">
         <div className="props">{fields.map(([k, v]) =>
           <Prop key={k} label={k}><span className="prop-text">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span></Prop>)}</div>
@@ -691,7 +689,7 @@ function TaskMaterials({ task, data, cwd, trackerUrl }: {
     {related.length > 0 && <section className="task-materials" aria-label="Связанные задачи">
       <h2>Связанные задачи <span className="num">{related.length}</span></h2>
       {related.map(item => {
-        const match = tasks.find(t => t.externalId === item.key)
+        const match = trackerReference(tasks, task.source, item.key)
         return <div key={item.key} className="task-material">
           <Link2 aria-hidden />
           <div className="task-material-main">
@@ -712,13 +710,15 @@ function TrackerLinks({ task, links }: { task: Task; links: NonNullable<TrackerC
   const me = task.externalId
   const kids = links.filter((l) => /decompos/i.test(l.type) && l.from === me).map((l) => l.to)
   const other = links.filter((l) => !(/decompos/i.test(l.type) && l.from === me))
-  const onBoard = (key: string) => tasks.find((t) => t.externalId === key)
+  const onBoard = (key: string) => trackerReference(tasks, task.source, key)
   const missing = kids.filter((k) => !onBoard(k))
   const importKids = async () => {
     setBusy(true)
-    const r = await tryApi<{ imported: number; updated: number }>('POST', `/tasks/${encodeURIComponent(task.id)}/import-children`)
+    const r = await tryApi<{ imported: number; updated: number; failed?: { key: string; error: string }[] }>(
+      'POST', `/tasks/${encodeURIComponent(task.id)}/import-children`, expectedBinding(task))
     setBusy(false)
-    if (r) toast(`Подзадачи: новых ${r.imported}, обновлено ${r.updated}`, 'ok')
+    if (r?.failed?.length) toast(`Не удалось добавить подзадачи (${r.failed.length}). ${r.failed[0].key} — ${r.failed[0].error}`, 'error')
+    else if (r) toast(`Подзадачи: новых ${r.imported}, обновлено ${r.updated}`, 'ok')
   }
   return (
     <div className="tracker-links">
@@ -861,7 +861,7 @@ function Subtasks({ task, ctx, editing }: { task: Task; ctx: BoardCtx; editing: 
             {kids.map((k) => (
               <button key={k.id} type="button" className="subtask" onClick={() => ctx.onOpen(k.id)}>
                 <span className="col-mark" data-s={k.status} aria-label={statusLabel(k.status, board)} />
-                <span className="mono muted">{k.id}</span>
+                <span className="mono muted ellipsis" data-tip={cardKey(k)}>{cardKey(k)}</span>
                 <span className="ellipsis grow" data-tip={k.title} data-tip-trunc>{k.title}</span>
                 {k.workspaceId && <span className="chip">{ctx.workspaces.get(k.workspaceId)?.name ?? k.workspaceId}</span>}
               </button>

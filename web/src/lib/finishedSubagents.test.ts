@@ -14,6 +14,8 @@ test('a late draft or pending delivery protects the reviewer and its author, but
   assert.equal(selectChildren(chats, requested, local, new Set()).children.length, 3)
   assert.deepEqual(selectChildren(chats, requested, local, new Set(['review'])), expected)
   assert.deepEqual(selectChildren(chats, requested, { ...local, drafts: { review: 'draft' } }, new Set()), expected)
+  const contents = { files: [{ path: '/draft/file', name: 'file', image: false }], reply: null, pasteIds: {} }
+  assert.deepEqual(selectChildren(chats, requested, { ...local, draftContents: { review: contents } }, new Set()), expected)
   chats[1].turnCount++
   assert.deepEqual(selectChildren(chats, requested, local, new Set()).children, [requested[2]])
 })

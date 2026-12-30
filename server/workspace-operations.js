@@ -643,11 +643,11 @@ export function createWorkspaceOperations({ store, sessions, authorize, accepted
     const attempt = workspaceAttempt(actor);
     const action = args.action;
     const projects = zone === 'workspace' && context.readableProjects;
-    // workspace_list returns absolute paths. Resolve those back through the
-    // same component and project checks as relative reads, never writes.
+    // Both workspace_list and areas return absolute paths. For reads only,
+    // resolve them through the same component and scope checks as relative paths.
     let input = action === 'list' && args.path === '.' ? '' : args.path;
-    if (projects && absolute && ['list', 'stat', 'read', 'search', 'git_status'].includes(action)) {
-      if (!insidePath(root, input) || input.split(/[\\/]/).includes('..')) fail(403, 'Укажите путь внутри общей папки.');
+    if (zone === 'workspace' && absolute && (['list', 'stat', 'read', 'search'].includes(action) || projects && action === 'git_status')) {
+      if (!insidePath(root, input) || input.split(/[\\/]/).includes('..')) fail(403, 'Укажите путь внутри назначенной папки.');
       input = path.relative(root, input);
     }
     const canRead = (file, listing, allowed = projects) => !insidePath(store.dataDir, file) &&

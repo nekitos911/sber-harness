@@ -1,4 +1,13 @@
 export const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+
+// An open tab can outlive a Runtime upgrade. Do not silently downgrade a UI
+// confirmation to the legacy script API. This is a compatibility check only.
+export function requireWindowSnapshot(req, present) {
+  if (!present && req?.headers?.['sec-fetch-site'] === 'same-origin') {
+    fail(409, 'Данные старого окна нельзя сверить. Откройте обновлённое окно Harness и проверьте действие заново.');
+  }
+}
+
 /**
  * Text whose letters were lost on the way: no letter at all, several «??» groups (Cyrillic sent by a non-UTF-8 client,
  * e.g. Windows PowerShell 5.1 Invoke-RestMethod). Refused so the caller fixes the encoding instead of making a «?????» chat.

@@ -34,6 +34,7 @@ export function nextUiVersion(loaded: string | null, offered: string | null) {
 
 type ReloadState = Pick<State, 'conn' | 'loaded' | 'connectionAttempt' | 'authExpired' | 'dirty' | 'drafts' |
   'view' | 'wt' | 'closedTabs' | 'dialog' | 'jobs'> & {
+    draftContents?: State['draftContents']
     sessions?: readonly Pick<State['sessions'][number], 'id' | 'kind'>[]
   }
 
@@ -45,7 +46,8 @@ export function reloadBlock(state: ReloadState, online: boolean, pending: boolea
   if (pending) return typeof pending === 'string' ? pending : 'Дождитесь отправки сообщений.'
   const job = state.jobs.find(job => !job.error || job.acknowledge)
   if (job) return job.error ? 'Проверьте результат операции «' + job.label + '».' : 'Ещё выполняется «' + job.label + '».'
-  if (editing || Object.values(state.drafts).some(Boolean)) return 'Завершите ввод и проверьте черновики.'
+  const hasAttachments = Object.values(state.draftContents ?? {}).some(draft => draft?.reply || draft?.files?.length)
+  if (editing || hasAttachments || Object.values(state.drafts).some(Boolean)) return 'Завершите ввод и проверьте черновики.'
   // A chat is held by the Runtime, including the current turn. Keep any unsubmitted
   // input in this document. Never assume an unknown session is a reconnectable chat.
   const tabs = [...Object.values(state.wt).flatMap(entry => entry.tabs), ...Object.values(state.closedTabs)]

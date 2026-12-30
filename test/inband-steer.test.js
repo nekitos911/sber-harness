@@ -574,6 +574,44 @@ test('остановка самопродолжения без квитанци�
   assert.equal(f.records('prompts').length, 1);
 });
 
+test('ACP without a Harness call sends ordered corrections once in the next prompt despite a lost POST reply', async t => {
+  const f = await fixture(t, 'acp');
+  await f.send('#steer-shell', 'shell-original');
+  await f.tool('shell');
+  const chat = async () => (await f.h.api('GET', '/api/state')).body.sessions.find(s => s.id === f.chat.id);
+  const initial = await chat();
+  assert.ok(initial.externalSessionId);
+  const first = { text: 'Сначала вариант Б', clientMessageId: 'steer-first', deliveryMode: 'steer', manualSend: true };
+  const second = { ...first, text: 'Уточнение к Б', clientMessageId: 'steer-second' };
+  const response = await fetch(f.h.srv.url + f.route + '/messages', { method: 'POST',
+    headers: { 'x-harness-token': f.h.srv.token, 'content-type': 'application/json' }, body: JSON.stringify(first) });
+  assert.equal(response.status, 200);
+  await response.body.cancel(); // The client has no receipt from this request.
+  const post = input => f.h.api('POST', f.route + '/messages', input);
+  const queued = await f.receipt(first.clientMessageId);
+  assert.equal(queued.state, 'queued');
+  const other = (await post(second)).body.receipt;
+  assert.deepEqual((await post(first)).body.receipt, queued);
+  assert.deepEqual((await chat()).queue.map(item => item.id), [queued.id, other.id]);
+  f.gate('shell.finish');
+  await waitFor(() => f.records('operations').includes('shell effect'));
+  assert.equal(f.records('prompts').length, 1);
+  f.gate('shell.end');
+  await waitFor(async () => (await f.receipt(second.clientMessageId)).state === 'completed');
+  const current = await chat();
+  assert.equal(current.externalSessionId, initial.externalSessionId);
+  assert.equal(current.turnCount, initial.turnCount + 1);
+  assert.equal(current.queued, 0);
+  assert.deepEqual(f.records('operations'), ['shell effect']);
+  assert.deepEqual(f.records('prompts').slice(1), [first.text + '\n\n' + second.text]);
+  const rows = await f.messages();
+  for (const [input, original] of [[first, queued], [second, other]]) {
+    assert.deepEqual((await post(input)).body.receipt, { ...original, state: 'completed' });
+    assert.deepEqual(rows.filter(m => m.clientMessageId === input.clientMessageId)
+      .map(m => [m.turn, m.deliveryVia, m.deliveryState]), [[current.turnCount, undefined, 'completed']]);
+  }
+});
+
 test('Сейчас не отменяет занятую оболочку и передаёт выбранное сообщение первым после естественного завершения', async t => {
   const f = await fixture(t, 'acp');
   await f.send('#steer-shell', 'shell-original');
