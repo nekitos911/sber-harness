@@ -1,0 +1,20 @@
+[
+  {
+    "name": "tool",
+    "status": "error",
+    "input": null,
+    "output": "[tool_call bridge refused] params must have required property 'arguments'"
+  },
+  {
+    "name": "tool",
+    "status": "error",
+    "input": null,
+    "output": "[tool_call bridge refused] tool_call cannot invoke bridge tool \"tool_call\"."
+  },
+  {
+    "name": "tool",
+    "status": "error",
+    "input": null,
+    "output": "[tool_call bridge refused] params must have required property 'arguments'"
+  }
+]

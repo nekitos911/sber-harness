@@ -1561,6 +1561,17 @@ export function gigaMissingToolName(tool, output) {
     String(output ?? '').trim() === "[tool_call bridge refused] params must have required property 'name'";
 }
 
+// A local schema error can be corrected in the same CLI session. Never
+// interpret assistant prose or an arbitrary named tool's output as a receipt.
+export function gigaBridgeArgumentsRejected(tool) {
+  if (tool?.name !== 'tool' || tool.input || tool.status !== 'error' || tool.mcpCall || tool.mcpIdentityConflict ||
+      tool.unconfirmed || tool.outputTruncated || tool.execution || tool.timedOut || tool.autoApproved) return false;
+  return tool.output === "[tool_call bridge refused] params must have required property 'arguments'" ||
+    tool.output === '[tool_call bridge refused] tool_call cannot invoke bridge tool "tool_call".';
+}
+
+export const GIGA_BRIDGE_USAGE = 'Для отложенного вызова используй tool_call с полями name (точное имя найденного инструмента) и arguments (объект, даже если он пуст). Не вкладывай tool_call в другой tool_call.';
+
 const PLAN_TOOL = 'mcp__harness__plan_status';
 export const GIGA_PLAN_SEARCH = `tool_search(query="select:${PLAN_TOOL}")`;
 const PLAN_REFUSAL = `[tool_call bridge refused] Deferred tool "${PLAN_TOOL}" is not registered in this session. Run tool_search again to inspect the available tools.`;
@@ -1969,6 +1980,19 @@ const GIGA_SETTINGS_ENV = 'GIGACODE_SYSTEM_SETTINGS_PATH';
 
 // Only the provider's specific "404 Model not found" reply, not arbitrary
 // errors, tool results, echoed prompts or a generic HTTP 404.
+/** Only explicit refusals observed before any work. Generic 5xx responses
+ * do not establish whether the provider accepted a request. */
+function gigaModelBusy(failure) {
+  const { code, httpStatus, message, details } = failure ?? {};
+  const status = httpStatus ?? (code === -32603 ? Number(/^(?:HTTP\s+)?(429|503)\b/i.exec(details)?.[1]) : code);
+  if (![429, 503].includes(status) || ![-32603, status].includes(code)) return false;
+  if (code === 429 && !details && message === 'Rate limit exceeded. Try again later.') return true;
+  if (details && (code !== -32603 || message !== 'Internal error')) return false;
+  const text = String(details || message || '').trim();
+  const match = /^(?:(?:HTTP\s+)?(429|503)[ :]+)?(?:model is overloaded[.!]?(?: please retry later[.!]?)?|модель перегружена[.!]?(?: попробуйте позже[.!]?)?)$/iu.exec(text);
+  return !!match && (!match[1] || Number(match[1]) === status);
+}
+
 function gigaModelNotFound(failure) {
   if (!failure || ![-32603, 404].includes(failure.code) ||
       failure.httpStatus != null && failure.httpStatus !== 404) return false;
@@ -2010,6 +2034,7 @@ const gigacodeLauncher = () => {
   const own = { env: base.defaults.env, envKeys: base.defaults.envKeys, acpFollowup: gigacodeFollowup, acpCompression: gigaCompression,
     parse: (o, state = {}) => normalize(o, Object.assign(state, { usageStyle: 'gigacode' })),
     acpModelNotFound: gigaModelNotFound,
+    acpModelBusy: gigaModelBusy,
     acpFollowupPromptId: (result) => typeof result?.promptId === 'string' && result.promptId.trim() ? result.promptId : null };
   return Object.assign(base, own, { facilities: gigacodeFacilities, hookSnapshot: gigacodeHookSnapshot });
 };

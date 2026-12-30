@@ -59,7 +59,7 @@ import { FindBar } from '../components/chat/FindBar'
 import { MessageNavigator } from '../components/chat/MessageNavigator'
 import { Markdown } from '../components/Markdown'
 import { arrived, cancelOutgoing, deliveryCancelled, deliveryWaitLabel, dismissOutgoing, outboxSessionId, reconcileOutbox, retryOutgoing, skipUnsent, syncOutbox, useOutbox, waitsForPrevious, watchesRouting, type Outgoing } from '../lib/outbox'
-import { alreadyRecorded, queueLocation } from '../lib/chatQueue'
+import { alreadyRecorded, pendingQueueSend, queueLocation, withoutHeldCopies } from '../lib/chatQueue'
 import { showPastes } from '../lib/pastedText'
 import { splitAttachments } from '../lib/attachments'
 import { modKey } from '../lib/keys'
@@ -366,8 +366,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   // During reconciliation the live card already shows the next action.
   // Do not republish every earlier interruption when that check starts.
   const reviewSince = session?.interrupted?.reason === 'unknown_result' ? session.interrupted.at : null
-  const displayList = useMemo(() => mode === 'normal' && !revealError ? groupLauncherErrors(list, reviewSince) : list,
-    [list, mode, revealError, reviewSince])
+  const visibleQueue = after || session?.archived || session?.continuedTo || session?.userInputRestriction ? undefined : session?.queue
+  const displayList = useMemo(() => mode === 'normal' && !revealError
+    ? groupLauncherErrors(withoutHeldCopies(list, visibleQueue), reviewSince) : list,
+    [list, visibleQueue, mode, revealError, reviewSince])
   const [firstEditTurn, lastEditTurn] = useMemo(() => {
     let first = Infinity, last = -Infinity
     for (const m of list) {
@@ -701,8 +703,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
 
   if (!session) return <Loading label="Загрузка сессии…" />
   const canReply = repliesOn && !session.archived && !session.virtual && !session.continuedTo && !session.userInputRestriction
-  // sent from this chat and not in it yet (or refused): shown at the end at once
+  // Keep the pending submission on the same surface as its server receipt.
   const outgoing = outbox.filter((o) => outboxSessionId(o) === id && (o.cancelling || !arrived(o, tail, session)))
+  const pendingQueue = outgoing.filter(o => pendingQueueSend(session, o))
 
   const toBottom = () => {
     const el = scroller.current
@@ -847,7 +850,9 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const historyRecovery = recoveryInHistory(session)
   const reviewFailure = active && failedReviewReason(session)
   const noticeOnly = session.interrupted?.noticeOnly
-  const failure = noticeOnly ? null : <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
+  const modelActionVisible = !after && session.modelBlocked && lastError?.action === 'pick-model' &&
+    !session.acpRecovery && !session.interrupted && !session.continuedTo && !retryPending
+  const failure = noticeOnly || modelActionVisible ? null : <ChatFailure key={['failure', id, session.acpRecovery?.attemptId, session.acpRecovery?.state, session.interrupted?.at].join(':')}
     session={session} active={active} summary={dockedError ? errorLine(session, [dockedError]) : lastError ? 'Причина сбоя указана в истории чата.' : errorLine(session, tail)} errorMessage={dockedError}
     reviveOn={reviveOn} reconnect={reconnect} reset={reset} onRecoveryStart={() => { focusAfterRecovery.current = true }} />
   return (
@@ -1020,16 +1025,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
               Повторить загрузку следующих сообщений
             </button>
           </div>}
-          {!after && compacting && session.queue?.filter(q => q.from === 'user' && !q.recorded && !q.answerTo).map(q => {
-            const body = splitAttachments(showPastes(q.displayText ?? q.text).text)
-            return <div key={q.id} className="msg-wrap" data-kind="user" data-bubble aria-label="Ожидает окончания сжатия">
-              <div className="msg msg-user"><p>{body.text || 'Вложения'}</p></div>
-            </div>
-          })}
           {!after && !compacting && session.queue?.filter(q => queueLocation(session, q, paused) === 'chat' &&
             !alreadyRecorded(q, tail)).map(q =>
             <MessageItem key={q.id} m={{ ...q, kind: 'user', sessionId: session.id, turn: session.turnCount ?? 0, tool: null, deliveryState: 'queued' }} />)}
-          {!after && outgoing.map((o) => <OutgoingItem key={o.id} o={o} cwd={session.cwd} compacting={compacting} />)}
+          {!after && outgoing.filter(o => !pendingQueue.includes(o)).map((o) => <OutgoingItem key={o.id} o={o} cwd={session.cwd} compacting={compacting} />)}
           {!after && compacting && !session.stopping && <div className="chat-compacting" role="status">
             <Minimize2 aria-hidden /><CompressionActivity session={session} />
           </div>}
@@ -1097,7 +1096,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
                 field?.setSelectionRange(text.length, text.length)
               })
             }} /></div>}
-            <Composer session={session} active={active} reply={repliesOn ? reply : null} onReply={changeReply} />
+            <Composer session={session} active={active} reply={repliesOn ? reply : null} onReply={changeReply} pendingQueue={pendingQueue} />
           </>}
 
           <ChatLocation session={session} />

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { git, isService, localWorktree } from './git.js';
 import { insidePath, samePath } from './workspace-paths.js';
 import { redactHistory } from './acp-recovery.js';
@@ -524,13 +525,15 @@ export function unboundNegativeResults(messages, verification, actor, outcomes) 
 }
 
 const reportName = name => /^(?:mcp__harness__|harness\.)(workflow_verify|worker_done)$/.exec(name)?.[1];
-function reportConflict(tool) {
+const replyText = tool => tool.output.startsWith('"') ? JSON.parse(tool.output) : tool.output;
+
+function reportConflict(tool, notice = false) {
   const name = reportName(tool.name);
   if (!name || tool.mcpCall && reportName(tool.mcpCall) !== name || !tool.evidenceLease || tool.status !== 'error' ||
       tool.mcpIdentityConflict || tool.unconfirmed || tool.outputTruncated || tool.timedOut || typeof tool.output !== 'string') return;
   try {
     let response;
-    const output = tool.output.startsWith('"') ? JSON.parse(tool.output) : tool.output;
+    const output = replyText(tool);
     const prefix = "MCP tool '" + name + "' reported tool error for function call: ";
     if (output.startsWith(prefix)) {
       const separator = ' with response: ';
@@ -541,9 +544,14 @@ function reportConflict(tool) {
       const reply = result?.length === 1 && result[0]?.functionResponse;
       const error = reply?.response?.error;
       if (call.name !== name || call.args?.id !== tool.input?.id || reply?.name !== name ||
-          error?.isError !== true || error.content?.[0]?.type !== 'text') return;
+          error?.isError !== true || error.content?.[0]?.type !== 'text' ||
+          notice && (!Array.isArray(error.content) || error.content.length !== 1 || !isDeepStrictEqual(call.args, tool.input))) return;
       response = JSON.parse(error.content[0].text);
     } else response = JSON.parse(output);
+    if (notice && (response.execution !== 'unconfirmed' || response.retry !== 'after_reconciliation' ||
+        Object.keys(response).some(key => !['error', 'code', 'execution', 'retry', 'hint', 'tool'].includes(key)) ||
+        tool.observation != null && !isDeepStrictEqual(tool.observation, response) ||
+        !/^Проверьте каждый обязательный пункт(?:$|\. Передайте все \d+ пунктов в одном items без повторов\.)/u.test(response.error))) return;
     if (response?.code === 'STATE_CONFLICT' && [undefined, 'not_executed', 'unconfirmed'].includes(response.execution) &&
         (!response.tool || response.tool === name) &&
         typeof response.error === 'string') return response.error;
@@ -564,6 +572,34 @@ function unsettledCall(message) {
   return tool.status === 'error' && !reportConflict(tool);
 }
 
+// A standalone chat's parent resolves to the user. Only the two original
+// replies can establish this tail, never a delivery to another session.
+function checklistNotice(last, check, send, before) {
+  const { evidenceLease, input } = last.tool;
+  if (input.outcome !== 'passed' || !Array.isArray(input.items) || last.turn < 1 ||
+      typeof evidenceLease !== 'string' || !evidenceLease.trim() || !Number.isFinite(check.at) || !Number.isFinite(send.at) ||
+      check.at < last.at || send.at < check.at || send.at > before) return false;
+  for (const { tool, turn, imported } of [last, check, send]) {
+    if (imported || turn !== last.turn || tool.evidenceLease !== evidenceLease || tool.mcpCall ||
+        tool.execution || tool.exitCode != null || tool.bgShell || tool.subSessionId || tool.outputTruncated ||
+        tool.resultBlocks || tool.displayInput != null) return false;
+  }
+  const ping = check.tool;
+  const mail = send.tool;
+  if (ping.name !== 'mcp__harness__check_in' || ping.status !== 'ok' || ping.isError ||
+      ping.input !== null && !isDeepStrictEqual(ping.input, {}) ||
+      mail.name !== 'mcp__harness__send_message' || mail.status !== 'ok' || mail.isError || mail.input?.to !== 'parent' ||
+      typeof mail.input.body !== 'string' || !mail.input.body.trim() || Object.keys(mail.input).length !== 2) return false;
+  try {
+    const text = replyText(mail);
+    const { id, at } = JSON.parse(text).receipt;
+    const published = { accepted: true, target: 'user', receipt: { id, state: 'published', at } };
+    return replyText(ping) === '{"ok":true}' && (ping.observation == null || isDeepStrictEqual(ping.observation, { ok: true })) &&
+      typeof id === 'string' && /^agent-[a-f0-9]{40}$/.test(id) && Number.isSafeInteger(at) && at >= check.at && at <= before &&
+      text === JSON.stringify(published) && (mail.observation == null || isDeepStrictEqual(mail.observation, published));
+  } catch { return false; }
+}
+
 // Old runtimes discarded the registrations on restart. Only refusals
 // issued before the project command can distinguish this case from a check
 // interrupted while running. Neither a generic 409 nor prose is sufficient.
@@ -571,12 +607,25 @@ export function rejectedChecklist(messages, actorId, attemptId, before) {
   const calls = messages.filter(m => m.kind === 'tool' && m.sessionId === actorId);
   const last = calls.findLast(m => reportName(m.tool?.name) === 'workflow_verify' || reportName(m.tool?.mcpCall) === 'workflow_verify');
   if (!last || !Number.isFinite(before) || !Number.isFinite(last.at) || last.at > before ||
-      !Number.isInteger(last.turn) || last.tool.input?.id !== attemptId ||
-      !/^(?:Проверьте каждый обязательный пункт|Чужое, устаревшее или неподтверждённое наблюдение пункта |Результат пункта \S+ не подтверждён наблюдением)/u.test(reportConflict(last.tool))) return false;
-  // Later calls may have changed the outcome. A refused completion report
-  // doesn't start a new check.
-  return !calls.some(m => m.turn === last.turn && unsettledCall(m)) && calls.slice(calls.indexOf(last) + 1).every(({ tool }) =>
-    reportName(tool.name) === 'worker_done' && tool.evidenceLease === last.tool.evidenceLease && reportConflict(tool));
+      !Number.isInteger(last.turn) || last.tool.input?.id !== attemptId) return false;
+  if (calls.some(m => m.turn === last.turn && unsettledCall(m))) return false;
+  const tail = messages.slice(messages.indexOf(last) + 1);
+  const later = tail.filter(m => m.kind === 'tool');
+  if (later.some(m => m.sessionId !== actorId)) return false;
+  if (later.every(({ tool }) => reportName(tool?.name) === 'worker_done' &&
+      tool.evidenceLease === last.tool.evidenceLease && reportConflict(tool))) {
+    return /^(?:Проверьте каждый обязательный пункт|Чужое, устаревшее или неподтверждённое наблюдение пункта |Результат пункта \S+ не подтверждён наблюдением)/u.test(reportConflict(last.tool));
+  }
+  if (later.length !== 2 || !reportConflict(last.tool, true) || calls.some(({ tool }) =>
+      tool?.status === 'ok' && reportName(tool.name) === 'workflow_verify' && tool.input?.id === attemptId)) return false;
+  for (const m of tail) {
+    // Steer text moves to a separate input. The user's retry itself opens a later turn.
+    if (m.agentMessage || m.kind === 'question' || m.kind === 'user' &&
+        (m.sessionId !== actorId || !(m.turn > last.turn) || m.from !== 'user' || m.deliveryVia === 'mcp')) return false;
+    if (m.outgoingMessage && (m.sessionId !== actorId || m.turn !== last.turn ||
+        !isDeepStrictEqual(m.outgoingMessage, { to: 'parent', targets: ['user'], subtype: 'info' }))) return false;
+  }
+  return checklistNotice(last, later[0], later[1], before);
 }
 
 // Evaluate the abandoned registrations against their original turns only to

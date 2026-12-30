@@ -17,6 +17,7 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
     const fail = (message, code = 400, data) => send({ jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } });
     const snapshot = state();
     log({ method, pid: process.pid, model: params?.modelId ?? params?.value ?? sessions.get(params?.sessionId), argvModel: option('--model'), snapshot: snapshot.models, at: Date.now(),
+      ...(snapshot.traceSession && params?.sessionId && { sessionId: params.sessionId }),
       ...(method === 'session/set_config_option' && { configId: params.configId }),
       ...(method === 'session/prompt' ? { prompt: params.prompt.map(item => item.text).join('') } : {}) });
     if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
@@ -60,6 +61,10 @@ if (args.includes('--experimental-acp') || args.includes('--acp')) {
         reply({});
       }
     } else if (method === 'session/prompt') {
+      if (snapshot.promptGate) {
+        const deadline = Date.now() + 20000;
+        while (!fs.existsSync(snapshot.promptGate) && Date.now() < deadline) await delay(20);
+      }
       if (snapshot.switchTo) {
         sessions.set(params.sessionId, snapshot.switchTo);
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId,

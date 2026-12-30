@@ -6,7 +6,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
-const MAX_BYTES = 256 * 1024;
+export const MAX_SDD_FILE_BYTES = 256 * 1024;
+export const MAX_SDD_TOTAL_BYTES = 1024 * 1024;
 const MAX_ARTIFACTS = 32;
 const changeName = /^[a-z0-9][a-z0-9_-]{0,99}$/u;
 const newChangeName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
@@ -28,6 +29,10 @@ function validPath(value, { glob = false, markdown = true } = {}) {
   return parts.length <= 24 && parts.every((part) => characters.test(part) && !part.startsWith('.') &&
     !/[ .]$/u.test(part) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part) &&
     (!part.includes('**') || part === '**'));
+}
+
+export function validDocumentPath(value) {
+  return validPath(value, { markdown: false }) && /\.(?:md|txt)$/iu.test(value);
 }
 
 function lstat(file) {
@@ -58,7 +63,7 @@ function scopedStat(root, relative, directory = false) {
 function readScoped(root, relative) {
   const stat = scopedStat(root, relative);
   if (!stat) return null;
-  if (stat.size > MAX_BYTES) fail(`Файл SDD превышает 256 КиБ: ${relative}`);
+  if (stat.size > MAX_SDD_FILE_BYTES) fail(`Файл SDD превышает 256 КиБ: ${relative}`);
   const fd = fs.openSync(path.join(root, relative),
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
@@ -270,11 +275,20 @@ function scanFiles(plan, { nonempty = false } = {}) {
   const files = [];
   const prefix = changePrefix(plan);
   const seen = new Set();
+  let total = 0;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   for (const artifact of plan.artifacts) {
     if (artifact.status === 'skipped') continue;
     for (const relativePath of matchingFiles(plan, artifact)) {
       const bytes = readScoped(plan.root, prefix + relativePath);
-      if (!bytes || (nonempty && !bytes.toString('utf8').trim())) continue;
+      if (!bytes) continue;
+      total += bytes.length;
+      if (total > MAX_SDD_TOTAL_BYTES) fail('Комплект SDD превышает 1 МиБ.');
+      let text;
+      try { text = decoder.decode(bytes); }
+      catch { fail('Документ SDD должен быть текстом UTF-8: ' + relativePath); }
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(text)) fail('Нетекстовые данные SDD: ' + relativePath);
+      if (nonempty && !text.trim()) continue;
       if (seen.has(relativePath)) fail(`Путь соответствует нескольким артефактам OpenSpec: ${relativePath}`);
       seen.add(relativePath);
       files.push({ relativePath, digest: createHash('sha256').update(bytes).digest('hex'), artifactId: artifact.id });
@@ -343,10 +357,27 @@ function confirmOutputPaths(data, plan, artifact, files) {
   }
 }
 
+// Never remove selected files from the CLI input. Only the remainder after a
+// complete, unambiguous schema match can become non-normative references.
+function confirmReferences(extra, requested, metadata, schemaName) {
+  const schemaLines = metadata.split(/\r?\n/u).filter(line => /^\s*(?:schema|"schema"|'schema')\s*:/u.test(line));
+  const pinned = /^schema\s*:\s+(['"]?)([a-z][a-z0-9_-]{0,99})\1(?:\s+#.*)?\s*$/u.exec(schemaLines[0]);
+  if (schemaLines.length !== 1 || pinned?.[2] !== schemaName) fail('Схема OpenSpec не подтверждена метаданными изменения.');
+  const unsafe = /^(?:node_modules$|archive$|(?:harness[.]config|full-task|secrets?|credentials?|private[-_]config)(?:[._-]|$))/iu;
+  if (extra.some(name => !name.includes('/') || name.split('/').some(part => unsafe.test(part))) ||
+      requested.length > extra.length || new Set(requested).size !== requested.length ||
+      [...requested].some(name => !extra.includes(name))) {
+    fail('Справочными могут быть только уникальные вложенные Markdown-файлы вне схемы OpenSpec.');
+  }
+  if (requested.length !== extra.length) {
+    fail('Для выбора всех справочных документов повторите workflow_prepare с referencePaths = ' + JSON.stringify(extra));
+  }
+}
+
 /** Ask the installed CLI about a pinned layout, never about the possibly different
  * checkout. Only names and declarative schema metadata enter this temporary root.
  * The transport separately verifies the bytes of every Markdown blob. */
-export async function historicalSddLayout({ cwd, changeId, paths, metadata, schemas }) {
+export async function historicalSddLayout({ cwd, changeId, paths, metadata, schemas, referencePaths = [] }) {
   const launcher = openSpecLauncher(cwd, process.env);
   if (!launcher || !metadata || !validChangeId(changeId) || !paths.length ||
       paths.some(name => !validPath(name)) || schemas.some(s => !validPath(s.name, { markdown: false }) || s.name.includes('/'))) {
@@ -379,10 +410,14 @@ export async function historicalSddLayout({ cwd, changeId, paths, metadata, sche
       files.push(...matches.map(relativePath => ({ relativePath, artifactId: item.id })));
       confirmOutputPaths(status.artifactPaths?.[item.id], scope, item, files);
     }
-    if (files.length !== paths.length || new Set(files.map(f => f.relativePath)).size !== paths.length) {
+    const declared = new Set(files.map(f => f.relativePath));
+    if (!files.length || declared.size !== files.length || !Array.isArray(referencePaths)) {
       fail('Схема OpenSpec должна однозначно описывать все документы выбранного изменения.');
     }
-    return { schemaName, files };
+    const extra = paths.filter(name => !declared.has(name));
+    if (!extra.length && !referencePaths.length) return { schemaName, files };
+    confirmReferences(extra, referencePaths, metadata, schemaName);
+    return { schemaName, files, referencePaths: extra };
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }

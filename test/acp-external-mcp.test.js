@@ -364,6 +364,42 @@ test('explicit read_only on an adaptive plan remains read only after a solo star
   assert.equal(child.readOnly, true);
 });
 
+test('a settled adaptive project plan can be retired without widening its read scope', async t => {
+  const { h, ws, state, call, lead } = await routedFixture(t, { project: true,
+    prompt: 'Update README.md #end-turn\n#fixture-choose-local' });
+  const url = '/api/sessions/' + lead.id;
+  const actions = async () => (await h.api('GET', url + '/plan-actions')).body;
+  const node = { id: 'check', workspaceId: ws.id, access: 'read', goal: 'Inspect #hold-result #end-turn', acceptance: ['checked'] };
+  const start = await call('submit_plan', { nodes: [node], scopeFromNodes: true });
+  assert.equal(start.status, 200, JSON.stringify(start.body));
+  const reader = await waitFor(async () => (await state()).find(s => s.plan?.nodeId === node.id && s.turnCount));
+  assert.equal(reader.readOnly, true);
+  assert.equal((await actions()).canRetire, false);
+  assert.equal((await h.api('POST', '/api/agent/worker_done', { status: 'failed', summary: 'Edit required',
+    attemptId: reader.plan.attemptId, criteria: [] }, { 'x-harness-session': reader.id })).status, 200);
+  const owner = await waitFor(async () => {
+    const s = (await state()).find(s => s.id === lead.id);
+    return s.orchestrationPlan?.settledAt && s;
+  });
+  assert.equal(owner.role, 'solo');
+  assert.equal(owner.canManagePlan, true);
+  const offer = await waitFor(async () => {
+    const view = await actions();
+    return view.canRetire && view;
+  }, { what: 'idle adaptive plan owner' });
+  assert.deepEqual(offer.retryable, []);
+  const writer = { ...node, access: 'write', writePaths: ['README.md'] };
+  assert.equal((await call('revise_plan', { revision: offer.revision, nodes: [writer] })).status, 403);
+  assert.equal((await h.api('PATCH', url, { autonomy: 'consult' })).status, 200);
+  assert.equal((await actions()).canRetire, true);
+  const retire = { action: 'retire', planId: offer.planId, revision: offer.revision, turn: offer.turn };
+  assert.equal((await h.api('POST', url + '/plan-actions', { ...retire, turn: offer.turn - 1 })).status, 409);
+  const closed = await h.api('POST', url + '/plan-actions', retire);
+  assert.equal(closed.status, 200, JSON.stringify(closed.body));
+  assert.equal(closed.body.receipt.accepted, 0);
+  assert.equal((await state()).find(s => s.id === reader.id).readOnly, true);
+});
+
 test('a plain folder researcher cannot retry a shell veto unchanged, but can switch to a file read', async t => {
   const { h, ws, state, call, lead, repo, log } = await routedFixture(t, { project: true, plain: true,
     prompt: 'Распредели работу между агентами. #local-permission #end-turn\n#fixture-choose-team' });

@@ -4,13 +4,13 @@ import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { samePath } from './workspace-paths.js';
-import { historicalSddLayout } from './sdd-artifacts.js';
+import { historicalSddLayout, MAX_SDD_FILE_BYTES, MAX_SDD_TOTAL_BYTES, validDocumentPath } from './sdd-artifacts.js';
 
 const exec = promisify(execFile);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const invalid = message => { throw Object.assign(new Error(message), { status: 409 }); };
-const maxFile = 64 * 1024;
-const maxTotal = 128 * 1024;
+const maxMetadata = 64 * 1024;
+const maxSchemas = 128 * 1024;
 const maxEntries = 48;
 const metadata = '.openspec.yaml';
 const required = ['proposal.md', 'design.md', 'tasks.md'];
@@ -21,14 +21,16 @@ const spec = /^specs\/([a-z0-9][a-z0-9_-]{0,79})\/spec\.md$/i;
 const artifactPath = name => required.includes(name) || spec.test(name) && name.startsWith('specs/') && name.endsWith('/spec.md');
 const safeName = name => identifier.test(name) && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(name);
 
-function localGit(cwd) {
+export function localGit(cwd) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
   Object.assign(env, { GIT_ALLOW_PROTOCOL: '', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' });
   return async (...args) => {
     try {
-      const { stdout } = await exec('git', ['--no-replace-objects', '--no-lazy-fetch', '--no-pager', ...args], {
-        cwd, env, encoding: 'buffer', maxBuffer: maxFile + 1024, timeout: 5000, windowsHide: true,
+      const maxBuffer = args[0] === 'cat-file' && args[1] === 'blob' ? MAX_SDD_FILE_BYTES : maxMetadata + 1024;
+      // Resolve Git outside the selected checkout, including on Windows.
+      const { stdout } = await exec('git', ['--no-replace-objects', '--no-lazy-fetch', '--no-pager', '-C', cwd, ...args], {
+        cwd: import.meta.dirname, env, encoding: 'buffer', maxBuffer, timeout: 5000, windowsHide: true,
       });
       return stdout;
     } catch {
@@ -38,7 +40,7 @@ function localGit(cwd) {
 }
 
 function utf8(bytes) {
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { invalid('Внешний комплект OpenSpec должен быть текстом UTF-8'); }
 }
 
@@ -60,7 +62,7 @@ function directory(entry) {
   return entry.oid;
 }
 
-async function blob(git, entry, max = maxFile) {
+async function blob(git, entry, max) {
   if (entry.mode !== '100644' || entry.type !== 'blob') invalid('Внешний комплект OpenSpec требует обычные текстовые файлы');
   const size = Number(utf8(await git('cat-file', '-s', entry.oid)).trim());
   if (!Number.isSafeInteger(size) || size <= 0 || size > max) invalid('Артефакт внешнего OpenSpec пуст или превышает лимит');
@@ -78,19 +80,19 @@ async function pinnedSchemas(git, openspec) {
   const [folder] = await tree(git, openspec, ['schemas']);
   if (!folder) return [];
   const schemas = [];
-  let remaining = maxTotal;
+  let remaining = maxSchemas;
   for (const group of await tree(git, directory(folder))) {
     if (group.type !== 'tree' || !safeName(group.path)) continue;
     const [file] = await tree(git, directory(group), ['schema.yaml']);
     if (!file) continue;
-    const { text, size } = await blob(git, file, Math.min(remaining, maxFile));
+    const { text, size } = await blob(git, file, Math.min(remaining, maxMetadata));
     schemas.push({ name: group.path, text });
     remaining -= size;
   }
   return schemas;
 }
 
-async function inventory(git, commit, change, root) {
+async function inventory(git, commit, change, root, referencePaths = []) {
   const [openspec] = await tree(git, commit, ['openspec']);
   const open = await tree(git, directory(openspec), ['changes']);
   const changes = directory(open.find(entry => entry.path === 'changes'));
@@ -105,16 +107,20 @@ async function inventory(git, commit, change, root) {
   const paths = files.map(entry => entry.path).filter(name => name !== metadata);
   const standard = required.every(name => paths.includes(name)) && paths.some(name => spec.test(name)) &&
     paths.every(name => artifactPath(name) && (!spec.test(name) || safeName(spec.exec(name)[1])));
+  if (!Array.isArray(referencePaths) || referencePaths.length > paths.length || (standard && referencePaths.length)) {
+    invalid('Укажите только справочные документы вне схемы OpenSpec в referencePaths.');
+  }
   const contents = [];
   let total = 0;
   for (const entry of files) {
-    const item = await blob(git, entry, Math.min(maxFile, maxTotal - total));
+    const limit = entry.path === metadata ? maxMetadata : MAX_SDD_FILE_BYTES;
+    const item = await blob(git, entry, Math.min(limit, MAX_SDD_TOTAL_BYTES - total));
     contents.push(item);
     total += item.size;
   }
   // Keep the established offline contract for standard snapshots. Other sets
   // need independent confirmation from the CLI, even if all files are Markdown.
-  const layout = standard ? null : await historicalSddLayout({ cwd: root, changeId: change, paths,
+  const layout = standard ? null : await historicalSddLayout({ cwd: root, changeId: change, paths, referencePaths,
     metadata: contents.find(item => item.path === metadata)?.text, schemas: await pinnedSchemas(git, openspec.oid) });
   return { contents, dirs: dirs.map(entry => entry.path), layout };
 }
@@ -138,11 +144,11 @@ async function physical(git, root, commit, change, { contents, dirs }) {
     for (const item of contents) {
       const file = path.join(base, item.path);
       const initial = await fs.lstat(file, { bigint: true });
-      if (!initial.isFile() || initial.size !== BigInt(item.size) || !samePath(await fs.realpath(file), file)) return null;
+      if (!initial.isFile() || initial.nlink !== 1n || initial.size !== BigInt(item.size) || !samePath(await fs.realpath(file), file)) return null;
       const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
       try {
         const current = await handle.stat({ bigint: true });
-        if (!current.isFile() || current.dev !== initial.dev || current.ino !== initial.ino ||
+        if (!current.isFile() || current.nlink !== 1n || current.dev !== initial.dev || current.ino !== initial.ino ||
           current.size !== initial.size || !samePath(await fs.realpath(file), file)) return null;
         const bytes = Buffer.alloc(item.size + 1);
         const { bytesRead } = await handle.read(bytes);
@@ -156,23 +162,7 @@ async function physical(git, root, commit, change, { contents, dirs }) {
   }
 }
 
-export async function resolveExternalSdd(reference, projects, sourceMessageId) {
-  const { repository, change, branch } = reference;
-  let { commitPrefix } = reference;
-  if (branch != null && (commitPrefix != null || typeof branch !== 'string' || branch.length > 240 ||
-      !/^refs\/(?:heads|remotes)\/[a-z0-9_][a-z0-9_.\/-]*$/i.test(branch) ||
-      branch.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock') || part.includes('..')))) {
-    invalid('Для локальной ветки укажите полный refs/heads/... или refs/remotes/... без выражений Git');
-  }
-  if (typeof repository !== 'string' || !repoName.test(repository) || repository.includes('..') || repository.endsWith('.') ||
-    typeof change !== 'string' || !safeName(change) || change.toLowerCase() === 'archive' ||
-    (!branch && (typeof commitPrefix !== 'string' || !/^[0-9a-f]{7,64}$/.test(commitPrefix))) || !sourceMessageId) {
-    invalid('Укажите один внешний репозиторий, OpenSpec change и однозначный SHA коммита длиной от 7 знаков');
-  }
-  const matches = projects.filter(project => !project.kind && project.isGit &&
-    typeof project.name === 'string' && project.name.toLowerCase() === repository.toLowerCase());
-  if (matches.length !== 1 || matches[0].name !== repository) invalid('Нужно точное уникальное имя зарегистрированного Git-проекта');
-  const workspace = matches[0];
+export async function externalGit(workspace) {
   if (!path.isAbsolute(workspace.path) || /^[\\/]{2}/u.test(workspace.path)) invalid('Нужен зарегистрированный локальный Git-проект');
   const root = await fs.realpath(workspace.path);
   if (!samePath(root, workspace.path)) invalid('Путь зарегистрированного Git-проекта изменился');
@@ -192,6 +182,53 @@ export async function resolveExternalSdd(reference, projects, sourceMessageId) {
     return null;
   });
   if (alternate) invalid('Внешние базы Git-объектов не разрешены для чтения OpenSpec');
+  return { root, common, git };
+}
+
+// Standalone specifications in a PR do not require an OpenSpec layout.
+// The list of paths comes exclusively from the observed PR comparison.
+export async function readPrDocuments(pr, projects, sourceMessageId) {
+  const { workspaceId, repositoryName: repository, commit, documents } = pr;
+  const project = projects.find(ws => ws.id === workspaceId && ws.isGit && ws.name === repository);
+  if (!project || !objectId.test(commit) || !sourceMessageId || !Array.isArray(documents) || !documents.length ||
+      documents.length > maxEntries || documents.some(file => !validDocumentPath(file) ||
+        /^openspec\/changes\//i.test(file))) invalid('Нужны точные пути документов из PR.');
+  const { root, common, git } = await externalGit(project);
+  const entries = await tree(git, commit, documents);
+  if (entries.length !== documents.length || entries.some(entry => !documents.includes(entry.path))) {
+    invalid('Состав документов в коммите PR не совпадает с заявленным.');
+  }
+  let remaining = MAX_SDD_TOTAL_BYTES;
+  const items = [];
+  for (const entry of entries) {
+    const item = await blob(git, entry, Math.min(remaining, MAX_SDD_FILE_BYTES));
+    items.push(item);
+    remaining -= item.size;
+  }
+  const artifacts = items.map(({ path, sha256, size }) => ({ path, sha256, size }));
+  const externalSdd = { workspaceId, repository, commit, sourceMessageId, artifacts, source: 'git-object',
+    digest: digest(JSON.stringify([workspaceId, root, common, commit, artifacts])) };
+  return { externalSdd, artifacts: items.map(({ path, text }) => ({ path, text })) };
+}
+
+export async function resolveExternalSdd(reference, projects, sourceMessageId) {
+  const { repository, change, branch } = reference;
+  let { commitPrefix } = reference;
+  if (branch != null && (commitPrefix != null || typeof branch !== 'string' || branch.length > 240 ||
+      !/^refs\/(?:heads|remotes)\/[a-z0-9_][a-z0-9_.\/-]*$/i.test(branch) ||
+      branch.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock') || part.includes('..')))) {
+    invalid('Для локальной ветки укажите полный refs/heads/... или refs/remotes/... без выражений Git');
+  }
+  if (typeof repository !== 'string' || !repoName.test(repository) || repository.includes('..') || repository.endsWith('.') ||
+    typeof change !== 'string' || !safeName(change) || change.toLowerCase() === 'archive' ||
+    (!branch && (typeof commitPrefix !== 'string' || !/^[0-9a-f]{7,64}$/.test(commitPrefix))) || !sourceMessageId) {
+    invalid('Укажите один внешний репозиторий, OpenSpec change и однозначный SHA коммита длиной от 7 знаков');
+  }
+  const matches = projects.filter(project => !project.kind && project.isGit &&
+    typeof project.name === 'string' && project.name.toLowerCase() === repository.toLowerCase());
+  if (matches.length !== 1 || matches[0].name !== repository) invalid('Нужно точное уникальное имя зарегистрированного Git-проекта');
+  const workspace = matches[0];
+  const { root, common, git } = await externalGit(workspace);
   if (branch) {
     commitPrefix = utf8(await git('show-ref', '--verify', '--hash', branch)).trim();
     if (!objectId.test(commitPrefix)) invalid('Ветка не указывает на один локальный объект');
@@ -202,17 +239,25 @@ export async function resolveExternalSdd(reference, projects, sourceMessageId) {
     utf8(await git('cat-file', '-t', commit)).trim() !== 'commit') {
     invalid('SHA внешнего OpenSpec должен однозначно указывать на локальный коммит');
   }
-  const historical = await inventory(git, commit, change, root);
+  const historical = await inventory(git, commit, change, root, reference.referencePaths);
   const checked = await physical(git, root, commit, change, historical);
-  const artifacts = (checked ?? historical.contents).filter(item => item.path !== metadata);
   const identity = digest(JSON.stringify([workspace.id, root, common]));
   const layout = historical.layout;
+  const documents = (checked ?? historical.contents).filter(item => item.path !== metadata);
+  const selected = new Set(layout?.referencePaths);
+  const artifacts = documents.filter(item => !selected.has(item.path));
+  const references = documents.filter(item => selected.has(item.path));
+  const prefix = 'openspec/changes/' + change + '/';
+  const describe = ({ path, sha256, size }) => ({ path: prefix + path, sha256, size });
   const externalSdd = { repository, workspaceId: workspace.id, change, commit, sourceMessageId,
     ...(layout && { schemaName: layout.schemaName }),
     digest: digest(JSON.stringify([identity, change, commit, historical.contents.map(({ path, sha256 }) => [path, sha256]),
       ...(layout ? [layout] : [])])),
-    artifacts: artifacts.map(({ path, sha256, size }) => ({ path: 'openspec/changes/' + change + '/' + path, sha256, size })),
+    artifacts: artifacts.map(describe),
+    ...(references.length && { references: references.map(describe) }),
     source: checked ? 'worktree' : 'git-object' };
-  return { externalSdd, artifacts: artifacts.map(({ text, path }, index) => ({ path: externalSdd.artifacts[index].path, text,
-    ...(layout && { artifactId: layout.files.find(f => f.relativePath === path).artifactId }) })) };
+  return { externalSdd,
+    artifacts: artifacts.map(({ text, path }) => ({ path: prefix + path, text,
+      ...(layout && { artifactId: layout.files.find(f => f.relativePath === path).artifactId }) })),
+    ...(references.length && { references: references.map(({ text, path }) => ({ path: prefix + path, text })) }) };
 }

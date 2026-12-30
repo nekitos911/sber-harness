@@ -7,7 +7,7 @@ import { peerMessageId, previewCompletedTool, transcriptContext, transcriptPage,
 import { createTurnEditPager, transcriptTurnEditPreview, turnEditDiffReader } from './turn-edits.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
-import { bindingTaskKey, exactTaskIntent, hasTaskLink } from './task-intent.js';
+import { bindingTaskKey, exactTaskIntent, hasTaskLink, taskLinkReadOnly } from './task-intent.js';
 import { fullTaskCommand } from './work-routing.js';
 import { targetRequest, releaseContextReply } from './releases.js';
 import { importIssue } from './integrations/tasks.js';
@@ -109,7 +109,7 @@ function projectMessages(chats, needle, lookupMessages) {
 
 export function registerSessionRoutes({ route, config, db, lookupMessages, sessions, tasks, routing, orch, mcp, bus, streams, rememberFolder, intake }) {
   const {
-    existingTask, taskEntryWorkspace, workScope, openTaskInput, attachDraftIssue, answerRelease,
+    existingTask, taskEntryWorkspace, workScope, openTaskInput, taskLinkPrompt, attachDraftIssue, answerRelease,
     planReleases, releaseScopeTask, openReleaseInput, answerReleaseProposal,
   } = intake;
 
@@ -141,6 +141,9 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
     finally { preparing.delete(key); }
   });
 
+  const taskTarget = text => exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask,
+    false, config.integrations.tasks?.enabled === true);
+  const questionAboutTask = text => taskLinkReadOnly(text, config.integrations.tasks?.urlTemplate, config.integrations.tasks?.enabled === true);
   // sessions
   route('POST', '/api/workspaces/:id/message-search', ({ params, body }) => {
     const { q, sessionIds } = check(body ?? {}, { q: 'string', sessionIds: 'array' });
@@ -165,10 +168,12 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
     if ((opts.kind === 'chat' || !opts.kind) && typeof opts.prompt === 'string') {
       const where = taskEntryWorkspace(opts.cwd, opts.workspaceId);
       const root = where?.kind === 'root' ? where : null;
-      const prepared = prepareTextWorkflow({ config, opts, text: opts.prompt, cwd: opts.cwd ?? where?.path, root, workspaces: db.workspaces });
+      const address = outsideClipboard(opts.prompt).replace(attachmentBlock, '');
+      const flow = prepareTextWorkflow({ config, opts, text: opts.prompt, cwd: opts.cwd ?? where?.path, root, workspaces: db.workspaces });
+      const prepared = flow?.workflow.intent === 'draft-sdd' || !questionAboutTask(address) ? flow : null;
       const scope = workScope(body);
-      const ref = prepared?.workflow.intent !== 'draft-sdd' && where && !Object.keys(scope).length &&
-        exactTaskIntent(outsideClipboard(opts.prompt).replace(attachmentBlock, ''), config.integrations.tasks?.urlTemplate, existingTask);
+      const mayLink = prepared?.workflow.intent !== 'draft-sdd' && where && !Object.keys(scope).length;
+      const ref = mayLink && taskTarget(address);
       if (ref) {
         const { session, delivery } = await openTaskInput(where, opts.prompt, opts, ref, null, { manualSend });
         return { ...session, ...(delivery?.receipt && { receipt: delivery.receipt }) };
@@ -178,8 +183,11 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
         const plan = await planReleases(opts.prompt, '', task, null, where.kind ? task?.workspaceId : where.id);
         if (plan.targets || plan.releaseWarning) return (await openReleaseInput(where, opts.prompt, opts, plan, null, scope)).session;
       }
+      if (mayLink && hasTaskLink(address, config.integrations.tasks?.urlTemplate)) {
+        opts.taskInput = await taskLinkPrompt(address, opts.prompt);
+      }
       if (root && prepared?.workflow.intent !== 'draft-sdd' && prepared?.workflow.harness) return (await routing.open(root, opts.prompt,
-        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs', 'autonomy']), userRequest: true }, workScope(body), null, { manualSend })).session;
+        { ...prepared, ...pick(opts, ['model', 'title', 'includeDirs', 'autonomy', 'taskInput']), userRequest: true }, workScope(body), null, { manualSend })).session;
       if (prepared) return sessions.create({
         ...opts, ...await attachDraftIssue(prepared, opts.prompt), kind: 'chat', cwd: opts.cwd ?? where?.path, manualSend,
         ...(prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: opts.prompt } : {}),
@@ -191,7 +199,7 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
       if (root) {
         const scope = workScope(body);
         const ignoreImplicitTask = !routing.selectsContinuation(opts.prompt, scope) && hasTaskLink(opts.prompt, config.integrations.tasks?.urlTemplate);
-        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode', 'autonomy', 'includeDirs']), ignoreImplicitTask, userRequest: true }, scope, null, { manualSend })).session;
+        return (await routing.open(root, opts.prompt, { ...pick(opts, ['agent', 'model', 'title', 'approvalMode', 'autonomy', 'includeDirs', 'taskInput']), ignoreImplicitTask, userRequest: true }, scope, null, { manualSend })).session;
       }
     }
     const s = await sessions.create({ ...opts, deferSetup: true, manualSend,
@@ -330,7 +338,7 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
         body.intent != null || body.replyTo != null || body.replyQuote != null || Object.keys(workScope(body)).length ||
         !text.trim() || text.trimStart().startsWith('/') || outsideClipboard(text) !== text || attachmentBlock.test(text) ||
         autonomyDirective(text) || targetRequest(text) || releaseContextReply(text) ||
-        exactTaskIntent(text, config.integrations.tasks?.urlTemplate, existingTask) ||
+        taskTarget(text) || questionAboutTask(text) ||
         (routing.rootFor(session.cwd, session.workspaceId) && routing.selectsContinuation(text))) {
       fail(409, 'Автоматический повтор недоступен. Проверьте приём сообщения.');
     }
@@ -415,7 +423,9 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
       !session.interrupted && !session.acpRecovery && !session.startBlocked && !session.orchestrationPlan &&
       (!session.workRoute || session.workRoute.strategy === 'direct' || !session.routingId && session.workRoute.executionMode === 'solo');
     const where = (first || idleConversation) && taskEntryWorkspace(session.cwd, session.workspaceId);
-    const prepared = first ? prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces }) : null;
+    const address = first || idleConversation ? outsideClipboard(displayText ?? text).replace(attachmentBlock, '') : '';
+    const flow = first ? prepareTextWorkflow({ config, opts: session, text, cwd: session.cwd, root, workspaces: db.workspaces }) : null;
+    const prepared = flow?.workflow.intent === 'draft-sdd' || !questionAboutTask(address) ? flow : null;
     if (prepared?.workflow.intent === 'draft-sdd') {
       const withIssue = await attachDraftIssue(prepared, text);
       if (clientMessageId != null) {
@@ -430,13 +440,28 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
       const selected = routing.choose(session, { answer: text }, scope, delivery);
       if (selected) return selected;
     }
-    if (!here && where && idleConversation && !cut && !force && !Object.keys(scope).length) {
-      const address = outsideClipboard(displayText ?? text).replace(attachmentBlock, '');
-      const ref = exactTaskIntent(address, config.integrations.tasks?.urlTemplate, existingTask);
-      if (ref) {
+    if (!sharedBranch && where && idleConversation && !cut && !force && !Object.keys(scope).length) {
+      const ref = taskTarget(address);
+      if (!here && ref) {
         const result = await openTaskInput(where, text, session, ref, session, delivery);
         return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
           : { ...result.delivery, ...(!result.delivery && result.session.jumped && { jumped: true }), sessionId: result.session.id, routing: result.routing };
+      }
+      // Reading a card in the composer must not start a different task chat or
+      // claim a branch. Keep the receipt and visible message in the current chat.
+      if (first && (ref || hasTaskLink(address, config.integrations.tasks?.urlTemplate))) {
+        const prompt = await taskLinkPrompt(address, text);
+        if (clientMessageId != null) {
+          const prior = routing.replayMessage(text, scope, delivery);
+          if (prior) return prior;
+          const local = sessions.readDelivery(session.id, clientMessageId);
+          if (local) return local.receipt.state === 'cancelled' ? local : deliverHere();
+        }
+        if (sessions.find(session.id) !== session || session.turnCount || session.queue?.length || session.archived ||
+            session.stopping || session.workflow || session.taskId || session.parentId || session.continuedTo) {
+          fail(409, 'Пока открывалась задача, чат изменился. Проверьте адресата и повторите отправку.');
+        }
+        if (prompt) delivery.taskInput = prompt;
       }
     }
     if (first && !cut && !force && !Object.keys(scope).length) {
@@ -449,14 +474,14 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
         }
       }
       if (root && prepared?.workflow.harness) {
-        const result = await routing.open(root, text, { ...prepared, model: session.model, keepOwner: here }, scope, session, delivery);
+        const result = await routing.open(root, text, { ...prepared, model: session.model, keepOwner: here, taskInput: delivery.taskInput }, scope, session, delivery);
         return clientMessageId != null ? routing.readMessage(session.id, clientMessageId)
           : { ...result.delivery, sessionId: result.session.id, routing: result.routing };
       }
       if (prepared && !session.routingId) {
         sessions.update(session.id, { workflow: prepared.workflow, approvalMode: prepared.approvalMode ?? session.approvalMode,
           ...(prepared.workflow.storage ? { includeDirs: [...(session.includeDirs || []), prepared.workflow.storage] } : {}) });
-        return sessions.deliver(params.id, { from: 'user', text, displayText, clientMessageId, deliveryMode, manualSend, requestText: displayText ?? text });
+        return sessions.deliver(params.id, { ...delivery, from: 'user', text });
       }
     }
     const activeRelease = !!session.taskId && !!existingTask(session.taskId)?.targets?.length;
@@ -482,7 +507,7 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
     if (root && !cut && !fullTaskCommand(text) && (continuation || !session.turnCount && (!session.routingId || session.workRoute?.state === 'selection_required'))) {
       const current = !session.turnCount ? session : null;
       const result = await routing.open(root, text, { agent: session.agent, model: session.model, approvalMode: session.approvalMode,
-        keepOwner: here, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) },
+        keepOwner: here, taskInput: delivery.taskInput, ignoreImplicitTask: !continuation && hasTaskLink(text, config.integrations.tasks?.urlTemplate) },
         scope, current ?? (continuation ? session : null), delivery);
       if (clientMessageId != null) return routing.readMessage(session.id, clientMessageId);
       return { queued: !!result.session.queued, ...result.delivery, sessionId: result.session.id, routing: result.routing };
@@ -506,6 +531,8 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
   route('POST', '/api/sessions/:id/answer', ({ params, body }) => {
     const answer = check(body, { questionId: 'string', answer: 'string?', skip: 'boolean?', expectedTurn: 'number' });
     const s = sessions.get(params.id);
+    const selected = sessions.answerTaskChoice(s.id, answer);
+    if (selected) return selected;
     if (s.peerChoice?.questionId === answer.questionId) return sessions.hooks.peerChoice(s, answer);
     if (s.releaseProposal?.questionId === answer.questionId) return answerReleaseProposal(s, answer);
     return answerRelease(s, answer) ?? routing.choose(s, answer) ?? sessions.answerQuestion(params.id, answer);

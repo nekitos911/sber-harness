@@ -4,6 +4,8 @@ import { writeAtomic } from './store.js';
 import { resolveInside } from './fs.js';
 import { expandHome } from './config.js';
 import { analystRequest } from './sdd-document-intent.js';
+import { leadingTaskLink } from './task-intent.js';
+import { parseSpecPrUrl } from './integrations/pr.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
 import { continuationTail, remainingWorkRequest } from './work-resume.js';
 import { batchAssignment, readOnlyInstruction } from './project-batch.js';
@@ -28,16 +30,18 @@ export function workflowContext(workflow) {
       ? 'Подготовь запрошенный Markdown-документ по правилам проекта и сохрани его через write_sdd_document.'
       : 'Подготовь полный комплект по выбранной процедуре OpenSpec. Сопоставь существующий change с исходной задачей. Состав и порядок артефактов получи у установленной методологии. Если нужная возможность недоступна, укажи её и доступную альтернативу.',
     continue: 'Найди текущее изменение и готовые артефакты. Подготовь недостающие документы в порядке зависимостей. Сохрани уже принятые документы.',
-    update: 'Сопоставь уточнение с существующим комплектом. Проследи затронутые требования от specs до design и tasks. Обнови связанные документы через write_sdd_document.',
+    update: 'Сверь существующую документацию с кодом. Проследи затронутые требования от specs до design и tasks. Сохрани остальные требования и подробности. В write_sdd_document передай полный новый текст в content и исходный текст в previous.',
   }[action];
   const handoff = workflow.thenImplement && 'Перед переходом к коду заверши проверку комплекта и обязательные согласования. Реализацией управляет следующий этап Harness.';
-  return [`[harness] ${instructions[workflow.intent]}`, stage, handoff, workflow.reference && `Указанный пользователем SDD: ${workflow.reference}`, workflow.storage && `Настроенное хранилище SDD: ${workflow.storage}. Указывай абсолютный путь при записи туда.`].filter(Boolean).join('\n');
+  return [`[harness] ${instructions[workflow.intent]}`, stage, handoff, workflow.reference && `Указанный пользователем SDD: ${workflow.reference}`,
+    workflow.changeDirectory && `Проект документации: ${workflow.changeDirectory}`,
+    workflow.storage && (!workflow.changeDirectory || workflow.changeDirectory === workflow.storage) && `Настроенное хранилище SDD: ${workflow.storage}. Указывай абсолютный путь при записи туда.`].filter(Boolean).join('\n');
 }
 
-export function sddAddresses(text) {
+function sddProse(text) {
   // Keep inline code and quoted paths. Only a matching fence can end a block.
   let fence;
-  const clean = outsideClipboard(text ?? '').split(/\r?\n/).filter(line => {
+  return outsideClipboard(text ?? '').split(/\r?\n/).filter(line => {
     const marker = /^[ \t]*(\x60{3,}|~{3,})/.exec(line);
     if (fence) {
       if (marker?.[1].startsWith(fence) && !line.slice(marker[0].length).trim()) fence = null;
@@ -46,6 +50,30 @@ export function sddAddresses(text) {
     if (marker) fence = marker[1];
     return !marker && !/^[ \t]*>/.test(line);
   }).join('\n');
+}
+
+// Only an explicit implementation request can turn a link into a pinned source.
+// Quoted examples, attachments and tool output do not confer this authority.
+export function specPrRequest(text) {
+  if (typeof text !== 'string' || !/https?:\/\//i.test(text)) return null;
+  const prose = sddProse(text).replace(attachmentBlock, '').replace(/«[^»]*»|“[^”]*”|"[^"]*"|\x60[^\x60\n]+\x60/gu, ' ').trim();
+  const addresses = new Set();
+  const request = prose.replace(/https?:\/\/[^\s<>()"\x60\]]+/giu, link => {
+    const url = link.replace(/[.,;:!]+$/, '');
+    if (parseSpecPrUrl(url)) addresses.add(url);
+    return ' ';
+  });
+  if (!addresses.size) return null;
+  if (request.includes('?') || readOnlyInstruction(request) ||
+      /(?:^|\s)(?:не\s+(?:меняй|исправляй|поправляй|реализуй|вноси)|без\s+изменений|do not|don't)(?=\s|$)/iu.test(request) ||
+      !/(?:^|[^\p{L}\d_])(?:SDD|OpenSpec|spec(?:ification)?s?|спек(?:а|и|у|е|ой)|спецификаци[яиюей])(?=$|[^\p{L}\d_])/iu.test(request) ||
+      !/(?:^|[\s,;:])(?:реализуй|поправь|исправь|доработай|приведи\s+в\s+соответствие|внеси\s+(?:правки|изменения)|адаптируй|обнови\s+код|(?:надо|нужно|требуется)\s+(?:по\s+ней\s+)?(?:поправить|исправить|доработать|реализовать)|implement|fix|adapt|update\s+(?:the\s+)?code)(?=$|[\s,;.!:])/iu.test(request)) return null;
+  if (addresses.size !== 1) fail(409, 'Укажите один PR с изменённой спецификацией.');
+  return [...addresses][0];
+}
+
+export function sddAddresses(text) {
+  const clean = sddProse(text);
   const token = /(?<=^|[\s([{])(?:\[[^\]\r\n]+\]\((?:<([^>\r\n]+)>|([^\s<>)]+))\)|\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|\u00ab([^\u00bb\r\n]+)\u00bb|<([^>\r\n]+)>|([^\s)\]>"\x60\u00ab\u00bb]+))/gm;
   const files = new Set();
   const directories = new Set();
@@ -138,7 +166,7 @@ export function simpleWorkQuestion(text) {
   if (!clean || /[\r\n]/.test(clean)) return false;
   // An action after a question still needs ordinary work admission.
   if (/[?!;]\s*\S|\.\s+\S/u.test(clean) || /(?:,\s*|\s+(?:и|and|then)\s+)(?:исправь|добавь|реализуй|обнови|fix|add|implement|update)(?=\s)/iu.test(clean)) return false;
-  return /^(?:что|где|почему|зачем|кто|когда|сколько|како[йея]|как|what|where|why|who|when|which|how)(?=\s|['’]s\s)/iu.test(clean)
+  return /^(?:подскажи(?:те)?[,\s]+)?(?:что|где|почему|зачем|кто|когда|сколько|како[йея]|как|what|where|why|who|when|which|how)(?=\s|['’]s\s)/iu.test(clean)
     || /^(?:объясни|расскажи|explain|can you explain|could you explain)(?=\s)/iu.test(clean);
 }
 
@@ -194,14 +222,52 @@ export function investigationTaskContext(task) {
     .filter(Boolean).join('\n');
 }
 
+// Only a standalone user request in an existing investigation. Quoted material
+// cannot supply an instruction, and a later clause can veto an apparent edit.
+export function investigationFollowup(text) {
+  if (typeof text !== 'string') return null;
+  // Preserve word boundaries when removing a clipboard reference.
+  const prose = sddProse(text.replaceAll('[[', ' [[')).replace(attachmentBlock, '')
+    .replace(/«[^«»]*»|“[^“”]*”|„[^„“]*“|"[^"]*"|\x60[^\x60\n]+\x60/gu, '…')
+    .replace(/[ \t]+/g, ' ').trim().toLowerCase().replaceAll('ё', 'е');
+  if (!prose || /^(?:[\/!$#>]|(?:пример|цитата|example|quote)(?=[:\s]))/u.test(prose) ||
+      /(?:^|[\s,;])(?:это (?:\p{L}+ ){0,2}(?:пример|цитата)|this is (?:a quote|an example))(?=$|[\s.!,:])/u.test(prose)) return null;
+
+  const clauses = prose.split(/[,;\n]|[.!](?=\s|$)| (?:и|а|но|затем|and|but|then) /u)
+    .map(part => part.trim().replace(/^(?:(?:пожалуйста|да|ок(?:ей)?|теперь|please|yes|ok(?:ay)?|now)(?: |$))+/u, ''))
+    .filter(Boolean);
+  if (!clauses.length) return null;
+
+  // A chat result is work too, but does not request file access.
+  function action(part) {
+    if (/^(?:(?:только|only) )?(?:объясни|поясни|расскажи|explain)(?= |$)/u.test(part) ||
+        /^(?:только|сделай|подготовь|дай|напиши) (?:\p{L}+ ){0,2}(?:выводы|отчет|список|анализ|ревью|обзор|план|объяснение|пример|резюме)(?= |$)/u.test(part) ||
+        /(?:^| )(?:в (?:чате|ответе)|in (?:the )?chat)(?= |$)/u.test(part)) return 'read';
+    if (/^(?:сделай|примени|выполни|реализуй|обнови|измени|доработай|внеси)(?: (?:это|так|все|правки|исправления|изменения))?$/u.test(part)) return 'ask';
+    if (/^(?:исправь|поправь|почини|fix)$/u.test(part)) return 'edit';
+    if (/^(?:сделай|реализуй|implement) …$/u.test(part)) return null;
+    const request = part.replace(/^(?:поправь|обнови|измени|поменяй|доработай|внеси (?:правки|исправления|изменения) в) /u, 'исправь ');
+    if (!textIntent(request)) return null;
+    // "Сделай" alone identifies work, not the object to change.
+    if (part.startsWith('сделай ') && !/ (?:код[еа]?|файлы?|задачу|тесты?|\S+\.\w+)(?= |$)| (?:правки|изменения|исправления) в /u.test(part)) return 'ask';
+    return 'edit';
+  }
+
+  const first = action(clauses[0]);
+  if (/\?(?=\s|$)/u.test(prose)) return first === 'read' ? 'read' : null;
+  // An unrelated constraint such as "не меняй API" is not a blanket veto.
+  const restricted = clauses.some(part => {
+    if (readOnlyInstruction(part) ||
+        /(?:^| )(?:без (?:правок|изменений)|только (?:объясни|объяснение|поясни|в чате)|не вноси (?:правок|изменений)|(?:do not|don't) (?:edit|modify|change))(?=$| )/u.test(part)) return true;
+    const ban = /(?:^| )не (?:(?:из)?меняй|исправляй|поправляй|правь|трогай)(?: (.+))?$/u.exec(part);
+    return ban && (!ban[1] || /(?:^| )(?:код|файлы|ничего|…)(?: |$)/u.test(part) || clauses[0].includes(ban[1]));
+  });
+  if (restricted) return clauses.some(part => action(part) === 'edit') ? 'ask' : 'read';
+  return first;
+}
+
 export function authorizesInvestigationEdit(text) {
-  // Restore the existing policy for an explicit edit request. A generic
-  // continuation or the first sentence of a longer message is insufficient.
-  const lead = outsideClipboard(text).replace(/\r\n/g, '\n').replace(attachmentBlock, '').trim()
-    .replace(/^пожалуйста[,\s]+/iu, '').replace(/^(?:теперь|да)[,\s]+/iu, '');
-  if (/[\r\n?]|[.;!]\s+\p{L}/u.test(lead) || readOnlyInstruction(lead)) return false;
-  return !!textIntent(lead) ||
-    /^(?:внеси\s+(?:правки|исправления|изменения)\s+в\s+код|поправь\s+код)(?=$|[\s.!])/iu.test(lead);
+  return investigationFollowup(text) === 'edit';
 }
 
 export function documentHandoffRequirements(text, document) {
@@ -215,17 +281,32 @@ export function documentHandoffRequirements(text, document) {
   };
 }
 
+// A qualified path must match even when a namesake already exists elsewhere.
+export function changeProjectFilter(text, change, cwd) {
+  if (!change) return null;
+  const { files, directories } = sddAddresses(text);
+  const prefixes = [...files, ...directories].filter(file => !/^https?:/i.test(file))
+    .map(file => /^(.+)\/openspec\/changes\/([^/]+)(?:\/|$)/iu.exec(file))
+    .filter(match => match?.[2] === change && match[1] !== '.').map(match => match[1]);
+  return prefixes.length ? dir => prefixes.every(prefix =>
+    !path.relative(dir, path.resolve(cwd, prefix)) || prefix === path.basename(dir)) : null;
+}
+
 export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces }) {
   if (remainingWorkRequest(text) || investigationRequest(text)) return null;
-  const document = analystRequest(text);
-  const automaticSdd = document ? null : conditionalSddImplementation(text);
+  const link = leadingTaskLink(text, config.integrations?.tasks?.urlTemplate);
+  const directive = link ? [link.tail, opts.notes].filter(Boolean).join('\n\n').replace(/^[\s.!…,;:—-]+/u, '') : text;
+  const document = analystRequest(directive);
+  const specPr = !document && specPrRequest(text);
+  const automaticSdd = document ? null : specPr ? { specPr } : conditionalSddImplementation(text);
   const intent = document ? 'draft-sdd' : automaticSdd ? 'implement-sdd' : textIntent(text);
   const agent = opts.agent ?? config.defaultAgent;
   const cfg = config.agents[agent];
   if (!intent || !cwd || !cfg || cfg.enabled === false || !['gigacode', 'mock'].includes(cfg.launcher)) return null;
   if (intent !== 'draft-sdd') {
     if (cfg.launcher !== 'gigacode') return null;
-    const { files, directories } = sddAddresses(text);
+    const { files: sources, directories } = sddAddresses(text);
+    const files = sources.filter(file => file !== specPr);
     return { workflow: { intent: files.length && intent === 'implement-description' ? 'implement-sdd' : intent, harness: true,
       ...(automaticSdd ? { automaticSdd } : {}),
       ...(files.length ? { requiredSources: files } : {}), ...(files.length === 1 && { requiredSource: files[0] }),
@@ -240,22 +321,18 @@ export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces 
   const stage = document?.stage ?? 'explore';
   const targetsChange = stage === 'update' || stage === 'continue';
   const change = document?.changeId;
-  const matches = change && change.toLowerCase() !== 'archive'
-    ? [storage, ...(root ? workspaces.filter((ws) => !ws.kind).map((ws) => ws.path) : [cwd])].filter(Boolean)
-      .filter((dir, index, list) => list.indexOf(dir) === index)
-      .filter((dir) => fs.statSync(path.join(dir, 'openspec', 'changes', change), { throwIfNoEntry: false })?.isDirectory())
-    : [];
-  const normalized = text.replaceAll('\\', '/');
-  const pointed = matches.filter((dir) => normalized.includes(dir.replaceAll('\\', '/') + '/openspec/changes/' + change) ||
-    normalized.includes(path.basename(dir) + '/openspec/changes/' + change));
-  const candidates = pointed.length ? pointed : matches;
+  const dirs = [...new Set([storage, ...(root ? workspaces.filter(ws => !ws.kind).map(ws => ws.path) : [cwd])].filter(Boolean))];
+  const pointed = changeProjectFilter(directive, change, cwd);
+  const candidates = change ? dirs.filter(dir => (!pointed || pointed(dir)) && (pointed && stage === 'propose' ||
+    fs.statSync(path.join(dir, 'openspec', 'changes', change), { throwIfNoEntry: false })?.isDirectory())) : [];
+  const normalized = directive.replaceAll('\\', '/');
   const address = candidates.length === 1 ? candidates[0] : null;
-  if (change && targetsChange && !address) fail(409, candidates.length > 1
+  if (change && (targetsChange || pointed && stage === 'propose') && !address) fail(409, candidates.length > 1 || pointed
     ? 'Укажите репозиторий и путь к нужному изменению OpenSpec.'
     : 'Укажите существующее изменение OpenSpec в проектах или хранилище SDD.');
   const action = document.action;
   const paths = normalized.matchAll(/(?:^|\s)(?:[\x60"«]((?:[\p{L}\p{N}_.-]+\/)?docs\/[\p{L}\p{N}_./ -]+\.md)[\x60"»]|((?:[\p{L}\p{N}_.-]+\/)?docs\/[\p{L}\p{N}_./-]+\.md))(?=[\s.,;]|$)/giu);
-  const plainRequest = /(?:обычн[а-яё]*\s+markdown|в\s+формате\s+markdown|standard markdown|plain markdown|^\s*(?:создай|напиши|подготовь|обнови|проверь|create|draft|update|review)\s+markdown\b)/iu.test(text);
+  const plainRequest = /(?:обычн[а-яё]*\s+markdown|в\s+формате\s+markdown|standard markdown|plain markdown|^\s*(?:создай|напиши|подготовь|обнови|проверь|create|draft|update|review)\s+markdown\b)/iu.test(directive);
   const targets = [];
   for (const match of paths) {
     const prefix = normalized.slice(0, match.index);
@@ -265,13 +342,15 @@ export function prepareTextWorkflow({ config, opts, text, cwd, root, workspaces 
   if (new Set(targets).size > 1 && !change) fail(409, 'Укажите один целевой документ или существующее изменение OpenSpec.');
   const reference = targets[0];
   const documentFormat = action === 'analyse' ? 'research' : !change && (plainRequest || reference) ? 'markdown' : 'openspec';
+  const project = documentFormat === 'markdown' && /^([^/]+)\/docs\//u.exec(reference)?.[1];
+  if (!root && project && project !== '.' && project !== path.basename(cwd)) fail(409, 'Укажите документ текущего проекта.');
   const { resources } = documentFormat === 'markdown' ? { resources: {} } :
     discoverSddWorkflows({ cwd: address ?? cwd, agentCfg: cfg, projectDirs: workspaces.filter((ws) => !ws.kind).map((ws) => ws.path) });
   const selected = readSddWorkflow(resources[stage], { documentationOnly: true });
   return { agent, approvalMode, workflow: {
     intent, approvalMode, ...(root ? { projectsRoot: true } : {}), ...(reference ? { reference } : {}),
     ...(storage ? { storage } : {}), sddStage: stage, documentAction: action, documentFormat,
-    ...documentHandoffRequirements(text, document),
+    ...documentHandoffRequirements(directive, document),
     ...(document?.thenImplement ? { implementationApprovalMode: opts.approvalMode || cfg.approvalMode || 'default' } : {}),
     ...(selected ? { resource: { kind: selected.kind, name: selected.name, file: selected.file } } : {}),
     ...(change ? { change } : {}), ...(address ? { changeDirectory: address } : {}),

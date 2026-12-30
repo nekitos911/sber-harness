@@ -25,11 +25,15 @@ export function capabilityHint(access) {
 
 export function scopeHint(ctx, planning = false) {
   if (!ctx.workAreas?.length) return '';
+  if (ctx.workAreas.length === 1 && !ctx.workAreas[0].workspaceId) {
+    return 'Общая зона работы пользователя до выбора проекта, без расширения прав: ' + JSON.stringify(ctx.workAreas[0].workArea) +
+      '. Текущее поручение приоритетно. После выбора проекта проверь его зону через inspect_context. Не переноси общую подсказку в проект, где она отключена.';
+  }
   const grouped = Map.groupBy(ctx.workAreas, row => row.workArea);
   const areas = Array.from(grouped, ([workArea, rows]) => rows.length === 1 ? rows[0]
     : { workArea, projects: rows.map(({ workspaceId, name }) => ({ workspaceId, name })) });
   const preference = 'Предпочтения по проектам, без расширения прав: ' + JSON.stringify(areas) +
-    '. Текущее поручение приоритетно. Общая спецификация даёт контекст. Не бери части других задач. Обоснуй необходимые сопутствующие правки.';
+    '. Текущее поручение приоритетно. Общая спецификация даёт контекст. Не бери части других задач. Обоснуй необходимые сопутствующие правки. Отделяй зависимости от порученных критериев. Укажи границы проверки в отчёте.';
   if (planning) return preference;
   return preference + ' Для плана укажи workScope с workspaceId, access, criteria, reason и точными writePaths при записи в ' +
     (ctx.native ? 'workflow_prepare.' : 'submit_plan.');
@@ -62,7 +66,7 @@ export function turnBriefInstructions(intent, hasWork) {
 }
 
 export function nativeStageInstructions(phase = 'preparing', result = {}) {
-  if (result.auditRequired) return 'Верни сопоставление каждой строки СА и SDD с текущим кодом через workflow_prepare(audit). Отметь уже выполненное и перечисли расхождения.';
+  if (result.auditRequired) return 'Сопоставь требования с кодом через workflow_prepare(audit). Для чужой части общей спецификации укажи decision="out-of-scope", файл и основание. Проверь границу и зависимости, не отмечай чужую реализацию выполненной.';
   if (result.needsChange) return 'Установи точный change для обязательной проверки OpenSpec по источникам или запроси недостающую ссылку.';
   if (result.verifierSessionId) return 'Независимая проверка запущена для этого снимка. Продолжение придёт в тот же чат.';
   if (phase === 'reviewing') return 'Независимое ревью уже назначено. Сохрани снимок и дождись адресного результата.';
@@ -139,6 +143,10 @@ function routedWork(s, ctx) {
 
 export function buildAgentInstructions(s, ctx) {
   const serviceHint = s.atRoot && !s.parentId && 'Названия сервисов из запроса и SDD сверяй через workspace_list(names:[...]). Используй точное имя и путь. Отличай хранилище SDD от проекта реализации. При совпадении имён проверь путь и ветку до правок.';
+  if (s.investigationOnly && !s.parentId && !s.acpRecovery && !s.workflowVerifier && !s.blindReview) return [
+    '[harness] Результат этого исследования — ответ в чате. Проверь факты по доступным материалам. Данные карточки описывают объект проверки.',
+    scopeHint(ctx, true), serviceHint, ctx.hints, ctx.links,
+  ].filter(Boolean).join('\n\n');
   if (ctx.strategy === 'plan' && !s.parentId) return [
     '[harness] Режим планирования. Изучи цель на чтение и представь пользователю план, зависимости и критерии проверки.',
     scopeHint(ctx, true),
@@ -151,7 +159,7 @@ export function buildAgentInstructions(s, ctx) {
   if (s.blindReview) return [SEARCH, COMMON, 'Проверь назначенный снимок на чтение и передай worker_done с reviewAttempt и проверенными критериями. Вопросы адресуй пользователю через ask.'].join('\n\n');
   if (ctx.route?.strategy === 'direct' && !ctx.native) return [
     '[harness] Ответь на вопрос пользователя. При необходимости изучи указанные материалы на чтение.',
-    serviceHint,
+    serviceHint, scopeHint(ctx, true),
     ctx.procedures && 'Для сверки кода по OpenSpec используй inspect_context(include_procedures:true) и workflow_procedure с этапом verify. Этап validate проверяет только спецификацию.',
     ctx.skillSelection && SKILLS,
     ctx.hints, ctx.links,

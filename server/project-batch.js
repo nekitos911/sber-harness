@@ -74,7 +74,7 @@ export function projectBatchHint(state, session, { attemptId, targets, strategy,
 }
 
 
-export const readOnlyInstruction = text => /(?:^|[\s,;:])(?:только\s+чтение|без\s+(?:правок|изменени[яй]\s+файлов)|не\s+меняй\s+файлы|read[- ]only)(?=\s*(?:$|[.,:;!\n]))/iu.test(text);
+export const readOnlyInstruction = text => /(?:^|[\s,;:])(?:только\s+чтение|без\s+(?:правок|изменени[яй]\s+файлов)|не\s+(?:из)?меняй\s+файлы|read[- ]only|do not (?:edit|modify) files)(?=\s*(?:$|[.,:;!\n]))/iu.test(text);
 
 // Only the initial shared-folder assignment (or a new explicit user turn)
 // supplies destinations. Workspace matches are coverage hints, never grants.

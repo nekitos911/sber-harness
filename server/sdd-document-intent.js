@@ -7,9 +7,14 @@ const idFromLabel = /(?:^|[^\w/-])change(?:[- ]?id)?(?:\s*[:=]\s*|\s+)(?:"([^"]+
 const notAnId = new Set(['from', 'for', 'in', 'with', 'and', 'or', 'proposal', 'artifact', 'openspec', 'sdd']);
 const validId = /^[a-z0-9][a-z0-9_-]*$/iu;
 
-function targetChange(text) {
+function targetChange(text, action) {
   const paths = [...text.matchAll(idFromPath)].map((match) => match[1]);
   const labels = [...text.matchAll(idFromLabel)].map((match) => match.slice(1).find((id) => id !== undefined));
+  if (action === 'update' && !paths.length && !labels.length) {
+    const name = /\bSDD[ \t]+(?:«([^»]+)»|"([^"]+)"|\x60([^\x60]+)\x60|([a-z0-9][a-z0-9_-]*))(?=$|[\s,;!?]|[.:](?:\s|$))/iu
+      .exec(text)?.slice(1).find(Boolean);
+    if (validId.test(name ?? '') && !/^(?:change|based|on|to|at|using|documentation)$/iu.test(name)) labels.push(name);
+  }
   const ids = [...new Set([...paths, ...labels].map((id) => id.replace(/[.:]$/u, '')))]
     .filter((id) => !notAnId.has(id.toLowerCase()));
   if (ids.length > 1 || ids.some((id) => !validId.test(id) || id.toLowerCase() === 'archive')) return false;
@@ -54,7 +59,7 @@ export function analystRequest(text) {
   const stageHint = artifactStage(directive);
   const subject = directive.split(/[!?\n;]/u, 1)[0].slice(0, 320);
   const spec = String.raw`(?:sdd|спецификац[а-яё]+|openspec|markdown)(?=$|[\\/\s.,;:!?])`;
-  const startsWith = pattern => new RegExp('^(?:' + pattern + ')\\s+(?:(?:полный|комплект|обычный|новую|техническую|новый|существующий|только|the|an?|по (?:существующему )?коду)\\s+)*' + spec, 'iu').test(subject);
+  const startsWith = pattern => new RegExp('^(?:' + pattern + ')\\s+(?:(?:полный|комплект|обычный|новую|техническую|новый|существующ(?:ий|ую)|текущ(?:ий|ую)|только|the|an?|по (?:существующему )?коду)\\s+)*' + spec, 'iu').test(subject);
   let action;
   if (startsWith('(?:(?:проведи|сделай|выполни)\\s+)?(?:ревью|review)|проверь|оцени|отревьюй|провалидируй')) action = 'review';
   else if (startsWith('исследуй|изучи|посмотри|проанализируй|разбери|explore|analy[sz]e|(?:проведи|сделай)\\s+анализ') ||
@@ -64,7 +69,7 @@ export function analystRequest(text) {
   else if (stageHint === 'propose' || /^опиши\s+[^.!?\n]+?\s+в\s+(?:формате\s+)?SDD\b/iu.test(subject) ||
       startsWith('напиши|опиши|подготовь|создай|составь|сгенерируй|сделай|generate|create|write|draft')) action = 'create';
   else return null;
-  const changeId = targetChange(normalized);
+  const changeId = targetChange(normalized, action);
   if (changeId === false || (action === 'continue' && !changeId && !/\b(?:sdd|openspec|change)\b/iu.test(normalized))) return null;
   const stage = { analyse: 'explore', review: 'explore', create: 'propose', update: 'update', continue: 'continue' }[action];
   const thenImplement = !!sequence && ['create', 'continue', 'update'].includes(action) &&

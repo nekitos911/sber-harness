@@ -74,7 +74,7 @@ export const deliveryWaitLabel = (wait?: string | null) => ({
   sandbox: 'Приостановлена из-за ошибки песочницы',
   paused: 'Очередь приостановлена',
   tool_reply: 'Ждёт ответа инструмента Harness или следующего хода',
-  turn: 'Уйдёт после текущего хода',
+  turn: 'В очереди',
 }[wait ?? ''] ?? 'Сохранено в очереди')
 
 type Saved = Outgoing & { skipped?: boolean }
@@ -711,7 +711,7 @@ export async function requestCancelDelivery(sessionId: string, id: string) {
     ? errorText(failure) : 'Отмена не подтверждена. Проверьте доставку перед повтором.' }
 }
 
-export async function cancelOutgoing(id: string) {
+export async function cancelOutgoing(id: string, removeConfirmed = false) {
   const o = find(id)
   if (!o || o.cancelling || deliveryCancelled(o) || o.receipt?.state === 'not_received' || o.receipt?.coordinatorAccepted) return
   if (active.has(id)) invalidated.add(id)
@@ -719,6 +719,10 @@ export async function cancelOutgoing(id: string) {
   patch(id, { cancelling: true, checking: false, error: null })
   try {
     const { response, error } = await requestCancelDelivery(o.sessionId, id)
+    if (removeConfirmed && !error && deliveryCancelled(response)) {
+      removeFromOutbox(id)
+      return
+    }
     patch(id, { receipt: response?.receipt ?? o.receipt, wait: response?.wait, routingStatus: response?.routingStatus ?? o.routingStatus,
       targetId: response?.sessionId ?? o.targetId, error })
   } finally {

@@ -117,6 +117,35 @@ test('a blank role adds nothing to the agent prompt and plain writers get the in
   assert.doesNotMatch(planning, /worktree_claim|submit_plan|worker_run/);
 });
 
+test('a shared chat uses the current user preference before discovery, respecting an opt-out once a project is known', () => {
+  const project = { id: 'target', name: 'Target' };
+  const other = { id: 'other', name: 'Other' };
+  const prefs = { workAreaDefault: '', workAreaByWorkspace: { other: 'Чужой проект' } };
+  const flow = createNativeWorkflow({ store: { db: { prefs } }, workspaces: () => [project, other] });
+  const owner = { id: 'owner', atRoot: true, role: 'coordinator' };
+  const prompt = (route = { strategy: 'inspect' }) =>
+    buildAgentInstructions(owner, { route, managed: true, workAreas: flow.workAreaFor(owner) });
+  const empty = prompt();
+  assert.doesNotMatch(empty, /Чужой проект|Общая зона работы/);
+  for (const role of ['Серверные контракты', 'Сценарии приёмки', 'Описания требований', 'Моя произвольная роль']) {
+    prefs.workAreaDefault = role;
+    for (const strategy of ['inspect', 'direct']) {
+      const current = prompt({ strategy });
+      assert.equal(current.split(role).length, 2);
+      assert.match(current, /Текущее поручение приоритетно/);
+      assert.doesNotMatch(current, /Чужой проект/);
+    }
+    assert.deepEqual(flow.workAreaFor(owner, [project.id]), [{ workspaceId: project.id, name: project.name, workArea: role }]);
+  }
+  prefs.workAreaByWorkspace.target = null;
+  assert.deepEqual(flow.workAreaFor(owner, [project.id]), []);
+  owner.workRoute = { workspaceIds: [project.id] };
+  assert.equal(prompt(), empty);
+  prefs.workAreaByWorkspace.target = 'Сверка данных';
+  assert.match(prompt(), /Сверка данных/);
+  assert.doesNotMatch(prompt(), /Чужой проект|Моя произвольная роль/);
+});
+
 test('a multi-project request includes each inherited preference once, with every affected project', () => {
   const workAreas = [
     { workspaceId: 'w_front', name: 'client', workArea: 'Клиентская часть' },
@@ -171,6 +200,7 @@ test('a backend preference allows an explicit frontend assignment and excludes i
   assert.equal((await h.api('GET', '/api/settings')).body.orchestration.workAreaDefault, 'Бэкенд');
   const flow = createNativeWorkflow({ store: { db: { prefs: { workAreaDefault: 'Бэкенд' } } }, workspaces: () => [a] });
   assert.deepEqual(flow.workAreaFor({ parentId: 'owner', workspaceId: a.id, role: 'reviewer' }), []);
+  assert.deepEqual(flow.workAreaFor({ parentId: 'owner', workspaceId: a.id, role: 'worker', independentReview: true }), []);
   assert.deepEqual(flow.workAreaFor({ parentId: 'owner', workspaceId: a.id, role: 'worker' }),
     [{ workspaceId: a.id, name: a.name, workArea: 'Бэкенд' }]);
 });
@@ -298,6 +328,15 @@ test('a shared specification can mark another assignment out of scope, never a m
   await flow.prepare(s, { ...input, audit });
   assert.equal(flow.state(s).phase, 'implementing');
   assert.deepEqual(flow.state(s).workScope, input.workScope);
+  const checks = flow.detail(s).requirements;
+  assert.equal(checks.length, prepared.requirements.length);
+  assert.equal(checks.filter(row => row.boundary).length, 1);
+  const boundary = checks.find(row => row.boundary);
+  assert.equal(boundary.verified, false);
+  assert.equal(boundary.boundary.original, 'Display the expiration time in the client');
+  assert.equal(boundary.boundary.reason, 'Presentation is assigned separately');
+  assert.match(boundary.text, /Проверить границу/);
+  assert.ok(checks.some(row => !row.boundary && row.text === 'Keep TTL'));
 });
 
 test('context=false stops semantic shortcuts and ordinary assessment, keeps explicit IDs, legacy assessment and request replay', async t => {

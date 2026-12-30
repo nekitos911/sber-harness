@@ -5,7 +5,7 @@ import { canReadThroughMcp, mcpSessionRole } from '../launchers.js';
 import { credentialScope, mcpIntegrationRoles, serverDefs, toolResultValue } from '../mcp-client.js';
 import { canCallTool } from '../orchestration-policy.js';
 import { validArtifactPath } from '../required-mcp.js';
-import { readPullRequest } from './pr.js';
+import { parseSpecPrUrl, readPullRequest } from './pr.js';
 import { readBoundIssue } from './tasks.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -364,8 +364,9 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
     if (address != null) fail(400, 'Для PR адрес берётся из привязанной карточки');
     address = task.pr?.url;
     const url = safeUrl(address);
-    const target = url?.pathname.match(/\/([\w.-]+)\/([\w.-]+)\/(?:pulls|pull-requests)\/(\d+)\/?$/i);
-    if (!target || Number(target[3]) !== Number(task.pr?.index)) fail(409, 'У карточки нет точной привязки PR');
+    const legacy = url?.pathname.match(/\/([\w.-]+)\/([\w.-]+)\/(?:pulls|pull-requests)\/(\d+)\/?$/i);
+    const target = url && (parseSpecPrUrl(address) ?? (legacy && { project: legacy[1], repository: legacy[2], index: Number(legacy[3]) }));
+    if (!target || target.index !== Number(task.pr?.index)) fail(409, 'У карточки нет точной привязки PR');
     const resolve = () => chooseScopedRead(config, actor, url, { bound: true });
     const choice = resolve();
     const mediated = await automatic(choice, resolve);
@@ -374,14 +375,14 @@ export async function readBoundSource({ config, mcp, actor, task, kind, address,
     const cfg = config.integrations?.pr;
     policy = () => {
       const current = config.integrations?.pr;
-      return [current?.scopedRead, current?.server, current?.getTool];
+      return [current?.scopedRead, current?.server, current?.getTool, current?.tool, current?.webUrlTemplate];
     };
+    if (!legacy && !parseSpecPrUrl(address, cfg ?? {})) return unavailable('Ссылка PR не соответствует настройкам проекта');
     server = cfg?.scopedRead === true && cfg.server;
-    read = async () => {
-      const { title, description, state } = await readPullRequest({ config, mcp, exactOnly: true, address,
-        project: target[1], repository: target[2], index: Number(target[3]) });
+    read = async (authorize) => {
+      const { title, description, state } = await readPullRequest({ config, mcp, exactOnly: true, address, ...target, authorize });
       if (typeof title !== 'string' || !title.trim()) throw new Error('Empty PR title');
-      return { body: `# PR #${target[3]}: ${title}\n\n${typeof description === 'string' ? description : ''}`, source: 'pr', state };
+      return { body: `# PR #${target.index}: ${title}\n\n${typeof description === 'string' ? description : ''}`, source: 'pr', state };
     };
   } else if (kind === 'document') {
     const url = safeUrl(address);

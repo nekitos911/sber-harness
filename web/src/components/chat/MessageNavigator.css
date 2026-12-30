@@ -1,7 +1,7 @@
-/* Оставляем место и для рисок, и для области нажатия между текстом и прокруткой. */
-.chat-scroll:has(+ .msg-nav) > .chat-col,
-.msg-nav + .chat-bottom > .chat-col {
-  padding-inline-end: max(clamp(12px, 2.4vw, 24px), 48px - (100cqw - min(100cqw, var(--chat-reading-width, 800px))) / 2);
+/* Навигатор появляется со второй реплики. Его место постоянно, чтобы при
+   подтверждении сообщения не сдвигались текст и поле ввода. */
+.chat > :is(.chat-scroll, .chat-bottom) > .chat-col {
+  padding-inline-end: max(clamp(12px, 2.4vw, 24px), var(--nav-space, 48px) - (100cqw - min(100cqw, var(--chat-reading-width, 800px))) / 2);
 }
 .msg-nav {
   position: absolute;
@@ -41,6 +41,12 @@
   transform-origin: right;
   transform: scaleX(.4);
   transition: transform 150ms ease-out, opacity 150ms ease-out;
+}
+@container chat (max-width: 480px) {
+  .chat-scroll > .chat-col, .chat-bottom > .chat-col { --nav-space: 36px; }
+  .msg-nav { inset-inline-end: 8px; }
+  .msg-nav-trigger { width: 24px; }
+  .msg-nav-mark { padding-inline: 3px; }
 }
 .msg-nav:is(:hover, :focus-within) .msg-nav-mark::before { transform: scaleX(.6); opacity: 1; }
 .msg-nav .msg-nav-mark[aria-current]::before { transform: scaleX(.9); background: var(--ink); opacity: 1; }

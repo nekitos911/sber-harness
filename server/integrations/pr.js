@@ -350,12 +350,51 @@ export function pullState(p) {
   return null;
 }
 
-function identifies(p, target) {
+// The web and overview links may differ from html_url. Preserve the host and
+// installation path, even when the provider uses a different PR route.
+function pullLocation(address) {
+  if (typeof address !== 'string' || address.length > 2000) return null;
+  const raw = /^https?:\/\/[\w.:\[\]-]+(\/[\w./-]+)$/i.exec(address);
+  if (!raw || raw[1].includes('//')) return null;
+  const url = URL.parse(address);
+  if (!url || url.pathname !== raw[1]) return null;
+  const path = url.pathname.match(/^(.*?)\/(?:projects\/([\w.-]+)\/repos\/([\w.-]+)|([\w.-]+)\/([\w.-]+))\/(?:pulls|pull-requests)\/([1-9]\d*)(?:\/overview)?\/?$/i);
+  if (!path || !Number.isSafeInteger(Number(path[6]))) return null;
+  const project = path[2] ?? path[4], repository = path[3] ?? path[5];
+  if (![project, repository].every(part => /^[\w-][\w.-]{0,127}$/.test(part) && !part.includes('..'))) return null;
+  return { scope: url.origin + path[1], project, repository, index: Number(path[6]) };
+}
+
+export function parseSpecPrUrl(address, cfg) {
+  const location = pullLocation(address);
+  if (!location) return null;
+  const { project, repository, index } = location;
+  if (cfg) {
+    const tpl = cfg.webUrlTemplate;
+    if (typeof tpl !== 'string' || !/^https?:\/\/[\w.:\[\]-]+\//i.test(tpl)) return null;
+    const base = fillTemplate(tpl, { project, repository }).replace(/\/$/, '');
+    const configured = pullLocation(base + '/pulls/' + index);
+    if (configured?.scope !== location.scope || repoKey(configured) !== repoKey(location)) return null;
+  }
+  return { project, repository, index };
+}
+
+function identifies(p, target, exactConfig) {
   if (!Number.isSafeInteger(target.index) || target.index <= 0 || Number(p?.index) !== target.index) return false;
   const project = typeof p.project === 'string' ? p.project : p.project?.key;
   const repo = typeof p.repository === 'string' ? p.repository : p.repository?.slug;
   if (project && project.toLowerCase() !== target.project.toLowerCase()) return false;
   if (repo && repo.toLowerCase() !== target.repository.toLowerCase()) return false;
+  if (exactConfig) {
+    if (p.index !== target.index && p.index !== String(target.index)) return false;
+    if (p.html_url !== target.address && !parseSpecPrUrl(target.address, exactConfig)) return false;
+    const requested = pullLocation(target.address);
+    if (requested) {
+      const actual = pullLocation(p.html_url);
+      return actual?.scope === requested.scope && [actual, requested].every(link =>
+        repoKey(link) === repoKey(target) && link.index === target.index);
+    }
+  }
   const link = String(p.html_url ?? '').match(/\/([^/]+)\/([^/]+)\/(?:pulls|pull-requests)\/(\d+)(?:[/?#]|$)/i);
   return !link || (`${link[1]}/${link[2]}`.toLowerCase() === repoKey(target) && Number(link[3]) === target.index);
 }
@@ -372,7 +411,7 @@ export function pullReviewScope(config) {
   return createHash('sha256').update(JSON.stringify([cfg, server])).digest('hex');
 }
 
-function turnPullOrigin(remote) {
+export function turnPullOrigin(remote) {
   try {
     const url = new URL(remote.replace(/^[^@/\\]+@([^:/]+):(?=[^/])/, 'ssh://$1/'));
     if (url.protocol === 'ssh:') return { hostname: url.hostname };
@@ -566,7 +605,7 @@ function observeExact(config, target, pull) {
 }
 
 /** Exact target only. The repository's complete all-list is a positive-match fallback, never an absence check. */
-export async function readPullRequest({ config, mcp, exactOnly = false, ...target }) {
+export async function readPullRequest({ config, mcp, exactOnly = false, includeHead = false, authorize, ...target }) {
   const cfg = config.integrations?.pr;
   if (exactOnly ? cfg?.scopedRead !== true : !prEnabled(config, mcp)) {
     throw disabled(exactOnly ? 'Чтение связанного PR не одобрено' : 'интеграция PR выключена (integrations.pr.enabled)');
@@ -574,15 +613,23 @@ export async function readPullRequest({ config, mcp, exactOnly = false, ...targe
   if (!Number.isInteger(target.index) || target.index <= 0 || !target.project || !target.repository) {
     throw Object.assign(new Error('Нужны репозиторий и положительный номер PR.'), { status: 400 });
   }
-  const match = (p) => identifies(p, target) && pullState(p);
+  const match = (p) => identifies(p, target, exactOnly && cfg) && pullState(p);
   let detailError;
   try {
-    if (exactOnly && cfg.getTool && cfg.getTool !== 'git_get_pull_request') throw new Error('Для PR не настроена точная операция чтения');
-    const value = toolResultValue(await readTool(mcp, cfg.server, cfg.getTool || 'git_get_pull_request',
-      fillTemplate(exactOnly ? reference : cfg.getArgs || reference, target)));
+    if (exactOnly && (cfg.getTool && cfg.getTool !== 'git_get_pull_request' || cfg.tool === 'git_get_pull_request')) {
+      throw new Error('Для PR не настроена точная операция чтения');
+    }
+    const raw = await readTool(mcp, cfg.server, cfg.getTool || 'git_get_pull_request',
+      fillTemplate(exactOnly ? reference : cfg.getArgs || reference, target), { authorize });
+    const value = toolResultValue(raw);
     const p = value?.pull ?? value?.pull_request ?? value;
-    if (match(p) && (!exactOnly || p.html_url === target.address)) {
-      return exactOnly ? { index: p.index, title: p.title, description: p.description ?? p.body, state: pullState(p) } : observeExact(config, target, p);
+    if (exactOnly && [raw, value, p].some(v => v?.error || v?.isError || v?.success === false || v?.ok === false ||
+        [v?.statusCode, v?.httpStatus].some(code => code != null && (!Number.isInteger(code) || code < 200 || code >= 300)))) {
+      throw new Error('Сервис отклонил чтение PR');
+    }
+    if (match(p)) {
+      return exactOnly ? { index: p.index, title: p.title, description: p.description ?? p.body, state: pullState(p),
+        ...(includeHead ? { head: p.head, base: p.base } : {}) } : observeExact(config, target, p);
     }
     detailError = 'ответ не содержит подтверждённое состояние нужного PR';
   } catch (e) { detailError = e.message; }

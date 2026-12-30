@@ -20,6 +20,28 @@ test('policy evidence accepts exact words in any language, never quoted code or 
   assert.ok(directPolicyEvidence('Подготовь отчёт, без тестов', 'без тестов'));
 });
 
+test('policy evidence distinguishes a complete instruction from a separate question', () => {
+  const allow = 'Теперь запусти тесты.';
+  const question = 'Какие файлы изменились?';
+  for (const text of [allow + ' ' + question, allow + '\n' + question, question + ' ' + allow]) {
+    assert.ok(directPolicyEvidence(text, allow), text);
+    assert.equal(directPolicyEvidence(text, question.slice(0, -1)), false, text);
+  }
+  assert.ok(directPolicyEvidence('Run tests! What changed?', 'Run tests!'));
+  assert.ok(directPolicyEvidence(allow + ' ' + question, allow.slice(0, -1)));
+  for (const text of ['Пример:\n' + allow + ' ' + question, 'Поясни «пример» ' + allow + ' ' + question,
+    allow + ' Это пример. Что он значит?', allow + ' ?']) {
+    assert.equal(directPolicyEvidence(text, allow), false, text);
+  }
+  for (const text of ['Теперь запусти тесты?', 'Теперь запусти тесты? Покажи результат.',
+    'Не надо. Теперь запусти тесты?', 'Пример: ' + allow + ' ' + question, '«' + allow + '» ' + question,
+    '`' + allow + '` ' + question, '> ' + allow + ' ' + question]) {
+    assert.equal(directPolicyEvidence(text, allow.slice(0, -1)), false, text);
+  }
+  assert.equal(directPolicyEvidence('Не запускай тесты. ' + question, 'запускай тесты.'), false);
+  assert.equal(directPolicyEvidence(allow + ' ' + question, allow + ' ' + question), false);
+});
+
 async function fixture(t) {
   const temp = tmpDir();
   const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';

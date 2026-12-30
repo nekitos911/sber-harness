@@ -202,6 +202,54 @@ test('a helper switches just its own session and verifies the returned option be
   assert.deepEqual(calls.filter(row => row.method === 'session/prompt').map(row => row.model), [main, small, main]);
 });
 
+for (const active of [true, false]) test('manual model change ' + (active ? 'during a prompt' : 'between prompts') +
+  ' preserves the chat, separates queued text, and switches before the next prompt', async t => {
+  const f = await setup(t, 'acp', { gradeSettings: { modelGrades: {}, modelGradeFallbacks: {}, allowedGrades: [] } });
+  const ids = ['First-70B', 'Second-32B'];
+  const [first, second] = ids;
+  const gate = path.join(f.root, 'finish-first');
+  f.set(ids, first, { traceSession: true, frame: modelFrame(ids, first), ...(active && { promptGate: gate }) });
+  const { id } = await f.open({ model: first });
+  const route = '/api/sessions/' + id;
+  const messages = () => f.api('GET', route + '/messages');
+  const prompts = () => f.requests().filter(r => r.method === 'session/prompt');
+  const send = key => f.api('POST', route + '/messages', { text: key, clientMessageId: 'message-' + key, manualSend: true, deliveryMode: 'steer' });
+  await send('first-prompt');
+  if (active) await waitFor(() => prompts().length === 1);
+  else await f.done(id);
+  const original = await f.session(id);
+  await f.api('PATCH', route, { model: second });
+  assert.equal((await f.session(id)).model, second);
+  assert.equal(prompts().length, 1);
+  const next = await send('second-prompt');
+  if (active) {
+    assert.equal(next.receipt.state, 'queued');
+    assert.equal(prompts().length, 1);
+    const waiting = await f.session(id);
+    assert.equal(waiting.nextModelPending, true);
+    assert.equal(waiting.queue[0].inBandTurn, undefined);
+    assert.equal(waiting.queue[0].deliveryMode, undefined);
+    const rejected = await f.h.api('POST', route + '/queue/send',
+      { targetId: next.receipt.id, expectedTurn: waiting.turnCount, manualSend: true });
+    assert.equal(rejected.status, 409);
+    assert.equal((await send('second-prompt')).receipt.id, next.receipt.id);
+    fs.writeFileSync(gate, '');
+  }
+  const chat = await f.done(id, 2);
+  assert.equal(chat.externalSessionId, original.externalSessionId);
+  assert.equal(chat.cliModel, second);
+  assert.equal(chat.turnCount, 2);
+  assert.ok(!chat.nextModelPending);
+  assert.equal(chat.queued, 0);
+  assert.deepEqual(prompts().map(r => r.model), [first, second]);
+  assert.deepEqual(prompts().map(r => r.sessionId), [original.externalSessionId, original.externalSessionId]);
+  assert.equal(f.requests().filter(r => r.method === 'session/new').length, 1);
+  assert.equal(f.requests().filter(r => r.method === 'session/set_config_option' && r.model === second).length, 1);
+  assert.doesNotMatch(prompts()[0].prompt, /second-prompt/);
+  assert.equal(prompts()[1].prompt.split('second-prompt').length, 2);
+  assert.deepEqual((await messages()).filter(m => m.kind === 'user' && m.from === 'user').map(m => m.text), ['first-prompt', 'second-prompt']);
+});
+
 test('a provider model switch cannot silently change the next pinned prompt on warm ACP', async t => {
   const f = await setup(t, 'acp');
   f.set([old, bare], old, { switchTo: bare });
@@ -700,6 +748,74 @@ test('exhausted ACP grade reserves leave the receipt queued without trying the p
   const receipt = await f.api('GET', `/api/sessions/${chat.id}/delivery/message-quota-exhausted`);
   assert.equal(receipt.receipt.state, 'queued');
 });
+
+const busyFrames = JSON.parse(fs.readFileSync(new URL('./fixtures/gigacode.acp-model-busy-26.11.141.live.json', import.meta.url), 'utf8'));
+for (const [label, frame] of Object.entries(busyFrames)) for (const active of [false, true]) {
+  test('manual model choice preserves the same ACP history and receipt across ' + label + ', active=' + active, async t => {
+    const f = await setup(t, 'acp', { gradeSettings: { modelGrades: {}, modelGradeFallbacks: {}, allowedGrades: [] } });
+    const ids = ['First-70B', 'Second-32B'];
+    const [first, second] = ids;
+    const baseFrame = { traceSession: true, frame: modelFrame(ids, first) };
+    f.set(ids, first, baseFrame);
+    const { id } = await f.open({ model: first });
+    const base = '/api/sessions/' + id;
+    const requests = () => f.requests().filter(row => row.method === 'session/prompt');
+    await f.prompt(id, 'remember');
+    const original = await f.done(id);
+    const gate = path.join(f.root, 'release');
+    const refused = { code: frame.code, message: frame.message, details: frame.data?.details, status: null, retryAfter: '1' };
+    f.set(ids, first, { ...baseFrame, ...(active && { promptGate: gate }), refusals: { [first]: refused } });
+    const sent = await f.prompt(id, 'busy');
+    const receipt = async () => (await f.api('GET', base + '/delivery/message-busy')).receipt;
+    await waitFor(() => requests().length === 2);
+    if (!active) {
+      const blocked = await waitFor(async () => { const s = await f.session(id); return s.modelBlocked && !s.turnClosing && s; });
+      assert.equal(blocked.externalSessionId, original.externalSessionId);
+      assert.deepEqual(blocked.queue.map(row => row.id), [sent.receipt.id]);
+      assert.equal((await receipt()).state, 'queued');
+      assert.ok(!blocked.acpRecovery && !blocked.interrupted);
+    }
+    await f.api('PATCH', base, { model: second });
+    const changedAt = Date.now();
+    if (active) fs.writeFileSync(gate, '');
+    await waitFor(async () => (await receipt()).state === 'completed', { what: 'model switch after refused prompt' });
+    const result = await f.done(id, 2);
+    assert.equal(result.cliModel, second);
+    assert.equal(result.externalSessionId, original.externalSessionId);
+    assert.equal(result.queued, 0);
+    assert.equal((await receipt()).id, sent.receipt.id);
+    assert.deepEqual(requests().map(row => row.model), [first, first, second]);
+    assert.ok(requests().every(row => row.sessionId === original.externalSessionId));
+    assert.ok(requests()[2].at >= (active ? changedAt : requests()[1].at) + 1000);
+    assert.equal(requests()[2].prompt.split('Work with busy').length, 2);
+    const rows = await f.api('GET', base + '/messages');
+    if (!active) {
+      const error = rows.find(m => m.action === 'pick-model');
+      assert.equal(error?.retryQueueId, sent.receipt.id);
+      assert.equal(error?.retrySettled, 'completed');
+    }
+    const user = rows.filter(m => m.kind === 'user' && m.from === 'user');
+    assert.deepEqual(user.map(m => m.text), ['Work with remember', 'Work with busy']);
+  });
+}
+
+for (const [label, refusal] of [['ambiguous 503', { message: 'Service Unavailable', code: 503, status: 503 }],
+  ['overload after starting an operation', { message: 'Model is overloaded. Please retry later.', code: 503, status: 503, effect: true }],
+  ['overload after partial output', { message: 'Model is overloaded. Please retry later.', code: 503, status: 503, partial: true }]]) {
+  test('a model change does not replay a prompt after ' + label, async t => {
+    const f = await setup(t, 'acp');
+    const { id } = await f.open({ model: old });
+    f.set([old, bare], old, { refusals: { [old]: refusal } });
+    await f.prompt(id, 'no-retry');
+    await waitFor(async () => (await f.session(id)).status === 'error');
+    await f.api('PATCH', '/api/sessions/' + id, { model: bare });
+    const session = await f.session(id);
+    assert.equal(session.turnCount, 1);
+    assert.equal(session.queued, 0);
+    assert.equal((await f.api('GET', '/api/sessions/' + id + '/delivery/message-no-retry')).receipt.state, 'unknown_delivery');
+    assert.equal(f.requests().filter(row => row.method === 'session/prompt').length, 1);
+  });
+}
 
 test('switching models during Retry-After retains the refused receipt and the next request boundary', async t => {
   const f = await setup(t, 'acp');

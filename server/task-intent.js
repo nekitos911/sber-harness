@@ -70,13 +70,58 @@ export function nearWord(word, expected) {
     || (word[i] === expected[i + 1] && word[i + 1] === expected[i] && word.slice(i + 2) === expected.slice(i + 2));
 }
 
-export function exactTaskIntent(text, template, knownKey = () => false, allowExplicit = false) {
+export function leadingTaskLink(text, template) {
+  const target = taskReference(text.trim().replace(/^пожалуйста[, \t]+/iu, ''), template);
+  return target?.key && /^https?:\/\//u.test(target.ref) ? target : null;
+}
+
+function questionOrReadOnly(text) {
+  const lead = text.trim().replace(/^пожалуйста[, \t]+/iu, '');
+  return /^(?:только\s+)?(?:что|где|когда|зачем|почему|как(?!\s+(?:в|у|описано|указано)\s)|какой|какая|какое|какие|сколько|объясни|расскажи|поясни|покажи|вопрос|what|why|how|explain)(?![\p{L}])/iu.test(lead)
+    || /(?:^|[\s,;])(?:без\s+(?:правок|изменений)|не\s+(?:меняй|трогай)\s+(?:код|файлы)|ничего\s+не\s+(?:меняй|делай)|только\s+чтение)(?=$|[.,!;:\r\n])/iu.test(lead)
+    || /(?:^|[\s,;.!—])не[ \t]+(?:выполняй|выполнить|реализуй|делай|запускай|бери)(?![\p{L}])/iu.test(lead)
+    || /\?(?=\s|$)/u.test(lead);
+}
+
+// Match the entire short request. An extra instruction (fixes, test code, a file
+// destination, etc.) must keep the normal work route even when it starts with "check".
+function checkTaskLink(request, link, template) {
+  const clean = request.trim().replace(/^(?:пожалуйста|please)[,\s]+/iu, '');
+  const check = /^(?:проверь(?:те)?|протестируй(?:те)?|check|verify|test|review)(?:\s+(?:the\s+)?(?:функционал(?:ьность)?|реализацию|работу|functionality|implementation|feature))?(?=$|[\s:,.!])/iu;
+  const checklist = /^(?:составь|подготовь|сделай|напиши|создай|create|make|prepare|write|draft)\s+(?:a\s+)?(?:чек[- ]?лист|тест[- ]кейсы|тест[- ]план|checklist|test cases|test plan)(?=$|[\s:,.!])/iu;
+  const action = check.exec(clean) ?? checklist.exec(clean);
+  if (!action) return null;
+  const rest = clean.slice(action[0].length).trimStart().replace(/^(?:в чате|in (?:the )?chat)\s+/iu, '');
+  const subject = /^(?:по\s+задаче|для\s+задачи|задач[уи]|(?:(?:the|this)\s+)?(?:task|issue|ticket))(?=[:\s])/iu;
+  const address = rest.replace(/^(?:for|of|on)\s+/iu, '').replace(subject, '').replace(/^\s*:/u, '');
+  const target = link ?? leadingTaskLink(address, template);
+  if (!target || target.ref.endsWith('?')) return null;
+  const tail = (link ? rest : target.tail).replace(/^[\s,.!—-]+/u, '');
+  const inChat = /^(?:(?:(?:результат|ответ) )?в чате|in (?:the )?chat|без (?:правок|изменений)|не меняй (?:код|файлы)|read[- ]only)[\s.!]*$/iu;
+  return !tail || inChat.test(tail) ? target : null;
+}
+
+function taskLinkRequest(text, template, enabled) {
+  const link = leadingTaskLink(text, template);
+  const request = link ? link.tail.replace(/^[\s.!…,;:—-]+/u, '') : text;
+  const check = checkTaskLink(request, link, template);
+  return { check, readOnly: !!check || !!link?.ref.endsWith('?') || (!enabled && !request) || questionOrReadOnly(request) };
+}
+
+export function taskLinkReadOnly(text, template, enabled) {
+  return hasTaskLink(text, template) && taskLinkRequest(text, template, enabled).readOnly;
+}
+
+export function exactTaskIntent(text, template, knownKey = () => false, allowExplicit = false, trackerEnabled = false) {
   const clean = text.trim().replace(/^пожалуйста[, \t]+/iu, '');
   const command = /^(?:(?:сд(?:ел|ле)ай|реализуй|выполни|прошу[ \t]+(?:реализовать|выполнить|сделать))\s+задачу|(?:исправь|поправь|почини)\s+(?:баг|ошибку)|возьми\s+в\s+работу(?:\s+задачу)?|(?<postposed>возьми\s+задачу))(?::[ \t]*|[ \t]+)(?:по[ \t]+ссылке[ \t]+)?/iu.exec(clean);
   const slash = allowExplicit && /^\/full-task(?:-harness)?[ \t]+/u.exec(clean);
-  if (!command && !allowExplicit) return null;
-  const target = taskReference(clean.slice(command?.[0].length ?? slash?.[0].length ?? 0), template);
+  const implementation = !command && trackerEnabled && /^(?:реализуй|сделай|выполни|implement)\s+(?:(?:код\s+для\s+задачи|по\s+(?:задаче|ссылке))\s+)?/iu.exec(clean);
+  if (!command && !implementation && !allowExplicit) return null;
+  const target = implementation ? leadingTaskLink(clean.slice(implementation[0].length), template)
+    : taskReference(clean.slice(command?.[0].length ?? slash?.[0].length ?? 0), template);
   if (!target) return null;
+  if (!command && !implementation && !slash && taskLinkRequest(clean, template, trackerEnabled).check) return null;
   const { ref, key } = target;
   const explicitTrackerKey = allowExplicit && !command && !/^T-\d+$/u.test(ref);
   if (!knownKey(ref) && !(key && (knownKey(key) || /^https?:\/\//u.test(ref) || explicitTrackerKey))) return null;
@@ -87,19 +132,27 @@ export function exactTaskIntent(text, template, knownKey = () => false, allowExp
     if (!suffix) return null;
     tail = tail.slice(suffix[0].length);
   }
-  const completion = tail.replace(/^[ \t]*[.!…,;:—-]*[ \t]*/u, '');
-  const header = completion.split(/\r?\n/u, 1)[0];
-  const notes = completion.trim();
+  const notes = tail.replace(/^[ \t]*[.!…,;:—-]*[ \t]*/u, '').trim();
   // Only another operand is a conflicting address. Later references can describe dependencies.
   const second = taskReference(notes.replace(/^(?:и|или|либо)[ \t]+/iu, ''), template);
   if (second && (second.key || knownKey(second.ref))) {
     throw Object.assign(new Error('Укажите одну задачу: в поручении несколько адресатов'), { status: 409 });
   }
-  if (/[?]/u.test(header) || ref.endsWith('?') ||
+  if (questionOrReadOnly(notes.replace(/^[—-]\s+/u, '')) || ref.endsWith('?') ||
       /^(?:или|либо|если|например)(?![\p{L}])/iu.test(notes) ||
-      /(?:^|[\r\n.!;]\s*)это[ \t]+(?:пример|цитата)(?![\p{L}])/iu.test(notes) ||
-      /(?:^|[\s,;.!—])не[ \t]+(?:выполняй|выполнить|реализуй|делай|запускай|бери)(?![\p{L}])/iu.test(notes)) return null;
+      /(?:^|[\r\n.!;]\s*)это[ \t]+(?:пример|цитата)(?![\p{L}])/iu.test(notes)) return null;
   return { ref, key, notes };
+}
+
+// Unlike an assignment, a reference after "по задаче" can supply context for any requested result.
+export function taskContextKey(text, template) {
+  if (!template || text.match(/https?:\/\//gi)?.length !== 1) return null;
+  const { check, readOnly } = taskLinkRequest(text, template, true);
+  if (check) return configuredTaskKey(check.ref, template);
+  if (readOnly) return null;
+  const mention = /^[^\r\n\x60«">:]{1,240}?\s+(?:по\s+задаче|для\s+задачи)\s+(.+)/iu.exec(text);
+  const target = leadingTaskLink(mention?.[1] ?? text, template) ?? exactTaskIntent(text, template, undefined, false, true);
+  return target ? configuredTaskKey(target.ref, template) : null;
 }
 
 export function configuredTaskKey(ref, template) {
@@ -140,7 +193,7 @@ function trackerTaskKey(ref, template) {
 }
 
 export function hasTaskLink(text, template) {
-  return [...text.matchAll(/https?:\/\/[^\s<>()]+/g)].some(([url]) => trackerTaskKey(url.replace(/[.!…,;:]+$/u, ''), template));
+  return [...text.matchAll(/https?:\/\/[^\s<>()]+/g)].some(([url]) => trackerTaskKey(url.replace(/[.!…,;:?]+$/u, ''), template));
 }
 
 export const nativeTemplate = (template) =>

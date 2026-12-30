@@ -3,15 +3,15 @@ import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkLaunchAutonomy, originalRequestBlock, titleFrom } from './sessions.js';
 import { investigationRequest, investigationTaskContext, prepareTextWorkflow, turnBriefIntent, workControlIntent } from './workflow-intent.js';
-import { configuredTaskKey, exactTaskIntent, nativeTemplate } from './task-intent.js';
+import { configuredTaskKey, exactTaskIntent, leadingTaskLink, nativeTemplate, taskContextKey, taskLinkReadOnly } from './task-intent.js';
 import { fullTaskCommand, isWorkProject } from './work-routing.js';
 import { render } from './orchestration.js';
 import { DEFAULT_TASK_PROMPT, effectiveTaskPromptTemplate } from './orchestration-templates.js';
 import { launchers } from './launchers.js';
-import { codeHints, hintsLine } from './hints.js';
+import { codeHints, hintsLine, localCopyOf } from './hints.js';
 import { targetRequest, resolveTargetPlan } from './releases.js';
 import { jobStep } from './jobs.js';
-import { importIssue, readIssueSnapshot } from './integrations/tasks.js';
+import { importIssue, readIssueSnapshot, urlsIn } from './integrations/tasks.js';
 import { fillTemplate } from './integrations/pr.js';
 import { check, fail, pick, notGarbled } from './route-validation.js';
 import { registerReleaseRoutes } from './release-routes.js';
@@ -72,11 +72,17 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     const agent = body.agent || config.defaultAgent;
     const agentCfg = config.agents[agent] || fail(400, `неизвестный агент «${agent}»`);
     const original = [body.input, body.notes].filter((value) => value?.trim()).join('\n\n');
-    const prepared = initial ? null : prepareTextWorkflow({ config, opts: body, text: input, cwd: root.path,
-      root: atRoot ? root : null, workspaces: db.workspaces });
     const extraNotes = body.notes?.trim() || '';
     const address = extraNotes ? input + '\n\n' + extraNotes : input;
-    const taskRequest = initial?.target || (prepared?.workflow.intent !== 'draft-sdd' && exactTaskIntent(address, config.integrations.tasks?.urlTemplate, existingTask, true));
+    const tracker = config.integrations.tasks;
+    const readOnly = !initial && taskLinkReadOnly(address, tracker?.urlTemplate, tracker?.enabled);
+    const flow = initial ? null : prepareTextWorkflow({ config, opts: body, text: input, cwd: root.path,
+      root: atRoot ? root : null, workspaces: db.workspaces });
+    const prepared = flow?.workflow.intent === 'draft-sdd' || !readOnly ? flow : null;
+    // A link pasted into a composer supplies context. A direct API handoff still assigns the card.
+    const contextLink = manualSend && !explicit?.length && leadingTaskLink(address, tracker?.urlTemplate);
+    const taskRequest = initial?.target || (!contextLink && prepared?.workflow.intent !== 'draft-sdd' &&
+      exactTaskIntent(address, tracker?.urlTemplate, existingTask, true, tracker?.enabled));
     const ref = taskRequest?.ref;
     const preserveOriginal = !ref && (workControlIntent(input) === 'status' || turnBriefIntent(input) === 'remaining');
     const known = ref && (existingTask(ref) || existingTask(taskRequest.key));
@@ -93,22 +99,24 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     const releaseScope = workScope(body);
     const scope = atRoot ? releaseScope : {};
     const scopedTask = releaseScopeTask(relText, releaseScope);
-    const preliminary = prepared?.workflow.intent === 'draft-sdd' ? null : confirmed ?? await planReleases(
+    const preliminary = prepared?.workflow.intent === 'draft-sdd' || readOnly && !explicit?.length ? null : confirmed ?? await planReleases(
       fullTaskCommand(input) ? notes : relText, ref ? notes : body.notes?.trim() || '', known ?? scopedTask, explicit,
       known?.workspaceId ?? (atRoot ? scopedTask?.workspaceId ?? (scope.workspaceIds?.length === 1 ? scope.workspaceIds[0] : null) : root.id),
       { directive: !!ref || !!body.notes?.trim() });
     const releaseRequested = preliminary?.targets || preliminary?.releaseWarning;
     const freePrompt = (relNotes) => render((readLink ? null : nativeTemplate(agentCfg.freePromptTemplate ?? launchers[agentCfg.launcher]?.defaults.freePromptTemplate)) ?? '{text}{notes}', { text: input, notes: relNotes ? ` ${relNotes}` : '' });
+    const loadTaskPrompt = readLink && (manualSend || readOnly) && !body.dryRun && !releaseRequested && prepared?.workflow.intent !== 'draft-sdd'
+      ? () => taskLinkPrompt(address, original) : undefined;
     if (!ref && prepared && !releaseRequested) {
       if (body.dryRun) {
         return { prompt: original, agent, taskKey: null, location };
       }
       if (atRoot && prepared.workflow.intent !== 'draft-sdd' && prepared.workflow.harness) {
-        return { ...(await routing.open(root, original, { ...prepared, requestId: body.requestId, model: body.model, autonomy: body.autonomy, userRequest: true }, workScope(body), null, { manualSend })), task: null };
+        return { ...(await routing.open(root, original, { ...prepared, loadTaskPrompt, requestId: body.requestId, model: body.model, autonomy: body.autonomy, userRequest: true }, workScope(body), null, { manualSend })), task: null };
       }
       const withIssue = await attachDraftIssue(prepared, original);
       const session = await sessions.create({ ...withIssue, directSubmission, kind: 'chat', cwd: root.path, userModelOverride: body.model, autonomy: body.autonomy,
-        ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, model: body.model, manualSend,
+        ...(atRoot ? {} : { workspaceId: root.id }), prompt: original, taskInput: await loadTaskPrompt?.(), model: body.model, manualSend,
         ...(!atRoot && prepared.workflow.intent !== 'draft-sdd' ? { promptUserText: original } : {}),
         includeDirs: prepared.workflow.storage ? [prepared.workflow.storage] : [] });
       return { session, task: null };
@@ -166,8 +174,11 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         const standardCard = binding && effectiveTaskPromptTemplate(config, agent) === DEFAULT_TASK_PROMPT;
         const boundStart = binding && { ...binding, existingClarification: !!notes || binding.hasAttachments };
         if (standardCard && !binding.hasAttachments && !binding.sourceHasAttachments) {
-          boundStart.send = (session, executionText, recordOnly) => binding.send(session,
-            executionText ? executionText + originalRequestBlock(original) : executionText, recordOnly);
+          boundStart.send = (session, card, recordOnly) => {
+            const suffix = '\n\nСсылка: ' + ref;
+            if (/^https?:/.test(ref) && card?.endsWith(suffix)) card = card.slice(0, -suffix.length);
+            return binding.send(session, card ? card + originalRequestBlock(original) : card, recordOnly);
+          };
         }
         const s = await orch.start(task.id, { ...launch, agent, notes: standardCard ? '' : notes, workspaceId: atRoot ? undefined : root.id,
           location: atRoot && !task.workspaceId ? 'root' : undefined,
@@ -175,24 +186,24 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
         if (!s.jumped) await trackerOnStart(tasks.get(task.id));
         return { session: s, task: tasks.get(task.id), ...(trackerError ? { trackerError } : {}) };
       };
-      if (!initial && notes) {
+      if (!initial && (notes || /^https?:/.test(ref) && (!owner || owner.archived))) {
         const result = await routing.open(root, original, { ...launch, requestId: body.requestId, userRequest: true,
           receiptId: body.requestId ?? randomUUID(), startTask: binding => start(binding) }, {}, null, { manualSend });
-        return { ...result, task: tasks.get(task.id), ...(result.delivery?.receipt && { receipt: result.delivery.receipt }) };
+        return { ...result, task: tasks.get(task.id), ...(trackerError && { trackerError }), ...(result.delivery?.receipt && { receipt: result.delivery.receipt }) };
       }
       return start(initial);
     }
-    const prompt = preserveOriginal ? original : freePrompt(body.notes?.trim() || '');
+    const prompt = preserveOriginal || loadTaskPrompt || readOnly ? original : freePrompt(body.notes?.trim() || '');
     // the API paths it names, looked up in every repository: the agent (and the person) see where to start
     const repoHints = atRoot ? await codeHints(`${input}\n${body.notes || ''}`, db.workspaces.filter((w) => w.isGit && !w.kind)).catch(() => []) : [];
     if (atRoot && !fullTaskCommand(input)) {
       return { ...(await routing.open(root, original,
-        { ...launch, agent, title: titleFrom(input) || 'Задача', repoHints, prompt, ignoreImplicitTask: readLink, requestId: body.requestId, userRequest: true }, scope, null, { manualSend })),
+        { ...launch, agent, title: loadTaskPrompt ? undefined : titleFrom(input) || 'Задача', repoHints, prompt, loadTaskPrompt, ignoreImplicitTask: readLink, requestId: body.requestId, userRequest: true }, scope, null, { manualSend })),
         task: null, ...(trackerError ? { trackerError } : {}) };
     }
     const s = await sessions.create({
       kind: 'chat', directSubmission, agent, cwd: root.path, promptUserText: original, ...(atRoot ? {} : { workspaceId: root.id }),
-      title: titleFrom(input) || 'Задача', atRoot, prompt, repoHints, autonomy: body.autonomy, manualSend,
+      title: loadTaskPrompt ? undefined : titleFrom(input) || 'Задача', atRoot, prompt, taskInput: await loadTaskPrompt?.(), repoHints, autonomy: body.autonomy, manualSend,
       ...(body.approvalMode ? { approvalMode: body.approvalMode } : {}), ...(body.model ? { model: body.model, userModelOverride: body.model } : {}),
     });
     if (repoHints.length) sessions.note(s.id, hintsLine(repoHints));
@@ -307,7 +318,45 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     if (body.source !== undefined) check(body.source, { anchor: 'string', head: 'string', commits: 'array?', branch: 'string?' });
     return orch.port(params.id, body.target, { agent: body.agent, workspaceId: body.workspaceId, source: body.source });
   });
-  const draftLookups = new Map();
+  const issueLookups = new Map();
+  function issueSnapshot(key) {
+    if (!issueLookups.has(key)) {
+      const lookup = readIssueSnapshot({ config, mcp, ref: key }).catch(() => ({
+        key, status: 'unavailable', reason: 'OneWork не подтвердил данные задачи. Не заменяйте их предположениями.',
+      })).finally(() => issueLookups.delete(key));
+      issueLookups.set(key, lookup);
+    }
+    return issueLookups.get(key);
+  }
+  async function taskLinkPrompt(text, original = text) {
+    const tracker = config.integrations.tasks;
+    const key = tracker?.enabled && taskContextKey(text, tracker.urlTemplate);
+    if (!key) return;
+    const issue = await issueSnapshot(key);
+    if (issue.status !== 'read') return;
+    const repos = db.workspaces.filter(w => w.isGit && !w.kind);
+    const shown = new Set(urlsIn(issue.description + '\n' + original));
+    const links = issue.externalLinks.map(({ name, url }) => {
+      const source = issue.documentSources.find(s => s.path === url);
+      const local = localCopyOf(url, repos);
+      const label = source ? 'обязательный источник ' + (source.kind === 'sa' ? 'СА' : 'SDD') : '';
+      const copy = local && 'возможная локальная копия ' + local + ', сверь ревизию';
+      const detail = [shown.has(url) ? '' : url, label, copy].filter(Boolean).join(' — ');
+      return detail && name + ': ' + detail;
+    });
+    const guidance = taskLinkReadOnly(text, tracker.urlTemplate, true)
+      ? '[harness] Данные карточки для проверки. Ответ дай в чате без изменения файлов.'
+      : '[harness] Данные карточки для справки. Следуй поручению пользователя. Если результат не указан, учти индивидуальную зону работы. Если цель всё ещё неясна, уточни её до изменений.';
+    const related = issue.related?.filter(item => item.kind).map(item =>
+      [item.key, item.title, item.description, item.status === 'unavailable' && 'Источник недоступен.'].filter(Boolean).join(' — '));
+    const executionText = [guidance,
+      key + ': ' + issue.title, issue.description, ...links, ...(related ?? [])].filter(Boolean).join('\n') + originalRequestBlock(original);
+    const ref = fillTemplate(tracker.urlTemplate, { key });
+    const direct = !!exactTaskIntent(text, tracker.urlTemplate, existingTask, false, true);
+    const link = leadingTaskLink(text, tracker.urlTemplate);
+    const sourceLink = link && !link.tail.trim() && issue.documentSources?.some(entry => entry.required !== false);
+    return { executionText, snapshot: { ...issue, ref }, prepare: direct || sourceLink };
+  }
   async function attachDraftIssue(prepared, text) {
     if (prepared.workflow.intent !== 'draft-sdd') return prepared;
     const template = config.integrations?.tasks?.urlTemplate;
@@ -320,13 +369,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
     if (!keys.size) return prepared;
     if (keys.size > 1) fail(409, 'Для SDD укажите одну задачу OneWork');
     const [[key, ref]] = keys;
-    if (!draftLookups.has(key)) {
-      const lookup = readIssueSnapshot({ config, mcp, ref: key }).catch(() => ({
-        key, status: 'unavailable', reason: 'OneWork не подтвердил данные задачи. Не заменяйте их предположениями.',
-      })).finally(() => draftLookups.delete(key));
-      draftLookups.set(key, lookup);
-    }
-    return { ...prepared, workflow: { ...prepared.workflow, taskSnapshot: { ...await draftLookups.get(key), ref } } };
+    return { ...prepared, workflow: { ...prepared.workflow, taskSnapshot: { ...await issueSnapshot(key), ref } } };
   }
   const releaseAnswers = new Map();
   function answerRelease(session, { questionId, expectedTurn, answer, skip }) {
@@ -386,7 +429,7 @@ export function registerHandoffRoutes({ route, config, store, tasks, sessions, r
   }
 
   return {
-    existingTask, taskEntryWorkspace, workScope, openTaskInput, attachDraftIssue, answerRelease,
+    existingTask, taskEntryWorkspace, workScope, openTaskInput, taskLinkPrompt, attachDraftIssue, answerRelease,
     planReleases, releaseScopeTask, openReleaseInput, answerReleaseProposal, proposeReleaseTargets, inspectTargets,
   };
 }

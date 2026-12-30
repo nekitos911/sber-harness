@@ -184,7 +184,7 @@ test('source rejects incomplete, extra and over-limit historical content', async
   f.git('rm', '-q', base + '/unrelated.txt', base + '/design.md');
   f.git('commit', '-qm', 'missing design');
   await assert.rejects(f.read(f.git('rev-parse', 'HEAD')), /полный стандартный/);
-  await f.writeChange('design.md', 'a'.repeat(65 * 1024));
+  await f.writeChange('design.md', 'a'.repeat(256 * 1024 + 1));
   f.git('add', '.');
   f.git('commit', '-qm', 'oversized design');
   await assert.rejects(f.read(f.git('rev-parse', 'HEAD')), /лимит/);

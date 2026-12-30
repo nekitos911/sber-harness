@@ -78,7 +78,12 @@ export function createTaskDelivery({ config, mcp, store, tasks, sessions, checkF
     if (!store.db.publicationChecks) return false;
     const scope = publicationScope(store.db, row.cwd);
     const latest = scope && store.db.publicationChecks[scope.key]?.required;
-    return latest && latest.assignment === scope.assignment && latest.at >= (row.check.at ?? 0) &&
+    // The verifier can spend time reading Git objects after its evidence was
+    // collected. Finishing that read cannot supersede a newer failed check.
+    const observed = row.check.method === 'observations' && row.verifier?.head === row.head &&
+      row.verifier?.policy === row.check.policy && row.verifier?.state === 'passed';
+    const since = observed ? row.verifier.at : row.check.at;
+    return latest && latest.assignment === scope.assignment && latest.at >= (since ?? 0) &&
       (latest.state !== 'passed' || !latest.ok || latest.timedOut || latest.head !== row.head ||
        latest.fingerprint !== row.check.fingerprint ||
        (row.check.commandDigest && latest.commandDigest !== row.check.commandDigest));

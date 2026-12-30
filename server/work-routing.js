@@ -11,7 +11,7 @@ import { attachmentBlock, expandClipboard, outsideClipboard } from './clipboard-
 import { redactHistory } from './acp-recovery.js';
 import { continuationAddress, continuationTail, hasResumeTopics, negatedRequest, rankResume, remainingWorkRequest, resumeTerms } from './work-resume.js';
 import { investigationRequest, investigationTaskContext, executionChoice, simpleWorkQuestion, turnBriefIntent, workControlIntent } from './workflow-intent.js';
-import { batchTaskTargets, configuredTaskKey } from './task-intent.js';
+import { batchTaskTargets, configuredTaskKey, taskLinkReadOnly } from './task-intent.js';
 import { batchAssignment } from './project-batch.js';
 import { insidePath, samePath } from './workspace-paths.js';
 import { smartEnabled } from './smart-features.js';
@@ -529,6 +529,11 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
         routing: { ...view(duplicate), strategy: request.kind }, ...(sent && { delivery: sent }), duplicate: true };
     }
 
+    if (options.loadTaskPrompt) {
+      const taskInput = await options.loadTaskPrompt();
+      if (cancelled()) return cancelledResult();
+      options = { ...options, taskInput };
+    }
     if (options.startTask) {
       const run = { id: randomUUID(), rootId: root.id, owner: null, strategy: 'reuse', reason: 'Найден маршрут задачи', state: 'ready', revision: 1, workspaceIds: [], requests: [] };
       let deliveryResult;
@@ -584,7 +589,8 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     const query = routeText(input, delivery.displayText);
     const addressInput = referenceText(input, delivery.displayText);
     const readQuestion = simpleWorkQuestion(query);
-    const investigating = investigationRequest(query);
+    const investigating = investigationRequest(query) || (!options.workflow && taskLinkReadOnly(addressInput,
+      config.integrations?.tasks?.urlTemplate, config.integrations?.tasks?.enabled === true));
     const repairing = admission?.run.selection?.action === 'rework' || remainingWorkRequest(addressInput);
     const statusQuery = workControlIntent(query) === 'status';
     const verbatim = delivery.cut || query.startsWith('/') || statusQuery;
@@ -598,7 +604,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     if (investigating && !ref.taskIds.length && !ref.sessionId && !ref.runId && !/[\r\n]/u.test(addressInput)) {
       const links = addressInput.match(/(?:^|\s)https?:\/\/\S+/giu) ?? [];
       const key = links.length === 1 && configuredTaskKey(links[0].trim().replace(/[.,;:!?]+$/, ''), config.integrations?.tasks?.urlTemplate);
-      if (key) ref.taskIds = [key];
+      if (key && findTask(key)) ref.taskIds = [key];
     }
     const targets = keepOwner ? null : scope.taskIds ? scope.taskIds.map(id => {
       const task = db.tasks.find(item => item.id === id);
@@ -609,7 +615,8 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       ref.taskIds = [];
       if (!ref.workspaceIds.length) ref.workspaceIds = [...new Set(targets.map(target => target.workspaceId).filter(Boolean))];
     }
-    if (!scope.taskId && options.ignoreImplicitTask && !investigating && !repairing) ref.taskIds = [];
+    if (!scope.taskId && options.ignoreImplicitTask && !repairing &&
+        (!investigating || ref.taskIds.length === 1 && !findTask(ref.taskIds[0]))) ref.taskIds = [];
     if (!investigating && repairing && !ref.runId && !ref.sessionId && !ref.taskIds.length && current?.taskId) {
       ref.taskIds = [current.taskId.toUpperCase()];
       ref.sessionId = current.id;
@@ -822,7 +829,8 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       const formatted = !verbatim && !investigating && strategy !== 'direct' ? options.prompt : undefined;
       sent = sessions.deliver(session.id, { ...delivery, routeKey: admission?.request.key, from: 'user',
         requestText: delivery.requestText ?? (options.userRequest ? delivery.displayText ?? messageText : undefined),
-        text: adaptive || delivery.displayText ? messageText : formatted ?? messageText,
+        text: options.taskInput || adaptive || delivery.displayText ? messageText : formatted ?? messageText,
+        taskInput: verbatim ? undefined : options.taskInput,
         executionText: verbatim ? undefined : taskContext ? `${messageText}\n\n${taskContext}`
           : (adaptive || delivery.displayText) && formatted !== messageText ? formatted : undefined });
     }

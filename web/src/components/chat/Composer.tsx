@@ -14,7 +14,7 @@ import { ModelPicker } from '../pickers/ModelPicker'
 import { ContextRing } from './ContextRing'
 import { FULL_ACCESS, modeShort, useSettings } from '../../lib/agents'
 import { attachmentName, detachedRefs, displayRefs, isImagePath, numberImagesFirst, splitAttachments, withAttachments } from '../../lib/attachments'
-import { deliver, OutboxStorageError } from '../../lib/outbox'
+import { deliver, OutboxStorageError, type Outgoing } from '../../lib/outbox'
 import { followupAction, followupKey, visibleFollowup } from '../../lib/followup'
 import { useTextareaHeight } from '../../lib/useTextareaHeight'
 import { loadDraft, saveDraft } from '../../lib/draft'
@@ -40,7 +40,7 @@ type QueueDraft = DraftContents & {
 type QueueDrafts = { active: DraftContents | null; alternate: QueueDraft | null }
 
 /** `force`: the person took over a chat GigaCode writes in a terminal — its messages go even so. */
-export const Composer = memo(function Composer({ session, active, force = false, reply, onReply }: { reply?: MessageReply | null; onReply?: (value: MessageReply | null) => void; session: Session; active: boolean; force?: boolean }) {
+export const Composer = memo(function Composer({ session, active, force = false, reply, onReply, pendingQueue }: { reply?: MessageReply | null; onReply?: (value: MessageReply | null) => void; session: Session; active: boolean; force?: boolean; pendingQueue?: Outgoing[] }) {
   const agent = useStore((s) => s.agents.find((a) => a.id === session.agent))
   const settings = useSettings()
   const agentSettings = settings?.agents[session.agent]
@@ -88,10 +88,10 @@ export const Composer = memo(function Composer({ session, active, force = false,
   const showStop = activeTeam || running && !hasDraft
   const compacting = isContextCompacting(session)
   const slash = text.trimStart().startsWith('/')
-  const sendLabel = !running ? 'Отправить' :
+  const sendLabel = !running ? 'Отправить' : session.nextModelPending ? 'Отправить следующей модели' :
     compacting || slash || queueFollowups ? 'Поставить в очередь' : 'Передать уточнение при первой возможности'
   const keyboardTip = compacting ? 'Enter · в очередь до конца сжатия' : `Enter · ${sendLabel.toLowerCase()}` +
-    (running && !slash ? ` · Ctrl+Enter · ${queueFollowups ? 'уточнить сразу' : 'после ответа'}` : '')
+    (running && !slash && !session.nextModelPending ? ` · Ctrl+Enter · ${queueFollowups ? 'уточнить сразу' : 'после ответа'}` : '')
   const stopPending = !!useActionJob(`stop:${session.id}`) || session.stopping
 
   useTextareaHeight(ref, text, 320, active)
@@ -142,7 +142,8 @@ export const Composer = memo(function Composer({ session, active, force = false,
     if (!body) return
     submitted.current = true
     const current = getState().sessions.find((s) => s.id === session.id)
-    const queue = slashCommand || !!current && (isContextCompacting(current) || current.status === 'running' && queueFollowups !== alternate)
+    const queue = slashCommand || !!current && (isContextCompacting(current) || current.status === 'running' &&
+      (current.nextModelPending || queueFollowups !== alternate))
     try {
       void deliver(session.id, body, queue ? 'queue' : 'steer', force, false,
         session.plan ? clarification ? 'clarification' : 'conversation' : undefined, reply)
@@ -351,7 +352,7 @@ export const Composer = memo(function Composer({ session, active, force = false,
 
   return (
     <>
-    <QueueList session={session} restore={restoreQueued} />
+    <QueueList session={session} restore={restoreQueued} pending={pendingQueue} />
     {queueDraft && !returningQueueDraft && !session.queue?.some(item => item.id === queueDraft.pendingId) &&
       <button type="button" className="link-btn" disabled={ime || !!uploads || sendingPasteFiles}
         onClick={() => {

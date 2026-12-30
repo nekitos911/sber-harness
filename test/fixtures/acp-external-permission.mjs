@@ -435,6 +435,19 @@ createInterface({ input: process.stdin }).on('line', async line => {
         text: fs.readFileSync(new URL('./gigacode.workspace-extra.txt', import.meta.url), 'utf8').trim() } }] });
     if (!text.includes('#end-turn')) return send({ id, result: { stopReason: 'end_turn' } });
   }
+  if (attempt <= Number(process.env.MOCK_BRIDGE_ARGUMENTS)) {
+    const events = JSON.parse(fs.readFileSync(new URL('./gigacode.bridge-arguments-26.11.141.live.json', import.meta.url), 'utf8'));
+    const calls = ['read_file', 'tool_call', 'tool_search', 'tool_search', 'tool_call', 'tool_call'];
+    for (const [i, name] of calls.entries()) {
+      const toolCallId = 'args-' + i;
+      update({ sessionUpdate: 'tool_call', toolCallId, status: 'pending', title: name === 'tool_call' ? 'ToolCall' : name,
+        rawInput: {}, _meta: { toolName: name, provenance: 'builtin', phase: 'preparing' } });
+      const blocked = name === 'tool_call' && events.shift();
+      update({ sessionUpdate: 'tool_call_update', toolCallId, status: blocked ? 'failed' : 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: blocked ? blocked.output : 'ok' } }] });
+    }
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (attempt <= Number(process.env.MOCK_PERMISSION_NO_NAME) || (attempt === 1 && text.includes('#correct-tool'))) {
     update({ sessionUpdate: 'tool_call', toolCallId: 'unnamed', title: 'ToolCall', status: 'pending', rawInput: {},
       _meta: { toolName: 'tool_call', provenance: 'builtin', phase: 'preparing' } });

@@ -1,3 +1,5 @@
+.cq-toggle .cq-clock { flex: none; width: 14px; height: 14px; color: var(--ink-3); }
+.cq-actions .icon-btn { flex: none; }
 .cq-sortable { position: relative; border-radius: var(--r-2); }
 .cq-sortable .cq-grip {
   flex: 0 0 24px;

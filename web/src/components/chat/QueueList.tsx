@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { ChevronDown, ChevronUp, Clipboard, CornerDownRight, FileText, GripVertical, Image, Pencil, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronUp, Clipboard, Clock3, CornerDownRight, FileText, GripVertical, Image, Pencil, X } from 'lucide-react'
 import { closestCorners, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -12,16 +12,13 @@ import { PastedTextChip } from './PastedTextChip'
 import type { Session, MessageReply } from '../../types'
 import { isContextCompacting } from './contextCompaction'
 import { isImagePath, splitAttachments } from '../../lib/attachments'
-import { clarificationCancellation, deliveryCancelled, deliveryWaitLabel, readDelivery } from '../../lib/outbox'
-import { queueLocation } from '../../lib/chatQueue'
+import { cancelOutgoing, clarificationCancellation, deliveryCancelled, deliveryWaitLabel, readDelivery, skipUnsent, type Outgoing } from '../../lib/outbox'
+import { canSendQueueRow, queueLocation, type QueueRowItem } from '../../lib/chatQueue'
 import { withoutCancelledItem } from './QueueCancellation'
 import { useCountdown, useElapsed } from '../../lib/live'
 import { admissionLabel } from '../../lib/admission'
 
-type Queued = NonNullable<Session['queue']>[number] & {
-  steer?: { checkpoint?: unknown }
-  intent?: string; options?: unknown; modelRetryBatch?: unknown; verificationRetry?: string
-}
+type Queued = QueueRowItem & { sending?: Outgoing }
 type Move = (id: string, targetId: string) => void
 type Restore = (id: string, body: string, reply: MessageReply | undefined, cancel: () => Promise<boolean>) => Promise<void>
 
@@ -92,7 +89,7 @@ function queueGroups(session: Session, queue: Queued[]) {
   const groups: { start: number; items: Queued[] }[] = []
   let previous: string | null = null
   queue.forEach((q, index) => {
-    const fixed = locked || q.from !== 'user' || q.answerTo || q.questionWake || q.cut || q.interruptTurn != null ||
+    const fixed = locked || q.sending || q.taskQuestion || q.from !== 'user' || q.answerTo || q.questionWake || q.cut || q.interruptTurn != null ||
       q.steer?.checkpoint || q.recoveryReadOnly || q.recorded || q.planUserInput || q.options ||
       q.intent || q.agentMessage || q.modelRetryBatch || q.verificationRetry || q.text.trimStart().startsWith('/')
     const group = fixed ? null : [q.deliveryMode ?? 'queue', q.inBandTurn, before.has(q.id)].join('/')
@@ -167,16 +164,20 @@ function agentLine(text: string, from: string) {
  * What waits for the agent, above the input: each queued message with «×» to take it back. When nothing runs (the
  * last turn failed before its process started) the queue would wait for the next message — «Отправить сейчас» sends it.
  */
-export function QueueList({ session, restore }: { session: Session; restore: Restore }) {
-  if (!session.queue?.length) return null
-  return <QueueContents key={session.id} session={session} restore={restore} />
+export function QueueList({ session, restore, pending = [] }: { session: Session; restore: Restore; pending?: Outgoing[] }) {
+  if (!session.queue?.length && !pending.length) return null
+  return <QueueContents key={session.id} session={session} restore={restore} pending={pending} />
 }
 
-function QueueContents({ session, restore }: { session: Session; restore: Restore }) {
+function QueueContents({ session, restore, pending }: { session: Session; restore: Restore; pending: Outgoing[] }) {
   const sendOne = useFeature('queue-send-one')
   const reason = useStore(st => st.executionBudget?.waitReasons?.[session.id])
   const all = session.queue ?? []
-  const queue = all.filter(item => queueLocation(session, item, reason === 'paused') === 'queue')
+  const queue: Queued[] = all.filter(item => queueLocation(session, item, reason === 'paused') === 'queue')
+  for (const o of pending) {
+    if (all.some(item => item.clientMessageId === o.id)) continue
+    queue.push({ id: o.id, clientMessageId: o.id, text: o.text, at: o.createdAt ?? Date.now(), from: 'user', sending: o })
+  }
   // folds like a step list: a long queue (agents' reports piling up) starts folded, the header still counts them
   const [open, setOpen] = useState<boolean | null>(null)
   const [attachments, setAttachments] = useState<string | null>(null)
@@ -244,6 +245,8 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
       setFeedback(e instanceof ApiError && e.responseLost ? 'Ответ потерян. Проверьте очередь перед повтором.' : errorText(e))
     } finally { resuming.current = false; setResumingUi(false) }
   }
+  const withdrawPending = (outgoing: Outgoing) => outgoing.localOnly
+    ? skipUnsent(outgoing.id) : cancelOutgoing(outgoing.id, true)
   const take = async (id: string) => {
     if (saving.current || resuming.current || cancelling.current.has(id)) return false
     cancelling.current.add(id)
@@ -278,21 +281,25 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
       await restore(q.id, draft, q.reply, () => take(q.id))
     } finally { editing.current = false }
   }
-  const canPrioritize = wait === 'turn' && running && !session.turnClosing && !priorityPending
-  const canResume = wait === 'paused'
+  const canPrioritize = wait === 'turn' && running && !session.turnClosing && !priorityPending && reason !== 'paused'
+  const choosing = all.some((q: Queued) => q.taskQuestion && !q.taskAction)
+  const canResume = wait === 'paused' && !session.modelBlocked && !choosing && !session.userInputRestriction
+  const clockHint = session.nextModelPending ? 'Ждёт выбранную модель' : waitLabel
   return (
     <section className="composer-queue" aria-label="Очередь сообщений">
       <div className="cq-head">
         <button type="button" className="cq-toggle" aria-expanded={shown}
           onClick={() => compacting ? setCompressionOpen(shown ? null : compressionTurn) : setOpen(!shown)}>
+          <Clock3 className="cq-clock" aria-hidden data-tip={clockHint} />
           В очереди{(!shown || queue.length > 1) && <span className="num">{queue.length}</span>}
           {shown ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
         </button>
-        {wait !== 'turn' && <span className="cq-reason ellipsis" role="status" data-tip={waitLabel}>{waitLabel}</span>}
+        {wait !== 'turn' && !session.modelBlocked && !choosing && <span className="cq-reason ellipsis" role="status" data-tip={waitLabel}>{waitLabel}</span>}
+        {(wait === 'turn' || choosing) && <span className="sr-only" role="status">{choosing ? 'Ждёт вашего выбора' : clockHint}</span>}
         {age >= 60 && <span className="cq-age num" data-tip="Самое раннее сообщение">{Math.floor(age / 60)} мин</span>}
         {wait === 'sandbox' && <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}
           data-tip="После проверки настроек и результата прошлого хода">Передать сообщения</button>}
-        {(queue.length > 1 || !shown) && canResume &&
+        {(queue.length > 1 || !shown || !canSendQueueRow(session, queue[0])) && canResume && all.length > 0 &&
           <button type="button" className="link-btn" disabled={resumingUi} onClick={() => void resume()}>
             Возобновить очередь чата
           </button>}
@@ -309,11 +316,9 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
           const item = mine ? splitAttachments(pasted?.text ?? q.text) : null
           const preview = q.answerTo ? 'Ответ на вопрос агента' : pasted?.refs.length ? item?.text.replace(/(?:\s*«Вставленный текст(?: №\d+)?»)+$/, '') : item?.text
           const expanded = attachments === q.id
-          const selectable = !q.cut || (!running && q.priorityTurn != null)
-          const direct = sendOne && mine && selectable && !q.verificationRetry && (canPrioritize || canResume || (paused && !session.plan && !running)) &&
-            !q.answerTo && !q.questionWake && !q.options && !q.intent && !q.recorded && !q.recoveryReadOnly &&
-            !q.agentMessage && !q.modelRetryBatch && !q.steer?.checkpoint && !q.text.trimStart().startsWith('/')
-          const now = direct || queue.length === 1 && canResume
+          const eligible = !q.sending && canSendQueueRow(session, q)
+          const direct = sendOne && eligible && (canPrioritize || canResume || (paused && !session.plan && !running))
+          const now = direct || eligible && all.length === 1 && canResume
           const content = <>
             {queue.length > 1 && <span className="cq-index num">{index + 1}</span>}
             <div className="cq-body">
@@ -330,13 +335,14 @@ function QueueContents({ session, restore }: { session: Session; restore: Restor
               {item && (item.paths.length > 0 || !!pasted?.refs.length) && <AttachmentCounts
                 paths={item.paths} clips={pasted?.refs.length ?? 0} open={expanded}
                 toggle={() => setAttachments(expanded ? null : q.id)} />}
-              {mine && !q.answerTo && !coordinatorAccepted && !q.verificationRetry && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" data-tip="Вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
-              {!coordinatorAccepted && <button type="button" className="icon-btn icon-btn-sm" aria-label="Отменить: убрать из очереди" data-tip="Убрать из очереди" onClick={() => void take(q.id).then(cancelled => {
+              {mine && !q.sending && !q.answerTo && !coordinatorAccepted && !q.verificationRetry && <button type="button" className="icon-btn icon-btn-sm" aria-label="Изменить: вернуть в поле ввода" data-tip="Вернуть в поле ввода" onClick={() => void edit(q)}><Pencil /></button>}
+              {!coordinatorAccepted && <button type="button" className="icon-btn icon-btn-sm" disabled={q.sending?.cancelling}
+                aria-label="Отменить: убрать из очереди" data-tip="Убрать из очереди" onClick={() => q.sending ? void withdrawPending(q.sending) : void take(q.id).then(cancelled => {
                 if (cancelled) toast('Сообщение удалено из очереди', 'ok')
-              })}><Trash2 /></button>}
+              })}><X /></button>}
               {now && <button type="button" className="btn btn-ghost btn-sm" disabled={resumingUi || moving}
                 aria-label={`Отправить сейчас сообщение №${index + 1}`}
-                data-tip={q.verificationRetry ? 'Возобновить итоговую проверку' : canPrioritize ? 'Передать при первой возможности, не прерывая текущий ответ' : 'Отправить только это сообщение'}
+                data-tip={canPrioritize ? 'Передать при первой возможности, не прерывая текущий ответ' : 'Отправить только это сообщение'}
                 onClick={() => void resume(direct ? q.id : undefined)}><CornerDownRight aria-hidden />Сейчас</button>}
             </span>
             {item && expanded && <div className="cq-attachments" role="group" aria-label="Вложения сообщения">

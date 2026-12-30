@@ -143,7 +143,7 @@ function MessageBody({ m, launcher, reply }: { reply?: (value: MessageReply) => 
     case 'thought': return <ThoughtBlock m={m} until={m.at} />
     case 'tool': return m.tool ? <ToolCard tool={m.tool} sessionId={m.sessionId} m={m} /> : null
     case 'error': {
-      if (m.action === 'pick-model') return <PickModelError m={m} />
+      if (m.action === 'pick-model') return m.retrySettled ? null : <PickModelError m={m} />
       const { summary, details, metadata, source } = errorDiagnostic(m, launcher)
       return <div className="msg msg-error">
         <div className="notice-heading" role="alert"><CircleAlert aria-hidden /><div>{summary}{m.link && <LinkButton href={m.link} />}</div></div>

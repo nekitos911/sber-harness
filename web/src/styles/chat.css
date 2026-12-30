@@ -1018,19 +1018,18 @@ button.chat-activity-entry:focus-visible { outline: 2px solid var(--focus); outl
 }
 .step-detail-meta { color: var(--ink-2); overflow-wrap: anywhere; }
 .msg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 26px; color: var(--ink-3); }
-.msg-wrap[data-bubble], .msg-out { width: fit-content; max-width: 85%; align-self: flex-end; }
+.msg-wrap[data-bubble], .msg-out { width: fit-content; max-width: 85%; align-self: flex-end; gap: 2px; }
 .msg-wrap[data-kind="assistant"] { width: fit-content; max-width: 100%; align-self: flex-start; }
 .msg-wrap[data-bubble] > .msg-user, .msg-out > .msg-user { max-width: 100%; }
-/* The clock and cancellation button can go away while a message is in
-   view. Reserve their width so the message does not wrap at a different word. */
-@container chat (min-width: 660px) {
-  .chat-scroll .msg-wrap[data-bubble]:has(> .msg-user + .msg-actions:last-child) {
-    display: grid; grid-template-columns: 154px minmax(0, 1fr); gap: 0 10px; max-width: 100%;
-  }
-  .chat-scroll .msg-wrap[data-bubble] > .msg-user { grid-column: 2; }
-  .chat-scroll .msg-wrap[data-bubble] > .msg-user + .msg-actions:last-child {
-    grid-column: 1; grid-row: 1; align-self: start; margin: 7px 0 0; gap: 2px;
-  }
+/* Reserve the same row under the bubble as delivery and hover controls change. */
+.chat-scroll .msg-wrap[data-bubble] > .msg-actions,
+.chat-scroll .msg-out > .msg-actions {
+  align-self: flex-end; max-width: 100%; gap: 2px; min-height: 26px; margin: 0;
+}
+.chat-scroll .msg-wrap[data-bubble] > .msg-actions time,
+.chat-scroll .msg-out > .msg-actions time {
+  display: inline-flex; align-items: center; height: 25px; margin-inline: 5px 1px;
+  line-height: 1; white-space: nowrap; font-size: 12px;
 }
 .msg-wrap[data-service] { align-self: flex-start; width: fit-content; max-width: 100%; }
 .msg-wrap[data-service]:has(.technical-message[data-plan]) { width: 100%; gap: 0; }
@@ -1082,7 +1081,6 @@ button.result-step { cursor: pointer; }
 .msg-actions .icon-btn { width: 25px; height: 25px; min-height: 25px; }
 .msg-actions .icon-btn svg { width: 14px; height: 14px; }
 .msg-wrap > .msg-actions { opacity: 0; transition: opacity 140ms ease; }
-.msg-wrap:has(> .msg-actions .delivery-pending) { gap: 2px; }
 .msg-wrap > .msg-actions:has(.delivery-pending) { opacity: 1; flex-wrap: nowrap; margin-top: 0; }
 .delivery-pending { display: inline-grid; place-items: center; width: 25px; height: 25px; border-radius: var(--r-1); cursor: help; }
 .delivery-pending svg { width: 14px; height: 14px; }

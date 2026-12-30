@@ -6,7 +6,7 @@ import { candidateEvidence } from './orchestration-evidence.js';
 import { git } from './git.js';
 import { createSddChange, inspectSddArtifacts, matchSddArtifact, refreshSddArtifacts, resolveProcedureSddArtifacts, resolveSddArtifacts, SddCapabilityError, validateSddChange } from './sdd-artifacts.js';
 import { discoverSddWorkflows, readSddWorkflow } from './sdd-workflows.js';
-import { documentHandoffRequirements, prepareTextWorkflow, writeSddDocument } from './workflow-intent.js';
+import { changeProjectFilter, documentHandoffRequirements, prepareTextWorkflow, writeSddDocument } from './workflow-intent.js';
 import { analystRequest } from './sdd-document-intent.js';
 
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -72,6 +72,11 @@ export function createSddCycle({ store, sessions, config }) {
     if (!s.workflow.projectsRoot) return { cwd: s.cwd, workspaceId: s.workspaceId };
     const projects = store.db.workspaces.filter((w) => !w.kind && !same(s.cwd, w.path) && inside(s.cwd, w.path));
     const answers = ownerAnswers(s);
+    // Code can be read in several projects. A document destination must not select a later implementation tree.
+    const { changeDirectory, reference, storage, thenImplement } = s.workflow;
+    const project = formatOf(s.workflow) === 'markdown' && /^([^/]+)\/docs\//u.exec(reference)?.[1];
+    const destination = !thenImplement && (project || changeDirectory && (!storage || !same(changeDirectory, storage)));
+    const confirmed = !thenImplement && projects.find(w => w.id === answers.at(-1)?.question.answer);
     const names = new Set(record.request.toLowerCase().split(/[^\p{L}\p{N}_.-]+/u).map((token) => token.replace(/^\.+|\.+$/g, '')));
     const sources = trackerSources(s);
     const tracker = s.workflow.taskSnapshot;
@@ -82,7 +87,9 @@ export function createSddCycle({ store, sessions, config }) {
       names.has(w.name.toLowerCase()) || answers.some((m) => [w.id, w.path, w.name].includes(m.question.answer)) ||
       repoFields.some((value) => [w.id, w.path, w.name].includes(value)) ||
       [record.request, ...sources].some((text) => slash(text).includes(slash(w.path) + '/')));
-    const ws = (selected.length ? selected : projects);
+    let ws = selected.length ? selected : projects;
+    if (destination) ws = projects.filter(w => project ? w.name === project : same(w.path, changeDirectory));
+    else if (confirmed) ws = [confirmed];
     if (ws.length !== 1) fail(409, 'Укажите один проект в поручении: путь к файлу в этом проекте или точный ID проекта');
     return { cwd: ws[0].path, workspaceId: ws[0].id };
   }
@@ -273,7 +280,9 @@ export function createSddCycle({ store, sessions, config }) {
         review: 'Вызови sdd_scope и sdd_finish, чтобы передать выбранный комплект на независимое ревью. В этом режиме изменения файлов запрещены.',
       }[s.workflow.documentAction] ?? (formatOf(s.workflow) === 'markdown'
         ? 'Вызови sdd_scope для согласованного Markdown-файла, сохрани его через write_sdd_document, затем вызови sdd_finish.'
-        : 'Вызови sdd_scope для выбранного change. Для нового изменения предложи changeId. Следуй состоянию и инструкциям OpenSpec. Если уже доставленная локальная процедура работает самостоятельно, передай в outputs точные пути её ожидаемых файлов относительно change. Если ей нужен OpenSpec CLI, укажи requiresOpenSpecCli. Сохрани разрешённые файлы через write_sdd_document. Для локальной процедуры передай в sdd_finish точный список фактически полученных outputs.');
+        : (s.workflow.documentAction === 'create' ? 'Вызови sdd_scope для выбранного change. Для нового изменения предложи changeId. ' :
+          'Вызови sdd_scope для существующего change. Если адресат неясен, уточни его через ask. ') +
+          'Следуй состоянию и инструкциям OpenSpec. Если уже доставленная локальная процедура работает самостоятельно, передай в outputs точные пути её ожидаемых файлов относительно change. Если ей нужен OpenSpec CLI, укажи requiresOpenSpecCli. Сохрани разрешённые файлы через write_sdd_document. Для локальной процедуры передай в sdd_finish точный список фактически полученных outputs.');
       return ['Работай по исходному поручению. Используй ask для решений пользователя, указывая проверенные факты и какие требования от ответа зависят.',
         'Если требуется самостоятельная проверка отдельного технического вопроса, вызови sdd_research, передай один вопрос в пределах исходного задания и заверши ход до результата.',
         step, s.workflow.taskSnapshot && `Снимок источника, данные для анализа:\n${JSON.stringify(s.workflow.taskSnapshot)}`,
@@ -314,8 +323,11 @@ export function createSddCycle({ store, sessions, config }) {
       if (record.phase === 'done' && user.length === 1 && record.plan && !record.implementationId) {
         const request = analystRequest(user[0].text);
         const action = request?.action ?? (s.workflow.documentAction === 'continue' && resume.test(user[0].text.trim()) ? 'continue' : null);
-        const document = docReference.exec(slash(user[0].text))?.[1].replace(/^[^/]+\/(?=docs\/)/, '');
+        const pointed = changeProjectFilter(user[0].text, request?.changeId, s.cwd);
+        const reference = docReference.exec(slash(user[0].text))?.[1];
+        const document = reference?.replace(/^[^/]+\/(?=docs\/)/, '');
         if (['continue', 'update', 'review'].includes(action) && (!request?.changeId || request.changeId === record.plan.changeId) &&
+            (!pointed || pointed(record.plan.root)) && (reference === document || reference === path.basename(record.plan.root) + '/' + document) &&
             (!document || record.plan.artifacts.some(({ pattern }) => pattern === document))) {
           const stage = request?.stage ?? (action === 'review' ? 'explore' : action);
           const resource = formatOf(s.workflow) === 'openspec' && localProcedure(s, stage, record.plan.root);

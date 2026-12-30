@@ -250,6 +250,21 @@ for (const [label, directive, env] of [
   assert.ok(messages.some(m => m.kind === 'assistant' && m.text === 'Mock response'));
 });
 
+test('a refused bridge envelope after local reads gets one schema correction, never a replay', async t => {
+  const { prompts, messages } = await exercise(t, '#invalid-envelope', { MOCK_BRIDGE_ARGUMENTS: '2' }, { project: true });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].sessionId, prompts[0].sessionId);
+  assert.equal(prompts[1].pid, prompts[0].pid);
+  assert.match(prompts[1].text, /tool_call.*name.*arguments/);
+  assert.doesNotMatch(prompts[1].text, /Собери контракты сервисов|work\.zip/);
+  assert.equal(messages.filter(m => m.kind === 'user' && m.from === 'user').length, 1);
+});
+
+test('a refused bridge envelope respects disabled follow-through', async t => {
+  const { prompts } = await exercise(t, '#invalid-envelope', { MOCK_BRIDGE_ARGUMENTS: '1' }, { project: true, followThrough: false });
+  assert.equal(prompts.length, 1);
+});
+
 test('context diagnostics count exact payload bytes and large repeated replies without storing response contents', async t => {
   const { prompts, state } = await exercise(t, '#large-replies');
   assert.equal(prompts.length, 1);

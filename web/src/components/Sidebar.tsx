@@ -194,8 +194,9 @@ export function Sidebar() {
       return
     }
     if (!search || (e.key !== 'ArrowDown' && e.key !== 'Enter')) return
-    const matches = treeScroll.current?.querySelectorAll<HTMLButtonElement>('.tree-sess[data-match] > button.label')
-    if (!matches?.length) {
+    const matches = Array.from(treeScroll.current?.querySelectorAll<HTMLButtonElement>('.tree-sess[data-match] > button.label') ?? [])
+      .filter(button => button.getClientRects().length)
+    if (!matches.length) {
       const projects = treeScroll.current?.querySelectorAll<HTMLButtonElement>('.tree-project > .project-target[data-match]')
       if (!projects?.length) return
       e.preventDefault()
@@ -205,7 +206,9 @@ export function Sidebar() {
       return
     }
     e.preventDefault()
-    if (e.key === 'Enter' && matches.length === 1) matches[0].click()
+    // The pinned shortcut and its result in the tree can point to the same chat.
+    const unique = new Set(matches.map(button => button.parentElement?.dataset.sessionId))
+    if (e.key === 'Enter' && unique.size === 1) matches[0].click()
     else matches[0].focus()
   }
   const selectedPlaces = useMemo(() => {
@@ -341,7 +344,7 @@ export function Sidebar() {
         </SidebarDisclosure>}
         <PinnedSection sessions={sessions} workspaces={workspaces} worktrees={allWorktrees} tree={tree} />
         {sbp.teamView ? <TeamTree tree={tree} /> : <>
-        {rootWs && prefs.folders && searchHit(rootWs) && <ProjectNode key={rootWs.id} ws={rootWs} tree={tree} query={search} activeTab={openTab} />}
+        {rootWs && prefs.folders && (filtering || searchHit(rootWs)) && <ProjectNode key={rootWs.id} ws={rootWs} tree={tree} query={search} activeTab={openTab} />}
         <div className="tree-row sb-head">
           <SectionToggle label="Проекты" icon={filtering ? <Search /> : <Layers />} count={filtering ? undefined : shownProjects.length}
             open={showProjects} controls="sidebar-projects" disabled={filtering} toggle={projectList.toggle} />
@@ -781,6 +784,13 @@ const ATTENTION = new Set(['waiting_answer', 'waiting_permission', 'stalled', 'a
 const SelectedPlaces = createContext({ projects: new Set<string>(), copies: new Set<string>() })
 const PlaceNames = createContext(new Map<string, string>())
 const SidebarSearch = createContext('')
+
+function matchedText(text: string, search?: string) {
+  if (!search) return text
+  const at = text.toLowerCase().indexOf(search)
+  if (at < 0) return text
+  return <>{text.slice(0, at)}<mark className="sb-match">{text.slice(at, at + search.length)}</mark>{text.slice(at + search.length)}</>
+}
 // Only descendants of the Projects section receive collapse events. A freshly
 // mounted row reads its saved choice and does not replay a previous click.
 const CollapseProjects = createContext('')
@@ -1084,7 +1094,7 @@ function ProjectNode({ ws, tree, query, drag, activeTab }: {
           }}
           aria-keyshortcuts={drag ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}>
           <ProjectIcon workspace={ws} />
-          <span className="label">{name}</span>
+          <span className="label">{matchedText(name, query)}</span>
         </button></>}
         {!expanded && <RowSummary sessions={withKids(mine, tree.kids)} />}
         {plain && myTerminals.length > 0 && <TerminalCount terminals={myTerminals} />}
@@ -1630,7 +1640,7 @@ function SessionRowView({ s, nested, level = 0, caret, teamSummary, teamIssue }:
           data-tip-trunc={!generated || !subtitle || subtitle === title || undefined}
           aria-description={details} onKeyDown={e => { if (isMenuKey(e)) { e.preventDefault(); openMenu(e.currentTarget) } }}>
           {s.origin === 'cli' && <CliGlyph />}
-          <span className="sess-title">{title}</span>{subtitle && subtitle !== title && <span className="sess-doing"> · {subtitle}</span>}
+          <span className="sess-title">{matchedText(title, search)}</span>{subtitle && subtitle !== title && <span className="sess-doing"> · {matchedText(subtitle, search)}</span>}
         </button>
       )}
       {cards.teamView && <button className="icon-btn icon-btn-sm sess-link" type="button" data-tip={`${placeName}\n${place}`}

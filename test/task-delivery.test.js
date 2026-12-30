@@ -103,7 +103,7 @@ test('observational fallback requires fresh evidence from the assigned target ve
   const scope = publicationScope(db, tree);
   assert.ok(scope?.assignment);
   const recent = { assignment: scope.assignment, head: row().head, fingerprint: row().verifier.fingerprint,
-    at: Date.now() + 1000, state: 'failed', ok: false, code: 1 };
+    at: row().verifier.at, state: 'failed', ok: false, code: 1 };
   db.publicationChecks[scope.key] = { required: recent };
   assert.equal((await delivery.verify(verifier, { id: second, outcome: 'passed', items: [{ id: 'behavior', evidence: ['real-read'] }] })).outcome, 'passed');
   await assert.rejects(delivery.canPush(task, tree, row().branch, row().head), { status: 409 });

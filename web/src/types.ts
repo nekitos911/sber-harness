@@ -341,6 +341,8 @@ export interface Session {
   reconciliationRevision?: string
   pushReviewRevision?: string
   startBlocked?: string | null
+  modelBlocked?: boolean
+  nextModelPending?: boolean
   startRetryNotBefore?: number | null
   startRetryAt?: number | null // the harness retries starting the agent by itself at that time
   cliRecorded?: boolean // read-only child projected from an external recording
@@ -543,6 +545,8 @@ export interface Message extends PlanDelivery {
   options?: string[] | null // `ask` with choices: each option is a one-click reply
   link?: string | null // e.g. the GigaCode login URL
   action?: 'pick-model' | null // failure the user fixes by choosing another model
+  retryQueueId?: string
+  retrySettled?: 'completed' | 'cancelled' | 'superseded'
   imported?: boolean // copied from a CLI-recorded chat (turn 0): no timing of its own
   compressionReceipt?: { before: number; after: number; attempts: number }
   recoveryInfo?: { status: 'completed'; confirmationRequired: boolean; cause?: 'compression' | 'connection' | 'idle'; continued?: boolean }

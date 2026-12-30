@@ -17,13 +17,24 @@ export function directPolicyEvidence(text, instruction) {
   const prose = outsideClipboard(text.replace(/\r\n/g, '\n').replace(attachmentBlock, ''));
   const protectedText = /^[ \t]*>[^\n]*|\x60{3}[\s\S]*?(?:\x60{3}|$)|~{3}[\s\S]*?(?:~{3}|$)|\x60[^\x60\n]*\x60|«[^»]*»|“[^”]*”|"[^"\n]*"|(?<!\p{L})'[^'\n]*'/gmu;
   const phrase = instruction.trim();
-  return prose.split(protectedText).some(part => part.split('\n').some(line => {
+  // Keep the position of quoted fragments. Removing a prefix can make an
+  // example look like an independent instruction at the start of the line.
+  if (phrase.includes('\0')) return false;
+  return prose.replace(protectedText, part => part.replace(/[^\n]+/g, '\0')).split('\n').some((line, index, lines) => {
     const start = line.indexOf(phrase);
-    if (start < 0 || line.trimEnd().endsWith('?')) return false;
+    if (start < 0) return false;
+    if (line.indexOf('?', start) !== -1) {
+      // Only a whole, explicitly terminated sentence before a separate
+      // question. A shorter excerpt could omit a negation or an example label.
+      if (lines[index - 1]?.trimEnd().endsWith(':')) return false;
+      const [sentence, question, extra] = line.trim().split(/(?<=[.!?])\s+/, 3);
+      if (extra || !question?.endsWith('?') || !/\p{L}/u.test(question) || !/^[^.!?:\0]+[.!]$/.test(sentence)) return false;
+      return sentence === phrase || sentence.slice(0, -1) === phrase;
+    }
     const end = start + phrase.length;
     return (!start || !/[\p{L}\p{N}]/u.test(line[start - 1])) &&
       (end === line.length || !/[\p{L}\p{N}]/u.test(line[end]));
-  }));
+  });
 }
 
 // Inspect executable and arguments, not arbitrary mentions of commands in

@@ -2473,8 +2473,16 @@ async function verifyLiveSend(server, evaluate, call) {
     const r = badge.getBoundingClientRect();
     if (before.x !== r.x || before.y !== r.y) return;
     if (!r.width || !badge.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) return;
-    return { text: badge.textContent, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    const actions = badge.closest('.msg-actions');
+    const bubble = actions.parentElement.querySelector('.msg-user').getBoundingClientRect();
+    const buttons = [...actions.querySelectorAll('button, time')].map(node => node.getBoundingClientRect());
+    return { text: badge.textContent, x: r.left + r.width / 2, y: r.top + r.height / 2,
+      topGap: actions.getBoundingClientRect().top - bubble.bottom,
+      rightGap: actions.getBoundingClientRect().right - bubble.right,
+      verticalError: Math.max(...buttons.map(box => Math.abs(box.top + box.height / 2 - r.top - r.height / 2))) };
   }, clock, pending.id));
+  assert.ok(point.topGap >= 0 && point.topGap <= 6, JSON.stringify(point));
+  assert.ok(Math.abs(point.rightGap) <= 1 && point.verticalError <= 1, JSON.stringify(point));
   assert.equal(await evaluate(sel => document.querySelector(sel)?.parentElement.innerText.includes('Ждёт передачи'), clock), false);
   assert.equal(point.text, '');
   await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });

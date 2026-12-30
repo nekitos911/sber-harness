@@ -15,7 +15,7 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
       db.acpInFlight?.[s.id] || db.headlessInFlight?.[s.id] || db.steerInFlight?.[s.id] || claimMayStillWrite(s));
   }
 
-  function teamState(owner, plan) {
+  function teamState(owner, plan, { retire = false } = {}) {
     const run = db.workRuns?.[owner.routingId];
     const goal = owner.taskId && tasks.find(owner.taskId);
     // A multi-project tracking card acquires the first worker's branch and
@@ -25,11 +25,14 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
       goal.log?.some(entry => entry.type === 'created' && entry.by === owner.id) &&
       plan.nodes.some(n => n.taskId && tasks.find(n.taskId)?.parentId === goal.id);
     const routed = routedCoordinator(owner) && owner.atRoot && run?.owner === owner.id && run.state === 'ready' && !run.targets?.length;
-    const eligible = (routed || sessions.projectTeam?.(owner)) && !owner.workflow && !owner.origin && !owner.parentId && !owner.plan && !owner.archived &&
+    // Settled adaptive plans retain an owner for retirement only, not for tools or manual retries.
+    const activeTeam = routed || sessions.projectTeam?.(owner);
+    const eligible = (activeTeam || retire && sessions.projectTeam?.(owner, false, plan.id)) &&
+      !owner.workflow && !owner.origin && !owner.parentId && !owner.plan && !owner.archived &&
       !owner.system && !owner.virtual && !owner.sddParticipant && !owner.sddImplementationOwner && !owner.continuedTo &&
       !owner.continuityRootId && !owner.investigationOnly && !owner.report && sessions.chatTrusted(owner);
     const ordinary = !!(eligible && (!owner.taskId || generated) && !plan.targets?.length);
-    return { eligible, generated, ordinary };
+    return { eligible, generated, ordinary, activeTeam };
   }
 
   function canClose(owner, plan) {
@@ -44,19 +47,19 @@ export function createPlanActions({ store, sessions, routing, tasks, scheduler, 
       }));
   }
 
-  function ordinaryTeam(owner) {
+  function ordinaryTeam(owner, options) {
     const plan = scheduler.ownerPlan(owner.id);
     return !!(plan && plan.owner === owner.id && plan.id === owner.orchestrationPlan?.id &&
-      plan.revision === owner.orchestrationPlan.revision && teamState(owner, plan).ordinary);
+      plan.revision === owner.orchestrationPlan.revision && teamState(owner, plan, options).ordinary);
   }
 
   function projection(owner) {
     const plan = scheduler.ownerPlan(owner.id);
     if (!plan || plan.owner !== owner.id || owner.orchestrationPlan?.id !== plan.id) fail(409, 'Обновите план в исходном чате.');
-    const { eligible, generated, ordinary } = teamState(owner, plan);
+    const { eligible, generated, ordinary, activeTeam } = teamState(owner, plan, { retire: true });
     const ready = eligible && !busy(owner) && ['idle', 'stopped'].includes(owner.status);
     const canRetire = ready && ordinary && canClose(owner, plan);
-    const retryable = ready && toolAllowed('retry_plan_nodes', owner) && !sessions.executionPaused()
+    const retryable = ready && activeTeam && toolAllowed('retry_plan_nodes', owner) && !sessions.executionPaused()
       ? plan.nodes.filter(n => repeatableNode(n, plan) && (n.sessionId || n.dependencies.every(id =>
         plan.nodes.find(dep => dep.id === id)?.state === 'accepted'))).map(n => n.id) : [];
     const shellAfter = canRetire && sessions.rootToolsFor({ ...owner, taskId: null, orchestrationPlan: null,

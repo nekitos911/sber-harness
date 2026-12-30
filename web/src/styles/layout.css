@@ -453,8 +453,11 @@ html[data-desktop="win32"] .topbar { border-top: 0; }
 .tree-sess[aria-current="true"] .label, .nav-item[aria-current="page"] svg { color: var(--selected-text); }
 .tree-sess[aria-current="true"] { background: var(--selected-bg); color: var(--selected-text); }
 .tree-sess[aria-current="true"] .sess-title { font-weight: 600; }
-.tree-sess[data-match] { box-shadow: inset 3px 0 var(--signal); }
-.tree-sess[data-match] .sess-title { color: var(--signal); }
+.tree .sb-match {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--lamp-wait) 24%, transparent);
+  border-radius: 3px;
+}
 /* An unseen reply marks the message, independently of task states. */
 .tree-sess[data-unseen] .st[data-s="done"] { color: var(--lamp-done); }
 .tree-sess[data-unseen] .label strong, .tree-sess[data-unseen] .sess-title { font-weight: 600; }

@@ -17,7 +17,9 @@ import { promptSkillActivity } from './transcript-view.js';
 import os from 'node:os';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import path from 'node:path';
-import { attachmentBlock, clipboardLabelText } from './clipboard-attachments.js';
+import { attachmentBlock, clipboardLabelText, outsideClipboard } from './clipboard-attachments.js';
+import { leadingTaskLink, taskLinkReadOnly } from './task-intent.js';
+import { chooseTaskAction, investigationChoice, needsTaskChoice, taskChoices, taskChoiceTitle, taskWorkflow } from './task-choice.js';
 import { sentAttachmentText, sentDirectory, sentReadRoot, sentZip } from './chat-inputs.js';
 import { failedMutation as failedToolMutation, mutationTool, pendingPullKeys, recordGitResult, recordedOptionRetry, recordedPushRetry } from './turn-mutations.js';
 import { contradictsReadRefusal, pullReadField, pullRequestKeys, pullReviewScope, sourceReadKind } from './integrations/pr.js';
@@ -36,6 +38,7 @@ import { spawn } from 'node:child_process';
 import { ACP_POOL_DEFAULTS, CODE_ROOT, effectiveTransport } from './config.js';
 import { agentMcpServersFor, agentProfileText, documentProcedurePrompt, selectedSkillPrompt, gigaContextTooLarge, gigaNativeRefusal, gigaToolMarkup, gigaMissingToolName, gigaWorkspaceArgsRejected, gigaMessageArgsRejected, gigaFileArgumentsRejected, gigaRequiredFieldRejected, gigaShellExitCode, hookPolicyOverride, editorTargets, ROOT_EDITORS, resolveMcpAccess, cliReadsMcpFile, FULL_ACCESS_MODES, launchers, rootNativeTools, routedApprovalMode, routedCoordinator, startupNote } from './launchers.js';
 import { runTurn, isAlive, processIdentity, processStartTime, spawnOptions, endChild, exitCodeText, readTail } from './runner.js';
+import { gigaBridgeArgumentsRejected, GIGA_BRIDGE_USAGE } from './launchers.js';
 import { connectionKey, connectionView } from './agent-connection.js';
 import { catalogueHit, constrainedModels, coordinatorGrade, gradeChoices, isModelGrade } from './models.js';
 import { mcpChildEnv, toolResultValue } from './mcp-client.js';
@@ -793,15 +796,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   // Assigned workflows and reviews keep their own policy.
   // Adaptive local edits may acquire an actual plan without changing the
   // initial routing role. Only the live owner of that plan can delegate.
-  const adaptivePlanOwner = (s, retryOnly) => !s.parentId && s.role === 'solo' && s.workRoute?.preference === 'adaptive' &&
+  const adaptivePlanOwner = (s, retryOnly, retirePlanId) => !s.parentId && s.role === 'solo' && s.workRoute?.preference === 'adaptive' &&
     s.workRoute.executionMode === 'solo' && !s.workAssessment?.solo && !s.workRoute.assessmentPending &&
     !!s.orchestrationPlan?.id && s.orchestrationPlan.owner === s.id &&
-    (!s.orchestrationPlan.settledAt || retryOnly && autonomy(s) !== 'consult');
-  const teamProject = (s, retryOnly) => (teamLead(s) || adaptivePlanOwner(s, retryOnly)) && !!s.workspaceId && !s.atRoot && !s.routingId && !s.taskId &&
+    (!s.orchestrationPlan.settledAt || s.orchestrationPlan.id === retirePlanId || retryOnly && autonomy(s) !== 'consult');
+  const teamProject = (s, retryOnly, retirePlanId) => (teamLead(s) || adaptivePlanOwner(s, retryOnly, retirePlanId)) &&
+    !!s.workspaceId && !s.atRoot && !s.routingId && !s.taskId &&
     !s.readOnly && !s.profile && !s.plan && !s.workflow && !s.origin && !s.continuedTo && !s.continuityRootId &&
     !s.virtual && !s.system && !s.investigationOnly && !s.blindReview && !s.workflowVerifier && !s.sddParticipant &&
     !s.sddImplementationOwner && !s.targetRepair && !s.reconciliation && !s.startBlocked;
-  const projectTeam = (s, retryOnly = false) => !s.acpRecovery && teamProject(s, retryOnly);
+  const projectTeam = (s, retryOnly = false, retirePlanId) => !s.acpRecovery && teamProject(s, retryOnly, retirePlanId);
   const approvalRestricted = (s) => !!(planning() || teamLead(s) && !projectTeam(s) || s.investigationOnly || documentationOnly(s) || nativeLead(s) ||
     (s.readOnly || s.plan?.access === 'read') && !s.plan?.reviewChecks || s.role === 'reviewer' && !s.reviewAttempt);
 
@@ -928,6 +932,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return [admissionEpoch, s.id, s.turnCount, s.lastActivityAt ?? 0, r?.admissionRevision ?? 0].join(':');
   }
 
+  function nextModelPending(s, r) {
+    if (!r?.running || r.closedEarly || !Object.hasOwn(r, 'turnModelOverride') ||
+        (s.userModelOverride ?? null) === r.turnModelOverride) return false;
+    const active = s.cliModelTurn === r.turn && s.cliModel;
+    return !active || !s.userModelOverride || !catalogueHit([active], s.userModelOverride);
+  }
+
   function sessionView(s, batch, snapshot) {
     if (s.kind !== 'chat' || s.virtual) return s;
     const r = rt.get(s.id);
@@ -952,6 +963,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return { ...s, ...(managedWorkerChat(s) && { workerKeepOpen: keepsWorkerOpen(s, find, assignment) }),
       ...(assignment && { taskId: null, assignmentId: assignment.id,
       ...(round?.workerSessionId === s.id && { assignmentReview: { state: round.state, attempt: round.attempt, reviewerSessionId: round.reviewerSessionId } }) }),
+      ...(nextModelPending(s, r) && { nextModelPending: true }),
       steerAdmissionVersion: steerAdmissionVersion(s), ...(s.workRoute && { workRoute: assessmentRouteView(s) }), ownership,
       ...(s.startBlocked === 'reconciliation' && { reconciliationRevision: reconciliationRevision(s) }), ...contextView(s, batch),
       ...(s.interrupted?.reason === 'unknown_result' && { interrupted: { ...s.interrupted, pullReview: undefined,
@@ -959,7 +971,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ...(s.acpRecovery && s.launcherId === 'gigacode' && gigaContextTooLarge(s.acpRecovery.detail) &&
         { acpRecovery: { ...s.acpRecovery, contextTooLarge: true } }),
       ...(s.atRoot && hooks.canSelectOutput?.(s) && { canSelectOutput: true }),
-      ...(s.orchestrationPlan && hooks.ordinaryTeam?.(s) && { canManagePlan: true }),
+      ...(s.orchestrationPlan && hooks.ordinaryTeam?.(s, { retire: true }) && { canManagePlan: true }),
       ...(pushReviewRevision && { pushReviewRevision }),
       ...(liveTokenDays && { liveTokenDays }),
       ...(cancellable.length && { cancellableDeliveryIds: cancellable }),
@@ -4272,14 +4284,28 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
   const acceptsChatFiles = s => !s.system && !s.parentId && !s.virtual && !s.plan && !s.acpRecovery &&
     !s.workflowVerifier && !s.sddParticipant && !documentationOnly(s) &&
     (!workspaceFenced(s) || (routedCoordinator(s) && s.atRoot && s.workRoute?.state === 'ready'));
+  function readOnlyRequest(s, text) {
+    if (investigationRequest(text)) return true;
+    if (s.workflow || s.parentId || s.plan || !/https?:\/\//i.test(text)) return false;
+    const tracker = config.integrations?.tasks;
+    const request = outsideClipboard(text).replace(attachmentBlock, '');
+    if (taskLinkReadOnly(request, tracker?.urlTemplate, tracker?.enabled === true)) return true;
+    // Only the link without a directive inherits an explicit read-only preference.
+    // Occupations and project names are never access rules.
+    const link = tracker?.enabled && leadingTaskLink(request, tracker.urlTemplate);
+    return !!link && !link.tail.trim() && !!hooks.readOnlyWorkArea?.(s);
+  }
+
   function prepareInTurn(s, r, item) {
     if (r.running && isPeerQuestion(r.lastItems?.[0])) return;
+    if (item.from === 'user' && !item.answerTo && nextModelPending(s, r)) return;
     const text = item.liveAnswer?.text ?? item.text;
     if (r.selfTurn && (item.from !== 'user' || item.priorityTurn !== r.turn || item.planUserInput || item.liveAnswer || item.reply)) return;
     if (item.displayText || item.executionText || !r.running || r.closedEarly ||
         r.stopRequested || r.compressing || r.recoveringAcp || s.acpRecovery || s.interrupted ||
         s.startBlocked === 'reconciliation' || /data:(?:image|audio|video)\//i.test(text) ||
-        (item.from === 'user' && (s.investigationOnly ? authorizesInvestigationEdit(text) : investigationRequest(text)))) return;
+        (item.from === 'user' && (s.investigationOnly
+          ? authorizesInvestigationEdit(text) || investigationChoice(s, item, config) : readOnlyRequest(s, text)))) return;
     if (/(?:^|\r?\n)Вложения:\s*\r?\n/.test(text) || text.includes(attachmentsDir(s.id))) {
       if (r.selfTurn || !r.sentDir || item.from !== 'user' || item.answerTo || item.agentMessage || item.planUserInput || !acceptsChatFiles(s)) return;
       try {
@@ -4508,6 +4534,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.stopRequested) return 'stop';
     if (r.compressing) return 'compression';
     if (s.waitingFor) return s.waitingFor;
+    if (s.queue?.some(item => item.taskQuestion && !item.taskAction) && s.status !== 'stopped') return 'answer';
     if (s.startRetryAt > Date.now()) return 'retry';
     if (admission.waiting(s.id)) return 'admission';
     if (s.startWait || s.phase === 'starting') return 'start';
@@ -4564,6 +4591,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       fail(503, 'Отмена пока не сохранена. Проверьте сообщение и повторите отмену.');
     }
     r.admissionRevision = ++admissionRevision;
+    retireTaskChoice(s, previousQueue[index]);
+    settleModelRejection(s, previousQueue[index], 'cancelled');
     if (isPeerQuestion(previousQueue[index])) hooks.peerCancelled?.(id);
     if (preparing) {
       cancelPreparingTurn(r);
@@ -4574,6 +4603,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
     emit(s);
     return receipt;
+  }
+
+  function retireTaskChoice(s, item) {
+    if (!item?.taskQuestion || item.taskAction) return;
+    api.expireQuestion(s.id, item.taskQuestion, 'cancelled');
+    if (s.queue.length && s.status === 'idle' && !s.stopping && !s.interrupted && !s.archived && !admission.isPaused()) startTurn(s);
   }
 
   function cancelPreparingTurn(r) {
@@ -4650,9 +4685,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     }
   }
 
+  function settleModelRejection(s, item, state) {
+    if (!s || !item?.modelErrorId || !['completed', 'cancelled', 'superseded'].includes(state)) return;
+    const m = store.messages(s.id).find(m => m.id === item.modelErrorId && m.retryQueueId === item.id && m.action === 'pick-model');
+    if (!m || m.retrySettled) return;
+    m.retrySettled = state;
+    updateMessage(s, m);
+  }
+
   function settleDeliveryItems(sid, items, state) {
     const records = db.deliveryBySession?.[sid];
     for (const item of items || []) {
+      if (item.modelErrorId) settleModelRejection(find(sid), item, state);
       if (item.answerTo) setAnswerDelivery(sid, item.answerTo, state);
       if (records && item.clientMessageId) {
         const receipt = records[deliveryKey(item.clientMessageId)];
@@ -4803,6 +4847,23 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       return;
     }
     if (!discardStaleCheckpoints(s, r) || !s.queue.length && !r.retryItems) return;
+    const pending = !r.retryItems && s.queue[0];
+    const followup = pending && (pending.followupChoice || investigationChoice(s, pending, config));
+    if (pending && !pending.taskAction && (pending.taskQuestion || autonomy(s) !== 'no_questions' &&
+        (followup || pending.taskSnapshot && needsTaskChoice(s, pending, config, hooks.workAreas?.(s))))) {
+      const current = pending.taskQuestion && store.messages(s.id).find(m => m.id === pending.taskQuestion)?.question;
+      s.queued = s.queue.length;
+      if (!current || current.answered) {
+        const title = followup ? 'Внести правки или продолжить проверку?' : 'Что сделать по задаче ' + pending.taskSnapshot.key + '?';
+        const options = followup ? taskChoices.filter(o => o.value !== 'document') : taskChoices;
+        if (followup) pending.followupChoice = true;
+        const msg = api.openQuestion(s.id, title, options, { source: 'routing', optional: true, taskChoiceFor: pending.id });
+        pending.taskQuestion = msg.id;
+        store.commitDb();
+      }
+      emit(s);
+      return;
+    }
     clearTimeout(r.steerTimer);
     r.steerTimer = null;
     r.steerWake = null;
@@ -4821,8 +4882,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const previousInvestigation = s.investigationOnly;
     const investigationMode = (item) => {
       if (item?.from !== 'user' || item.answerTo) return null;
+      if (item.taskAction) return item.taskAction === 'check';
       const text = item.displayText ?? item.text;
-      if (investigationRequest(text)) return true;
+      if (readOnlyRequest(s, item.requestText ?? text)) return true;
       return previousInvestigation && authorizesInvestigationEdit(text) ? false : null;
     };
     const transport = s.transport ??= sessionTransport(s);
@@ -4838,8 +4900,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const firstConversation = conversationItem(s, first);
       const beforeCompression = new Set(s.compression?.queuedBefore);
       const standalone = (it) => it.cut || it.answerTo || it.text.trimStart().startsWith('/');
-      const boundary = first.verificationRetry || first.cut || isPeerQuestion(first) || first.steer?.checkpoint || transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
-        (it.verificationRetry || isPeerQuestion(it) || conversationItem(s, it) !== firstConversation || investigationMode(it) !== firstMode ||
+      const boundary = first.verificationRetry || first.taskSnapshot || first.taskQuestion || first.cut || isPeerQuestion(first) || first.steer?.checkpoint || transport === 'acp' && standalone(first) ? 1 : s.queue.findIndex((it, i) => i > 0 &&
+        (it.verificationRetry || it.taskSnapshot || it.taskQuestion || investigationChoice(s, it, config) ||
+          isPeerQuestion(it) || conversationItem(s, it) !== firstConversation || investigationMode(it) !== firstMode ||
           it.cut || it.steer?.checkpoint || it.modelRetryBatch !== first.modelRetryBatch ||
           beforeCompression.has(it.id) !== beforeCompression.has(first.id) ||
           priorityMessage(first) && !priorityMessage(it) ||
@@ -4882,7 +4945,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const input = request.requestText ?? request.displayText ?? request.text;
       const preference = config.orchestration?.strategy ?? 'adaptive';
       decision = executionChoice(input, { preference, approvalMode: s.approvalMode ?? config.agents[s.agent]?.approvalMode,
-        simple: simpleWorkQuestion(input) || workControlIntent(input) === 'status', investigating: investigationRequest(input),
+        simple: simpleWorkQuestion(input) || workControlIntent(input) === 'status', investigating: readOnlyRequest(s, input),
         targetCount: s.lastTeamPlan && workControlIntent(input) === 'continue' ? s.lastTeamPlan.total - s.lastTeamPlan.accepted : 0,
         mayAssess: smartEnabled(config, 'context') && !!request.requestText && !s.readOnly && !s.plan && !input.trimStart().startsWith('/') });
     }
@@ -4909,6 +4972,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     r.sandboxAbort = false;
     const nextInvestigation = recoveryReadOnly ? true : r.recoveringAcp || conversation ? null : investigationMode(items[0]);
     if (nextInvestigation !== null) s.investigationOnly = nextInvestigation;
+    const previousWorkflow = s.workflow;
+    if (!s.turnCount && !s.investigationOnly && !s.parentId && !s.plan && !s.taskId &&
+        !s.branchedFrom && (!s.workflow || nativeWork(s)) && items[0]?.prepareTask && items[0]?.taskSnapshot &&
+        !planning() && s.approvalMode !== 'plan' && s.delegatedApprovalMode !== 'plan' && config.agents[s.agent]?.launcher === 'gigacode') {
+      s.workflow = taskWorkflow(items[0].taskSnapshot, previousWorkflow);
+    }
     const isAcp = transport === 'acp';
     const compressing = !!compress && items.length === 1 && items[0].text.trim() === compress;
     const previousCompression = s.compression;
@@ -4925,6 +4994,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       else delete db.headlessInFlight[s.id];
       s.compression = compressing ? { state: 'failed', turn: r.turn + 1 } : previousCompression;
       s.investigationOnly = previousInvestigation;
+      s.workflow = previousWorkflow;
       settleDeliveryItems(s.id, items, 'queued');
       s.queue = previousQueue;
       s.status = 'error';
@@ -4950,6 +5020,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const beforeTurn = { status: s.status, errorKind: s.errorKind, delegationBlocked: s.delegationBlocked, workerLiveness: s.workerLiveness };
     if (s.sidebarHidden) delete s.sidebarHidden;
     r.running = true;
+    r.turnModelOverride = s.userModelOverride ?? null;
     r.acpReload = null;
     r.sentDir = null;
     const releaseConnection = isAcp ? acp.reserve(s.id, s.agent) : null;
@@ -5022,7 +5093,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const assessableRequest = routedRun?.owner === s.id && routedRun.state === 'ready' &&
         routedCoordinator(s) && s.atRoot && !s.orchestrationPlan && !s.workRoute?.planId && !s.openQuestionCount &&
         !s.investigationOnly && !r.recoveringAcp && !r.compressing && !planning() &&
-        request.requestText && !request.reply && !request.agentMessage && !request.requestText.trimStart().startsWith('/');
+        request.requestText && (!request.reply || previousInvestigation && nextInvestigation === false) &&
+        !request.agentMessage && !request.requestText.trimStart().startsWith('/');
       const teamRequest = assessableRequest && remaining > 1;
       const reassess = assessableRequest && r.turn > 1 && userMsgs.some(msg => msg.queueId === request.id) &&
         config.orchestration?.strategy === 'adaptive' &&
@@ -5213,12 +5285,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           command: { name: resource.name, file: resource.file, text: resource.text, method: procedure.method },
         }));
       } else if (cmd) {
-        const pre = !s.externalSessionId || attachContract ? hooks.preamble(s) : '';
+        const pre = !s.externalSessionId || attachContract ? hooks.preamble(s, cmd.text) : '';
         prompt = pre ? `${pre}\n\n${cmd.text}` : cmd.text;
         const said = items[0]?.executionText && userMsgs[0] || userMsgs.find((m) => m.text.trimStart().startsWith(`/${cmd.name}`));
         if (said) updateMessage(s, Object.assign(said, { command: { name: cmd.name, file: cmd.file, text: cmd.text } }));
       } else if (!s.externalSessionId || attachContract) {
-        const pre = hooks.preamble(s);
+        const pre = hooks.preamble(s, prompt);
         const command = prompt.match(/^\/([\w.:-]+)/)?.[1];
         const hint = command && launcher.defaults.commandHint?.(command);
         if (pre) prompt = prompt.startsWith('/') ? [prompt, hint, pre].filter(Boolean).join('\n\n') : `${pre}\n\n${prompt}`;
@@ -5242,7 +5314,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       // on later human turns without inspecting the wording or reading any skill bodies.
       if (request && s.externalSessionId && !attachContract && agentCfg.launcher === 'gigacode' && !cmd &&
           !prompt.startsWith('/') && !documentation && !peerQuestion && !r.compressing && !r.recoveringAcp &&
-          !s.blindReview && !s.workflowVerifier && smartEnabled(config, 'skills') &&
+          !s.blindReview && !s.independentReview && !s.workflowVerifier && smartEnabled(config, 'skills') &&
           hooks.workspaceToolAllowed?.(s, 'workflow_skill') && hooks.workspaceToolAllowed?.(s, 'inspect_context')) {
         const procedures = !s.parentId && s.workspaceId && hooks.workspaceToolAllowed(s, 'workflow_procedure');
         prompt += '\n\n[harness] ' + SKILLS + (procedures ? '\n' + PROCEDURES : '');
@@ -5255,7 +5327,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         : [];
       const explicitSkills = selectedSkillPrompt(manualSkills, s, skillEvents);
       if (!dialogue && (!s.externalSessionId || attachContract || isAcp && !r.mcpRevision) && !cmd && !prompt.startsWith('/') &&
-          !r.compressing && !r.recoveringAcp && !s.blindReview && !s.workflowVerifier) {
+          !r.compressing && !r.recoveringAcp && !s.blindReview && !s.independentReview && !s.workflowVerifier && s.role !== 'reviewer') {
         if (agentCfg.launcher === 'gigacode' && !recoveryReadOnly && !s.sddParticipant && !s.targetRepair && !s.investigationOnly &&
             typeof agentCfg.startupInstructions === 'string' && agentCfg.startupInstructions.trim()) {
           prompt += '\n\n[harness] Правила профиля. Учитывай их в рамках задания, полномочий и роли.\n' +
@@ -5286,7 +5358,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       if (s.investigationOnly && !r.compressing) {
         const taskContext = nextInvestigation === true && investigationTaskContext(db.tasks.find((task) => task.id === s.taskId));
-        prompt = ['[harness] Исследование на чтение. Объясни причины или расхождения и укажи источники. Не меняй файлы, ветку или статус задачи и не запускай исполнителей для правок.', prompt, taskContext].filter(Boolean).join('\n\n');
+        const answer = request?.taskSnapshot &&
+          '[harness] Заверши ход запрошенным результатом прямо в чате. Если пришла только ссылка, следуй указаниям из зоны работы пользователя. Дай результаты проверки и укажи, что осталось непроверенным. Не переходи к реализации и не запрашивай выход из режима чтения.';
+        prompt = ['[harness] Исследование на чтение. Объясни причины или расхождения и укажи источники. Не меняй файлы, ветку или статус задачи и не запускай исполнителей для правок.', prompt, taskContext, answer].filter(Boolean).join('\n\n');
       }
       methodContext = !dialogue && !s.investigationOnly && !r.compressing && !r.recoveringAcp
         ? hooks.nativeMethodPrompt?.(s)
@@ -5338,6 +5412,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const pullCheck = retry?.[0]?.afterRefusal?.pull;
       const planLookup = retry?.[0]?.afterRefusal?.planLookup;
       const ctx = turnCtx(turnSession, agentCfg, prompt, selected, access, pullCheck);
+      const effectiveMode = launcher.effectiveMode?.(ctx) ?? (ctx.session.approvalMode || agentCfg.approvalMode || null);
+      // Some GigaCode plan sessions refuse an MCP confirmation before it reaches
+      // ACP, even for read-only tools. Do not prescribe an unavailable call.
+      const planOnly = launcher.id === 'gigacode' && (effectiveMode === 'plan' || ctx.session.investigationOnly);
       if (s.plan?.access === 'write' && isAcp && (ctx.rootShell || ctx.rootEditors?.length)) {
         r.cur.writerTools = { attemptId: s.plan.attemptId,
           names: [...(ctx.rootShell ? ['run_shell_command'] : []), ...(ctx.rootEditors ?? [])] };
@@ -5376,18 +5454,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (hint) ctx.prompt = prompt = '[harness] ' + hint + '\n\n' + prompt;
       }
       const planReceipt = s.planOpen?.length && items.some(item => currentPlanReceipt(s, item));
-      if (!peerQuestion && (checkPlan || planReceipt) && !cmd && !prompt.startsWith('/') && !r.compressing && !r.recoveringAcp &&
+      if (!planOnly && !peerQuestion && (checkPlan || planReceipt) && !cmd && !prompt.startsWith('/') && !r.compressing && !r.recoveringAcp &&
           smartEnabled(config, 'followThrough') && config.orchestration?.planCheck !== false) {
         const review = planReviewHint(s);
         if (review) ctx.prompt = prompt = '[harness] ' + review + '\n\n' + prompt;
       }
-      if (request && !dialogue && agentCfg.launcher === 'gigacode' && access.trusted && !cmd && !prompt.startsWith('/') &&
+      if (!planOnly && request && !dialogue && agentCfg.launcher === 'gigacode' && access.trusted && !cmd && !prompt.startsWith('/') &&
           !r.recoveringAcp && !r.compressing && !s.virtual && !s.blindReview && !s.workflowVerifier && smartEnabled(config, 'context')) {
         const hint = ctx.capabilityHint();
         if (hint) ctx.prompt = prompt = hint + '\n\n' + prompt;
       }
       const checkInWorker = s.role === 'worker' && !s.workflowVerifier && !s.sddParticipant;
-      if ((launcher.id === 'gigacode' && isAcp || checkInWorker) && !cmd && !prompt.startsWith('/') &&
+      if (!planOnly && (launcher.id === 'gigacode' && isAcp || checkInWorker) && !cmd && !prompt.startsWith('/') &&
           (!s.externalSessionId || isAcp && (!r.mcpRevision || launcher.id === 'gigacode' && request)) &&
           !r.recoveringAcp && !r.compressing && !s.virtual &&
           !peerQuestion && !s.workflowVerifier && !s.sddParticipant && ctx.workspaceToolAllowed('check_in')) {
@@ -5407,7 +5485,9 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         const areas = workspaceAreas(store.dataDir, s);
         ctx.workspaceRuntime = areas.runtime;
         const checking = s.role === 'reviewer' && s.reviewAttempt || s.plan?.reviewChecks;
-        if (checking && !r.recoveringAcp && !r.compressing) {
+        if (planOnly && !r.recoveringAcp && !r.compressing) {
+          ctx.prompt = prompt += stableHint('areas', '\n\n[harness] Сейчас доступно только чтение в назначенных папках. Ответь по доступным данным. Если поиск недоступен, используй точные пути известных файлов.');
+        } else if (checking && !r.recoveringAcp && !r.compressing) {
           let help = '\n\n[harness] Проверь текущий снимок без правок. Не создавай файлы редактором и не меняй проверяемый код.';
           if (ctx.rootShell) help += ' Для проверки используй run_shell_command в рабочей папке. Предпочитай готовые проверки или короткую команду без записи файлов.';
           if (ctx.workspaceToolAllowed('workspace_ops')) help += ' Если нужен временный скрипт, используй только workspace_ops(action="write", zone="temp") с относительным путём. Для запуска узнай temporary через workspace_ops(action="areas").';
@@ -5486,7 +5566,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       beginMcpAttempt(s, agentCfg.transport);
       ctx.harnessMcp.env = harnessEnv(s);
       // the session keeps its chosen mode; the UI shows what the CLI really got (e.g. auto -> auto-edit)
-      s.effectiveApprovalMode = launcher.effectiveMode?.(ctx) ?? (ctx.session.approvalMode || agentCfg.approvalMode || null);
+      s.effectiveApprovalMode = effectiveMode;
       // «Как запущен агент»: what this turn really ran with, on its user message
       const runInfo = {
         cliMode: s.effectiveApprovalMode, sandbox: ctx.agentCfg.autoSandbox || null, allowedTools: launcher.allowed?.(ctx) ?? [],
@@ -5855,13 +5935,18 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       promptFailure?.method === 'session/prompt' && Number.isSafeInteger(promptFailure.requestId) &&
       !!res.sessionId && promptFailure.sessionId === res.sessionId && res.sessionId === s.externalSessionId;
     const rejectedModel = beforeWork && launchers[configForAgent.launcher]?.acpModelNotFound?.(promptFailure);
+    const busyModel = beforeWork && !res.permissionRejected && !res.workspaceDenied && !res.untrackedSideEffect &&
+      !recoveryReadOnly && !r.recoveringAcp && !r.compressing && !s.parentId && !s.plan && !s.workflowVerifier &&
+      res.selectedModel && items.length === 1 && items[0].from === 'user' && !items[0].agentMessage &&
+      !items[0].verificationRetry && !items[0].answerTo && !items[0].text.trimStart().startsWith('/') &&
+      launchers[configForAgent.launcher]?.acpModelBusy?.(promptFailure);
     const rejectedQuota = beforeWork &&
       (promptFailure.httpStatus === 429 || promptFailure.code === 429) &&
       /(?:model.{0,48}(?:quota|limit)|(?:quota|limit).{0,32}(?:for (?:the )?model|of (?:the )?model))/iu.test(quotaMessage) &&
       !/\b(?:account|organization|workspace|tenant|global)\b/iu.test(quotaMessage);
     if (isAcp && res.promptSent && !res.sawResult && !res.stopped) {
       if (!res.promptFailure) res.sideEffectPossible = true;
-      if (res.promptFailure && !rejectedQuota && !rejectedModel && !res.promptActivity && !acpRecoveryReason(res) && !acpFailureDisposition(res) &&
+      if (res.promptFailure && !busyModel && !rejectedQuota && !rejectedModel && !res.promptActivity && !acpRecoveryReason(res) && !acpFailureDisposition(res) &&
           !acpHookTimedOut(res) && !CONTEXT_OVERFLOW.test(`${res.promptFailure.message ?? ''}\n${res.promptFailure.details ?? ''}`) &&
           !modelRejectedAtLaunch(configForAgent, `${res.error || ''}\n${res.stderrTail || ''}`)) {
         res.sideEffectPossible = true;
@@ -5945,10 +6030,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     // Delivery describes the provider receiving this prompt. finishTurn
     // independently decides whether the effects of its tools are known.
     const delivered = res.sawResult && !res.error && !res.stopped && !sandboxFailure && (!r.compressing || !r.stopRequested);
-    if (!recoveryReadOnly && !retry?.[0]?.afterRefusal && (rejectedQuota || rejectedModel) && res.selectedModel && attemptedModel?.required && !closed && !r.stopRequested && !res.stopped && !r.compressing && !r.recoveringAcp) {
+    if (!recoveryReadOnly && !retry?.[0]?.afterRefusal && (busyModel || (rejectedQuota || rejectedModel) && attemptedModel?.required) &&
+        res.selectedModel && !closed && !r.stopRequested && !res.stopped && !r.compressing && !r.recoveringAcp) {
       rememberRejectedModel(res.selectedModel, rejectedModel ? 'missing' : 'quota');
       const remaining = items.filter(item => !deliveryCancelled(s.id, item)).map(item => ({ ...item, recorded: true }));
-      const next = remaining.length && attemptedModel.choices && modelSelection(s, configForAgent, remaining.flatMap(item => item.modelTried)).model;
+      // A person may have changed the selection while the old request was in
+      // flight. A general rate-limit response is not a request for auto-failover.
+      const manual = s.userModelOverride && s.userModelOverride === s.model && s.model !== attemptedModel?.wanted &&
+        !catalogueHit([res.selectedModel], s.model);
+      const next = remaining.length && (manual || !busyModel && attemptedModel?.choices) &&
+        modelSelection(s, configForAgent, remaining.flatMap(item => item.modelTried)).model;
       s.queue.unshift(...remaining);
       s.queued = s.queue.length;
       finishDelivery(s, items, deliveryTurn, 'queued');
@@ -5963,8 +6054,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         armStartRetry(s);
       } else {
         s.modelBlocked = true;
-        s.modelBlockedBeforePrompt = true;
-        finishTurn(s, { ...res, action: 'pick-model', permanentFailure: 'model', error: 'Доступные резервные модели этого уровня исчерпаны.' });
+        s.modelBlockedBeforePrompt = !busyModel;
+        const error = busyModel ? 'Модель не приняла запрос. Сообщение сохранено в очереди. Выберите другую модель или повторите позже.'
+          : 'Доступные резервные модели этого уровня исчерпаны.';
+        finishTurn(s, { ...res, ...(busyModel && { stderrTail: '' }), retryItem: remaining.length === 1 ? remaining[0] : null,
+          action: 'pick-model', permanentFailure: 'model', error });
       }
       return;
     }
@@ -6811,6 +6905,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           !tool.unconfirmed && !tool.bgShell && !tool.stillRunning &&
           (tool === last || tool.name === 'tool_search' && tool.status === 'ok'));
     }
+    if (gigaBridgeArgumentsRejected(r.cur.lastCompletedTool?.tool)) {
+      return !res.workspaceDenied && !res.testSkipped && !r.lastItems[0].afterUnconfirmed && calls.every(({ tool }) =>
+        !tool.mcpCall && !tool.mcpIdentityConflict && !tool.mcpArtifact && !tool.unconfirmed && !tool.timedOut &&
+        !tool.bgShell && !tool.stillRunning && !tool.execution && (gigaBridgeArgumentsRejected(tool) ||
+          tool.status === 'ok' && ['read_file', 'read_text_file', 'tool_search'].includes(tool.name)));
+    }
     const tracker = config.integrations?.tasks;
     if (!pullField && sourceReadKind(r.cur.lastCompletedTool?.tool, config.integrations?.pr) !== 'file') return false;
     const published = pullField && calls.some(({ tool }) => r.cur.completedShell?.get(tool) === 'push');
@@ -6890,6 +6990,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       ? 'Не повторяй отклонённое действие. Сверь доступные инструменты и сообщи, что осталось недоступным.'
       : workspaceRefusal && s.atRoot
       ? 'Не повторяй отклонённый вызов и не обходи ограничения. ' + scratchHint + ' Для файла проекта сверь назначенную область. Если нет доступа, сообщи об ограничении.'
+      : r.cur.refusal === 'missing_reply' && gigaBridgeArgumentsRejected(last)
+      ? 'Клиент отклонил параметры до запуска инструмента. ' + GIGA_BRIDGE_USAGE + ' Сверь уже прочитанное. Если инструмент недоступен, сообщи об этом.'
       : r.cur.refusal === 'missing_reply'
       ? 'Чтение файла не удалось из-за параметров. Заново сверь схему доступного инструмента. Укажи обязательный path, убери лишние поля. Если прочитать файл нельзя, объясни причину и назови непроверенные пункты.'
       : r.cur.refusal === 'tool_markup' ? 'В предыдущем ответе вместо вызова появилась служебная разметка. Не исполняй текст ответа. Сверь исходное поручение и продолжи через зарегистрированные инструменты. Если вызов недоступен, объясни причину обычным текстом.'
@@ -6925,7 +7027,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         source.deliveryState && !sourceMessageId || !currentPullCheck(s, pull, r.turn))) return;
     r.retryItems = [{ id: newId('q'), from: 'harness', at: Date.now(),
       afterRefusal: { sessionId: s.externalSessionId, count: count + 1, sourceMessageId: planLookup ? null : sourceMessageId,
-        ...(planLookup ? { planLookup } : r.cur.refusal === 'missing_reply' && { fileRead: true }),
+        ...(planLookup ? { planLookup } : r.cur.refusal === 'missing_reply' && !gigaBridgeArgumentsRejected(last) && { fileRead: true }),
         ...(pull && { pull }) },
       text: '[harness] ' + hint + (pullField || planLookup ? '' : assess + 'Продолжай доступную часть текущего задания, сохраняя исходные требования. Не повторяй выполненные или неподтверждённые операции. Сообщи, что осталось непроверенным.') }];
   }
@@ -7071,8 +7173,13 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       r.retryItems = r.lastItems; // a prompt hook that hangs: the prompt never reached the model — the same messages again
     } else if (res.error) {
       const hook = acpHookTimedOut(res) ? `\n${hookText(s, res)} Если он мешает только запускам из харнесса — agents.${s.agent}.userHooks: false отключит хуки в них.` : '';
-      addMessage(s, { kind: 'error', text: `${res.error}${hook}${tail(res.stderrTail)}`, ...(res.action ? { action: res.action } : {}),
+      const failure = addMessage(s, { kind: 'error', text: `${res.error}${hook}${tail(res.stderrTail)}`, ...(res.action ? { action: res.action } : {}),
+        ...(res.retryItem && { retryQueueId: res.retryItem.id }),
         ...(res.errorCode && { errorCode: res.errorCode, attemptId: `${s.id}:${r.turn}` }) });
+      if (res.retryItem) {
+        settleModelRejection(s, res.retryItem, 'superseded');
+        res.retryItem.modelErrorId = failure.id;
+      }
       status = 'error';
     } else if (res.authTimedOut) {
       const min = Math.round((config.agents[s.agent]?.authTimeoutMs || 600000) / 60000);
@@ -8251,7 +8358,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
           fail(500, `Не удалось запустить терминал: ${e.message}`);
         }
       } else if (o.prompt) {
-        api.deliver(id, { from: 'user', text: o.prompt, executionText: o.executionText, requestText: o.promptUserText, manualSend: o.manualSend });
+        api.deliver(id, { from: 'user', text: o.prompt, executionText: o.executionText, taskInput: o.taskInput, requestText: o.promptUserText, manualSend: o.manualSend });
       }
       return s;
     },
@@ -8317,12 +8424,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
 ${note.trim()}` : text });
     },
 
-    openQuestion(sid, text, options, { optional = false, source = 'harness', authority, deferredUser = false } = {}) {
+    openQuestion(sid, text, options, { optional = false, source = 'harness', authority, deferredUser = false, taskChoiceFor } = {}) {
       const s = get(sid);
       if (store.messages(sid).filter((m) => m.question && !m.question.answered && !m.question.originSessionId).length >= 8) fail(409, 'Сначала закройте открытые вопросы этого чата');
       const msg = addMessage(s, {
         kind: 'question', question: { ...parseQuestion({ question: text, options, source }), source, ...(optional ? { optional: true } : {}),
-          ...(authority ? { authority } : {}), ...(deferredUser ? { deferredUser: true } : {}) },
+          ...(authority ? { authority } : {}), ...(deferredUser ? { deferredUser: true } : {}), ...(taskChoiceFor && { taskChoiceFor }) },
       });
       refreshWaiting(s);
       store.flush();
@@ -8330,6 +8437,31 @@ ${note.trim()}` : text });
     },
 
     questionDeadline,
+
+    answerTaskChoice(sid, { questionId, expectedTurn, answer, skip }) {
+      const s = get(sid);
+      const message = store.messages(sid).find(m => m.id === questionId && m.question?.source === 'routing');
+      const q = message?.question;
+      if (!q?.taskChoiceFor) return null;
+      const labelRequested = q.options?.find(o => o.value === answer)?.label ?? answer?.trim();
+      if (!skip && q.answeredBy === 'user' && message.turn === expectedTurn && q.answer && q.answer === labelRequested) {
+        return { answered: true, questionId, sessionId: sid };
+      }
+      const item = s.queue[0];
+      if (message.turn !== expectedTurn || s.turnCount !== expectedTurn || item?.taskQuestion !== questionId ||
+          item?.id !== q.taskChoiceFor || q.answered || item.taskAction || runtime(sid).running || s.stopping || s.archived ||
+          runtime(sid).stopRequested) fail(409, 'Этот вопрос уже закрыт или относится к другой отправке.');
+      if (skip) {
+        api.unqueue(sid, item.id);
+        return { answered: true, questionId };
+      }
+      const { patch, decision, label } = chooseTaskAction(s, item, answer, config, db.workspaces);
+      Object.assign(item, decision);
+      Object.assign(s, patch);
+      api.completeRouteQuestion(sid, questionId, label);
+      startTurn(s);
+      return { answered: true, questionId, sessionId: sid };
+    },
 
     completeRouteQuestion(sid, questionId, answer) {
       const s = get(sid);
@@ -8584,7 +8716,7 @@ ${note.trim()}` : text });
       emit(s);
     },
 
-    deliver(sid, { from = 'user', text, reply, displayText, options, report = false, cut = false, force = false, clientMessageId, question = false, deliveryMode, executionText, verificationRetry, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks, manualSend, sourceId, planReceiptFields, commitPlanInput }) {
+    deliver(sid, { from = 'user', text, reply, displayText, options, report = false, cut = false, force = false, clientMessageId, question = false, deliveryMode, executionText, taskInput, verificationRetry, routeKey, questionWake, internalDeliveryId, humanSteer = false, agentMessage, requestText, planUserInput, planTasks, manualSend, sourceId, planReceiptFields, commitPlanInput }) {
       const s = get(sid);
       const planHash = planUserInput && deliveryHash(text, cut, deliveryMode, undefined, reply);
       if (from === 'user' && userInputRestriction(s)) fail(409, userInputRestriction(s));
@@ -8648,6 +8780,12 @@ ${note.trim()}` : text });
         }
         receipt = { key, hash, id: newId('q'), clientMessageId, at: Date.now(), state: 'queued', ...(routeKey ? { routeKey } : {}), ...planReceiptFields };
       }
+      // Keep the original requested mode in the idempotency hash, even when
+      // the person selected a different model while this turn was active.
+      if (humanSteer && from === 'user' && !cut && nextModelPending(s, r)) {
+        deliveryMode = 'queue';
+        manualQueue = true;
+      }
       const result = (fields) => receipt ? { ...fields, queued: receipt.state === 'queued',
         receipt: { ...publicDeliveryReceipt(receipt), ...planDeliveryFields(receipt) },
         wait: receipt.state === 'queued' ? queueWait(s, receipt.id) : null } : fields;
@@ -8663,6 +8801,12 @@ ${note.trim()}` : text });
         if (s.archived || s.archiveOnSettle) Object.assign(s, { archived: false, archivedAt: null, archiveSource: null, archiveOnSettle: false });
         const item = { id: receipt?.id ?? newId('q'), from, text, ...(displayText ? { displayText } : {}), ...(executionText ? { executionText } : {}), at: receipt?.at ?? Date.now(), ...(options ? { options } : {}), ...(report ? { report: true, intent: 'report' } : question ? { intent: 'question' } : {}), ...(cut ? { cut: true } : {}), ...(deliveryMode === 'steer' ? { deliveryMode } : {}), ...(receipt ? { clientMessageId } : {}), ...(questionWake ? { questionWake } : {}) };
         if (from === 'user' && requestText) item.requestText = requestText;
+        if (from === 'user' && taskInput) {
+          item.taskSnapshot = taskInput.snapshot;
+          item.executionText = taskInput.executionText;
+          if (taskInput.prepare) item.prepareTask = true;
+          if (manualSend) item.manualTask = true;
+        }
         if (verificationRetry) item.verificationRetry = verificationRetry;
         if (reply) item.reply = reply;
         if (agentMessage) item.agentMessage = agentMessage;
@@ -8727,7 +8871,7 @@ ${note.trim()}` : text });
       if (s.interrupted) s.interrupted = null; // continued
       if (from === 'user' && !r.running && s.startRetryAt) s.startRetryAt = null;
       if (s.autoTitle && from === 'user') {
-        s.title = titleFrom(displayText ? clipboardLabelText(displayText) : text) || s.title;
+        s.title = titleFrom(taskInput ? taskChoiceTitle(taskInput.snapshot) : displayText ? clipboardLabelText(displayText) : text) || s.title;
         delete s.autoTitle;
       }
       const item = enqueue();
@@ -8753,7 +8897,7 @@ ${note.trim()}` : text });
         // after, and this message goes with the next turn
         const idle = s.queue.length === 1;
         startTurn(s);
-        return result({ queued: !idle || admission.waiting(sid) });
+        return result({ queued: !!item.taskQuestion || !idle || admission.waiting(sid) });
       }
       s.queued = s.queue.length;
       if (r.closedEarly) {
@@ -8808,6 +8952,7 @@ ${note.trim()}` : text });
       const before = new Set(s.compression?.queuedBefore);
       for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
         const q = queue[i];
+        if (q.taskQuestion) fail(409, 'Сначала ответьте на вопрос по сообщению или верните его из очереди.');
         if (q.from !== 'user' || q.answerTo || q.questionWake || q.cut || q.interruptTurn != null ||
             q.steer?.checkpoint || q.recoveryReadOnly || q.recorded || q.planUserInput || q.options ||
             q.intent || q.agentMessage || q.modelRetryBatch || q.verificationRetry || q.text.trimStart().startsWith('/') ||
@@ -8845,6 +8990,8 @@ ${note.trim()}` : text });
         s.queued = s.queue.length;
         fail(503, 'Отмена пока не сохранена');
       }
+      retireTaskChoice(s, item);
+      settleModelRejection(s, item, 'cancelled');
       if (item.answerTo) {
         setAnswerDelivery(s.id, item.answerTo, 'cancelled');
         store.flush();
@@ -8874,11 +9021,16 @@ ${note.trim()}` : text });
       if (s.acpRecovery) fail(409, 'Очередь сохранена. Сначала завершите сверку ACP.', { wait: 'recovery' });
       if (s.interrupted?.reason === 'unknown_result' || s.startBlocked === 'reconciliation') fail(409, 'Очередь сохранена. Сначала сверьте результат предыдущего хода.', { wait: 'review' });
       if (s.waitingFor) fail(409, 'Очередь сохранена. Сначала завершите ожидаемое действие.', { wait: s.waitingFor });
+      if (s.queue[0]?.taskQuestion && !s.queue[0].taskAction && s.status !== 'stopped') {
+        fail(409, 'Сначала выберите действие в вопросе или верните сообщение из очереди.', { wait: 'answer' });
+      }
       if (s.startRetryAt > Date.now()) fail(409, 'Очередь сохранена. Ожидается повтор запуска.', { wait: 'retry' });
       if (r.stopRequested) fail(409, 'Очередь сохранена. Дождитесь остановки.', { wait: 'stop' });
       if (s.continuedTo && find(s.continuedTo)) fail(409, 'Работа перенесена в другой чат');
       if (target) {
         const prioritize = manualSend && !interrupt && r.running;
+        if (prioritize && nextModelPending(s, r)) fail(409, 'Сообщение ждёт следующего хода с выбранной моделью.');
+        if (s.modelBlocked) fail(409, 'Для продолжения выберите доступную модель или повторите запуск очереди.');
         const single = admission.isPaused() && db.runtimePaused && manualSend && !interrupt;
         if (admission.isPaused() && !single) fail(409, 'Запуски приостановлены. Сообщение осталось в очереди.', { wait: 'paused' });
         if (closed || s.archived || r.continuing || r.cliHandoff || r.recoveringAcp || r.retryItems || (admission.waiting(sid) && !single) ||
@@ -8988,6 +9140,7 @@ ${note.trim()}` : text });
       if (!r.running) {
         if (s.interrupted?.reason !== 'unknown_result') s.interrupted = null;
         s.status = 'stopped';
+        if (s.queue[0]?.taskQuestion && !shutdown) api.expireQuestion(s.id, s.queue[0].taskQuestion, 'cancelled');
         if (s.waitingFor === 'answer') cancelPending(s, { keepOptional: true });
       }
       if (r.running && r.closedEarly) {
@@ -9410,8 +9563,10 @@ ${note.trim()}` : text });
           if (!child.archived) emit(child);
         }
       }
-      // messages left queued by a turn that could not start (e.g. unknown model) go once another model is picked
-      if ('model' in p && s.kind === 'chat' && s.queue?.length && !runtime(sid).running) {
+      // Changing model can resolve a launch failure. It is not a request to
+      // resume a stopped chat or replay work with an uncertain result.
+      if ('model' in p && s.kind === 'chat' && s.queue?.length && !runtime(sid).running && !runtime(sid).stopRequested &&
+          s.status !== 'stopped' && !s.stopping && !s.interrupted && !s.archived && !s.continuedTo) {
         if (s.startRetryAt > Date.now()) armStartRetry(s);
         else startTurn(s);
       }

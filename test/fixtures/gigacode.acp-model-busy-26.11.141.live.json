@@ -1,0 +1,20 @@
+{
+  "overloaded": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+      "details": "503 Model is overloaded. Please retry later."
+    }
+  },
+  "busy": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+      "details": "503 Модель перегружена. Попробуйте позже."
+    }
+  },
+  "limited": {
+    "code": 429,
+    "message": "Rate limit exceeded. Try again later."
+  }
+}

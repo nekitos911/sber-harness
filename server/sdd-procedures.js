@@ -3,7 +3,7 @@ import { fail } from './orchestration-common.js';
 import { discoverSddWorkflows, readSddWorkflow, resolveSddWorkflow, sddProcedureAccess } from './sdd-workflows.js';
 import { existingVerifyScope, lifecycleSnapshot, sddProcedureScope } from './sdd-artifacts.js';
 import { canWriteSdd } from './sdd-cycle.js';
-import { documentationOnly } from './workflow-intent.js';
+import { documentationOnly, simpleWorkQuestion } from './workflow-intent.js';
 import { outsideClipboard } from './clipboard-attachments.js';
 import { documentProcedurePrompt } from './launchers.js';
 
@@ -29,6 +29,7 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
     const cwd = cycle?.plan?.root ?? (docs ? s.workflow.changeDirectory ?? s.cwd : s.cwd);
     const options = { cwd, agentCfg, projectDirs: [cwd], verifyName: work?.verifyProcedure, validateName: work?.validateProcedure };
     const change = cycle?.plan?.changeId ?? work?.change ?? s.workflow?.change ?? null;
+    const question = !s.workflow && simpleWorkQuestion(userRequest(s)?.requestText ?? '');
     const restricted = s.investigationOnly || s.role === 'reviewer' || s.plan?.access === 'read' ||
       (s.approvalMode ?? agentCfg.approvalMode) === 'plan' || config.orchestration?.strategy === 'plan';
     function access(stage) {
@@ -40,6 +41,8 @@ export function createSddProcedures({ sessions, config, db, native, assertWorkUn
           ? 'documentation' : null;
       }
       if (s.readOnly || s.atRoot || s.routingId || s.workRoute?.executionMode === 'plan') return null;
+      // Sync and archive have a separate, explicit user confirmation gate.
+      if (question && !lifecycle.has(stage)) return null;
       if (authoring.has(stage)) return 'documentation';
       if (stage === 'apply' && (!work || work.phase === 'implementing' && work.change)) return 'implementation';
       if (lifecycle.has(stage) && !s.parentId && !s.plan && !s.orchestrationPlan && !s.origin && !s.system && !s.sddImplementationOwner) return 'lifecycle';
