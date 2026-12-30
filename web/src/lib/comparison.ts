@@ -1,45 +1,31 @@
-import { splitDiffRows, type DiffLine } from './diff.ts'
+import type { DiffLine } from './diff.ts'
 
-export interface CompareRow { old: number | null; next: number | null }
-export interface ChangeBlock { from: number; to: number; added: number; removed: number }
-
-// Keep original indices: switching sides, folding and commenting must all
-// point into the same patch, even when a replacement has unequal sides.
-export function compareRows(lines: DiffLine[], split: boolean, folded: boolean, fragments = false) {
-  const rows: CompareRow[] = []
-  const changes: ChangeBlock[] = []
-  let current: ChangeBlock | undefined
-  const source = split ? splitDiffRows(lines) : lines.map((_, i) => ({ old: i, next: i }))
-  for (const pair of source) {
-    const line = lines[pair.old ?? pair.next!]
-    if (line.kind === 'hunk') {
-      if (fragments) rows.push(pair)
-      current = undefined
-      continue
-    }
-    if (line.kind === 'ctx') {
-      current = undefined
-      if (folded) continue
-    } else if (line.kind === 'add' || line.kind === 'del') {
-      if (!current) {
-        current = { from: rows.length, to: rows.length, added: 0, removed: 0 }
-        changes.push(current)
-      }
-      current.to = rows.length
-      if (pair.old != null && lines[pair.old].kind === 'del') current.removed++
-      if (pair.next != null && lines[pair.next].kind === 'add') current.added++
-    }
-    rows.push(pair)
-  }
-  return { rows, changes }
+export interface CompareSide {
+  text: string
+  // Monaco rows are 1-based. Each element maps a displayed line back to
+  // the Git patch, including the original numbers on partial PRs.
+  indices: number[]
 }
 
-export function changeAt(changes: ChangeBlock[], row: number) {
-  let lo = 0, hi = changes.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (changes[mid].to < row) lo = mid + 1
-    else hi = mid
+export function comparisonText(lines: DiffLine[], fragments = false) {
+  function side(key: 'old' | 'new'): CompareSide {
+    const text: string[] = []
+    const indices: number[] = []
+    let terminated = true
+    for (let i = 0; i < lines.length; i++) {
+      const row = lines[i]
+      if (row.kind === 'note') {
+        if (lines[i - 1]?.[key] != null) terminated = false
+        continue
+      }
+      if (row[key] == null && !(fragments && row.kind === 'hunk')) continue
+      // An identical boundary on both sides prevents adjacent partial
+      // hunks from appearing to be consecutive source lines.
+      text.push(row.text)
+      indices.push(i)
+      terminated = true
+    }
+    return { text: text.join('\n') + (text.length && terminated ? '\n' : ''), indices }
   }
-  return lo && (lo === changes.length || row - changes[lo - 1].to <= changes[lo].from - row) ? lo - 1 : lo
+  return { before: side('old'), after: side('new') }
 }

@@ -107,7 +107,10 @@ try {
   // A progressive preview still owes one stats request. Measure only requests made by the viewer.
   if (!baseline) await waitFor(() => evaluate('!!fixture.store.getState().git[fixture.store.wtKey(fixture.tab.cwd)]?.status?.totals'),
     { what: 'initial line counts' });
-  const visible = '.tabpanel:not([hidden]) .diff-table [data-k="add"]';
+  // Inline deletions have a separate .view-lines zone before the new text.
+  const visible = baseline ? '.tabpanel:not([hidden]) .diff-table [data-k="add"]'
+    : '.tabpanel:not([hidden]) .comparison-monaco[data-changes] .modified:has(.view-line)';
+  if (!baseline) assert.equal(await evaluate("performance.getEntriesByType('resource').some(e => /monaco-editor|compareEditor/.test(e.name))"), false);
   const snapshot = () => evaluate(`performance.getEntriesByType('resource').map(e => {
     const u = new URL(e.name);
     const path = u.searchParams.get('path');
@@ -123,7 +126,8 @@ try {
         observer.disconnect();
         requestAnimationFrame(() => { window.firstRows = performance.now() - start; });
       });
-      observer.observe(document.querySelector('main') ?? document.body, { childList: true, subtree: true });
+      observer.observe(document.querySelector('main') ?? document.body,
+        { childList: true, subtree: true, attributes: true, attributeFilter: ['data-changes'] });
       fixture.store.openTab(fixture.tab);
     })()`);
     const value = await waitFor(() => evaluate('window.firstRows'), { what: 'first diff rows', timeout: 30000 });
@@ -172,11 +176,12 @@ try {
     const comparison = () => evaluate(`(() => {
       const root = document.querySelector('.tabpanel:not([hidden]) .file-comparison');
       if (!root) return null;
-      const rail = root.querySelector('.comparison-map');
+      const rail = root.querySelector('.diffOverview')?.getBoundingClientRect();
       const body = root.querySelector('.comparison-body');
-      return { area: root.clientHeight - body.clientHeight, count: Number(rail.ariaValueMax),
-        position: Number(rail.ariaValueNow), panes: root.querySelectorAll('.comparison-pane').length,
-        top: root.querySelector('.cm-scroller').scrollTop, overflow: root.scrollWidth - root.clientWidth };
+      return { area: root.clientHeight - body.clientHeight, count: Number(root.querySelector('.comparison-monaco').dataset.changes),
+        panes: root.querySelector('.monaco-diff-editor.side-by-side') ? 2 : 1,
+        rail: rail && { x: rail.right - 4, y: rail.bottom - 4 },
+        top: Number(root.querySelector('.modified .line-numbers')?.textContent), overflow: root.scrollWidth - root.clientWidth };
     })()`);
     await waitFor(async () => (await comparison())?.count === 300, { what: 'all changes in the full file' });
     const first = await comparison();
@@ -185,9 +190,11 @@ try {
     await waitFor(async () => (await comparison())?.top > first.top, { what: 'next change' });
     await button('Сравнивать рядом');
     await waitFor(async () => (await comparison())?.panes === 2, { what: 'side by side comparison' });
-    await evaluate("document.querySelector('.comparison-map').focus()");
-    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
-    await waitFor(async () => (await comparison())?.top > 100000, { what: 'last marker in a large comparison' });
+    const { rail } = await comparison();
+    assert.ok(rail);
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...rail, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...rail, button: 'left', clickCount: 1 });
+    await waitFor(async () => (await comparison())?.top > 6900, { what: 'last marker in a large comparison' });
     const last = await comparison();
     await button('Открыть вкладку файла');
     await waitFor(() => evaluate("!!document.querySelector('.tabpanel:not([hidden]) button[aria-label=\"Вернуться к сравнению\"]')"), { what: 'source file tab' });

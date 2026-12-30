@@ -1,88 +1,167 @@
-import { Compartment, EditorState, Text } from '@codemirror/state'
-import { Decoration, EditorView, highlightWhitespace, keymap, lineNumbers } from '@codemirror/view'
-import { syntaxHighlighting } from '@codemirror/language'
-import { searchKeymap } from '@codemirror/search'
-import { minimalSetup } from 'codemirror'
+// Loaded by FileComparison only. Use the editor API and syntax grammars,
+// without language servers, completion providers or a remote loader.
+import 'monaco-editor/nls/lang/ru.js'
+import { editor, languages, Uri } from 'monaco-editor/editor/editor.api.js'
+import Worker from 'monaco-editor/editor/editor.worker.js?worker'
+import 'monaco-editor/editor/browser/coreCommands.js'
+import 'monaco-editor/features/codicon/register.js'
+import 'monaco-editor/features/diffEditor/register.js'
+import 'monaco-editor/features/diffEditorBreadcrumbs/register.js'
+import 'monaco-editor/features/tokenization/register.js'
+import 'monaco-editor/features/clipboard/register.js'
+import 'monaco-editor/features/contextmenu/register.js'
+import 'monaco-editor/features/find/register.js'
+import 'monaco-editor/features/folding/register.js'
+import 'monaco-editor/features/stickyScroll/register.js'
+import 'monaco-editor/features/bracketMatching/register.js'
+import 'monaco-editor/features/wordOperations/register.js'
+import 'monaco-editor/languages/definitions/javascript/register.js'
+import 'monaco-editor/languages/definitions/typescript/register.js'
+import 'monaco-editor/languages/definitions/java/register.js'
+import 'monaco-editor/languages/definitions/kotlin/register.js'
+import 'monaco-editor/languages/definitions/markdown/register.js'
+import 'monaco-editor/languages/definitions/yaml/register.js'
+import 'monaco-editor/languages/definitions/xml/register.js'
+import 'monaco-editor/languages/definitions/sql/register.js'
+import 'monaco-editor/languages/definitions/ini/register.js'
+import 'monaco-editor/languages/definitions/python/register.js'
+import 'monaco-editor/languages/definitions/shell/register.js'
+import 'monaco-editor/languages/definitions/powershell/register.js'
+import 'monaco-editor/languages/definitions/html/register.js'
+import 'monaco-editor/languages/definitions/css/register.js'
+import 'monaco-editor/languages/definitions/scss/register.js'
+import 'monaco-editor/languages/definitions/dockerfile/register.js'
+import 'monaco-editor/languages/definitions/go/register.js'
+import 'monaco-editor/languages/definitions/rust/register.js'
+import { comparisonText, type CompareSide } from '../lib/comparison'
 import type { DiffLine } from '../lib/diff'
-import { codeLanguage, codeHighlight } from '../lib/codeSyntax'
 
-interface Pane {
-  parent: HTMLElement
-  file: string
-  side: 'old' | 'next' | 'both'
-  lines: DiffLine[]
-  indices: (number | null)[]
-  marks: Map<number, [number, number]>
+globalThis.MonacoEnvironment = { getWorker: () => new Worker() }
+
+export type CompareOptions = {
+  split: boolean
   wrap: boolean
+  folded: boolean
   whitespace: boolean
-  pick?: (index: number, extend: boolean) => void
-  measure: () => void
+  dark: boolean
 }
 
-export function compareEditor({ parent, file, side, lines, indices, marks, wrap, whitespace, pick, measure }: Pane) {
-  const at = (row: number) => {
-    const index = indices[row - 1]
-    return index == null ? null : lines[index]
+function options(settings: CompareOptions): editor.IDiffEditorOptions {
+  return {
+    renderSideBySide: settings.split,
+    diffWordWrap: settings.wrap ? 'on' : 'off',
+    renderWhitespace: settings.whitespace ? 'all' : 'none',
+    hideUnchangedRegions: { enabled: settings.folded, contextLineCount: 3, minimumLineCount: 6, revealLineCount: 12 },
   }
-  const doc = Text.of(indices.map(i => i == null ? '' : lines[i].text))
-  const width = String(lines.length).length
-  const digits = (value?: number | null) => String(value ?? '').padStart(width)
-  const numbers = lineNumbers({
-    formatNumber(row) {
-      const line = at(row)
-      const before = side === 'next' ? '' : digits(line?.old) + ' '
-      const after = side === 'old' ? '' : digits(line?.new) + ' '
-      return before + after + (line?.kind === 'add' ? '+' : line?.kind === 'del' ? '−' : ' ')
+}
+
+function languageFor(file: string) {
+  const name = file.split(/[\\/]/).at(-1)?.toLowerCase() ?? ''
+  const suffix = name.slice(name.lastIndexOf('.'))
+  if (suffix === '.json' || suffix === '.jsonc') return 'javascript'
+  if (suffix === '.properties') return 'ini'
+  return languages.getLanguages().find(l => l.extensions?.includes(suffix) ||
+    l.filenames?.some(f => f.toLowerCase() === name))?.id ?? 'plaintext'
+}
+
+let count = 0
+
+export function compareEditor(host: HTMLElement, file: string, lines: DiffLine[], fragments: boolean,
+  settings: CompareOptions, pick: ((index: number, extend: boolean) => void) | undefined, ready: (count: number) => void) {
+  const { before, after } = comparisonText(lines, fragments)
+  const id = ++count
+  const language = languageFor(file)
+  const diff = editor.createDiffEditor(host, {
+    ...options(settings), theme: settings.dark ? 'vs-dark' : 'vs',
+    readOnly: true, originalEditable: false, domReadOnly: true, automaticLayout: true,
+    originalAriaLabel: 'До · ' + file, modifiedAriaLabel: 'После · ' + file,
+    diffAlgorithm: 'advanced', ignoreTrimWhitespace: false,
+    renderSideBySideInlineBreakpoint: 550, useInlineViewWhenSpaceIsLimited: true,
+    renderIndicators: true, renderOverviewRuler: true, renderMarginRevertIcon: false, renderGutterMenu: false,
+    minimap: { enabled: false }, stickyScroll: { enabled: !fragments, maxLineCount: 3 },
+    links: false, occurrencesHighlight: 'off', colorDecorators: false,
+    scrollBeyondLastLine: false, smoothScrolling: false, renderLineHighlight: 'none',
+    fontSize: 13, lineHeight: 19, fontFamily: getComputedStyle(host).getPropertyValue('--font-mono').trim() || 'monospace',
+    lineNumbersMinChars: Math.max(4, String(Math.max(lines[before.indices.at(-1) ?? -1]?.old ?? 0,
+      lines[after.indices.at(-1) ?? -1]?.new ?? 0)).length + 1),
+    glyphMargin: false, padding: { top: 4, bottom: 4 },
+    scrollbar: { alwaysConsumeMouseWheel: false },
+    unicodeHighlight: { ambiguousCharacters: false, nonBasicASCII: false },
+  })
+  const original = editor.createModel(before.text, language, Uri.parse('inmemory://compare/' + id + '/before'))
+  const modified = editor.createModel(after.text, language, Uri.parse('inmemory://compare/' + id + '/after'))
+  const left = diff.getOriginalEditor(), right = diff.getModifiedEditor()
+  const listeners: { dispose(): void }[] = []
+  let disposed = false
+  let initial = true
+  let requested: number | null = null
+  let selectionSide: editor.ICodeEditor = right
+
+  function pane(view: editor.ICodeEditor, data: CompareSide, key: 'old' | 'new') {
+    if (fragments) view.updateOptions({ lineNumbers: n => String(lines[data.indices[n - 1]]?.[key] ?? '') })
+    if (!pick) return
+    listeners.push(view.onDidFocusEditorText(() => { selectionSide = view }))
+    listeners.push(view.onMouseDown(({ target, event }) => {
+      if (target.type !== editor.MouseTargetType.GUTTER_LINE_NUMBERS || !target.position || !event.leftButton) return
+      const index = data.indices[target.position.lineNumber - 1]
+      if (index != null && lines[index][key] != null) pick(index, event.shiftKey)
+    }))
+  }
+  function reveal(line: number) {
+    requested = line
+    if (initial) return
+    const next = after.indices.findIndex(i => lines[i].new === line)
+    const old = before.indices.findIndex(i => lines[i].old === line)
+    if (next === -1 && old === -1) return
+    const side = next !== -1 ? right : left
+    const row = (next !== -1 ? next : old) + 1
+    side.setPosition({ lineNumber: row, column: 1 })
+    side.revealLineInCenter(row, editor.ScrollType.Immediate)
+  }
+  listeners.push(diff.onDidUpdateDiff(() => {
+    if (disposed) return
+    const edits = diff.getLineChanges()
+    if (!edits) return
+    ready(edits.length)
+    if (!initial) return
+    initial = false
+    if (requested != null) reveal(requested)
+    else if (edits.length) diff.revealFirstDiff()
+  }))
+  diff.setModel({ original, modified })
+  pane(left, before, 'old')
+  pane(right, after, 'new')
+  return {
+    update(next: CompareOptions) {
+      if (next.dark !== settings.dark) editor.setTheme(next.dark ? 'vs-dark' : 'vs')
+      settings = next
+      diff.updateOptions(options(settings))
     },
-    domEventHandlers: pick ? {
-      mousedown(view, block, event) {
-        const index = indices[view.state.doc.lineAt(block.from).number - 1]
-        if (index == null || lines[index].kind === 'note' || lines[index].kind === 'hunk' || (event as MouseEvent).button !== 0) return false
-        pick(index, (event as MouseEvent).shiftKey)
-        return true
-      },
-    } : undefined,
-  })
-  const paints = indices.flatMap((index, row) => {
-    const line = doc.line(row + 1)
-    const kind = index == null ? 'gap' : lines[index].kind
-    const stripe = Decoration.line({ attributes: { 'data-k': kind, 'data-row': String(row) } }).range(line.from)
-    const mark = index != null && marks.get(index)
-    return mark && mark[0] < mark[1]
-      ? [stripe, Decoration.mark({ class: 'compare-word' }).range(line.from + mark[0], line.from + mark[1])]
-      : [stripe]
-  })
-  const title = side === 'old' ? 'До' : side === 'next' ? 'После' : 'Изменения'
-  const alignment = new Compartment()
-  const view = new EditorView({
-    parent,
-    state: EditorState.create({
-      doc,
-      extensions: [
-        minimalSetup, EditorState.readOnly.of(true), EditorView.editable.of(false),
-        EditorView.contentAttributes.of({ tabindex: '0', 'aria-readonly': 'true', 'aria-label': title + ' · ' + file }),
-        keymap.of(searchKeymap), numbers, wrap ? EditorView.lineWrapping : [],
-        whitespace ? highlightWhitespace() : [], codeLanguage(file.split('.').at(-1) ?? '') ?? [],
-        syntaxHighlighting(codeHighlight), EditorView.decorations.of(Decoration.set(paints, true)),
-        alignment.of([]), EditorView.updateListener.of(update => {
-          if (update.viewportChanged || update.geometryChanged) measure()
-        }),
-      ],
-    }),
-  })
-  // Only the shorter side of a wrapped pair needs extra space. Never
-  // insert padding characters into the user's source or selected text.
-  const heights = new Map<number, number>()
-  const align = (pairs: [number, number][], reset: boolean) => {
-    let changed = reset && heights.size > 0
-    if (reset) heights.clear()
-    for (const [row, height] of pairs) {
-      if ((heights.get(row) ?? 0) + 0.5 < height) { heights.set(row, height); changed = true }
-    }
-    if (!changed) return
-    const sizes = [...heights].map(([row, height]) =>
-      Decoration.line({ attributes: { style: 'min-height:' + height + 'px' } }).range(doc.line(row).from))
-    view.dispatch({ effects: alignment.reconfigure(EditorView.decorations.of(Decoration.set(sizes, true))) })
+    go(direction: 'next' | 'previous') { diff.goToDiff(direction) },
+    reveal,
+    comment() {
+      if (!pick) return
+      const side = selectionSide
+      const selection = side.getSelection()
+      if (!selection) return
+      const data = side === left ? before : after
+      const end = selection.endLineNumber - Number(selection.endColumn === 1 && selection.startLineNumber < selection.endLineNumber)
+      const from = data.indices[selection.startLineNumber - 1], to = data.indices[end - 1]
+      if (from == null || lines[from].kind === 'hunk') return
+      pick(from, false)
+      if (to != null && to !== from && lines[to].kind !== 'hunk') pick(to, true)
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const listener of listeners) listener.dispose()
+      try {
+        diff.setModel(null)
+        diff.dispose()
+      } finally {
+        original.dispose()
+        modified.dispose()
+      }
+    },
   }
-  return { view, align }
 }

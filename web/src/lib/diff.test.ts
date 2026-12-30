@@ -2,22 +2,28 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { emphasis, parseDiff, splitDiffRows } from './diff.ts'
-import { changeAt, compareRows } from './comparison.ts'
+import { comparisonText } from './comparison.ts'
 
-test('one full hunk yields individual navigable changes in both layouts', () => {
-  const [file] = parseDiff(['--- a/example.ts', '+++ b/example.ts', '@@ -1,6 +1,6 @@',
-    ' first', '-old', '-extra', '+new', ' same', '+insert', '+more', ' tail', '-remove'].join('\n'))
-  for (const split of [false, true]) for (const folded of [false, true]) {
-    const { rows, changes } = compareRows(file.lines, split, folded)
-    assert.deepEqual(changes.map(b => [b.added, b.removed]), [[1, 2], [2, 0], [0, 1]])
-    assert.equal(rows.length, (split ? 5 : 6) + (folded ? 0 : 3))
-    for (const [i, block] of changes.entries()) {
-      assert.equal(changeAt(changes, block.from), i)
-      assert.equal(changeAt(changes, block.to), i)
-    }
-    assert.equal(changeAt(changes, 1000), 2)
-    assert.equal(rows[changes[2].from].old, 9)
-  }
+test('editor documents and comment targets retain both sides and their final line endings', () => {
+  const [file] = parseDiff(['--- a/file', '+++ b/file', '@@ -1,3 +1,2 @@', ' top',
+    '-old', '-extra', '\\ No newline at end of file', '+new'].join('\n'))
+  const { before, after } = comparisonText(file.lines)
+  assert.equal(before.text, 'top\nold\nextra')
+  assert.equal(after.text, 'top\nnew\n')
+  assert.deepEqual(before.indices, [1, 2, 3])
+  assert.deepEqual(after.indices, [1, 5])
+  const [added] = parseDiff(['--- /dev/null', '+++ b/file', '@@ -0,0 +1 @@', '+', ''].join('\n'))
+  assert.equal(comparisonText(added.lines).before.text, '')
+  assert.equal(comparisonText(added.lines).after.text, '\n')
+})
+
+test('partial PRs separate disconnected hunks without inventing code in between', () => {
+  const [file] = parseDiff(['--- a/file', '+++ b/file', '@@ -12 +12 @@', '-old', '+next',
+    '@@ -300 +300 @@', '-second', '+last', '\\ No newline at end of file'].join('\n'))
+  const { before, after } = comparisonText(file.lines, true)
+  assert.equal(before.text, '@@ -12 +12 @@\nold\n@@ -300 +300 @@\nsecond\n')
+  assert.equal(after.text, '@@ -12 +12 @@\nnext\n@@ -300 +300 @@\nlast')
+  assert.equal(file.lines[after.indices[3]].new, 300)
 })
 
 test('split diff aligns replacements and retains original row indexes', () => {

@@ -61,6 +61,9 @@ export function DiffView({ cwd, path, rev, scope: fixed }: { cwd: string; path: 
       if (request.signal.aborted) return
       setLoading(true)
       setError(null)
+      // Start the local editor bundle alongside Git, only for a file the
+      // user has opened. FileComparison handles a failed import on mount.
+      if (path) void import('./compareEditor').catch(() => {})
       try {
         const query = qs({ cwd, path, rev, scope: rev || scope === 'tree' ? undefined : scope, origin, context: path ? 'full' : undefined })
         const r = await api<Result>('GET', `/git/diff${query}`, undefined, { signal: request.signal })

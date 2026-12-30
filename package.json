@@ -1,6 +1,6 @@
 {
   "name": "sber-harness",
-  "version": "0.1.118",
+  "version": "0.1.119",
   "private": true,
   "description": "Local UI harness for coding agents (GigaCode and others): chats, orchestration, task board, terminals, git.",
   "type": "module",
@@ -57,6 +57,7 @@
     "codemirror": "^6.0.2",
     "electron": "^45.4.1",
     "lucide-react": "^1.74.0",
+    "monaco-editor": "0.58.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
