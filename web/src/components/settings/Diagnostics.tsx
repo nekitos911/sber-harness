@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../../api'
+import { settingsTimeoutMs } from '../../lib/settingsAutosave'
 import { Activity, Copy, RefreshCw, TriangleAlert } from 'lucide-react'
 import { Button, Disclosure } from '../ui'
 
@@ -25,13 +26,13 @@ export function Diagnostics() {
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [copyStatus, setCopyStatus] = useState('')
   useEffect(() => {
-    let active = true
-    void api<Report>('GET', '/diagnostics').then((value) => {
-      if (active) { setReport(value); setStatus('ready') }
+    const request = new AbortController()
+    void api<Report>('GET', '/diagnostics', undefined, { signal: request.signal, timeoutMs: settingsTimeoutMs }).then((value) => {
+      if (!request.signal.aborted) { setReport(value); setStatus('ready') }
     }, () => {
-      if (active) setStatus('error')
+      if (!request.signal.aborted) setStatus('error')
     })
-    return () => { active = false }
+    return () => request.abort()
   }, [version])
 
   const copy = async () => {
@@ -46,7 +47,7 @@ export function Diagnostics() {
     v.ready ? 'Доступно ' + v.ready : '', v.unavailable ? 'Нет связи ' + v.unavailable : '',
     v.unknown ? 'Не проверено ' + v.unknown : '',
   ].filter(Boolean).join(' · ') || 'Нет данных'
-  return <section className="settings-section" id="set-diagnostics" aria-labelledby="diagnostics-title">
+  return <section className="settings-section" id="set-diagnostics" data-search="диагностика отчёт состояние системы сбои и восстановление" aria-labelledby="diagnostics-title">
     <div className="diag-header">
       <h2 id="diagnostics-title">Состояние системы</h2>
       {report && <Button size="sm" icon={<Copy />} onClick={() => void copy()}>Копировать отчёт</Button>}

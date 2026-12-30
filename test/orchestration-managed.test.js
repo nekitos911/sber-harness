@@ -240,6 +240,10 @@ test('projects-root handoff groups work in two registered repositories under one
     const ws = (await h.api('POST', '/api/agent/workspace_list', {}, headers)).body;
     const repos = [a, b].map((dir) => ws.find((w) => path.resolve(w.path) === path.resolve(dir)));
     assert.ok(repos.every(Boolean));
+    const projectsByName = names => h.api('POST', '/api/agent/workspace_list', { names }, headers);
+    assert.deepEqual((await projectsByName(['service-a'])).body, [repos[0]]);
+    assert.deepEqual((await projectsByName(['service', 'service-a-api'])).body, []);
+    assert.equal((await projectsByName([])).status, 400);
     const nodes = repos.map((repo, i) => ({
       id: 'service-' + i, goal: 'Update contract in ' + repo.name + ' #done updated', access: 'write', workspaceId: repo.id, acceptance: ['tested'],
     }));

@@ -1,5 +1,6 @@
 import { memo, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ChevronRight, SlidersHorizontal } from 'lucide-react'
+import { ChevronLeft, ChevronRight, SlidersHorizontal } from 'lucide-react'
+import { useCompact } from '../lib/useMedia'
 import { hiddenProjectIds, matchesProject, withProjectName } from '../lib/sidebarPrefs'
 import './workspace-params.css'
 import { loadDraft, saveDraft } from '../lib/draft'
@@ -44,12 +45,14 @@ const FILTERS = [
   ['hideEmpty', 'Без чатов, терминалов и изменений'],
 ] as const
 
-function ProjectList({ projects, p }: { projects: Workspace[]; p: SbPrefs }) {
+interface SidebarProjects { projects: Workspace[]; labels: ReadonlyMap<string, string> }
+
+function ProjectList({ projects, labels, p }: SidebarProjects & { p: SbPrefs }) {
   const [query, setQuery] = useState('')
   const [onlyHidden, setOnlyHidden] = useState(false)
   const hidden = hiddenProjectIds(projects, p)
   const found = projects.filter(w => (!onlyHidden || hidden.has(w.id)) &&
-    (!query.trim() || matchesProject(w, query, p.projectNames[w.id])))
+    (!query.trim() || matchesProject(w, query, labels.get(w.id))))
   return <>
     <input type="search" className="input" placeholder="Название или путь проекта" aria-label="Найти проект" value={query} onChange={e => setQuery(e.target.value)} />
     <div className="sbp-tools">
@@ -63,10 +66,10 @@ function ProjectList({ projects, p }: { projects: Workspace[]; p: SbPrefs }) {
           else hidden.add(w.id)
           setSbPrefs({ hiddenProjects: [...hidden], folders: p.folders || (show && (!w.isGit || w.kind === 'folder')) })
         }}>
-          <span>{p.projectNames[w.id] || w.name}</span>
+          <span>{labels.get(w.id) || w.name}</span>
           <small data-tip={w.path}>{w.path}</small>
         </Checkbox>
-        <button type="button" className="btn btn-ghost btn-sm" aria-label={'Только ' + w.name}
+        <button type="button" className="btn btn-ghost btn-sm" aria-label={'Только ' + (labels.get(w.id) || w.name)}
           onClick={() => { setSbPrefs({ hiddenProjects: projects.filter(x => x.id !== w.id).map(x => x.id), folders: !w.isGit || w.kind === 'folder' }); setOnlyHidden(false) }}>Только этот</button>
       </div>)}
       {!found.length && <p className="sbp-hint">{query ? 'Совпадений нет. Измените поиск.' : onlyHidden ? 'Скрытых проектов нет.' : 'Нет подключённых проектов.'}</p>}
@@ -74,7 +77,7 @@ function ProjectList({ projects, p }: { projects: Workspace[]; p: SbPrefs }) {
   </>
 }
 
-export const WorkspaceParams = memo(function WorkspaceParams({ projects, historyRevealed }: { projects: Workspace[]; historyRevealed: boolean }) {
+export const WorkspaceParams = memo(function WorkspaceParams({ projects, labels, historyRevealed }: SidebarProjects & { historyRevealed: boolean }) {
   const p = useSbPrefs()
   const [open, setOpen] = useState(false)
   const [sub, setSub] = useState<string | null>(null)
@@ -117,7 +120,7 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects, history
           </Sub>
           <h3 className="sbp-sec">Проекты и папки</h3>
           <Sub id="projects" label="Видимые проекты" value={`${projects.length - hidden} из ${projects.length}`} sub={sub} setSub={setSub}>
-            {sub === 'projects' && <ProjectList projects={projects} p={p} />}
+            {sub === 'projects' && <ProjectList projects={projects} labels={labels} p={p} />}
           </Sub>
           <SwitchRow label="Общая папка и папки без Git" checked={p.folders} onChange={v => setSbPrefs({ folders: v, ...(v && { hiddenProjects: repos.filter(w => excluded.has(w.id)).map(w => w.id) }) })} />
           <h3 className="sbp-sec">Как показывать чаты</h3>
@@ -158,7 +161,7 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects, history
                 const extra = worktrees[w.id]?.filter((x) => !x.main).length
                 return (
                   <button key={w.id} type="button" className="sbp-row" onClick={() => { close(); openDialog({ kind: 'wt-cleanup', workspaceId: w.id }) }}>
-                    <span className="grow">{p.projectNames[w.id] || w.name}</span>
+                    <span className="grow">{labels.get(w.id) || w.name}</span>
                     {extra !== undefined && <span className="muted">{extra}</span>}
                   </button>
                 )
@@ -175,6 +178,8 @@ export const WorkspaceParams = memo(function WorkspaceParams({ projects, history
 /** A row «label · value ›» opening its own panel beside the popover. */
 function Sub({ id, label, value, sub, setSub, children }: { id: string; label: string; value?: string; sub: string | null; setSub: (v: string | null) => void; children: ReactNode }) {
   const row = useRef<HTMLButtonElement>(null)
+  const first = useRef<HTMLElement | null>(null)
+  const compact = useCompact()
   const open = sub === id
   return (
     <>
@@ -183,8 +188,13 @@ function Sub({ id, label, value, sub, setSub, children }: { id: string; label: s
         {value && <span className="muted">{value}</span>}
         <ChevronRight aria-hidden />
       </button>
-      <Popover anchor={row} open={open} onClose={() => setSub(null)} placement="right-start" label={label} className="sbp sbp-sub">
-        <div role="group" aria-label={label}>{children}</div>
+      <Popover anchor={row} open={open} onClose={() => setSub(null)} placement="right-start" label={label} className="sbp sbp-sub" initialFocus={first}>
+        {compact && <button type="button" className="sbp-row sbp-back" aria-label="Назад к фильтрам"
+          onClick={() => { setSub(null); row.current?.focus() }}><ChevronLeft aria-hidden />{label}</button>}
+        <div role="group" aria-label={label} ref={el => {
+          first.current = el?.querySelector<HTMLInputElement>('input[type=radio]:checked') ??
+            el?.querySelector<HTMLElement>('input:enabled, button:enabled') ?? null
+        }}>{children}</div>
       </Popover>
     </>
   )

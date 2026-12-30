@@ -3,7 +3,7 @@ import { homeFiles } from './chat-inputs.js';
 import { redactHistory } from './acp-recovery.js';
 import { gigaHookActivity } from './launchers.js';
 import { attachmentBlock, clipboardFile, clipboardLabelText, expandClipboard, outsideClipboard } from './clipboard-attachments.js';
-import { previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch, transcriptSkillActivity } from './transcript-view.js';
+import { peerMessageId, previewCompletedTool, transcriptContext, transcriptPage, transcriptRefs, transcriptSearch, transcriptSkillActivity } from './transcript-view.js';
 import { createTurnEditPager, transcriptTurnEditPreview, turnEditDiffReader } from './turn-edits.js';
 import { checkLaunchAutonomy, settledTool } from './sessions.js';
 import { prepareTextWorkflow } from './workflow-intent.js';
@@ -199,7 +199,17 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
     if (typeof body.cwd === 'string') rememberFolder(s.cwd);
     return s;
   });
-  route('PATCH', '/api/sessions/:id', ({ params, body }) => sessions.view(sessions.patch(params.id, body)));
+  // Built-in transcripts follow their parent when archived or removed. A stale
+  // client must not rename, detach or delete one independently.
+  function independentSession(id) {
+    const session = sessions.get(id);
+    if (session.virtual) fail(409, 'Встроенный субагент доступен только для чтения. Управляйте родительским чатом.');
+    return session;
+  }
+  route('PATCH', '/api/sessions/:id', ({ params, body }) => {
+    independentSession(params.id);
+    return sessions.view(sessions.patch(params.id, body));
+  });
   route('POST', '/api/sessions/:id/chat-management', ({ params, body }) =>
     orch.decideChatManagement(sessions.get(params.id), check(body, { proposalId: 'string', decision: 'string', sessionIds: 'array?' })));
   route('PUT', '/api/sessions/:id/output-folder', ({ params, body }) =>
@@ -211,6 +221,7 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
     })));
   route('GET', '/api/sessions/:id/deletion-preview', ({ params }) => sessions.deletionPreview(params.id));
   route('POST', '/api/sessions/:id/delete-team', ({ params, body, req }) => {
+    independentSession(params.id);
     if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
     const { children, force, keep, confirmation } = check(body ?? {}, { force: 'boolean?', keep: 'array?', confirmation: 'string?' });
     if (!Array.isArray(children) || children.some(row => typeof row?.id !== 'string' ||
@@ -220,7 +231,7 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
   });
   route('DELETE', '/api/sessions/:id', ({ params, query, req }) => {
     if (sessions.cliLive(params.id)) fail(409, CLI_LIVE_TEXT);
-    if (sessions.get(params.id).kind === 'chat') requireWindowSnapshot(req, query.confirmation);
+    if (independentSession(params.id).kind === 'chat') requireWindowSnapshot(req, query.confirmation);
     sessions.remove(params.id, { force: query.force === '1', confirmation: query.confirmation, withTeam: true });
   });
   // the transcript keeps every tool output whole; the list sends at most 64 KB of each (full text on demand)
@@ -258,6 +269,12 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
       Number(query.from) === runningTurn && Number(query.to) === runningTurn;
     return turnEditPage(params.id, query, () => sessions.messages(params.id), session.cwd, reader, live ? null : runningTurn)
       ?? fail(400, 'Некорректный диапазон ходов');
+  });
+  route('GET', '/api/sessions/:id/peer-message', ({ params, query }) => {
+    const messageId = sessions.find(params.id) && sessions.find(query.peer) &&
+      peerMessageId(id => sessions.messages(id), params.id, query.peer, query.receipt);
+    if (!messageId) fail(404, 'Связанное сообщение не найдено.');
+    return { messageId };
   });
   route('GET', '/api/sessions/:id/messages', ({ params, query }) => {
     const list = sessions.messages(params.id);
@@ -381,7 +398,11 @@ export function registerSessionRoutes({ route, config, db, lookupMessages, sessi
     // A composer send is addressed to the open chat. Text, including a task or
     // branch name, is not a request to transfer ownership. Explicit handoffs
     // and answers to routing cards have separate, scoped entry points.
-    const here = manualSend === true && !Object.keys(scope).length;
+    const sharedBranch = !session.turnCount && session.branchedFrom && session.continuation?.shared;
+    if (sharedBranch && (!root || root.id !== sharedBranch.rootId || Object.keys(scope).length)) {
+      fail(409, 'Область продолжения изменилась. Сверьте общую папку и выбранные проекты.');
+    }
+    const here = !!sharedBranch || manualSend === true && !Object.keys(scope).length;
     if (session.releaseIntake && !cut && !force) {
       if (here) fail(409, 'Ответьте на вопрос о ветках в карточке или пропустите его.');
       return answerRelease(session, { answer: displayText ?? text });

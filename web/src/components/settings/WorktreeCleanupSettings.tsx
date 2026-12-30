@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { api, errorText } from '../../api'
+import { api, ApiError, errorText } from '../../api'
 import { openDialog } from '../../store'
 import { loadWorktrees } from '../../ws'
+import { settingsTimeoutMs } from '../../lib/settingsAutosave'
 import { Button, Input, Switch } from '../ui'
 import { Modal } from '../ui/Dialog'
 import { Row } from './Row'
@@ -44,7 +45,7 @@ export function WorktreeCleanupSettings() {
 
   useEffect(() => {
     const controller = new AbortController()
-    void api<Policy>('GET', endpoint + '/policy', undefined, { signal: controller.signal }).then(value => {
+    void api<Policy>('GET', endpoint + '/policy', undefined, { signal: controller.signal, timeoutMs: settingsTimeoutMs }).then(value => {
       if (controller.signal.aborted) return
       setPolicy(value)
       setDraft(rulesFrom(value))
@@ -59,7 +60,7 @@ export function WorktreeCleanupSettings() {
     const controller = new AbortController()
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
-      void api<Policy>('GET', endpoint + '/policy', undefined, { signal: controller.signal }).then(value => {
+      void api<Policy>('GET', endpoint + '/policy', undefined, { signal: controller.signal, timeoutMs: settingsTimeoutMs }).then(value => {
         if (!controller.signal.aborted) setPolicy(value)
       }).catch(() => {}) // Keep the last known schedule until the next successful read.
     }, 60_000)
@@ -81,14 +82,17 @@ export function WorktreeCleanupSettings() {
     setBusy('Сохраняем правила…')
     setError('')
     try {
-      const value = await api<Policy>('PUT', endpoint + '/policy', edited)
+      const value = await api<Policy>('PUT', endpoint + '/policy', edited, { timeoutMs: settingsTimeoutMs })
       setPolicy(value)
       setDraft(rulesFrom(value))
       setDays(String(value.days))
       setNotice('Правила сохранены.')
       setConfirmEnable(false)
     } catch (e) {
-      setError(errorText(e))
+      if (e instanceof ApiError && e.responseLost) {
+        setPolicy(null)
+        setError('Сервер не подтвердил запись. Загрузите правила, чтобы проверить расписание.')
+      } else setError(errorText(e))
       setConfirmEnable(false)
     } finally { setBusy('') }
   }

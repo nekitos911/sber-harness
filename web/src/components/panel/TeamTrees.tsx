@@ -1,5 +1,5 @@
 import { ChevronRight, FolderGit2, GitBranch, GitCompare, House, Info, MessageSquare } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { openSession, openWorktreeOverview, panelChatId, showPanel, useStore, wtKey } from '../../store'
 import { Changes } from './OverviewTab'
 import { useGit, useGitWatch, useRelatedWorktrees } from '../../lib/git'
@@ -7,8 +7,9 @@ import { PR_STATE, usePr } from '../../lib/pr'
 import type { Session, Task, Workspace, Worktree } from '../../types'
 import { checkStatusLabels } from '../../lib/agentChip'
 import { filePosition, FilesTab } from './FilesTab'
-import { workerName, workerPlan } from '../../lib/workerName'
-import { worktreeCaption } from '../../lib/workContext'
+import { builtInLabel, workerName, workerPlan } from '../../lib/workerName'
+import { duplicateChatLabels, projectLabels, worktreeCaption } from '../../lib/workContext'
+import { useSbPrefs } from '../WorkspaceParams'
 import { teamTreeLinks } from '../../lib/teamTrees'
 import { StatusIcon } from '../bits'
 import { Button } from '../ui'
@@ -28,12 +29,16 @@ export function TeamTreeList({ cwd, section, observed, id, onlyRelated = false }
   cwd: string; section: Section; id: string | null; observed: ReturnType<typeof useRelatedWorktrees>; onlyRelated?: boolean
 }) {
   const projects = useStore((s) => s.workspaces)
+  const { projectNames } = useSbPrefs()
+  const labels = useMemo(() => projectLabels(projects, projectNames), [projects, projectNames])
   const inventories = useStore((s) => s.worktrees)
   const tasks = useStore((s) => s.tasks)
   const [full, setFull] = useState(() => section === 'files' && !!filePosition(cwd))
   const [others, setOthers] = useState(false)
   const owner = observed.here.find((s) => s.id === id)
   const team = id ? observed.here : []
+  const sessions = useStore(s => s.sessions)
+  const duplicates = useMemo(() => duplicateChatLabels(sessions), [sessions])
   const targets = owner?.workRoute?.state !== 'selection_required' ? owner?.workRoute?.workspaceIds ?? [] : []
   const { byTree, unlisted } = teamTreeLinks(team, inventories)
   const relevant = projects.filter((p) => {
@@ -54,20 +59,23 @@ export function TeamTreeList({ cwd, section, observed, id, onlyRelated = false }
       rows.push({ project, tree, workers, group: linked || edited ? 'work' : target ? 'target' : reference ? 'reference' : 'other' })
     }
   }
-  const render = (r: Tree) => <TreeRow key={r.tree.path} row={r} section={section} tasks={tasks} />
+  const render = (r: Tree) => <TreeRow key={r.tree.path} row={r} section={section} tasks={tasks}
+    projectName={labels.get(r.project.id) || r.project.name} duplicates={duplicates} />
   const current = rows.filter((r) => r.group === 'work')
   const selected = rows.filter((r) => r.group === 'target')
   const reference = rows.filter((r) => r.group === 'reference')
   const other = rows.filter((r) => r.group === 'other')
   if (!relevant.length && !unlisted.length && section === 'changes') {
-    return onlyRelated ? null : <Changes list={observed.messages} sessions={team} cwd={cwd} standalone />
+    if (onlyRelated) return null
+    if (!id) return <div className="wpanel-empty">Откройте чат, чтобы увидеть его правки файлов.</div>
+    return <Changes list={observed.messages} sessions={team} cwd={cwd} standalone />
   }
   return <div className="wpanel-section panel-tree-list">
     {(current.length > 0 || !selected.length) && <h3>Рабочие деревья{current.length ? ' · ' + current.length : ''}</h3>}
     {current.map(render)}
     {!!unlisted.length && <>
       <p className="muted">{unlisted.length === 1 ? 'Дерево пока не найдено' : 'Деревья пока не найдены'}</p>
-      {unlisted.map(w => <WorkerLink key={w.id} worker={w} />)}
+      {unlisted.map(w => <WorkerLink key={w.id} worker={w} duplicate={duplicates.get(w.id)} />)}
     </>}
     {!onlyRelated && !relevant.length && section === 'changes' && <Changes list={observed.messages} sessions={team} cwd={cwd} />}
     {!!selected.length && <><h3>Целевые репозитории</h3>{selected.map(render)}</>}
@@ -78,7 +86,9 @@ export function TeamTreeList({ cwd, section, observed, id, onlyRelated = false }
   </div>
 }
 
-function TreeRow({ row: { project, tree, group, workers }, section, tasks }: { row: Tree; section: Section; tasks: Task[] }) {
+function TreeRow({ row: { tree, group, workers }, section, tasks, projectName, duplicates }: {
+  row: Tree; section: Section; tasks: Task[]; projectName: string; duplicates: Map<string, string>
+}) {
   const active = group === 'work' || group === 'target'
   const unavailable = tree.orphan || tree.available === false
   const summary = section === 'changes' && active && !unavailable
@@ -90,20 +100,20 @@ function TreeRow({ row: { project, tree, group, workers }, section, tasks }: { r
   const checks = tasks.filter((t) => t.checks && workers.some((w) => w.id === t.checks!.workerSessionId))
   const branch = status ? status.branch : tree.branch
   const place = !tree.main && worktreeCaption(tree)
-  const where = place && place !== branch ? place : ''
+  const where = place && place !== branch && place !== tree.branch ? place : ''
   const count = status?.files.length ?? tree.dirty
   const condition = unavailable ? 'Дерево недоступно' : git?.error ? 'Git недоступен'
     : count != null ? count > 0 ? 'Изменений: ' + count : 'Чисто' : summary ? 'Чтение Git…' : ''
   const PlaceIcon = tree.main ? House : GitBranch
   const openTree = (tab: Section) => { openWorktreeOverview(tree.path); showPanel(tab) }
-  const label = [project.name, where, branch].filter(Boolean).join(' · ')
+  const label = [projectName, where, branch].filter(Boolean).join(' · ')
   return <div className="team-environment" role="group" aria-label={label}>
     <button type="button" className="linked-wt" disabled={unavailable}
       data-tip={unavailable ? tree.path : (section === 'files' ? 'Открыть файлы' : 'Открыть изменения') + '\n' + tree.path}
       onClick={() => openTree(section)}>
       <PlaceIcon className="tree-go" aria-hidden />
       <span className="linked-wt-name">
-        <strong className="ellipsis">{project.name}{where && ' / ' + where}</strong>
+        <strong className="ellipsis">{projectName}{where && ' / ' + where}</strong>
         <span className="team-tree-state muted">
           {(branch || tree.detached) && <span className="ellipsis" data-tip={branch || undefined} data-tip-trunc>{branch || 'Detached HEAD'}</span>}
           {condition && <span className="num">{condition}</span>}
@@ -120,7 +130,7 @@ function TreeRow({ row: { project, tree, group, workers }, section, tasks }: { r
         {status && <span>{status.upstream ? status.upstream + ' · ↑' + status.ahead + ' ↓' + status.behind : 'Нет upstream'}</span>}
       </div>
     </details>
-    {workers.map(w => <WorkerLink key={w.id} worker={w} />)}
+    {workers.map(w => <WorkerLink key={w.id} worker={w} duplicate={duplicates.get(w.id)} />)}
     {active && !unavailable && <div className="team-tree-actions">
       <Button size="sm" variant="ghost" icon={<FolderGit2 />} tip={tree.path}
         aria-label={'Файлы · ' + label} onClick={() => openTree('files')}>Файлы</Button>
@@ -132,12 +142,14 @@ function TreeRow({ row: { project, tree, group, workers }, section, tasks }: { r
   </div>
 }
 
-function WorkerLink({ worker }: { worker: Session }) {
+function WorkerLink({ worker, duplicate }: { worker: Session; duplicate?: string }) {
   const plan = useStore(st => workerPlan(worker, st.sessions))
   const name = workerName(worker, plan)
   return <Button className="team-tree-chat" variant="ghost" size="sm" tip={name.details} onClick={() => openSession(worker.id)}>
     <StatusIcon session={worker} />
-    <span className="ellipsis">{name.teamRole && name.teamRole + ' · '}{name.primary || 'Исполнитель'}</span>
-    <span className="team-chat-action"><MessageSquare aria-hidden />Чат</span>
+    <span className="ellipsis">{name.teamRole && name.teamRole + ' · '}{duplicate || name.primary || 'Исполнитель'}</span>
+    <span className="team-chat-action" data-tip={worker.virtual ? builtInLabel(worker) + ' · только чтение' : undefined}>
+      <MessageSquare aria-hidden />{worker.virtual ? 'Читать' : 'Чат'}
+    </span>
   </Button>
 }

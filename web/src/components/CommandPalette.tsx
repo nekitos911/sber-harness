@@ -12,6 +12,9 @@ import { chatHidden, filteredOut, hiddenProjectIds } from '../lib/sidebarPrefs'
 import { useSbPrefs } from './WorkspaceParams'
 import { StatusIcon } from './bits'
 import { currentWhere, newChat, newTerminal, sessionActionKey } from '../lib/actions'
+import { chatPlaces, duplicateChatLabels, newChatPlace, projectLabels } from '../lib/workContext'
+import { useGit } from '../lib/git'
+import { builtInLabel } from '../lib/workerName'
 import { useListNav } from './ui/listNav'
 import { useCompact, useRail } from '../lib/useMedia'
 
@@ -52,7 +55,6 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const where = currentWhere()
   const chatJob = useActionJob(sessionActionKey('chat', where))
   const termJob = useActionJob(sessionActionKey('terminal', where))
-  const jobFor = (id: string) => id === 'chat' ? chatJob : id === 'term' ? termJob : undefined
   const sessions = useStore((s) => s.sessions)
   const tasks = useStore((s) => s.tasks)
   const workspaces = useStore((s) => s.workspaces)
@@ -67,6 +69,16 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const fileSearchOn = useFeature('fs-search')
   const [q, setQ] = useState('')
   const prefs = useSbPrefs()
+  const names = useMemo(() => projectLabels(workspaces, prefs.projectNames), [workspaces, prefs.projectNames])
+  const placeOf = useMemo(() => chatPlaces(workspaces, worktrees, names), [workspaces, worktrees, names])
+  const duplicates = useMemo(() => duplicateChatLabels(sessions), [sessions])
+  const root = workspaces.find(w => w.kind === 'root')
+  const rootJob = useActionJob(sessionActionKey('chat', { cwd: root?.path }))
+  const jobFor = (id: string) => id === 'chat' ? chatJob : id === 'chat-root' ? rootJob : id === 'term' ? termJob : undefined
+  const git = useGit(where.cwd)
+  const target = where.cwd ? placeOf({ ...where, cwd: where.cwd }) : undefined
+  const place = where.cwd && newChatPlace(where.cwd, target?.workspace, target?.tree, git?.status?.branch, target?.name)
+  const destination = place ? [place.name, place.branch].filter(Boolean).join(' · ') : undefined
   const project = view.kind === 'wt' && !hiddenProjectIds(workspaces, prefs).has(where.workspaceId ?? '')
     ? workspaces.find(w => w.id === where.workspaceId) : undefined
   const [messageMode, setMessageMode] = useState(false)
@@ -140,9 +152,13 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   }, [fileCwd, fileKey, needle])
 
   const commands = useMemo<Command[]>(() => {
-    const names = new Map(workspaces.map(w => [w.id, w.name]))
+    const parents = new Map(sessions.filter(s => !s.system).map(s => [s.id, duplicates.get(s.id) || s.title]))
     return [
-    { id: 'chat', label: 'Новый чат', icon: <MessageSquare />, run: () => void newChat(currentWhere()) },
+    { id: 'chat', label: 'Новый чат', hint: destination, icon: <MessageSquare />, run: () => void newChat(currentWhere()) },
+    ...(root && where.cwd && wtKey(where.cwd) !== wtKey(root.path) ? [{
+      id: 'chat-root', label: 'Новый чат в общей папке', icon: <FolderOpen />,
+      run: () => void newChat({ workspaceId: root.id, cwd: root.path }),
+    }] : []),
     { id: 'chat-form', label: 'Новый чат с настройками…', icon: <MessageSquare />, run: () => openDialog({ kind: 'chat', ...dialogWhere() }) },
     ...(hasFeature('folders') ? [{ id: 'chat-folder', label: 'Выбрать рабочую папку для чата…', icon: <FolderOpen />, run: () => openDialog({ kind: 'folder-chat' }) }] : []),
     { id: 'worktree', label: 'Новое рабочее дерево', icon: <GitBranchPlus />, run: () => openDialog({ kind: 'worktree' }) },
@@ -161,14 +177,18 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     ]),
     ...(view.kind === 'wt' ? [{ id: 'panel', label: 'Показать/скрыть панель файлов', icon: <PanelRight />, run: () => togglePanel(compact) }] : []),
     { id: 'theme', label: 'Переключить тему', icon: <Moon />, run: () => setState({ theme: getState().scheme === 'dark' ? 'light' : 'dark' }) },
-    ...sessions.filter(s => !s.system && !s.continuityRootId).map((s) => ({
-      id: `s:${s.id}`, label: s.title || s.id, section: 'Чаты' as const, workspaceId: s.workspaceId,
-      hint: [s.kind === 'terminal' ? 'терминал' : s.agent, names.get(s.workspaceId ?? ''), s.archived && 'архив'].filter(Boolean).join(' · '),
-      icon: s.kind === 'terminal' ? <SquareTerminal /> : <StatusIcon session={s} />, run: () => openSession(s.id),
-    })),
+    ...sessions.filter(s => !s.system && !s.continuityRootId).map((s) => {
+      const { name, branch, workspace } = placeOf(s)
+      const agent = s.kind === 'terminal' ? 'терминал' : s.virtual ? builtInLabel(s) : s.agent
+      return {
+        id: `s:${s.id}`, label: duplicates.get(s.id) || s.title || s.id, section: 'Чаты' as const, workspaceId: workspace?.id,
+        hint: [name, branch, s.parentId && parents.get(s.parentId), agent, s.archived && 'архив'].filter(Boolean).join(' · '),
+        icon: s.kind === 'terminal' ? <SquareTerminal /> : <StatusIcon session={s} />, run: () => openSession(s.id),
+      }
+    }),
     ...tasks.map((t) => ({ id: `t:${t.id}`, label: `${t.externalId ?? t.id} ${t.title}`, section: 'Задачи' as const,
       workspaceId: t.workspaceId, hint: names.get(t.workspaceId ?? ''), icon: <FileText />, run: () => openTask(t.id) })),
-    ...workspaces.map(w => ({ id: `p:${w.id}`, label: w.kind === 'root' ? 'Общая папка' : w.name, hint: w.path, section: 'Проекты' as const,
+    ...workspaces.map(w => ({ id: `p:${w.id}`, label: names.get(w.id) || w.name, hint: w.path, section: 'Проекты' as const,
       workspaceId: w.id, icon: <FolderOpen />, run: () => openWorktreeOverview(w.path) })),
     ...Object.entries(worktrees).filter(([id]) => names.has(id)).flatMap(([id, list]) => list.filter(w => !w.main && !w.orphan).map(w => ({
       id: `w:${wtKey(w.path)}`, label: w.meta?.label || w.branch || basename(w.path), hint: names.get(id),
@@ -179,7 +199,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       run: () => { openScreen('settings'); setState({ settingsCategory: category, settingsModelAgent: null }) },
     })),
     ]
-  }, [sessions, tasks, workspaces, worktrees, view, rail, compact])
+  }, [sessions, tasks, workspaces, worktrees, view, rail, compact, names, duplicates, placeOf, destination, root, where.cwd])
 
   const slashCommands: Command[] = chat ? [...new Set([
     ...(settings?.agents[chat.agent]?.taskPromptPresets ?? []).map(p => p.split(/\s/)[0]).filter(p => p.startsWith('/')),
@@ -204,7 +224,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
   const hits: Command[] = typeof messages === 'object' ? messages.items.flatMap(({ sessionId, messageId, text }) => {
     const session = visible.find(s => s.id === sessionId)
     return session ? [{ id: 'hit:' + sessionId + ':' + messageId, section: 'Сообщения' as const, label: text,
-      hint: session.title || sessionId, icon: <MessageSquare />, run: () => openSearchHit(sessionId, messageId) }] : []
+      hint: [duplicates.get(session.id) || session.title || sessionId, placeOf(session).branch].filter(Boolean).join(' · '), icon: <MessageSquare />, run: () => openSearchHit(sessionId, messageId) }] : []
   }) : []
   const ranked = (messageMode ? hits : [...commands, ...slashCommands, ...files]).flatMap(c => {
     if (messageMode) return [{ c, offsets: paletteMatch(c.label, '', words)?.offsets ?? new Set<number>(), score: 0 }]
@@ -215,13 +235,18 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       (where.workspaceId && c.workspaceId === where.workspaceId ? 5 : 0) }]
   })
   if (needle) ranked.sort((a, b) => b.score - a.score)
-  const groups = new Map<Section | 'Недавние', typeof ranked>()
+  const groups = new Map<Section | 'Недавние' | 'Создать', typeof ranked>()
+  const included = new Set<string>()
   if (!needle) {
     const indexed = new Map(ranked.map(entry => [entry.c.id, entry]))
-    const used = recent.flatMap(id => indexed.get(id) ?? [])
-    if (used.length) groups.set('Недавние', used)
+    const used = recent.filter(id => id !== 'chat' && id !== 'chat-root').flatMap(id => indexed.get(id) ?? [])
+    if (used.length) {
+      const starts = ranked.filter(({ c }) => c.id === 'chat' || c.id === 'chat-root')
+      if (starts.length) groups.set('Создать', starts)
+      groups.set('Недавние', used)
+      for (const { c } of [...starts, ...used]) included.add(c.id)
+    }
   }
-  const included = !needle ? new Set(recent) : new Set<string>()
   for (const entry of ranked.filter(r => !included.has(r.c.id)).slice(0, 50)) {
     const section = entry.c.section ?? 'Команды'
     if (!groups.has(section)) groups.set(section, [])
@@ -248,7 +273,12 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       className="dialog palette"
       aria-label="Команды"
       onClose={(e) => { if (!e.currentTarget.open) onClose() }}
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          e.preventDefault()
+          e.currentTarget.close()
+        }
+      }}
     >
       <div className="palette-search">
         <Search aria-hidden />
@@ -279,10 +309,10 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
           nav.setActive(0)
           input.current?.focus()
         }}>{messageMode ? 'Команды' : 'Сообщения'}</button>}
-        <button className="palette-close" type="button" aria-label="Закрыть палитру команд" onClick={onClose}>Esc</button>
+        <button className="palette-close" type="button" aria-label="Закрыть палитру команд" onClick={() => ref.current?.close()}>Esc</button>
       </div>
       {messageMode && <div className="palette-status row muted">
-        <span className="grow ellipsis">{project ? 'Чаты · ' + (prefs.projectNames[project.id] || project.name) : 'Откройте проект'}</span>
+        <span className="grow ellipsis">{project ? 'Чаты · ' + names.get(project.id) : 'Откройте проект'}</span>
         <button type="button" className="btn btn-sm" disabled={!validQuery || !project || messages === 'loading'}
           onClick={() => void findMessages()}>Найти</button>
       </div>}
@@ -303,6 +333,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
                 aria-disabled={!!job || undefined}
                 aria-busy={!!job && !job.error || undefined}
                 className="palette-item"
+                data-place={c.id === 'chat' ? 'launch' : c.section === 'Чаты' ? 'chat' : undefined}
                 onMouseMove={() => { if (!job && current !== i) nav.setActive(i) }}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => run(c)}

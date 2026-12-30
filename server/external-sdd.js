@@ -4,6 +4,7 @@ import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { samePath } from './workspace-paths.js';
+import { historicalSddLayout } from './sdd-artifacts.js';
 
 const exec = promisify(execFile);
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -73,9 +74,23 @@ async function blob(git, entry, max = maxFile) {
   return { path: entry.path, sha256: digest(bytes), size, text };
 }
 
-async function inventory(git, commit, change) {
-  // Read only the pinned change. Project configuration and schema selection belong
-  // to the installed OpenSpec procedure, never to the source transport.
+async function pinnedSchemas(git, openspec) {
+  const [folder] = await tree(git, openspec, ['schemas']);
+  if (!folder) return [];
+  const schemas = [];
+  let remaining = maxTotal;
+  for (const group of await tree(git, directory(folder))) {
+    if (group.type !== 'tree' || !safeName(group.path)) continue;
+    const [file] = await tree(git, directory(group), ['schema.yaml']);
+    if (!file) continue;
+    const { text, size } = await blob(git, file, Math.min(remaining, maxFile));
+    schemas.push({ name: group.path, text });
+    remaining -= size;
+  }
+  return schemas;
+}
+
+async function inventory(git, commit, change, root) {
   const [openspec] = await tree(git, commit, ['openspec']);
   const open = await tree(git, directory(openspec), ['changes']);
   const changes = directory(open.find(entry => entry.path === 'changes'));
@@ -83,14 +98,13 @@ async function inventory(git, commit, change) {
   const entries = await tree(git, directory(selected), [], true);
   const dirs = entries.filter(entry => entry.type === 'tree');
   const files = entries.filter(entry => entry.type !== 'tree');
-  if (dirs.some(entry => entry.mode !== '040000' || (entry.path !== 'specs' &&
-      (!entry.path.startsWith('specs/') || !safeName(entry.path.slice(6)))) ||
-      !files.some(file => file.path.startsWith(entry.path + '/'))) ||
-    files.some(entry => entry.path !== metadata && (!artifactPath(entry.path) ||
-      spec.test(entry.path) && !safeName(spec.exec(entry.path)[1]))) ||
-    required.some(name => !files.some(entry => entry.path === name)) || !files.some(entry => spec.test(entry.path))) {
-    invalid('Нужен полный стандартный комплект OpenSpec: proposal.md, design.md, tasks.md и specs/<capability>/spec.md');
+  if (dirs.some(entry => entry.mode !== '040000' || !files.some(file => file.path.startsWith(entry.path + '/'))) ||
+      files.some(entry => entry.path !== metadata && !entry.path.endsWith('.md'))) {
+    invalid('Нужен полный стандартный комплект или подтверждённая схема OpenSpec только с Markdown-документами');
   }
+  const paths = files.map(entry => entry.path).filter(name => name !== metadata);
+  const standard = required.every(name => paths.includes(name)) && paths.some(name => spec.test(name)) &&
+    paths.every(name => artifactPath(name) && (!spec.test(name) || safeName(spec.exec(name)[1])));
   const contents = [];
   let total = 0;
   for (const entry of files) {
@@ -98,7 +112,11 @@ async function inventory(git, commit, change) {
     contents.push(item);
     total += item.size;
   }
-  return { contents, dirs: dirs.map(entry => entry.path) };
+  // Keep the established offline contract for standard snapshots. Other sets
+  // need independent confirmation from the CLI, even if all files are Markdown.
+  const layout = standard ? null : await historicalSddLayout({ cwd: root, changeId: change, paths,
+    metadata: contents.find(item => item.path === metadata)?.text, schemas: await pinnedSchemas(git, openspec.oid) });
+  return { contents, dirs: dirs.map(entry => entry.path), layout };
 }
 
 async function physical(git, root, commit, change, { contents, dirs }) {
@@ -184,13 +202,17 @@ export async function resolveExternalSdd(reference, projects, sourceMessageId) {
     utf8(await git('cat-file', '-t', commit)).trim() !== 'commit') {
     invalid('SHA внешнего OpenSpec должен однозначно указывать на локальный коммит');
   }
-  const historical = await inventory(git, commit, change);
+  const historical = await inventory(git, commit, change, root);
   const checked = await physical(git, root, commit, change, historical);
   const artifacts = (checked ?? historical.contents).filter(item => item.path !== metadata);
   const identity = digest(JSON.stringify([workspace.id, root, common]));
+  const layout = historical.layout;
   const externalSdd = { repository, workspaceId: workspace.id, change, commit, sourceMessageId,
-    digest: digest(JSON.stringify([identity, change, commit, historical.contents.map(({ path, sha256 }) => [path, sha256])])),
+    ...(layout && { schemaName: layout.schemaName }),
+    digest: digest(JSON.stringify([identity, change, commit, historical.contents.map(({ path, sha256 }) => [path, sha256]),
+      ...(layout ? [layout] : [])])),
     artifacts: artifacts.map(({ path, sha256, size }) => ({ path: 'openspec/changes/' + change + '/' + path, sha256, size })),
     source: checked ? 'worktree' : 'git-object' };
-  return { externalSdd, artifacts: artifacts.map(({ text }, index) => ({ path: externalSdd.artifacts[index].path, text })) };
+  return { externalSdd, artifacts: artifacts.map(({ text, path }, index) => ({ path: externalSdd.artifacts[index].path, text,
+    ...(layout && { artifactId: layout.files.find(f => f.relativePath === path).artifactId }) })) };
 }

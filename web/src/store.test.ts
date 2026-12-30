@@ -218,6 +218,24 @@ test('reload restores this window after another window changes the shared worksp
   assert.equal(restored.getState().wt[restored.wtKey(sibling)], undefined)
 })
 
+test('a project and its tool page survive F5 only in the window that opened them', async () => {
+  saved.clear()
+  perTab.clear()
+  const first = await boot()
+  first.openScreen('settings')
+  first.setState({ settingsCategory: 'Проекты', settingsProject: { id: 'w_one' } })
+  assert.deepEqual((await boot()).getState().settingsProject, { id: 'w_one' })
+  first.setState({ settingsProject: { id: 'w_two' } })
+  assert.deepEqual((await boot()).getState().settingsProject, { id: 'w_two' })
+  first.setState({ settingsCategory: 'MCP', settingsProject: { id: 'w_two', tool: 'hooks' } })
+  assert.deepEqual((await boot()).getState().settingsProject, { id: 'w_two', tool: 'hooks' })
+  first.setState({ settingsProject: undefined })
+  assert.equal((await boot()).getState().settingsProject, undefined)
+  first.setState({ settingsCategory: 'Проекты', settingsProject: { id: 'w_one' } })
+  perTab.clear()
+  assert.equal((await boot()).getState().settingsProject, undefined)
+})
+
 test('windows opened before typing preserve other chats on disk, including edits and removals', async t => {
   saved.clear()
   perTab.clear()

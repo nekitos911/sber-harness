@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { api, errorText } from '../api'
+import { api, ApiError, errorText } from '../api'
+import { settingsTimeoutMs } from '../lib/settingsAutosave'
 import type { Settings } from '../types'
 import { ChipsInput } from './ChipsInput'
 import { Row } from './settings/Row'
@@ -16,6 +17,7 @@ function AccessSection({ workspaceId, form, update }: Props) {
   const path = '/projects/' + encodeURIComponent(workspaceId) + '/hooks'
   const [access, setAccess] = useState<Access>()
   const [saving, setSaving] = useState(false)
+  const [unconfirmed, setUnconfirmed] = useState<Partial<Access>>()
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const byId = form.permissions?.allowedToolsByWorkspace ?? {}
@@ -24,7 +26,9 @@ function AccessSection({ workspaceId, form, update }: Props) {
   useEffect(() => {
     const controller = new AbortController()
     setError('')
-    api<Access>('GET', path, undefined, { signal: controller.signal }).then(setAccess, e => {
+    api<Access>('GET', path, undefined, { signal: controller.signal, timeoutMs: settingsTimeoutMs }).then(value => {
+      if (!controller.signal.aborted) setAccess(value)
+    }, e => {
       if (!controller.signal.aborted) setError(errorText(e))
     })
     return () => controller.abort()
@@ -32,21 +36,31 @@ function AccessSection({ workspaceId, form, update }: Props) {
 
   async function save(change: Partial<Access>) {
     setSaving(true)
-    try { setAccess(await api<Access>('PUT', path, change)) }
+    setUnconfirmed(undefined)
+    try { setAccess(await api<Access>('PUT', path, change, { timeoutMs: settingsTimeoutMs })) }
     catch (e) {
-      // A lost response leaves the actual setting unknown. Read it again before another change.
       setAccess(undefined)
-      setError(errorText(e))
+      // Сервер мог уже принять изменение. Сверяем состояние без повторного PUT.
+      if (e instanceof ApiError && e.responseLost) {
+        setUnconfirmed(change)
+        setAttempt(n => n + 1)
+      } else setError(errorText(e))
     } finally { setSaving(false) }
   }
 
   return <section className="settings-section" data-search="доверие папке хуки GigaCode разрешения команды подтверждения">
     <h2>Доступ агента</h2>
+    {saving && <p className="set-note" role="status">Сохраняем настройки доступа…</p>}
+    {unconfirmed && access && <p className="set-note" role="status">
+      {Object.entries(unconfirmed).every(([key, value]) => access[key as keyof Access] === value)
+        ? 'Настройки доступа проверены на сервере. Изменение сохранено.'
+        : 'Изменение не подтверждено. Показаны текущие настройки сервера.'}
+    </p>}
     <div className="set-rows">
       {error ? <div className="settings-save-error">
-        <span role="alert">{error}</span>
+        <span role="alert">{unconfirmed && 'Не удалось проверить сохранение. '}{error}</span>
         <Button size="sm" onClick={() => setAttempt(n => n + 1)}>Обновить</Button>
-      </div> : !access ? <p className="set-note" role="status">Загрузка настроек доступа…</p> : <>
+      </div> : !access ? <p className="set-note" role="status">{unconfirmed ? 'Проверяем настройки на сервере…' : 'Загрузка настроек доступа…'}</p> : <>
         <Row label="Доверять папке в Harness" hint={<>{access.trusted
           ? 'С нового хода действуют настройки проекта и профиля.'
           : 'С нового хода хуки GigaCode отключены, исключения проекта приостановлены. Список сохранён.'}</>}>
@@ -60,10 +74,12 @@ function AccessSection({ workspaceId, form, update }: Props) {
             options={[{ value: 'inherit', label: 'Как в профиле' }, { value: 'off', label: 'Отключить для проекта' }]}
             onChange={hooks => void save({ hooks })} />
         </Row>
-        {form.permissions?.allowedToolsByWorkspace && <Row label="Команды без подтверждения" wide
+        {form.permissions?.allowedToolsByWorkspace && <Row label="Команды без подтверждения" wide field={['permissions', 'allowedToolsByWorkspace', workspaceId]}
           hint={access.trusted ? 'Исключения проекта для поддерживаемых режимов CLI.' : 'Список не действует, пока доверие выключено.'}>
-          <ChipsInput label="шаблон команды" values={commands} example="run_shell_command(npm test)"
-            onChange={list => update({ ...form, permissions: { ...form.permissions, allowedToolsByWorkspace: { ...byId, [workspaceId]: list } } })} />
+          <div inert={saving}>
+            <ChipsInput label="шаблон команды" values={commands} example="run_shell_command(npm test)"
+              onChange={list => update({ ...form, permissions: { ...form.permissions, allowedToolsByWorkspace: { ...byId, [workspaceId]: list } } })} />
+          </div>
         </Row>}
       </>}
     </div>

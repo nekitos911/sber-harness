@@ -363,13 +363,25 @@ test('after acceptance a user can ask one worker to contact a second and receive
   const { contacts } = await call(a.id, 'worker_list', { scope: 'contacts' });
   assert.equal(contacts.find(c => c.nodeId === 'review')?.sessionId, b.id);
   assert.equal((await child('review')).turnClosing, true, 'the result is in while the provider still exits');
-  await call(a.id, 'send_message', { to: b.id, body: 'Что проверено?' });
+  const sent = await call(a.id, 'send_message', { to: b.id, body: 'Что проверено?' });
   await received(b.id, a.id, 'Что проверено?');
   await call(b.id, 'send_message', { to: a.id, body: 'Проверены оба файла' });
   await received(a.id, b.id, 'Проверены оба файла');
   assert.equal((await post(b.id, 'Покажи вывод')).status, 200);
   await received(b.id, 'user', 'Покажи вывод');
   assert.ok((await call(owner.id, 'plan_status', {})).nodes.every(n => n.state === 'accepted'));
+  const receipt = sent.receipt.clientMessageId;
+  const transcript = async id => (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+  const locate = (id, peer, key = receipt) => h.api('GET', '/api/sessions/' + id + '/peer-message?peer=' + peer + '&receipt=' + key);
+  const outgoing = (await transcript(a.id)).find(m => m.outgoingMessage?.receiptId === receipt);
+  const incoming = (await transcript(b.id)).find(m => m.clientMessageId === receipt);
+  assert.ok(outgoing && incoming);
+  assert.deepEqual((await locate(b.id, a.id)).body, { messageId: incoming.id });
+  assert.deepEqual((await locate(a.id, b.id)).body, { messageId: outgoing.id });
+  assert.equal((await locate(b.id, owner.id)).status, 404);
+  assert.equal((await locate(owner.id, b.id)).status, 404);
+  assert.equal((await locate(a.id, b.id, 'agent-' + '0'.repeat(40))).status, 404);
+  assert.doesNotMatch(JSON.stringify(await transcript(owner.id)), /Что проверено|Проверены оба файла/);
   const prompts = id => fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse)
     .filter(row => row.env.HARNESS_SESSION_ID === id && row.argv.includes('--resume'))
     .map(row => row.argv[row.argv.indexOf('-p') + 1]);

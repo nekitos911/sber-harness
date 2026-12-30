@@ -8,7 +8,8 @@ import { Markdown } from '../Markdown'
 import { Disclosure } from '../ui'
 import { backgroundRun } from '../../lib/toolRun'
 import { statusText, StatusIcon } from '../bits'
-import { workerName, workerPlan } from '../../lib/workerName'
+import { builtInLabel, workerName, workerPlan } from '../../lib/workerName'
+import { duplicateChatLabels } from '../../lib/workContext'
 import { nodeStatus } from '../../lib/planProgress'
 import { summarizeInput } from '../../lib/toolcall'
 
@@ -40,6 +41,7 @@ export function SubagentCard({ tool, sessionId }: { tool: ToolCall; sessionId?: 
   const plan = useStore(st => workerPlan(chat, st.sessions))
   const node = plan?.nodes.find(n => n.sessionId === chat?.id)
   const name = workerName(chat, plan)
+  const duplicate = useStore(st => chat?.virtual ? duplicateChatLabels(st.sessions).get(chat.id) : undefined, !!chat?.virtual)
   const outcome = node ? nodeStatus(node, chat) : chat?.report?.status === 'done' ? 'отчёт получен' : chat ? statusText(chat) : ''
   const where = chat?.worktreePath || chat?.cwd
   const running = chat ? chat.status === 'running' : tool.status === 'running' || (background && stillRunning)
@@ -72,8 +74,8 @@ export function SubagentCard({ tool, sessionId }: { tool: ToolCall; sessionId?: 
       ) : undefined}
       summary={<>
         <Bot className="agent-ico" aria-hidden />
-        <span className="agent-kind">{chat?.cliRecorded ? 'Субагент CLI' : chat?.virtual ? 'Внутренний субагент' : chat ? 'Исполнитель' : 'Делегирование'}{type && <> <strong>{type}</strong></>}</span>
-        <span className="tool-sum ellipsis" data-tip={name.details}>{name.primary || ask.split('\n').find(l => l.trim())}</span>
+        <span className="agent-kind">{chat?.virtual ? builtInLabel(chat) : chat ? 'Исполнитель' : 'Делегирование'}{type && <> <strong>{type}</strong></>}</span>
+        <span className="tool-sum ellipsis" data-tip={name.details}>{duplicate || name.primary || ask.split('\n').find(l => l.trim())}</span>
         <span className="agent-state">
         {chat ? <StatusIcon session={chat} /> : running ? <LoaderCircle className="tool-st spinner" data-s="running" aria-label="работает" />
           : tool.status === 'error' && !chat ? <X className="tool-st" data-s="error" aria-label="ошибка" />
@@ -86,7 +88,7 @@ export function SubagentCard({ tool, sessionId }: { tool: ToolCall; sessionId?: 
       <div className="agent-body">
         {model && <p className="muted">Модель · {model}</p>}
         {where && <button className="btn btn-ghost btn-sm" onClick={() => { openWorktreeOverview(where); showPanel('files') }}>Рабочее дерево</button>}
-        {chat?.virtual && <p className="muted">{chat.cliRecorded ? 'Из истории внешнего CLI · только наблюдение' : 'Наблюдение за внутренним субагентом'}</p>}
+        {chat?.virtual && <p className="muted">Только чтение · действия и ответ субагента</p>}
         {chat?.report?.summary && <p>{chat.report.summary}</p>}
         {background && running && <p className="muted agent-bg-note">Выполнение в фоне</p>}
         {progress.length > 0 && (

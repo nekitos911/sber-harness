@@ -21,7 +21,8 @@ import { DiffLines } from '../DiffLines'
 import { Markdown } from '../Markdown'
 import { localEdit } from '../chat/turnItems'
 import { TeamTreeList } from './TeamTrees'
-import { planRole, workerName, workerPlan } from '../../lib/workerName'
+import { builtInLabel, planRole, workerName, workerPlan } from '../../lib/workerName'
+import { duplicateChatLabels } from '../../lib/workContext'
 import { planHeadline } from '../../lib/planCaption'
 import { nodeStatus } from '../../lib/planProgress'
 import { PlanProgress } from '../PlanProgress'
@@ -425,15 +426,18 @@ export function SubRow({ n, home, compact = false }: { n: TreeNode; home: string
   const status = answerWaitLabel(s) || (compact && workerGroup(s, sessionVisualState(s)) !== 'run' ? '' : line)
   const model = s.cliModel ?? s.model
   const result = summary || (messages && workerResult(s, messages))
-  const role = s.virtual ? 'GigaCode' : s.ephemeral ? 'субагент' : s.role !== 'solo' ? ROLE[s.role] : null
+  const role = s.virtual ? builtInLabel(s) : s.ephemeral ? 'субагент' : s.role !== 'solo' ? ROLE[s.role] : null
+  const duplicate = useStore(st => duplicateChatLabels(st.sessions).get(s.id))
+  const label = duplicate ?? (plan ? name.primary : compact ? subTitle(s.title)?.[1] ?? s.title : s.title)
   return (
     // archived (a settled one-off helper leaves the sidebar): still here, muted, its chat opens read-only
     <div className="ov-sub" data-archived={s.archived || undefined} style={{ '--depth': compact ? 0 : n.depth } as CSSProperties}>
       <div className="ov-sub-row">
-        <button type="button" className="ov-fold" aria-expanded={open} aria-label={`${open ? 'Скрыть' : 'Показать'} отчёт: ${name.primary}`} onClick={fold}><ChevronRight className="chev" aria-hidden /></button>
+        <button type="button" className="ov-fold" aria-expanded={open} aria-label={`${open ? 'Скрыть' : 'Показать'} отчёт: ${label}`} onClick={fold}><ChevronRight className="chev" aria-hidden /></button>
         <StatusIcon session={s} />
-        <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)} data-tip={name.details}>
-          {!compact && role && <span className="role-tag">{role}</span>}{plan ? name.primary : compact ? subTitle(s.title)?.[1] ?? s.title : s.title}{!compact && s.archived && <span className="muted"> · в архиве</span>}
+        <button type="button" className="ov-sub-title ellipsis" onClick={() => openSession(s.id)}
+          data-tip={s.virtual ? [role, 'Только чтение', name.details].join(' · ') : name.details}>
+          {(!compact || s.virtual) && role && <span className="role-tag">{role}</span>}{label}{!compact && s.archived && <span className="muted"> · в архиве</span>}
         </button>
         <span className="muted num nowrap">{status || dur(Math.max(0, end - s.createdAt))}{compact && s.archived && ' · в архиве'}</span>
       </div>

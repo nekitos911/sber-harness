@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { Bot, BookOpen, Cable, ChevronRight, Command, Globe, Puzzle, RefreshCw, Webhook } from 'lucide-react'
 import { pluginCatalog, pluginSource } from './pluginCatalog'
 import { api, errorText } from '../../api'
+import { settingsTimeoutMs } from '../../lib/settingsAutosave'
 import { ScrollList } from '../ScrollList'
 import { copy } from '../WorktreeMenu'
 import { HookSessionPicker } from '../HookActivity'
@@ -205,15 +206,16 @@ export function ExtensionCatalog({ agentId, scope, scopeControls, mcpControls, h
     setTab(requestedTab)
   }, [requestedTab, query])
   useEffect(() => {
-    let current = true
     if (!agentId) return
+    const request = new AbortController()
+    const { signal } = request
     setRefreshing(true)
-    api<Response>('GET', '/agents/' + encodeURIComponent(agentId) + '/workflow-tools?' + requestQuery)
-      .then((value) => { if (current) { setSaved({ key: requestKey, value }); setFailure(null) } }, (cause) => {
-        if (current) setFailure({ key: requestKey, message: errorText(cause) })
+    api<Response>('GET', '/agents/' + encodeURIComponent(agentId) + '/workflow-tools?' + requestQuery, undefined, { signal, timeoutMs: settingsTimeoutMs })
+      .then((value) => { if (!signal.aborted) { setSaved({ key: requestKey, value }); setFailure(null) } }, (cause) => {
+        if (!signal.aborted) setFailure({ key: requestKey, message: errorText(cause) })
       })
-      .finally(() => { if (current) setRefreshing(false) })
-    return () => { current = false }
+      .finally(() => { if (!signal.aborted) setRefreshing(false) })
+    return () => request.abort()
   }, [agentId, requestKey, requestQuery, generation, policyRevision])
   const catalog = response?.extensions
   if (!agentId) return <>{scopeControls}<p className="set-note" role="status">Выберите профиль CLI для каталога инструментов.</p></>

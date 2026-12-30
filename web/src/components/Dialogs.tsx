@@ -2,8 +2,9 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { bindingTaskKey } from '../../../server/task-intent.js'
 import { Folder, FolderOpen, FolderPlus, Folders, GitBranch } from 'lucide-react'
 import { api, errorText, qs, tryApi } from '../api'
-import { closeDialog, showPanel, openWorktree, panelChatId, setState, toast, upsert, useFeature, useStore, type DialogRequest } from '../store'
+import { closeDialog, getState, setDraft, showPanel, openWorktree, panelChatId, setState, toast, upsert, useFeature, useStore, type DialogRequest } from '../store'
 import { adoptSession, sessionActionKey } from '../lib/actions'
+import { failedProjectStep, projectActions, readProjectForm, saveProjectForm, type ProjectForm } from '../lib/projectStart'
 import { loadWorktrees } from '../ws'
 import { basename, isAbsolutePath, normPath } from '../lib/format'
 import { loadDraft, saveDraft } from '../lib/draft'
@@ -86,11 +87,17 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
   const defaultParent = useStore((s) => s.defaultProjectsDir) || projectsRoot || ''
   const offline = useStore((s) => s.conn === 'closed')
   const createOn = useFeature('workspace-create')
-  const [mode, setSrc] = useState<'folder' | 'git' | 'new'>('folder')
+  const firstChat = useFeature('workspace-first-chat')
+  const [project, setProject] = useState(readProjectForm)
+  const { parent: parentInput, name: newName, initGit, attempt } = project
+  const [mode, setSrc] = useState<'folder' | 'git' | 'new'>(firstChat && attempt ? 'new' : 'folder')
   const src = mode === 'new' && !createOn ? 'folder' : mode
-  const [parentInput, setParent] = useState<string | null>(null)
-  const [newName, setNewName] = useState('')
-  const [initGit, setInitGit] = useState(false)
+  function editProject(change: Partial<ProjectForm>) {
+    const next = { ...project, ...change }
+    setProject(next)
+    if (firstChat) saveProjectForm(next)
+  }
+  const setParent = (value: string) => editProject({ parent: value })
   const [path, setPath] = useState('')
   const [folderName, setFolderName] = useState('')
   const [url, setUrl] = useState('')
@@ -114,7 +121,34 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
   const validName = !!newName.trim() && !/[<>:"/\\|?*\x00-\x1f]/.test(newName.trim()) && !/[.]$/.test(newName.trim()) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(newName.trim())
   const validClone = !!url.trim() && !url.trim().startsWith('-') && isAbsolutePath(dest)
   const validNew = createOn && validName && isAbsolutePath(parent)
-  const action = src === 'new' ? 'Создать проект' : src === 'git' ? 'Клонировать проект' : 'Добавить папку'
+  const action = src === 'new' ? firstChat && attempt ? projectActions[attempt.step] : 'Создать проект'
+    : src === 'git' ? 'Клонировать проект' : 'Добавить папку'
+
+  async function startProject() {
+    const requestId = attempt?.requestId ?? crypto.randomUUID()
+    const location = parent.trim()
+    const pending = { requestId, step: attempt?.step ?? 'check' as const }
+    editProject({ parent: location, attempt: pending })
+    try {
+      const { workspace, session } = await api<{ workspace: Workspace; session: Session }>('POST', '/workspaces/start',
+        { requestId, parent: location, name: newName.trim(), initGit })
+      setState(s => ({ workspaces: upsert(s.workspaces, workspace) }))
+      const existing = getState().drafts[session.id]
+      if (project.draft && existing && existing !== project.draft) {
+        setError('В чате уже есть другой черновик. Скопируйте этот текст и очистите поле, чтобы открыть чат.')
+        editProject({ parent: location, attempt: { requestId, step: 'chat' } })
+        return
+      }
+      if (project.draft && !existing) setDraft(session.id, project.draft)
+      saveProjectForm(null)
+      closeDialog()
+      adoptSession(session)
+    } catch (e) {
+      const step = failedProjectStep(e) ?? attempt?.step
+      editProject({ parent: location, attempt: step ? { requestId, step } : undefined })
+      setError(errorText(e))
+    }
+  }
 
   function finishPick(selected?: string) {
     if (selected) {
@@ -145,6 +179,7 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
       onClose={closeDialog}
       onSubmit={() => run(async () => {
         setError(null)
+        if (src === 'new' && firstChat) return startProject()
         try {
           const ws = src === 'new'
             ? await api<Workspace>('POST', '/workspaces/create', { parent: parent.trim() || undefined, name: newName.trim(), initGit })
@@ -165,15 +200,26 @@ function WorkspaceDialog({ from, stay }: { from?: string; stay?: boolean }) {
             ...(createOn ? [{ value: 'new' as const, label: 'Новый проект' }] : []),
             { value: 'git', label: 'Клонировать' },
           ]} />
-        <div className="workspace-fields" key={src}>
+        <div className="workspace-fields" key={src} data-start={src === 'new' && firstChat || undefined}>
           {src === 'new' ? <>
-            <label className="field">
-              <span>Имя проекта</span>
-              <input className="input" placeholder="Например, inventory-service" value={newName} onChange={(e) => setNewName(e.target.value)} />
-              {newName.trim() && !validName && <span className="field-error">Введите имя новой папки без недопустимых символов.</span>}
-            </label>
-            {folderField('Родительская папка', parent, setParent, 'Абсолютный путь')}
-            <Checkbox checked={initGit} onChange={setInitGit}>Создать репозиторий Git</Checkbox>
+            {firstChat && attempt ? <div className="project-start-status">
+              <strong>{attempt.step === 'check' ? 'Проверим, что уже создано' : 'Папка создана'}</strong>
+              <span className="mono">{parent.replace(/[\\/]$/, '') + (parent.includes('\\') ? '\\' : '/') + newName.trim()}</span>
+              <Button variant="ghost" size="sm" onClick={() => { editProject({ attempt: undefined }); setError(null) }}>Другой проект</Button>
+            </div> : <>
+              <label className="field">
+                <span>Имя проекта</span>
+                <input className="input" autoFocus placeholder="Например, inventory-service" value={newName} onChange={e => editProject({ name: e.target.value })} />
+                {newName.trim() && !validName && <span className="field-error">Введите имя новой папки без недопустимых символов.</span>}
+              </label>
+              {folderField('Родительская папка', parent, setParent, 'Абсолютный путь')}
+              <Checkbox checked={initGit} onChange={value => editProject({ initGit: value })}>Создать репозиторий Git</Checkbox>
+            </>}
+            {firstChat && <label className="field">
+              <span>Черновик первого сообщения</span>
+              <textarea className="input" rows={2} placeholder="Откроется в чате без отправки" value={project.draft}
+                onChange={e => editProject({ draft: e.target.value })} />
+            </label>}
           </> : src === 'git' ? <>
             <label className="field">
               <span>URL репозитория</span>

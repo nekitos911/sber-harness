@@ -63,7 +63,7 @@ export async function openChatFileDiff(cwd: string, path: string) {
 
 /** A file the agent edited, in the harness's own viewer: in the worktree that holds it (outside Git: the chat's folder). */
 export async function openChatFile(cwd: string, path: string) {
-  const target = await api<{ cwd: string; path: string }>('GET', `/git/file-target${qs({ cwd, path })}`).catch(() => null)
+  const target = await api<{ cwd: string; path: string }>('GET', `/git/file-target${qs({ cwd, path, view: 'file' })}`).catch(() => null)
   openTab({ kind: 'file', ...(target ?? { cwd, path }) })
 }
 

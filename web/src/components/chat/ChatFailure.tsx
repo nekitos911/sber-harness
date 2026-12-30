@@ -5,7 +5,7 @@ import { openScreen, openSession, setState, showPanel, toast, upsertSession, use
 import { useCountdown } from '../../lib/live'
 import { refreshSession, reviveSession, useReviving } from '../../lib/revive'
 import { needsPullReview, reconnectLabel } from '../../lib/sessionState'
-import { continueInNewChat, NEW_CLI_SESSION_TIP } from '../../lib/sessionActions'
+import { BRANCH_CHAT_LABEL, BRANCH_CHAT_TIP, canBranchChat, continueInNewChat, NEW_CLI_SESSION_TIP } from '../../lib/sessionActions'
 import type { Message, Session } from '../../types'
 import { Button } from '../ui'
 import { hookDiagnostic } from '../../lib/hookDiagnostic'
@@ -82,6 +82,8 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
   const stoppedRecovery = !!recovery?.cancelled && !session.stopping
   const working = recovery?.state === 'running' && !stoppedRecovery
   const exhausted = recovery?.state === 'exhausted'
+  const branch = exhausted && canBranchChat(session) && <Button size="sm" tip={BRANCH_CHAT_TIP}
+    onClick={() => void continueInNewChat(session, true)}>{BRANCH_CHAT_LABEL}</Button>
   const compression = recovery && session.lastCompression?.turn === recovery.turn && session.lastCompression.state === 'failed'
     ? compressionDetail(session.lastCompression) : null
   const workingTitle = session.stopping ? 'Останавливаем сверку'
@@ -195,7 +197,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
         {!working && detail && <pre tabIndex={0}>{diagnosticText(detail)}</pre>}
         {!working && <div className="row">
           <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>
-          {exhausted && <Button size="sm" onClick={() => void continueInNewChat(session, true)}>Создать отдельное ответвление</Button>}
+          {branch}
         </div>}
       </div>
       {unknownPr && <TurnPulls session={session} active={active} />}
@@ -233,7 +235,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
             ? <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>
             : <Button size="sm" busy={busy} disabled={!!session.waitingFor || !!session.openQuestionCount}
               onClick={() => void run('resume')}>Сверить через агента</Button>}
-          {exhausted && <Button size="sm" onClick={() => void continueInNewChat(session, true)}>Создать отдельное ответвление</Button>}
+          {branch}
           <Button size="sm" variant="ghost" busy={loadingLog} onClick={() => void loadLog()}>
             {log === null ? 'Загрузить лог агента' : 'Обновить лог агента'}
           </Button>
@@ -413,7 +415,7 @@ export function ChatFailure({ session, active, summary, errorMessage, reviveOn, 
       {interrupted?.lastActivity && <div className="recovery-last">{diagnosticText(interrupted.lastActivity)}</div>}
       <div className="chat-failure-actions">
         {!hideRawDiagnostics && <Button size="sm" busy={loadingLog} onClick={() => void loadLog()}>{log === null ? 'Загрузить лог агента' : 'Обновить лог агента'}</Button>}
-        {!transferred && !interrupted && !reconciliation && exhausted && <Button size="sm" onClick={() => void continueInNewChat(session, true)}>Создать отдельное ответвление</Button>}
+        {!transferred && !interrupted && !reconciliation && branch}
         {!transferred && recovery && !working && <Button size="sm" onClick={() => showPanel('changes')}>Открыть изменения Git</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !!retryAt && reviveOn && <Button size="sm" busy={busy} onClick={() => void run('revive')}>Повторить сейчас</Button>}
         {!transferred && !interrupted && !reconciliation && !recovery && !retryAt && reconnect && <Button size="sm" onClick={reconnect}>Переподключить MCP</Button>}

@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { spawn as spawnProcess } from 'node:child_process';
 import { expandHome } from './config.js';
-import { createProjectFolder } from './project-folder.js';
+import { createProjectFolder, createProjectStarter } from './project-folder.js';
 import { copyWindowsFile, focusExplorer } from './explorer-focus.js';
 import { resolveInside } from './fs.js';
 import { newId } from './sessions.js';
@@ -294,6 +294,9 @@ export async function registerWorkspaceRoutes({ route, config, store, bus, tasks
     if (body.kind === 'folder') rememberFolder(ws.path);
     return ws;
   });
+  const startProject = createProjectStarter({ store, config, sessions, addWorkspace, rememberFolder, defaultProjectsDir });
+  route('POST', '/api/workspaces/start', ({ body }) =>
+    startProject(check(body, { requestId: 'string', parent: 'string?', name: 'string', initGit: 'boolean?' })));
   route('POST', '/api/workspaces/create', async ({ body }) => {
     check(body, { parent: 'string?', name: 'string', initGit: 'boolean?' });
     const dir = await createProjectFolder(body, defaultProjectsDir());

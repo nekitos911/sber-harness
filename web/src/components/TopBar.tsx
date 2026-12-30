@@ -3,7 +3,8 @@ import { useCompact, useRail } from '../lib/useMedia'
 import { Archive, ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, ClipboardCopy, FileText, History, GitCompare, List, MessageSquare, PanelLeft, PanelRight, Pencil, Pin, PinOff, Search, Undo2, X } from 'lucide-react'
 import { desktopPanel, togglePanel, activateTab, canNavigate, dirtyKey, getState, hasFeature, moveTab, navigate, reopenClosedTab, setState, tabDomId, tabKey, useStore, wtKey, type Tab } from '../store'
 import { isClipboardDirectory } from '../lib/attachments'
-import { workerName, workerPlan } from '../lib/workerName'
+import { builtInLabel, workerName, workerPlan } from '../lib/workerName'
+import { duplicateChatLabels } from '../lib/workContext'
 import { archiveSession, pinSession, renameSession, requestCloseTabs } from '../lib/sessionActions'
 import { copy } from './WorktreeMenu'
 import { basename } from '../lib/format'
@@ -119,10 +120,17 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
   const recent = useStore((s) => s.closedTabs[k])
   const tabs = entry?.tabs ?? []
   const byId = useMemo(() => new Map(sessions.map(session => [session.id, session])), [sessions])
+  const duplicates = useMemo(() => duplicateChatLabels(sessions), [sessions])
+  const tabLabel = useCallback((s?: Session) => {
+    if (!s) return
+    const parent = s.virtual && s.parentId && byId.get(s.parentId)
+    if (parent) return [duplicates.get(s.id) || s.title, duplicates.get(parent.id) || parent.title].filter(Boolean).join(' · ')
+    return duplicates.get(s.id)
+  }, [byId, duplicates])
   const describe = useCallback((tab: Tab) => {
     const session = tab.kind === 'session' ? byId.get(tab.id) : undefined
-    return describeTab(tab, session, workerPlan(session, sessions), git?.status ?? null)
-  }, [byId, sessions, git?.status])
+    return describeTab(tab, session, workerPlan(session, sessions), git?.status ?? null, tabLabel(session))
+  }, [byId, sessions, git?.status, tabLabel])
   const descriptions = useMemo(() => tabs.map(describe), [tabs, describe])
   const view = useStore((s) => s.view)
   const active = view.kind === 'wt' && !view.overview ? entry?.active ?? null : null
@@ -244,7 +252,7 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
           const session = t.kind === 'session' ? byId.get(t.id) : undefined
           return <TabButton key={key} tab={t} cwd={cwd} tabs={tabs} active={key === active} tabbable={key === tabbable}
             enter={!seen.current!.has(`${k}|${key}`)} dirty={!!dirty[dirtyKey(cwd, key)]} session={session}
-            plan={workerPlan(session, sessions)} status={t.kind === 'file' ? git?.status ?? null : null}
+            label={tabLabel(session)} plan={workerPlan(session, sessions)} status={t.kind === 'file' ? git?.status ?? null : null}
             dragging={dragging} renaming={renaming === key} setRenaming={setRenaming}
             close={close} tabButton={tabButton} setMenu={setMenu} />
         })}
@@ -269,10 +277,10 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
 })
 
 // Updating the selected tab or another agent must not redraw the rest of the strip.
-const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, enter, dirty, session, plan, status,
+const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, enter, dirty, session, label, plan, status,
   dragging, renaming, setRenaming, close, tabButton, setMenu }: {
   tab: Tab; cwd: string; tabs: Tab[]; active: boolean; tabbable: boolean; enter: boolean; dirty: boolean
-  session?: Session; plan?: SessionPlan; status: GitStatus | null
+  session?: Session; label?: string; plan?: SessionPlan; status: GitStatus | null
   dragging: RefObject<string | null>; renaming: boolean; setRenaming: (key: string | null) => void
   close: (key: string) => void; tabButton: (key: string) => HTMLElement | null
   setMenu: (menu: { key: string; el: HTMLElement }) => void
@@ -280,7 +288,7 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
   const key = tabKey(tab)
   const id = tabDomId(cwd, key)
   const renamed = renaming ? session : undefined
-  const { icon, title, hint, badge, file } = describeTab(tab, session, plan, status)
+  const { icon, title, hint, badge, file } = describeTab(tab, session, plan, status, label)
   return (
     <div role="presentation" className="tab" data-active={active || undefined}
       data-enter={enter || undefined} data-file={file || undefined}
@@ -353,15 +361,15 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
   )
 })
 
-function describeTab(t: Tab, s: Session | undefined, plan: SessionPlan | undefined, status: GitStatus | null) {
+function describeTab(t: Tab, s: Session | undefined, plan: SessionPlan | undefined, status: GitStatus | null, label?: string) {
   switch (t.kind) {
     case 'session': {
       if (!s) return { icon: <MessageSquare />, title: 'Сессия', hint: t.id }
       const name = workerName(s, plan)
       return {
         icon: <SessionTabIcon session={s} />,
-        title: name.primary || s.id,
-        hint: [name.description, s.cwd].filter(Boolean).join('\n'),
+        title: label || name.primary || s.id,
+        hint: [s.virtual && builtInLabel(s), name.description, s.cwd].filter(Boolean).join('\n'),
       }
     }
     case 'file': {

@@ -201,6 +201,8 @@ try {
   await key('Escape', 27);
   await wait(search + ':focus');
   assert.equal(await evaluate(sel => document.querySelector(sel).ariaExpanded, group), 'false');
+  assert.equal(await evaluate(() => !!document.querySelector('.wpanel .scm-compare')), false,
+    'a repository without commits has no comparison base yet');
 
   await evaluate(() => window.store.openScreen('agents'));
   await focus('.ag-search input');

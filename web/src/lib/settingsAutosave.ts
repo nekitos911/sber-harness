@@ -1,9 +1,12 @@
 import { useSyncExternalStore } from 'react'
-import { api } from '../api'
+import { api, ApiError } from '../api'
 import { getState, setState } from '../store'
 import type { Settings } from '../types'
 import { loadSettingsDraft, saveSettingsDraft } from './settingsDraft'
 import { createSettingsQueue, equal, fieldValue, fields, withField, type Edit } from './settingsQueue'
+
+// Один зависший запрос не должен останавливать очередь остальных полей.
+export const settingsTimeoutMs = 15_000
 
 const listeners = new Set<() => void>()
 let snapshot = { edits: [] as Edit[], saving: false, savedAt: 0 }
@@ -13,10 +16,21 @@ const storage = (kind: 'sessionStorage' | 'localStorage') => {
   try { return window[kind] } catch { return undefined }
 }
 
+const unconfirmed = new Set<string>()
 const queue = createSettingsQueue(async (edit) => {
   const base = getState().settings
-  if (equal(fieldValue(base, edit.path), edit.value)) return
-  const saved = await api<Settings>('PUT', '/settings', withField({}, edit), { allowDisconnected: true })
+  const key = edit.path.join('\0')
+  // При потере ответа сервер мог принять предыдущую правку. Даже возврат к
+  // исходному значению нужно передать, иначе экран и сохранённый файл разойдутся.
+  if (!unconfirmed.has(key) && equal(fieldValue(base, edit.path), edit.value)) return
+  let saved: Settings
+  try {
+    saved = await api<Settings>('PUT', '/settings', withField({}, edit), { allowDisconnected: true, timeoutMs: settingsTimeoutMs })
+    unconfirmed.delete(key)
+  } catch (error) {
+    if (error instanceof ApiError && error.responseLost) unconfirmed.add(key)
+    throw error
+  }
   const current = getState().settings ?? base
   const value = saved ? fieldValue(saved, edit.path) : edit.value
   let settings = current ? withField(current, { path: edit.path, value }) : saved
@@ -51,7 +65,7 @@ export function useSettingsEdits() {
 export function fetchSettings() {
   if (loading) return loading
   const at = revision
-  loading = api<Settings>('GET', '/settings').then((settings) => {
+  loading = api<Settings>('GET', '/settings', undefined, { timeoutMs: settingsTimeoutMs }).then((settings) => {
     if (at === revision) setState({ settings, defaultAgent: settings.defaultAgent })
     queue.start()
     return getState().settings ?? settings
@@ -66,3 +80,4 @@ export function updateSettings(before: Settings, after: Settings, label: string,
 
 export const flushSettings = queue.flush
 export const retrySetting = queue.retry
+export const discardInvalidSetting = queue.discardInvalid

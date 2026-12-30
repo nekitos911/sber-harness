@@ -6,12 +6,13 @@ import { BackgroundOutput } from './BackgroundOutput'
 import { ChatMail } from './ChatMail'
 import { sentMail } from './mailView'
 import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Clock, Eye, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
+import { Bot, Brain, Check, CircleHelp, CircleMinus, CircleX, Clock, Eye, FileText, Globe, LoaderCircle, Pencil, Plug, Search, ShieldCheck, Sparkles, Square, SquareTerminal, Wrench } from 'lucide-react'
 import { api, errorText } from '../../api'
 import { openSession, openTab, useFeature, useStore, wtKey } from '../../store'
 import { shellActivityDetail } from '../../lib/overview'
 import { shellObservation } from '../../lib/backgroundProgress'
 import { basename, fullTime } from '../../lib/format'
+import { openChatFile } from '../../lib/git'
 import { backgroundStatus, harnessActionLabel, harnessMethod, keepNotice, mcpFailure, mcpParts, missingEditTarget, missingToolResult, obj, pathOf, runImages, safeToolInput, safeToolText, shellCommand, shellDetails, shellPreview, skillKind, skillName, toolKind, toolResolution, toolStatus, webQuery, type ToolStepMessage } from '../../lib/toolRun'
 import { emptyInput, summarizeInput } from '../../lib/toolcall'
 import { chatDiff, chatEditSummary } from '../../lib/chatDiff'
@@ -214,6 +215,9 @@ function McpArguments({ message }: { message: Message }) {
 
 const StepDetails = memo(function StepDetails({ message, status }: { message: Message; status: ToolCall['status'] }) {
   const t = message.tool!
+  const file = status === 'ok' && !t.unconfirmed && !t.inputDeferred && toolKind(t) === 'read' &&
+    !/^(?:readfolder|read_?many_?files)$/i.test(t.name) ? pathOf(t.input) : null
+  const cwd = useStore(st => file ? st.sessions.find(s => s.id === message.sessionId)?.cwd : null, !!file)
   const streams = toolKind(t) === 'shell' ? shellDetails(t) : undefined
   const output = streams?.output ?? t.output ?? ''
   const diagnostic = useContext(ChatModeContext) === 'diagnostic'
@@ -226,6 +230,11 @@ const StepDetails = memo(function StepDetails({ message, status }: { message: Me
     : t.input
   return (
     <div className="step-details">
+      {file && cwd && safeToolText(file) === file && !/^(?:[\\/]{2}|\w+:\/\/)|[\r\n\0]/.test(file) &&
+        <button type="button" className="step-read-file link" data-tip={'Открыть текущую версию в редакторе\n' + file}
+          aria-label={'Открыть файл ' + basename(file)} onClick={() => void openChatFile(cwd, file)}>
+          <FileText aria-hidden />Открыть файл<span className="mono ellipsis">{basename(file)}</span>
+        </button>}
       {command && <CommandBlock command={command} />}
       {streams && !command && status === 'error' && !t.inputDeferred &&
         <p className="muted tool-noinput">Агент не передал текст команды. Инструмент — {t.name}.</p>}

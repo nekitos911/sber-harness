@@ -40,7 +40,8 @@ import { Skeleton } from '../components/bits'
 import { RefreshButton } from '../components/ui/RefreshButton'
 import { ModelPicker } from '../components/pickers/ModelPicker'
 import { McpServers } from '../components/Connections'
-import { fetchSettings, flushSettings, updateSettings, useSettingsEdits } from '../lib/settingsAutosave'
+import { fetchSettings, flushSettings, settingsTimeoutMs, updateSettings, useSettingsEdits } from '../lib/settingsAutosave'
+import '../components/settings/SettingsNavigation.css'
 import { withField } from '../lib/settingsQueue'
 import { Button, Checkbox, Chip, Disclosure, IconButton, Input, Segmented, Select, SuggestInput, Switch, Textarea } from '../components/ui'
 
@@ -78,8 +79,8 @@ const render = (tpl: string) => tpl
   .replaceAll('{targetSlug}', slug(SAMPLE.target)).replaceAll('{target}', SAMPLE.target).replaceAll('{id}', 'T-12')
 
 const FIELD_HINTS: [RegExp, string][] = [
-  [/approvalMode/i, 'mode'], [/taskPromptTemplate/i, 'command'], [/refreshSec/i, 'sync'],
-  [/urlTemplate/i, 'url'], [/space/i, 'space'], [/defaultBase/i, 'base'], [/branchTemplate|portBranch|TitleTemplate/i, 'git'],
+  [/taskPromptTemplate/i, 'command'], [/refreshSec/i, 'sync'],
+  [/urlTemplate/i, 'url'], [/^integrations\.tasks\.space$/, 'space'], [/defaultBase/i, 'base'],
 ]
 const textControl = (target: EventTarget | null) => target instanceof HTMLTextAreaElement ||
   (target instanceof HTMLInputElement && ['text', 'number', 'url'].includes(target.type))
@@ -102,10 +103,12 @@ export function SettingsView() {
   const form = useMemo(() => settings ? edits.reduce(withField, settings) : null, [settings, edits])
   const ready = !!form
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [attempt, retry] = useState(0)
   const [recentlySaved, setRecentlySaved] = useState(false)
   const [showFailures, setShowFailures] = useState(false)
   const input = useRef({ text: false, label: '' })
   const errors = edits.filter((edit) => edit.error)
+  useEffect(() => { if (!errors.length) setShowFailures(false) }, [errors.length])
   useEffect(() => {
     if (!savedAt || Date.now() - savedAt >= 2400) return
     setRecentlySaved(true)
@@ -122,11 +125,23 @@ export function SettingsView() {
     } else scroll.current?.scrollTo(0, 0)
   }, [category, ready, target])
   const [query, setQuery] = useState('')
+  const [projectFilter, setProjectFilter] = useState('')
+  const [gitProject, setGitProject] = useState('')
+  const [accessAgent, setAccessAgent] = useState('')
   const q = query.trim().toLowerCase()
   const searchRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || document.querySelector('dialog[open], :popover-open')) return
+      if (e.key === 'Escape' && query && e.target instanceof Element && e.target.closest('.settings-view') &&
+        (e.target === searchRef.current || !e.target.closest('input, textarea, [contenteditable="true"]'))) {
+        e.preventDefault()
+        setQuery('')
+        searchRef.current?.focus()
+        return
+      }
       if (!modKey(e) || e.code !== 'KeyF' || e.shiftKey || e.altKey) return
+      if (!searchRef.current) return
       e.preventDefault()
       searchRef.current?.focus()
       searchRef.current?.select()
@@ -134,7 +149,7 @@ export function SettingsView() {
     // on document: before the window, where the page-wide find (App) takes what nobody claimed
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [])
+  }, [query])
   const found = useSettingsFilter(scroll, q)
   const nav = useSectionNav(scroll, `${category}|${q}|${!!form}`)
 
@@ -148,11 +163,12 @@ export function SettingsView() {
       },
     )
     return () => { alive = false }
-  }, [conn])
+  }, [conn, attempt])
   useEffect(() => flushSettings, [])
   useEffect(() => { flushSettings() }, [category, target])
 
-  if (!form && loadError) return <Shell><div className="empty" role="alert"><h2>Настройки недоступны</h2><p>{loadError}</p></div></Shell>
+  const retryLoad = <Button size="sm" disabled={conn !== 'open'} onClick={() => { setLoadError(null); retry(n => n + 1) }}>Повторить загрузку</Button>
+  if (!form && loadError) return <Shell><div className="empty" role="alert"><h2>Настройки недоступны</h2><p>{loadError}</p>{retryLoad}</div></Shell>
   if (!form) return <Shell><div className="settings"><div className="settings-body"><Skeleton rows={10} label="Загрузка настроек…" /></div></div></Shell>
 
   const update = (next: Settings, settingLabel?: string) => {
@@ -160,7 +176,8 @@ export function SettingsView() {
     input.current = { label: '', text: false }
     updateSettings(form, next, settingLabel ?? label, !settingLabel && text)
   }
-  const fieldError = (field: string) => errors.find((edit) => FIELD_HINTS.find(([pattern]) => pattern.test(edit.path.join('.')))?.[1] === field)?.error
+  const fieldError = (field: string, agent?: string) => errors.find((edit) => (!agent || edit.path[1] === agent) &&
+    FIELD_HINTS.find(([pattern]) => pattern.test(edit.path.join('.')))?.[1] === field)?.error
   const main = mainAgent(form)
   const profileAgent = modelAgent && form.agents[modelAgent] ? modelAgent : main
   const giga = form.agents[MAIN] ? MAIN : Object.keys(form.agents).find(id => form.agents[id].launcher === 'gigacode') || ''
@@ -172,7 +189,11 @@ export function SettingsView() {
     setQuery('')
     setState({ settingsCategory: name, settingsProject: id ? { id } : undefined })
   }
-  const openProject = (id: string) => showCategory('Проекты', id)
+  const openProject = (id: string) => {
+    setGitProject(id)
+    if (q) setProjectFilter('')
+    showCategory('Проекты', id)
+  }
   const categoryLink = ({ name, label, Icon }: typeof CATEGORIES[number]) => (
     <button type="button" key={name} aria-label={label} aria-current={page.name === name ? 'page' : undefined}
       onClick={() => showCategory(name)}><Icon aria-hidden />{name === 'MCP' ? 'Инструменты' : label}</button>
@@ -189,8 +210,14 @@ export function SettingsView() {
       projectName={!q && category === 'Проекты' ? projectName : undefined}>
       <SaveErrors.Provider value={errors}>
         <form className="settings" onSubmit={(e) => { e.preventDefault(); flushSettings() }}
-          onChangeCapture={(e) => { input.current = { text: textControl(e.target), label: controlLabel(e.target) } }}
-          onClickCapture={(e) => { input.current = { text: false, label: controlLabel(e.target) } }}
+          onChangeCapture={(e) => {
+            setRecentlySaved(false)
+            input.current = { text: textControl(e.target), label: controlLabel(e.target) }
+          }}
+          onClickCapture={(e) => {
+            setRecentlySaved(false)
+            input.current = { text: false, label: controlLabel(e.target) }
+          }}
           onBlurCapture={(e) => { if (textControl(e.target)) flushSettings() }}>
           <div className="settings-layout">
             <nav className="settings-nav" aria-label="Разделы настроек">
@@ -198,26 +225,36 @@ export function SettingsView() {
                 <Search aria-hidden />
                 <input ref={searchRef} className="input" type="search" placeholder="Поиск настроек" aria-label="Поиск настроек" value={query}
                   aria-keyshortcuts={isMac ? 'Meta+F' : 'Control+F'}
-                  onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => {
+                  onChange={(e) => { setQuery(e.target.value); scroll.current?.scrollTo(0, 0) }} onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                    if (e.key === 'Escape' && query) { e.preventDefault(); setQuery('') }
-                    if (e.key === 'Enter' && q && found) { e.preventDefault(); nav.goFirst(q) }
+                    if (e.key === 'Enter') { e.preventDefault(); if (q && found) nav.goFirst(q) }
                   }} />
-                {!query && <kbd>{shortcut('F')}</kbd>}
+                {query ? <button type="button" className="settings-clear" aria-label="Очистить поиск настроек"
+                  onClick={() => { setQuery(''); searchRef.current?.focus() }}><X aria-hidden /></button> : <kbd>{shortcut('F')}</kbd>}
               </div>
-              <div className="settings-links">
+              <div className="settings-links" onKeyDown={e => {
+                if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+                const buttons = [...e.currentTarget.querySelectorAll('button')]
+                const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+                const next = e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1
+                  : e.key === 'ArrowDown' ? index + 1 : e.key === 'ArrowUp' ? index - 1 : undefined
+                if (next === undefined) return
+                e.preventDefault()
+                buttons[next]?.focus()
+              }}>
               {q && found ? nav.titles.map((t, i) => <SectionLink key={t + i} title={t} current={i === nav.current} onClick={() => nav.go(i)} />)
                 : CATEGORIES.map(item => <Fragment key={item.name}>
                   {!q && 'group' in item && <div className="settings-group">{item.group}</div>}
                   {categoryLink(item)}
                 </Fragment>)}
               </div>
-              <div className="settings-mobile-menu"><Select label="Раздел настроек" value={page.name} display={q ? 'Результаты поиска' : undefined}
-                onChange={(name) => showCategory(name)}
+              <div className="settings-mobile-menu"><Select label="Раздел настроек" value={q ? '' : page.name} display={q ? 'Результаты поиска' : undefined}
+                onChange={(name) => { if (name) showCategory(name) }}
                 options={CATEGORIES.map(({ name, label, Icon }) => ({ value: name, label, icon: <Icon aria-hidden /> }))} /></div>
             </nav>
             <div ref={scroll} className="settings-body" id="settings-scroll">
               <div className="settings-fields">
+              {loadError && <div className="settings-save-error" role="alert"><span>Не удалось обновить настройки. {loadError}</span>{retryLoad}</div>}
               {errors.length > 0 && <div className="settings-errors" id="settings-failures" hidden={!showFailures}>
                 {errors.map((edit) => <SaveError key={edit.path.join('.')} edit={edit} showLabel />)}
               </div>}
@@ -251,7 +288,7 @@ export function SettingsView() {
                   {projectName ? <span>К проекту «<bdi>{projectName}</bdi>»</span> : 'Все проекты'}
                 </Button>
               </div>}
-              {(q || page.name === 'MCP') && <ExtensionSettings key={toolOrigin?.id} defaultId={giga} query={q} form={form} update={update}
+              {(q || page.name === 'MCP') && <ExtensionSettings key={toolOrigin?.id} defaultId={giga} query={q} form={form} update={update} openProject={openProject}
                 fieldError={fieldError} initial={toolOrigin} />}
               {(q || page.name === 'tasks-connection') && <McpPage form={form} update={update} main={main} fieldError={fieldError} scope="services" onOpenGlobalMcp={() => showCategory('MCP')} />}
               {(q || page.name === 'tasks-connection') && <BoardSection form={form} update={update} />}
@@ -259,12 +296,14 @@ export function SettingsView() {
                 ? <ProjectPreferences key={workspace.id} workspace={workspace} form={form} update={update}>
                     {workspace.kind !== 'folder' && <ProjectGitSettings workspace={workspace} form={form} update={update} fieldError={fieldError} />}
                   </ProjectPreferences>
-                : <ProjectDirectory open={openProject} />)}
+                : <ProjectDirectory open={openProject} filter={q ? undefined : projectFilter} onFilter={setProjectFilter} />)}
               {(q || category === 'Задачи и Git') && <>
+                <ProjectGitSettings form={form} update={update} fieldError={fieldError} open={openProject}
+                  selectedId={gitProject || workspace?.id} onSelect={setGitProject} />
                 <WorktreeCleanupSettings />
-                <ProjectGitSettings form={form} update={update} fieldError={fieldError} open={openProject} />
               </>}
-              {(q || category === 'Безопасность') && <SecuritySection form={form} update={update} fieldError={fieldError} main={giga || main} />}
+              {(q || category === 'Безопасность') && <SecuritySection form={form} update={update}
+                main={accessAgent && form.agents[accessAgent] ? accessAgent : main} onSelect={setAccessAgent} />}
               {(q || category === 'Диагностика') && <>
                 <Diagnostics />
                 <section className="settings-section" data-search="mock demo тестовые профили мастер setup">
@@ -274,9 +313,9 @@ export function SettingsView() {
                   </Disclosure>)}
                   <Button size="sm" variant="ghost" className="settings-setup" onClick={() => openScreen('setup')}>Мастер первого запуска</Button>
                 </section>
-                <section className="settings-section" data-search="mcp timeout таймаут канал оркестрации">
+                {form.mcp && <section className="settings-section" data-search="mcp timeout таймаут канал оркестрации">
                   <Advanced id="mcp-timeouts" label="Время ожидания ответа MCP"><McpTimeoutsRows form={form} update={update} /></Advanced>
-                </section>
+                </section>}
               </>}
               </Searching.Provider>
               </div>
@@ -298,8 +337,12 @@ function SectionLink({ title, current, onClick }: { title: string; current: bool
 function useSectionNav(body: RefObject<HTMLDivElement | null>, key: string) {
   const [titles, setTitles] = useState<string[]>([])
   const [current, setCurrent] = useState(0)
-  const heads = () => [...(body.current?.querySelectorAll<HTMLElement>('.settings-section > h2, .connection-service > .connection-row h2, .connection-service > .connection-copy > h2') ?? [])]
-    .filter((h) => !h.closest('.agent-options, [data-unmatched]'))
+  const heads = () => [...(body.current?.querySelectorAll<HTMLElement>(
+    '.settings-fields > .settings-section:not([data-unmatched])') ?? [])].flatMap(section => {
+    const heading = section.querySelector<HTMLElement>(':scope > h2, :scope > .diag-header h2')
+    return heading ? [heading] : [...section.querySelectorAll<HTMLElement>(
+      ':scope > .disclosure:not([data-unmatched]) > .disclosure-head > .disclosure-toggle')]
+  })
   // every render: sections come and go with the settings (a handful of nodes; an unchanged list does not re-render)
   useLayoutEffect(() => {
     const next = heads().map((h) => h.textContent ?? '')
@@ -312,8 +355,8 @@ function useSectionNav(body: RefObject<HTMLDivElement | null>, key: string) {
       const hs = heads()
       const top = el.getBoundingClientRect().top + 48
       let i = 0
-      hs.forEach((h, j) => { if ((h.closest('.settings-section')?.getBoundingClientRect().top ?? Infinity) <= top) i = j })
-      if (hs.length && el.scrollTop + el.clientHeight >= el.scrollHeight - 2) i = hs.length - 1 // a short last section never reaches the top
+      hs.forEach((h, j) => { if (sectionFor(h).getBoundingClientRect().top <= top) i = j })
+      if (el.scrollTop > 0 && hs.length && el.scrollTop + el.clientHeight >= el.scrollHeight - 2) i = hs.length - 1
       setCurrent(i)
     }
     on()
@@ -323,9 +366,9 @@ function useSectionNav(body: RefObject<HTMLDivElement | null>, key: string) {
   const go = (i: number) => {
     const heading = heads()[i]
     if (!heading) return
-    heading.tabIndex = -1
+    if (!(heading instanceof HTMLButtonElement)) heading.tabIndex = -1
     heading.focus({ preventScroll: true })
-    heading.closest('.settings-section')?.scrollIntoView({ block: 'start', behavior: document.documentElement.dataset.motion === 'smooth' ? 'smooth' : 'auto' })
+    sectionFor(heading).scrollIntoView({ block: 'start', behavior: document.documentElement.dataset.motion === 'smooth' ? 'smooth' : 'auto' })
   }
   const goFirst = (query: string) => {
     const anchors: Record<string, string> = {
@@ -341,14 +384,15 @@ function useSectionNav(body: RefObject<HTMLDivElement | null>, key: string) {
       return
     }
     const rows = [...(body.current?.querySelectorAll<HTMLElement>('.set-row') ?? [])]
-    const row = rows.find(node => !node.closest('[data-unmatched]') && matchesSettingSearch(node.textContent ?? '', query))
+    const row = rows.find(node => !node.closest('[data-unmatched]') && matchesRow(node, query))
     if (row) {
       for (let parent = row.parentElement; parent && parent !== body.current; parent = parent.parentElement) {
         if (parent instanceof HTMLDetailsElement) parent.open = true
       }
-      const control = row.querySelector<HTMLElement>('.set-label > span')
+      const control = row.matches('button') ? row : row.querySelector<HTMLElement>(
+        '.set-control :is(button:enabled, input:enabled, textarea:enabled):not([inert] *)') ?? row.querySelector<HTMLElement>('.set-label > span')
       if (control?.getClientRects().length) {
-        control.tabIndex = -1
+        if (control.tagName === 'SPAN') control.tabIndex = -1
         control.focus({ preventScroll: true })
         row.scrollIntoView({ block: 'center' })
         return
@@ -360,6 +404,15 @@ function useSectionNav(body: RefObject<HTMLDivElement | null>, key: string) {
     go(Math.max(direct < 0 ? alias : direct, 0))
   }
   return { titles, current, go, goFirst }
+}
+
+function sectionFor(heading: HTMLElement) {
+  return heading.closest('.disclosure, .settings-section') ?? heading
+}
+
+function matchesRow(row: Element, query: string) {
+  return matchesSettingSearch([row.getAttribute('data-search'), row.textContent,
+    ...Array.from(row.querySelectorAll('.set-control [aria-label]'), control => control.getAttribute('aria-label'))].join(' '), query)
 }
 
 /**
@@ -381,11 +434,13 @@ function useSettingsFilter(body: RefObject<HTMLDivElement | null>, q: string): b
       const head = has(sec.querySelector(':scope > h2, :scope > .diag-header h2, :scope > .connection-row h2, :scope > .connection-copy h2'))
         || Array.from(sec.querySelectorAll(':scope > h3')).some(has)
         || has(sec.querySelector('.agent-connection')) || matchesSettingSearch(sec.getAttribute('data-search') ?? '', q)
-        || Array.from(sec.querySelectorAll(':scope > .disclosure > .disclosure-head > .disclosure-toggle')).some(has)
-      const rows = [...sec.querySelectorAll('.set-row')]
-      // the whole row: its label, hint and the choices on it («На каждое сообщение» is an option of «Запуск»)
-      for (const r of rows) if (!head && !has(r)) hide(r)
-      const hit = head || (rows.length ? rows.some((r) => !r.hasAttribute('data-unmatched')) : has(sec))
+        || (sec.id === 'set-connections-services' && matchesSettingSearch('интеграции', q))
+        || (sec.id === 'set-chats' && matchesSettingSearch('рабочее пространство', q))
+      const rows = [...sec.querySelectorAll('.set-row, .smart-option')]
+      const matches = head ? rows : rows.filter(r => matchesRow(r, q) ||
+        has(r.closest('.disclosure')?.querySelector(':scope > .disclosure-head > .disclosure-toggle')))
+      const hit = head || (rows.length ? matches.length > 0 : has(sec))
+      if (!head) for (const r of rows) if (!matches.includes(r) && !r.hasAttribute('data-setting-scope')) hide(r)
       if (hit) any = true; else hide(sec)
     }
     for (const r of el.querySelectorAll('.set-row')) {
@@ -393,7 +448,7 @@ function useSettingsFilter(body: RefObject<HTMLDivElement | null>, q: string): b
       if (has(r)) any = true; else hide(r)
     }
     // boxes left with nothing in them
-    for (const box of el.querySelectorAll('.set-rows, .set-card, .settings-adv, .agent-options')) {
+    for (const box of el.querySelectorAll('.set-rows, .set-card, .settings-adv, .agent-options, .connection-integration')) {
       const rows = box.querySelectorAll('.set-row')
       if (rows.length && [...rows].every((r) => r.closest('[data-unmatched]'))) hide(box)
     }
@@ -456,8 +511,8 @@ function BasicSettings({ form, update, main }: SectionProps & { main: string }) 
   )
 }
 
-function ExtensionSettings({ defaultId, query, form, update, fieldError, initial }: SectionProps & {
-  defaultId: string; query: string; initial?: { id: string; tool?: 'mcp' | 'hooks' }
+function ExtensionSettings({ defaultId, query, form, update, fieldError, initial, openProject }: SectionProps & {
+  defaultId: string; query: string; initial?: { id: string; tool?: 'mcp' | 'hooks' }; openProject: (id: string) => void
 }) {
   const workspaces = useStore(s => s.workspaces)
   const agents = useStore(s => s.agents)
@@ -495,7 +550,7 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError, initial
     } : undefined
   if (selection.project && !project) return <div className="git-empty" role="status">Проект недоступен.
     <Button size="sm" onClick={() => selectProject('')}>Открыть общие настройки</Button></div>
-  return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины plugins openspec opsx sdd mcp расширения">
+  return <section id="set-extensions" className="settings-section" data-search="skills commands agents профили hooks хуки плагины plugins openspec opsx sdd mcp инструменты и расширения доступ к MCP">
     <h2 className="sr-only">Каталог инструментов</h2>
     <ExtensionCatalog agentId={agentId} scope={workspaceId ? { workspaceId, treePath } : undefined} category={query ? undefined : initial?.tool} query={query} policyRevision={policyRevision}
       skillsDir={skillsDir}
@@ -520,40 +575,39 @@ function ExtensionSettings({ defaultId, query, form, update, fieldError, initial
         scope="agents" entries={entries} refreshCatalog={refreshCatalog} refreshing={refreshing}
         onOpenGlobalMcp={workspaceId ? () => selectProject('') : undefined} />}
       hookControls={form.agents[agentId]?.launcher === 'gigacode' && <div className="set-rows">
-        <Row label="Хуки GigaCode" hint="Изменение действует на все проекты этого профиля в Harness.">
+        {project ? <Row label="Хуки проекта" hint={<>Доверие к папке и хуки проекта настраиваются в разделе «Доступ агента».</>}>
+          <Button size="sm" onClick={() => openProject(project.id)}>Настройки проекта</Button>
+          <Button size="sm" variant="ghost" onClick={() => selectProject('')}>К глобальным настройкам хуков</Button>
+        </Row> : <Row label="Хуки GigaCode" hint={<>Изменение действует на все проекты этого профиля в Harness.</>}>
           <Select label="Хуки GigaCode" value={form.agents[agentId].userHooks === false ? 'off' : 'inherit'}
             options={[{ value: 'inherit', label: 'Наследовать' }, { value: 'off', label: 'Отключить в Harness' }]}
             onChange={v => update({ ...form, agents: { ...form.agents, [agentId]: { ...form.agents[agentId], userHooks: v !== 'off' } } })} />
-        </Row>
+        </Row>}
       </div>} />
   </section>
 }
 
-function SecuritySection({ form, update, fieldError, main }: SectionProps & { main: string }) {
+function SecuritySection({ form, update, main: id, onSelect }: Omit<SectionProps, 'fieldError'> & { main: string; onSelect: (id: string) => void }) {
   const accessRules = useFeature('agent-access-rules')
-  const [picked, setPicked] = useState(main)
   const [checking, setChecking] = useState(false)
   const labels = useStore(s => s.agents)
-  const id = form.agents[picked] ? picked : main
   const a = form.agents[id]
   if (!a) return null
   const set = (patch: Partial<AgentSettings>) => update({ ...form, agents: { ...form.agents, [id]: { ...a, ...patch } } })
-  return <section id="set-access" className="settings-section" data-search="permissions approval режим права безопасность sandbox песочница доступ settings.json команды разрешены запрещены с подтверждением">
+  return <>
+  <section id="set-access" className="settings-section" data-search="permissions approval права безопасность доступ settings.json разрешены запрещены с подтверждением sandbox песочница">
     <h2>Доступ агента</h2>
     <div className="set-rows">
-      {Object.keys(form.agents).length > 1 && <Row label="Профиль">
-        <Select label="Профиль для настройки доступа" value={id} onChange={setPicked}
-          options={Object.keys(form.agents).map(k => ({ value: k, label: labels.find(x => x.id === k)?.label ?? k }))} />
+      {Object.keys(form.agents).length > 1 && <Row label="Профиль" scope hint={<>Изменения действуют для этого агента во всех проектах.</>}>
+        <Select label="Профиль для настройки доступа" value={id} onChange={onSelect}
+          options={Object.keys(form.agents).map(k => ({ value: k, label: profileLabel(k, labels) }))} />
       </Row>}
-      {!!a.approvalModes.length && <Row label="Режим подтверждений" hint={modeHint(a.approvalMode ?? '', a.approvalModeLabels ?? {})} error={fieldError('mode')}>
+      {!!a.approvalModes.length && <Row label="Режим подтверждений" search={a.approvalModes.map(m => approvalOption(m, a.approvalModeLabels).label).join(' ')}
+        hint={modeHint(a.approvalMode ?? '', a.approvalModeLabels ?? {})} field={['agents', id, 'approvalMode']}>
         <Select compactHints label="Режим подтверждений" value={a.approvalMode ?? ''} onChange={v => set({ approvalMode: v })}
           options={a.approvalModes.map(m => approvalOption(m, a.approvalModeLabels))} />
       </Row>}
-      {form.orchestration && <Row label="Когда задавать вопросы" hint={<span>Для новых чатов всех профилей. В открытом чате режим можно поменять отдельно.</span>}>
-        <Select compactHints label="Когда задавать вопросы" value={form.orchestration.defaultAutonomy ?? 'independent'} options={questionOptions}
-          onChange={defaultAutonomy => update({ ...form, orchestration: { ...form.orchestration, defaultAutonomy } })} />
-      </Row>}
-      {a.autoSandbox !== undefined && a.approvalModes.some(m => FULL_ACCESS.has(m)) && <Row label="Изоляция рабочей папки"
+      {a.launcher === 'gigacode' && a.autoSandbox !== undefined && a.approvalModes.some(m => FULL_ACCESS.has(m)) && <Row label="Изоляция рабочей папки"
         hint={a.sandboxBroken ? 'Последний запуск CLI сообщил об ошибке песочницы.' : 'В режиме полного доступа GigaCode попробует ограничить изменения рабочей папкой. Доступность зависит от компьютера.'}>
         <Switch label="Песочница для полного доступа" checked={!!a.autoSandbox} onChange={v => set({ autoSandbox: v ? 'workspace' : null })} />
         {a.sandboxBroken && <Button size="sm" busy={checking} onClick={async () => {
@@ -567,10 +621,20 @@ function SecuritySection({ form, update, fieldError, main }: SectionProps & { ma
         }}>Проверить при следующем запуске</Button>}
       </Row>}
       {a.allowedTools && <AllowedToolsRow key={id} a={a} set={set} />}
-      {form.permissions?.allowedToolsByWorkspace && <ProjectToolsRow form={form} update={update} />}
     </div>
     {accessRules && a.launcher === 'gigacode' && <ProfileRules key={id} id={id} />}
   </section>
+  {(form.orchestration || form.permissions?.allowedToolsByWorkspace) && <section className="settings-section" data-search="безопасность права разрешения">
+    <h2>Для всех профилей</h2>
+    <div className="set-rows">
+      {form.orchestration && <Row label="Когда задавать вопросы" hint={<>Для новых чатов. В открытом чате режим можно поменять отдельно.</>}>
+        <Select compactHints label="Когда задавать вопросы" value={form.orchestration.defaultAutonomy ?? 'independent'} options={questionOptions}
+          onChange={defaultAutonomy => update({ ...form, orchestration: { ...form.orchestration, defaultAutonomy } })} />
+      </Row>}
+      {form.permissions?.allowedToolsByWorkspace && <ProjectToolsRow form={form} update={update} />}
+    </div>
+  </section>}
+  </>
 }
 
 const ruleLabels = {
@@ -586,7 +650,7 @@ function ProfileRules({ id }: { id: string }) {
   useEffect(() => {
     const request = new AbortController()
     setData(undefined)
-    api<AccessRules>('GET', `/agents/${encodeURIComponent(id)}/access-rules`, undefined, { signal: request.signal })
+    api<AccessRules>('GET', `/agents/${encodeURIComponent(id)}/access-rules`, undefined, { signal: request.signal, timeoutMs: settingsTimeoutMs })
       .then(result => { if (!request.signal.aborted) setData(result) },
         () => { if (!request.signal.aborted) setData({ state: 'unreadable' }) })
     return () => request.abort()
@@ -651,7 +715,7 @@ function McpTimeoutsRows({ form, update }: Omit<SectionProps, 'fieldError'>) {
   )
 }
 
-interface SectionProps { form: Settings; update: (s: Settings, label?: string) => void; fieldError: (f: string) => string | undefined }
+interface SectionProps { form: Settings; update: (s: Settings, label?: string) => void; fieldError: (f: string, agent?: string) => string | undefined }
 
 // ---------- agent (GigaCode first) ----------
 
@@ -689,7 +753,7 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
           </Row>
         )}
         {a.firstEventTimeoutMs != null && a.firstEventTimeoutMs > 0 && (
-          <Row label="Ожидание первого ответа" hint="Если агент часто не успевает подключить инструменты при запуске, увеличьте время ожидания.">
+          <Row label="Ожидание первого ответа" field={['agents', id, 'firstEventTimeoutMs']} hint="Если агент часто не успевает подключить инструменты при запуске, увеличьте время ожидания.">
             <Select label="Ожидание первого ответа" value={String(a.firstEventTimeoutMs)} onChange={(v) => set({ firstEventTimeoutMs: Number(v) })}
               options={[...new Set([...TIMEOUTS.map(s => s * 1000), a.firstEventTimeoutMs])].sort((x, y) => x - y).map(ms => ({
                 value: String(ms), label: (ms / 1000).toLocaleString('ru-RU') + ' с' + (TIMEOUTS.includes(ms / 1000) ? '' : ' · значение профиля'),
@@ -698,7 +762,7 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
         )}
       </div>
       {a.startupInstructions !== undefined && <div className="set-rows">
-        <Row label="Общие правила для агентов" wide hint="Для новых чатов и исполнителей этого профиля во всех проектах. Укажите, когда применять навыки и инструменты. Не добавляйте пароли и ключи.">
+        <Row label="Общие правила для агентов" field={['agents', id, 'startupInstructions']} wide hint="Для новых чатов и исполнителей этого профиля во всех проектах. Укажите, когда применять навыки и инструменты. Не добавляйте пароли и ключи.">
           <Textarea rows={4} maxLength={4096} aria-label="Общие правила для агентов"
             placeholder="Например, перед правкой сверяй правила проекта."
             value={a.startupInstructions} onChange={e => set({ startupInstructions: e.target.value })} />
@@ -706,7 +770,7 @@ function AgentSection({ id, form, update, fieldError, primary }: SectionProps & 
       </div>}
       <Advanced id={`agent-${id}`} label="Шаблоны сообщений для задач">
       <div className="set-rows">
-        <CommandRow id={id} a={a} set={set} error={fieldError('command')} />
+        <CommandRow id={id} a={a} set={set} error={fieldError('command', id)} />
         {a.freePromptTemplate !== undefined && <Row label="Задача без ссылки на трекер" wide>
           <Textarea mono rows={2} aria-label="Шаблон задачи по описанию" placeholder="{text}{notes}"
             value={effectiveTemplate(a.freePromptTemplate)} onChange={e => set({ freePromptTemplate: e.target.value || null })} />
@@ -756,9 +820,9 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
   return <section className="settings-section">
       <h2>Модели команды</h2>
       <div className="set-rows">
-          {Object.keys(form.agents).length > 1 && <Row label="Агент">
+          {Object.keys(form.agents).length > 1 && <Row label="Агент" scope>
             <Select value={id} label="Агент для настройки моделей" onChange={(agentId) => setState({ settingsModelAgent: agentId })}
-              options={Object.keys(form.agents).map((agentId) => ({ value: agentId, label: agents.find((x) => x.id === agentId)?.label ?? agentId }))} />
+              options={Object.keys(form.agents).map((agentId) => ({ value: agentId, label: profileLabel(agentId, agents) }))} />
           </Row>}
           <Row label="Уровни моделей" hint={<span>{candidate ? 'Назначение разрешит исполнителям использовать эту модель на базовом уровне.' :
             teamHint && !gradesOpen && !searching ? teamHint : 'Для разных видов работы можно назначить разные модели. Например, одну для разработки, другую для ревью.'}</span>}>
@@ -767,9 +831,9 @@ function AgentProfiles({ id, form, update, focusModels }: { id: string; form: Se
                 allowedGrades: a.allowedGrades.includes('default') ? a.allowedGrades : [...a.allowedGrades, 'default'] })}>
                 Назначить {candidate.label || candidate.id}
               </Button> : <span className="auto-text">{configured ? `Назначено ${configured} из ${GRADES.length}` : 'Нет назначений'}</span>}
-              <Button size="sm" variant="ghost" aria-expanded={gradesOpen || searching} onClick={() => setGradesOpen(!gradesOpen)}>
-                {gradesOpen || searching ? 'Скрыть уровни' : 'Показать уровни'}
-              </Button>
+              {!searching && <Button size="sm" variant="ghost" aria-expanded={gradesOpen} onClick={() => setGradesOpen(!gradesOpen)}>
+                {gradesOpen ? 'Скрыть уровни' : 'Показать уровни'}
+              </Button>}
             </div>
           </Row>
       </div>
@@ -883,7 +947,7 @@ function CommandRow({ id, a, set, error }: { id: string; a: AgentSettings; set: 
 
   return (
     <Disclosure summary="Шаблон задачи" open={searching ? true : undefined} defaultOpen={!!error}>
-    <Row label="Первое сообщение агенту" error={error} wide>
+    <Row label="Первое сообщение агенту" field={['agents', id, 'taskPromptTemplate']} error={error} wide>
       {presets.length > 0 && (
         <Select label="Команда для задачи" mono value={custom ? CUSTOM : value || CUSTOM}
           onChange={(v) => { if (v === CUSTOM) setCustom(true); else { setCustom(false); set({ taskPromptTemplate: v }) } }}
@@ -1026,14 +1090,13 @@ function TrackerSection({ form, update, fieldError }: SectionProps) {
 
 // ---------- git ----------
 
-function useProjectSettings(workspace?: Workspace) {
+function useProjectSettings(workspace?: Workspace, selected?: string) {
   const workspaces = useStore(s => s.workspaces)
   const { projectNames } = useSbPrefs()
   const projects = (workspace ? [workspace] : settingsProjects(workspaces)).map(w => ({
     id: w.id, name: projectNames[w.id] || w.name, cwd: w.path,
   }))
   const [state, setState] = useState<{ project?: ProjectSettingsSummary; error?: string }>({})
-  const [selected, setSelected] = useState('')
   const [revision, retry] = useState(0)
   const current = projects.find(p => p.id === selected) ?? projects[0]
   const id = current?.id
@@ -1043,7 +1106,7 @@ function useProjectSettings(workspace?: Workspace) {
     const request = new AbortController()
     const { signal } = request
     setState({})
-    api<{ projects: ProjectSettingsSummary[] }>('GET', '/projects/settings?workspaceId=' + encodeURIComponent(id), undefined, { signal }).then(
+    api<{ projects: ProjectSettingsSummary[] }>('GET', '/projects/settings?workspaceId=' + encodeURIComponent(id), undefined, { signal, timeoutMs: settingsTimeoutMs }).then(
       ({ projects }) => {
         const project = projects.find(p => p.id === id && p.cwd === cwd)
         if (!signal.aborted) setState(project ? { project } : { error: 'Проект больше не доступен.' })
@@ -1053,11 +1116,13 @@ function useProjectSettings(workspace?: Workspace) {
     return () => request.abort()
   }, [revision, id, cwd])
   const project = state.project?.id === id && state.project?.cwd === cwd ? state.project : undefined
-  return { projects, project, selected: id, setSelected, error: state.error, retry: () => retry(n => n + 1) }
+  return { projects, project, selected: id, error: state.error, retry: () => retry(n => n + 1) }
 }
 
-function ProjectGitSettings({ workspace, open, ...props }: SectionProps & { workspace?: Workspace; open?: (id: string) => void }) {
-  const { projects, project, selected, setSelected, error, retry } = useProjectSettings(workspace)
+function ProjectGitSettings({ workspace, open, selectedId, onSelect, ...props }: SectionProps & {
+  workspace?: Workspace; open?: (id: string) => void; selectedId?: string; onSelect?: (id: string) => void
+}) {
+  const { projects, project, selected, error, retry } = useProjectSettings(workspace, selectedId)
   const g = props.form.git
   const branch = project && g.baseByWorkspace?.[project.id]
   const base = project?.base.detected || g.defaultBase || project?.base.effective
@@ -1068,7 +1133,7 @@ function ProjectGitSettings({ workspace, open, ...props }: SectionProps & { work
     {!workspace && <GitSection {...props} />}
     <section className="settings-section git-scope" data-search="проект Git репозиторий путь папки и правила проекта базовая ветка проекта команда проверки переопределение последний запуск проверка рабочие деревья хранилище SDD инструкции расширения ревью соглашения шаблоны ветка задачи заголовок описание коммита пулл-реквеста PR разделение коммитов">
       <h2>{workspace ? (workspace.isGit ? 'Git и проверки' : 'Проверки проекта') : 'Для выбранного проекта'}</h2>
-      {!workspace && <ProjectPicker projects={projects} selected={selected} onSelect={setSelected} />}
+      {onSelect && <ProjectPicker projects={projects} selected={selected} onSelect={onSelect} />}
       {open && selected && <div><Button size="sm" onClick={() => open(selected)}>Настройки проекта</Button></div>}
       {projects.length > 0 && error && <div className="git-empty" role="status">
         <div>Не удалось обновить настройки проекта.<details><summary>Подробности</summary>{error}</details></div>
@@ -1077,7 +1142,7 @@ function ProjectGitSettings({ workspace, open, ...props }: SectionProps & { work
       {projects.length > 0 && !project && !error && <div className="git-pending"><Skeleton rows={3} label="Загрузка настроек проекта…" /></div>}
       {project && <>
         <div className="set-rows">
-          {project.isGit ? <Row label="Базовая ветка проекта" hint={project.base.detected
+          {project.isGit ? <Row label="Базовая ветка проекта" field={['git', 'baseByWorkspace', project.id]} hint={project.base.detected
             ? `Git определил ветку ${base}. Укажите другую, если задачи нужно начинать от неё.`
             : `Если оставить поле пустым, проект использует общую ветку ${base}.`}>
             <div className="git-edit">
@@ -1138,7 +1203,7 @@ function ProjectConventions({ id, form, update }: { id: string; form: Settings; 
             : 'Доступны {key} — номер задачи, {id} — локальный номер, {title} — заголовок, {branch} и {target} — ветки.'
           const input = { 'aria-label': label + ' для проекта', value: rules[field] ?? '', placeholder: example,
             onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => set({ [field]: e.target.value || null }) }
-          return <Row key={field} label={label} hint={hint} wide={body}>
+          return <Row key={field} label={label} field={['git', 'conventionsByWorkspace', id, field]} hint={hint} wide={body}>
             {body ? <Textarea {...input} rows={2} maxLength={2000} mono /> :
               <Input {...input} maxLength={field === 'branchTemplate' ? 160 : 240} mono />}
           </Row>
@@ -1180,20 +1245,20 @@ function GitSection({ form, update, fieldError }: SectionProps) {
       <Advanced id="git" label="Названия веток, коммитов и PR">
         <div className="set-rows">
           {GIT_TEMPLATES.map(f => <TemplateRow key={f.key} f={f} value={g[f.key] ?? ''}
-            onChange={v => set({ [f.key]: v })} error={fieldError('git')} />)}
+            onChange={v => set({ [f.key]: v })} />)}
         </div>
       </Advanced>
     </section>
   )
 }
 
-function TemplateRow({ f, value, onChange, error }: { f: (typeof GIT_TEMPLATES)[number]; value: string; onChange: (v: string) => void; error?: string }) {
+function TemplateRow({ f, value, onChange }: { f: (typeof GIT_TEMPLATES)[number]; value: string; onChange: (v: string) => void }) {
   const [custom, setCustom] = useState(!f.presets.includes(value))
   const port = f.key === 'portBranchTemplate'
   const label = port ? 'Ветка для переноса изменений' : f.label
   return (
     <Row label={label} hint={<>{port ? 'Для переноса изменений в другую целевую ветку.' : f.hint}
-      {value && <span className="git-example">Пример <code>{render(value)}</code></span>}</>} error={error}>
+      {value && <span className="git-example">Пример <code>{render(value)}</code></span>}</>} field={['git', f.key]}>
       <Select label={label} mono value={custom ? CUSTOM : value || CUSTOM}
         onChange={(v) => { if (v === CUSTOM) setCustom(true); else { setCustom(false); onChange(v) } }}
         options={[...f.presets.map((p) => ({ value: p, label: p, hint: render(p) })), { value: CUSTOM, label: 'Свой шаблон…', text: 'Свой' }]} />
@@ -1236,7 +1301,7 @@ function OrchestrationSection({ form, update }: Omit<SectionProps, 'fieldError'>
   const o = form.orchestration ?? {}
   const mode = o.reviewMode ?? 'builtin'
   return (
-    <section className="settings-section" id="set-orchestration" data-search="делегирование исполнители ревью ревьюер Native Workflow субагенты глубина план CLI кто проверяет изменения">
+    <section className="settings-section" id="set-orchestration" data-search="оркестрация делегирование исполнители ревью ревьюер Native Workflow субагенты глубина план CLI кто проверяет изменения">
       <Advanced id="team-chats" label="Чаты и роли исполнителей">
       <div className="set-rows">
         <Row label="Отдельный чат для каждого исполнителя"
@@ -1537,12 +1602,15 @@ function ChatsSection({ form, update }: Omit<SectionProps, 'fieldError'>) {
             onChange={mode => setState({ queueFollowups: mode === 'queue' })} />
         </Row>
         {foldersOn && form.workspaces !== undefined && (
-          <Row wide label="Общая папка" hint="Папка с проектами, в которой начинаются общие чаты.">
+          <Row wide label="Общая папка" search="папка проектов корневая директория микросервисы" hint={<>Отсюда начинаются общие чаты для работы с несколькими проектами.</>}>
             <ProjectsFolder value={form.workspaces?.root ?? null} onChange={(root) => update({ ...form, workspaces: { ...form.workspaces, root } })} />
           </Row>
         )}
         {(form.orchestration?.showFinishedSubagents !== undefined || form.orchestration?.subagentRetention !== undefined) && (
-          <Row label="Показывать завершённых исполнителей" hint="Если выключить, их чаты останутся в разделе «Завершённые».">
+          <Row label="Показывать завершённых исполнителей" search="автоматически закрывать скрывать чаты автозакрытие"
+            hint={(form.orchestration.showFinishedSubagents ?? form.orchestration.subagentRetention === 'keep')
+              ? <>Автозакрытие выключено. Чаты исполнителей остаются в боковой панели.</>
+              : <>Автозакрытие скрывает временный чат через 2 минуты после успешного отчёта или приёмки шага. История сохраняется. Для отдельного чата нажмите «Оставить».</>}>
             <Switch label="Показывать завершённых исполнителей" checked={form.orchestration.showFinishedSubagents ?? (form.orchestration.subagentRetention === 'keep')}
               onChange={(v) => update({ ...form, orchestration: { ...form.orchestration, showFinishedSubagents: v } })} />
           </Row>
@@ -1699,7 +1767,7 @@ function ChecksCard({ form, update, project }: { form: Settings; update: (s: Set
     <span className="set-hint">В папке проекта</span>
   </div>
   return <>
-    <Row label="Проверки" hint={hint} error={run?.error}>
+    <Row label="Проверки" field={['checks', 'byWorkspace', project.id]} hint={hint} error={run?.error}>
       {required && runButton}
       <Disclosure key={project.id} className="check-result" summary={required ? 'Изменить команду' : 'Задать команду'}>
         <p className="set-note">Указанная команда станет обязательной для задач проекта.</p>

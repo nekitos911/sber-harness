@@ -36,6 +36,20 @@ export function workerPlan(worker: Session | undefined, sessions: Session[]) {
   return sessions.find(s => s.orchestrationPlan?.id === worker.plan!.planId)?.orchestrationPlan
 }
 
+export function builtInLabel(chat: Session) {
+  if (chat.cliRecorded) return 'Запись внешнего CLI'
+  return (chat.nativeSource ?? chat.agent) === 'gigacode' ? 'Встроенный GigaCode' : 'Встроенный субагент'
+}
+
+/** Match the participant labels in the plan even when several goals are identical. */
+export function participantName(chat: Session, sessions: Session[]) {
+  if (chat.role === 'coordinator' || chat.orchestrationPlan) return 'Координатор'
+  const plan = workerPlan(chat, sessions)
+  const node = plan?.nodes.find(n => n.id === chat.plan?.nodeId && n.sessionId === chat.id)
+  if (plan && node) return planRole(plan, node) || node.goal.trim() || chat.title
+  return chat.title || (chat.role === 'reviewer' ? 'Ревьюер' : chat.parentId ? 'Исполнитель' : 'Агент')
+}
+
 /** Revisions can retain existing workers. Only a replaced binding is historical. */
 export function attemptLabel(worker: Session, plan?: SessionPlan) {
   const attempt = worker.plan

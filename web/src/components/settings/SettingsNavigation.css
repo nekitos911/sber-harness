@@ -1,0 +1,20 @@
+.settings-view .settings-search .input:not(:placeholder-shown) { padding-inline-end: 32px; }
+.settings-search input::-webkit-search-cancel-button { display: none; }
+.settings-nav .settings-clear {
+  position: absolute;
+  inset-inline-end: 3px;
+  justify-content: center;
+  width: 26px;
+  min-height: 26px;
+  padding: 0;
+}
+.settings-nav .settings-clear svg { width: 15px; height: 15px; }
+.settings-view .settings-links .settings-nav-sub { padding-inline-start: 10px; }
+.settings-view .settings-links button:focus-visible { outline-offset: -2px; }
+.settings-view .settings-links .settings-nav-sub[aria-current] { font-weight: 600; }
+.settings-body .settings-section :is(.settings-adv, .connection-details) > .collapse { margin-inline: 0; }
+.settings-body .settings-section :is(.settings-adv, .connection-details) > .collapse > div { padding-inline: 0; }
+@container (min-width: 761px) {
+  .settings-view .settings-nav { grid-template-rows: auto minmax(0, 1fr); overflow: hidden; padding-bottom: 0; }
+  .settings-view .settings-links { overflow-y: auto; align-content: start; padding-bottom: 16px; }
+}

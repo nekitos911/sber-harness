@@ -2,10 +2,10 @@ import { ExecutionDetails } from '../components/chat/ExecutionDetails'
 import { QuoteSelection } from '../components/chat/QuoteSelection'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MessageReply } from '../types'
-import { MessageSquareText, Minimize2, ArrowDown, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
+import { MessageSquareText, Minimize2, ArrowDown, ArrowLeft, Bot, Check, Copy, Ellipsis, ExternalLink, FolderOpen, FolderPlus, LayoutList, Search, KeyRound, Link2, LoaderCircle, ShieldCheck, Square, Wrench, X, GitCompareArrows, MessageSquare, PlugZap, RotateCcw, ScrollText, Trash2, TriangleAlert } from 'lucide-react'
 import { api, ApiError, errorText, qs, tryApi } from '../api'
 import type { TurnEditRow, TurnEditsPage } from '../../../server/turn-edits.js'
-import { desktopPanel, closeSessionTab, getDraftContents, getState, openDialog, openScreen, openSession, openTask, setDraft, setDraftReply, showPanel, sessionContinuityId, toast, useFeature, useStore } from '../store'
+import { desktopPanel, closeSessionTab, getDraftContents, getState, navigate, openDialog, openScreen, openSession, openTask, setDraft, setDraftReply, showPanel, sessionContinuityId, toast, useFeature, useStore } from '../store'
 import { fetchMessagePage, loadMessages, loadSubagents, searchTranscript, takeSearchHit } from '../ws'
 import { isHistoryAsk, mergePages, pageCapacity, PAGE_SIZE, pendingMessage, prefetchEdge, withLiveTail, type MessagePage } from '../lib/transcriptPages'
 import { ago, fullTime, normPath, plural } from '../lib/format'
@@ -38,7 +38,7 @@ import { groupLauncherErrors } from '../lib/errorDiagnostic'
 import { ActiveToolTurnContext, CHAT_MODES, ChatModeContext, type ChatMode, ThoughtBlock } from '../components/chat/ToolSteps'
 import { confirmedEdit, indexTurnEdits, liveTurnEdits, localEdit, pendingActivity, supplementEdits, transcriptRunningTurn } from '../components/chat/turnItems'
 import { MessageItem, PlanDeliveryStatus, SystemNote } from '../components/chat/MessageItem'
-import { MailRun } from '../components/chat/ChatMail'
+import { MailRun, ParticipantLabel } from '../components/chat/ChatMail'
 import { CopyTextButton, MessageActions } from '../components/chat/MessageActions'
 import { ActivityLine, buildItems, RecordedTurnFiles, StallBanner, TechnicalEvents, ToolRun, TurnFiles, TurnHead } from '../components/chat/Turn'
 import { readTurnEditPages } from '../lib/turnEditPages'
@@ -50,7 +50,9 @@ import { CompressionActivity, ContextCommandStatus } from '../components/chat/Co
 import { Composer } from '../components/chat/Composer'
 import { PastedTextChip } from '../components/chat/PastedTextChip'
 import { QuestionDock, questionSettled } from '../components/chat/Attention'
-import { workerName, workerPlan } from '../lib/workerName'
+import { builtInLabel, participantName, workerName, workerPlan } from '../lib/workerName'
+import { duplicateChatLabels } from '../lib/workContext'
+import { BRANCH_CHAT_LABEL, BRANCH_CHAT_TIP, canBranchChat, continueInNewChat } from '../lib/sessionActions'
 import { coordinatorPlanStatus } from '../lib/planProgress'
 import { WorkersPanel } from '../components/chat/WorkersPanel'
 import { FindBar } from '../components/chat/FindBar'
@@ -133,6 +135,17 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   if (initialScroll.current === undefined) initialScroll.current = loadDraft<ScrollAnchor>(`scroll:${id}`)
   const [jumpTarget, setJumpTarget] = useState<{ id: string } | null>(null)
   const [log, setLog] = useState<string | null>(null)
+  const logPane = useRef<HTMLDivElement>(null)
+  const logOpen = log !== null
+  useEffect(() => {
+    if (!logOpen) return
+    const frame = requestAnimationFrame(() => {
+      if (logPane.current?.getClientRects().length && !document.querySelector('dialog[open], .popover')) {
+        logPane.current.focus({ preventScroll: true })
+      }
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [logOpen])
   const chatRoot = useRef<HTMLDivElement>(null)
   const focusAfterRecovery = useRef(false)
   const recoveryState = session?.acpRecovery?.state
@@ -162,6 +175,17 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
   const shownAt = useRef(0) // messages newer than the first render of the transcript fade in; history does not
   if (messages && !shownAt.current) shownAt.current = Date.now()
   const scroller = useRef<HTMLDivElement>(null)
+  // Closing an overlay can detach its focused row after the composer has mounted.
+  useEffect(() => {
+    if (!active) return
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement !== document.body || !chatRoot.current?.getClientRects().length) return
+      const input = chatRoot.current.querySelector<HTMLTextAreaElement>('.composer-input:not(:disabled)')
+      const target = input ?? scroller.current
+      target?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [active, id])
   const transcript = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   const gesture = useRef(0)
@@ -704,6 +728,10 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
       setLog(`Не удалось получить лог: ${errorText(e)}`)
     }
   }
+  const closeLog = () => {
+    setLog(null)
+    chatRoot.current?.querySelector<HTMLElement>('.chat-commands [aria-haspopup="menu"]')?.focus({ preventScroll: true })
+  }
   const reset = () => newCliSession(session)
   const reconnect = reconnectOn ? () => void reconnectMcp(session) : undefined
   const chatMenu = (): MenuItem[] => {
@@ -837,8 +865,14 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         {session.workRoute.completed ? 'Открыть принятый результат' : 'Открыть продолженную работу'}
       </button>}
       {log !== null && (
-        <div className="chat-log">
-          <div className="row"><strong>Лог агента (stderr)</strong><span className="grow" /><button type="button" className="btn btn-ghost btn-sm" onClick={() => setLog(null)}>Скрыть</button></div>
+        <div className="chat-log" ref={logPane} tabIndex={0} role="region" aria-label="Лог агента"
+          onKeyDown={e => {
+            if (e.key !== 'Escape') return
+            e.stopPropagation()
+            e.preventDefault()
+            closeLog()
+          }}>
+          <div className="row"><strong>Лог агента (stderr)</strong><span className="grow" /><button type="button" className="btn btn-ghost btn-sm" onClick={closeLog}>Скрыть</button></div>
           <pre>{log}</pre>
         </div>
       )}
@@ -865,7 +899,7 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
         onClickCapture={e => {
           const el = e.currentTarget
           expansion.current = null
-          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, .technical-plan-head, .turn-files-head, .chat-recovery-disclosure, summary')
+          const button = (e.target as Element).closest<HTMLElement>('.disclosure-toggle, .technical-plan-head, .turn-files-head, .chat-recovery-disclosure, .chat-mail-toggle, summary')
           if (!button || !el.contains(button)) return
           const rect = button.getBoundingClientRect()
           const box = el.getBoundingClientRect()
@@ -1040,13 +1074,13 @@ function LogicalChatView({ id, active }: { id: string; active: boolean }) {
             <ChatManagement key={session.chatManagement.id} sessionId={id} proposal={session.chatManagement} />}
           {session.outputProposal && !session.archived && <OutputRequest key={session.outputProposal.id} session={session} />}
           {active && <WorkersPanel sessionId={id} chatRoot={chatRoot} />}
-          {session.continuedTo ? null : session.archived ? (
+          {session.continuedTo ? null : session.virtual ? (
+            <VirtualChatContact session={session} />
+          ) : session.archived ? (
             <div className="virtual-bar">
               <span>Чат в архиве: только чтение.</span>
               <button type="button" className="btn btn-sm" onClick={() => void archiveSession(session, false)}>Вернуть из архива</button>
             </div>
-          ) : session.virtual ? (
-            <VirtualChatContact session={session} />
           ) : session.userInputRestriction ? (
             <div className="virtual-bar" role="status">{session.userInputRestriction}</div>
           ) : <>
@@ -1233,7 +1267,18 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
 
   const plan = useStore(st => workerPlan(session, st.sessions))
   const name = workerName(session, plan)
-  const displayTitle = plan ? name.primary : chatDisplayTitle(title, task)
+  const mailFrom = useStore(st => st.mailLink?.to === session.id ? st.mailLink.from : undefined)
+  const previous = (mailFrom && sessions.find(s => s.id === mailFrom)) || parent
+  const role = session.virtual ? builtInLabel(session) : name.teamRole || (session.role === 'reviewer' ? 'Ревьюер'
+    : session.role === 'coordinator' || session.orchestrationPlan ? 'Координатор' : session.parentId ? 'Исполнитель' : 'Агент')
+  const goBack = () => {
+    if (!previous) return
+    const last = getState().back.at(-1)
+    if (last && 'tab' in last && last.tab === 's:' + previous.id) navigate('back')
+    else openSession(previous.id)
+  }
+  const duplicate = useMemo(() => duplicateChatLabels(sessions).get(session.id), [sessions, session.id])
+  const displayTitle = duplicate ?? (plan ? name.primary : chatDisplayTitle(title, task))
   const recorded = useStore(st => !!st.messages[session.id]?.length)
   const turnStatus = statusText(session, activeKids, recorded)
   const visibleState = missingReply(session) || incompleteState(sessionVisualState(session)) ? turnStatus : coordinatorPlanStatus(session) || (activeKids && !session.waitingFor && ['idle', 'done'].includes(session.status)
@@ -1256,10 +1301,17 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
 
   return (
     <header className="chat-head chat-session-head">
+      {previous && <div className="chat-lineage">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={goBack} data-tip={previous.title}
+          aria-label={(mailFrom ? 'Вернуться к переписке' : 'К родительскому чату') + ' · ' + previous.title}>
+          <ArrowLeft aria-hidden /><span className="ellipsis"><ParticipantLabel text={participantName(previous, sessions)} /></span>
+        </button>
+        <span className="chat-lineage-role ellipsis" data-tip={name.details}><ParticipantLabel text={role} /></span>
+      </div>}
       <div className="chat-identity">
         <StatusIcon session={session} kidsWorking={activeKids} hasMessages={recorded} />
         <FirstMessage sessionId={session.id} />
-        <input
+        {session.virtual ? <span className="chat-read-title ellipsis" data-tip={displayTitle}>{displayTitle}</span> : <input
           className="chat-title"
           aria-label="Название чата"
           data-saved-chat-title={editing ? session.title : displayTitle}
@@ -1277,7 +1329,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
               e.currentTarget.blur()
             }
           }}
-        />
+        />}
       </div>
       <div className="chat-context" role="group" aria-label="Состояние чата">
         <span className="chat-head-state ellipsis" data-tip={visibleState}>{visibleState}</span>
@@ -1319,7 +1371,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
               })) },
               { label: 'Технические сведения', icon: <LayoutList />, onSelect: () => setTechOpen(true) },
               { label: 'Лог агента', icon: <ScrollText />, onSelect: onLog },
-              ...(onReconnect && !cliLive ? [{ label: 'Переподключить MCP', icon: <PlugZap />, actionKey: `restart:${session.id}`, tip: 'Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится', onSelect: onReconnect }] : []),
+              ...(onReconnect && !cliLive && !session.virtual ? [{ label: 'Переподключить MCP', icon: <PlugZap />, actionKey: `restart:${session.id}`, tip: 'Перезапустить процесс агента: MCP-серверы подключатся заново, контекст чата сохранится', onSelect: onReconnect }] : []),
               ...(!cliLive && session.externalSessionId && !session.parentId && !session.virtual && !session.archived && session.status !== 'running'
                 ? [{ label: 'Передать в CLI', icon: <Link2 />, onSelect: () => openDialog({
                     kind: 'confirm', title: 'Передать сессию в CLI?', ok: 'Передать', wait: true,
@@ -1330,9 +1382,11 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
                       return !!result
                     },
                   }) }] : []),
-              { label: 'Новая сессия CLI', icon: <RotateCcw />, actionKey: `restart:${session.id}`,
+              ...(canBranchChat(session) ? [{ label: BRANCH_CHAT_LABEL, tip: BRANCH_CHAT_TIP, icon: <MessageSquareText />,
+                actionKey: `continue:${session.id}:true`, onSelect: () => void continueInNewChat(session, true) }] : []),
+              ...(!session.virtual ? [{ label: 'Новая сессия CLI', icon: <RotateCcw />, actionKey: `restart:${session.id}`,
                 disabled: cliLive || session.status === 'running', tip: cliLive ? CLI_LIVE_TIP : session.status === 'running' ? 'Дождитесь конца хода' : NEW_CLI_SESSION_TIP, onSelect: onReset },
-              { label: 'Удалить сессию', icon: <Trash2 />, onSelect: onDelete, ...(cliLive ? { disabled: true, tip: CLI_LIVE_TIP } : {}) },
+              { label: 'Удалить сессию', icon: <Trash2 />, danger: true, divider: true, onSelect: onDelete, ...(cliLive ? { disabled: true, tip: CLI_LIVE_TIP } : {}) }] : []),
             ]}
           />
           {reworkOpen && task && <ReworkPopover task={task} anchor={moreAnchor} open onClose={() => {
@@ -1358,19 +1412,7 @@ function ChatHeader({ active, mode, onMode, session, cliLive, showStop, onLog, o
  * A built-in sub-agent of GigaCode runs in its parent's process: its chat shows the parent's servers.
  */
 function VirtualChatContact({ session }: { session: Session }) {
-  const parent = useStore(st => st.sessions.find(s => s.id === session.parentId))
-  const writable = !session.cliRecorded && parent && !parent.virtual && !parent.archived && !parent.continuedTo && !parent.userInputRestriction
-  const contact = () => {
-    if (!parent) return
-    if (writable && !getState().drafts[parent.id]) setDraft(parent.id, 'Уточнение по работе субагента «' + session.title + '»: ')
-    openSession(parent.id)
-  }
-  return <div className="virtual-bar">
-    <span>{session.cliRecorded ? 'Запись внешнего CLI · только наблюдение.' : 'Внутренний субагент CLI · только наблюдение.'}</span>
-    {parent && <button type="button" className="btn btn-sm" onClick={contact}>
-      {writable ? 'Уточнить через родительский чат' : 'Открыть родительский чат'}
-    </button>}
-  </div>
+  return <div className="virtual-bar" role="note">{builtInLabel(session)} · только чтение</div>
 }
 
 /** The CLI takes the new directory list on its next turn. */
@@ -1488,6 +1530,10 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
   const autoSkills = messages?.findLast(m => m.sessionId === session.id && !m.imported && m.kind === 'user' && m.runInfo)?.runInfo?.autoSkills
   const requested = session.approvalPolicy?.requested ?? session.approvalMode
   const payload = session.lastAcpPayload
+  const requestedModel = session.modelSelection?.requested ?? session.model
+  const launchModel = session.modelSelection?.chosen
+  const primaryModel = session.modelSelection?.primary
+  const sameModel = !!session.cliModel && [requestedModel, launchModel, primaryModel].every(value => !value || value === session.cliModel)
   const size = (n: number) => n < 1024 ? n + ' Б' : (n / 1024).toLocaleString('ru-RU', { maximumFractionDigits: 1 }) + ' КиБ'
   const rows = [
     ['Агент', session.agent], ['Сессия Harness', session.id], ['WorkRun', session.routingId],
@@ -1495,10 +1541,10 @@ function ChatTechnicalInfo({ session, onClose }: { session: Session; onClose: ()
     ['Транспорт чата', session.transport === 'acp' ? 'ACP' : session.transport === 'headless' ? 'Headless' : null],
     ['Доступ в Harness', requested ? modeShort(requested) : null],
     ['Режим CLI при запуске', run?.cliMode ?? session.effectiveApprovalMode],
-    ['Запрошенная модель', session.modelSelection?.requested ?? (session.model !== session.cliModel ? session.model : null)],
-    ['Основная модель уровня', session.modelSelection?.primary],
-    ['Модель для запуска', session.modelSelection?.chosen],
-    ['Подтверждена CLI', session.cliModel],
+    ['Запрошенная модель', sameModel ? null : requestedModel],
+    ['Основная модель уровня', sameModel ? null : primaryModel],
+    ['Модель для запуска', sameModel ? null : launchModel],
+    [sameModel ? 'Модель · подтверждена CLI' : 'Подтверждена CLI', session.cliModel],
     ['Причина выбора модели', session.modelSelection?.reason],
     ['Ревью этой рабочей копии', changeReviewLabel(session)],
     ['Последний ход ACP', missingReply(session) && session.lastAcpTurn?.turn === session.turnCount

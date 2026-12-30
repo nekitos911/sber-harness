@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { rmrf, startTestServer, tmpDir, waitFor, waitPidGone } from '../helpers.js';
+import { makeRepo, rmrf, startTestServer, tmpDir, waitFor, waitPidGone } from '../helpers.js';
 
 const root = tmpDir('plan-progress-');
 const profile = path.join(root, 'profile');
@@ -16,6 +16,9 @@ try {
   delete process.env.HARNESS_MCP_SECRETS;
   process.env.HARNESS_USER_SETTINGS = path.join(root, 'no-settings.json');
   await fs.mkdir(cwd);
+  const services = ['payments', 'gateway'].map(n => makeRepo(path.join(cwd, n)));
+  await fs.writeFile(path.join(cwd, 'preview.png'), Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
   // The peer pauses after each ACP frame. A missing session update must not be masked by a
   // later message, a reconnect, or the end of the turn.
   const peer = path.join(root, 'plan-peer.mjs');
@@ -59,7 +62,7 @@ try {
   const entries = steps => steps.map(({ text, status }) => ({ content: text, status, priority: 'medium' }));
   const publish = steps => sendFrame([{ sessionUpdate: 'plan', entries: entries(steps) }]);
   app = await startTestServer({
-    user: { setupDone: true }, workspaces: { root: cwd, repos: [] },
+    user: { setupDone: true }, workspaces: { root: cwd, repos: services },
     orchestration: { planCheck: false },
     agents: { gigacode: { enabled: false }, mock: { userHooks: false, history: { dirs: [] } },
       peer: { launcher: 'mock', transport: 'acp', userHooks: false, command: [process.execPath, peer] } },
@@ -387,7 +390,7 @@ try {
       ...Array.from({ length: 28 }, (_, i) => ({ id: 'earlier-' + i, sessionId: id, turn: 2,
         at: Date.now() - 15000 + i, kind: 'assistant', text: 'Предыдущий ответ ' + i })),
       { id: 'reading', sessionId: id, turn: 3, at: Date.now() - 100, kind: 'tool', text: 'read_file',
-        tool: { id: 'read', name: 'read_file', input: { file_path: 'file.txt' }, status: 'ok', autoApproved: true } },
+        tool: { id: 'read', name: 'read_file', input: { file_path: 'preview.png' }, status: 'ok', autoApproved: true } },
       { id: 'notice', sessionId: id, turn: 3, at: Date.now(), kind: 'user', from: 'harness',
         text: 'План: принято 2 из 2.\n- a: accepted\n- b: accepted',
         planTasks: summaries.map((summary, i) => ({ id: i ? 'b' : 'a', role: 'Исследователь',
@@ -445,15 +448,19 @@ try {
     const message = scroller.querySelector('[data-mid="answer"]');
     const text = message.querySelector('.msg-assistant');
     const actions = message.querySelector('.msg-actions');
+    const starts = [plan.querySelector('.plan-result-icon'), tool.querySelector('.step-icon, .tool-st'),
+      tool.querySelector('.run-images .thumb'), thought.querySelector('.thought-icon'), text]
+      .map(el => el.getBoundingClientRect().left);
     const labels = [plan.querySelector('.plan-result-text'), tool.querySelector('.step-text, .tool-run-text'),
-      thought.querySelector('.thought-label'), text].map(el => el.getBoundingClientRect().left);
+      thought.querySelector('.thought-label')].map(el => el.getBoundingClientRect().left);
     return {
       x: Math.max(...labels) - Math.min(...labels),
+      inset: Math.max(...starts) - Math.min(...starts),
       y: plan.getBoundingClientRect().top,
       overflow: scroller.scrollWidth - scroller.clientWidth,
       open: plan.ariaExpanded,
       extraHeight: message.offsetHeight - text.offsetHeight,
-      heights: [plan.offsetHeight, thought.offsetHeight, tool.offsetHeight],
+      heights: [plan.offsetHeight, thought.offsetHeight, tool.querySelector('.disclosure-head').offsetHeight],
       overlap: text.getBoundingClientRect().right > actions.getBoundingClientRect().left,
     };
   });
@@ -466,7 +473,7 @@ try {
     });
     await settle();
     const before = await measure();
-    assert.ok(before.x <= 1 && before.overflow <= 1 && !before.overlap, JSON.stringify(before));
+    assert.ok(before.x <= 1 && before.inset <= 1 && before.overflow <= 1 && !before.overlap, JSON.stringify(before));
     assert.ok(before.extraHeight <= 4 && before.heights.every(height => height <= 30), JSON.stringify(before));
     assert.equal(before.open, 'false');
     await toggleOutcome();
@@ -491,7 +498,90 @@ try {
   })), fixture.id);
   await settle();
   assert.ok(Math.abs((await measure()).y - reading.y) <= 1, 'appending a reply preserves the reading position');
-  console.log('Plan progress passed: one-line outcome, stable transcript, compact actions, historical errors, keyboard, 320px and 125%.');
+  await evaluate(() => document.querySelector('[data-mid="reading"] .disclosure-toggle').click());
+  await waitFor(() => evaluate(() => !!document.querySelector('[data-mid="reading"] .step-read-file')),
+    { what: 'open the file behind a successful tool read' });
+  assert.equal(await evaluate(() => document.querySelector('[data-mid="reading"] .step-read-file').ariaLabel), 'Открыть файл preview.png');
+
+  // Two accepted workers in different repositories. Send the same text twice,
+  // then follow the second receipt and return to the exact reading position.
+  const callTool = async (id, name, args) => {
+    const r = await app.api('POST', '/api/agent/' + name, args, { 'x-harness-session': id });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    return r.body;
+  };
+  const getState = async () => (await app.api('GET', '/api/state')).body;
+  const transcript = async id => (await app.api('GET', '/api/sessions/' + id + '/messages')).body;
+  const owner = (await app.api('POST', '/api/sessions', { kind: 'chat', agent: 'mock', cwd, title: 'Операции возврата' })).body;
+  const spaces = (await getState()).workspaces;
+  const nodes = services.map((dir, i) => ({ id: 'check' + i, goal: '#hang 3600', access: 'read',
+    workspaceId: spaces.find(ws => ws.path === dir).id, acceptance: ['checked'] }));
+  await callTool(owner.id, 'submit_plan', { nodes });
+  const children = async () => (await getState()).sessions.filter(s => s.parentId === owner.id && s.plan);
+  for (const node of nodes) {
+    const w = await waitFor(async () => (await children()).find(s => s.pid && s.plan.nodeId === node.id), { what: 'working in ' + node.id });
+    await callTool(w.id, 'worker_done', { status: 'done', summary: 'OK', attemptId: w.plan.attemptId, criteria: ['checked'] });
+  }
+  const [a, b] = await waitFor(async () => {
+    const rows = await children();
+    return rows.length === 2 && rows.every(s => s.finishedAt) && rows;
+  }, { what: 'two completed workers' });
+  assert.notEqual(a.cwd, b.cwd);
+  const post = (id, text) => app.api('POST', '/api/sessions/' + id + '/messages', {
+    intent: 'conversation', text, clientMessageId: 'live-' + id,
+  });
+  assert.equal((await post(a.id, 'Спроси коллегу')).status, 200);
+  await waitFor(async () => (await transcript(a.id)).some(m => m.text === 'Спроси коллегу'));
+  const phrase = 'Сверь статус возврата';
+  const receipts = [];
+  for (let i = 0; i < 2; i++) {
+    const sent = await callTool(a.id, 'send_message', { to: b.id, body: phrase });
+    const row = await waitFor(async () => (await transcript(b.id)).find(m => m.clientMessageId === sent.receipt.clientMessageId), { what: 'mail delivered' });
+    receipts.push(row.id);
+  }
+  assert.notEqual(receipts[0], receipts[1]);
+  assert.ok(!(await transcript(owner.id)).some(m => m.text.includes(phrase)));
+  const active = '.tabpanel:not([hidden]) ';
+  const visible = id => evaluate(id => window.store.activeTabOfView(window.store.getState()) === 's:' + id, id);
+  await evaluate(id => window.store.openSession(id), a.id);
+  await waitFor(() => evaluate(root => document.querySelectorAll(root + '.chat-mail-peer[aria-label^="Перейти к сообщению"]').length === 2, active), { what: 'linked recipients' });
+  const readAt = () => evaluate(root => document.querySelector(root + '.chat-scroll').scrollTop, active);
+  const originTop = await readAt();
+  await evaluate(root => {
+    const links = document.querySelectorAll(root + '.chat-mail-peer[aria-label^="Перейти к сообщению"]');
+    links[1].focus({ preventScroll: true });
+  }, active);
+  await key('Enter', 13);
+  await waitFor(() => visible(b.id), { what: 'other worker' });
+  await waitFor(() => evaluate((root, ids) => ids.every((id, i) => {
+    const head = document.querySelector(root + '[data-mid="' + id + '"] .chat-mail-toggle');
+    return head && head.ariaExpanded === String(i === 1);
+  }), active, receipts), { what: 'only the exact delivery is expanded' });
+  await settle();
+  for (const width of [1366, 620, 320]) {
+    await resize(width, 720);
+    await settle();
+    const layout = await evaluate(root => {
+      const area = document.querySelector(root + '.chat-scroll');
+      const header = document.querySelector(root + '.chat-session-head');
+      const sizes = [area, header, ...area.querySelectorAll('.chat-mail-head')];
+      const back = header.querySelector('.chat-lineage button');
+      const numbers = [...header.querySelectorAll('.participant-label .num')];
+      return { overflow: sizes.map(e => e.scrollWidth - e.clientWidth), label: back?.ariaLabel,
+        numbersVisible: numbers.length === 2 && numbers.every(el => el.offsetWidth > 0 &&
+          el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right + 1) };
+    }, active);
+    assert.ok(layout.overflow.every(px => px <= 1) && layout.label?.includes('Вернуться к переписке') &&
+      layout.numbersVisible, JSON.stringify(layout));
+  }
+  await resize(1366, 768);
+  await evaluate(root => document.querySelector(root + '.chat-lineage button').focus(), active);
+  await key('Enter', 13);
+  await waitFor(() => visible(a.id), { what: 'source worker' });
+  await settle();
+  assert.ok(Math.abs((await readAt()) - originTop) <= 1, 'return to the reading position');
+  assert.equal((await transcript(b.id)).filter(m => m.text === phrase).length, 2);
+  console.log('Plan progress passed: one-line outcome, stable transcript, compact actions, historical errors, cross-project messages, keyboard, 320px and 125%.');
 } finally {
   socket?.close();
   if (chrome?.pid) {

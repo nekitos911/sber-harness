@@ -7,7 +7,7 @@ export function initializeOpenSpecFixtureProject(cwd) {
   fs.writeFileSync(path.join(cwd, 'openspec', 'config.yaml'), 'schema: spec-driven\n', { flag: 'wx' });
 }
 
-export function installOpenSpecFixture(root, { validate = true } = {}) {
+export function installOpenSpecFixture(root, { validate = true, schema = 'spec-driven', outputsById = {} } = {}) {
   const bin = path.join(root, 'node_modules', '.bin');
   const pkg = path.join(root, 'node_modules', '@fission-ai', 'openspec');
   const entry = path.join(pkg, 'bin', 'openspec.js');
@@ -29,7 +29,7 @@ const creating = command === 'new' && artifact === 'change';
 const changeName = creating ? args[2] : command === 'validate' ? artifact : args[args.indexOf('--change') + 1];
 const root = { path: cwd, source: 'nearest' };
 const changeDir = path.join(cwd, 'openspec', 'changes', changeName);
-const schemaName = 'spec-driven';
+const schemaName = ${JSON.stringify(schema)};
 if (creating) {
   fs.mkdirSync(changeDir);
   const metadataPath = path.join(changeDir, '.openspec.yaml');
@@ -37,14 +37,14 @@ if (creating) {
   console.log(JSON.stringify({ change: { id: changeName, path: changeDir, metadataPath, schema: schemaName }, root }));
   process.exit();
 }
-const patterns = { proposal: 'proposal.md', specs: 'specs/**/*.md', design: 'design.md', tasks: 'tasks.md' };
+const patterns = ${JSON.stringify({ proposal: 'proposal.md', specs: 'specs/**/*.md', design: 'design.md', tasks: 'tasks.md', ...outputsById })};
 const needs = { proposal: [], specs: ['proposal'], design: ['proposal'], tasks: ['specs', 'design'] };
 const markdown = fs.readdirSync(changeDir, { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile() && entry.name.endsWith('.md')).map((entry) => path.join(entry.parentPath, entry.name));
 const outputs = Object.fromEntries(Object.entries(patterns).map(([id, outputPath]) => {
   const resolvedOutputPath = path.join(changeDir, outputPath);
-  const existingOutputPaths = markdown.filter((file) => id === 'specs'
-    ? file.startsWith(path.join(changeDir, 'specs') + path.sep) : file === resolvedOutputPath);
+  const existingOutputPaths = markdown.filter((file) => outputPath.endsWith('/**/*.md')
+    ? file.startsWith(path.join(changeDir, outputPath.split('/')[0]) + path.sep) : file === resolvedOutputPath);
   return [id, { outputPath, resolvedOutputPath, existingOutputPaths }];
 }));
 const artifacts = Object.entries(patterns).map(([id, outputPath]) => {

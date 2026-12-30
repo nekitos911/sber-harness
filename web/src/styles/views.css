@@ -241,6 +241,10 @@
 .palette-item .mono { font-size: var(--fs-xs); }
 .palette .palette-section { padding: 8px 10px 4px; color: var(--ink-3); font-size: var(--fs-sm); font-weight: 600; }
 .palette .palette-hint { max-width: 44%; }
+@media (min-width: 481px) {
+  .palette [data-place] .palette-hint { max-width: 58%; }
+}
+.palette [data-place="launch"] .palette-hint { white-space: normal; overflow-wrap: anywhere; }
 .palette .palette-item mark { background: var(--active); color: var(--ink); font-weight: 600; }
 .palette .palette-status { margin: 0; padding: 10px 14px; border-top: 1px solid var(--rule); }
 

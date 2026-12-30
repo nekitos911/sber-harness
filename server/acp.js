@@ -444,6 +444,18 @@ function titleObject(title) {
 
 /** session/update -> the normalized events headless turns produce (plus 'plan'). Replays during session/load are skipped by the caller. */
 export function acpEvents(update) {
+  const parent = update?._meta?.parentToolCallId;
+  if (parent == null) return normalizeUpdate(update);
+  // Only provider metadata can identify a nested call. Its plan, model and
+  // accounting must never replace those of the foreground session.
+  if (typeof parent !== 'string' || !parent.trim() || parent === update.toolCallId ||
+      !['tool_call', 'tool_call_update', 'agent_message_chunk', 'agent_thought_chunk'].includes(update.sessionUpdate)) return [];
+  const events = normalizeUpdate(update);
+  for (const event of events) event.parentToolId = parent;
+  return events;
+}
+
+function normalizeUpdate(update) {
   const usage = usageFrom(update);
   switch (update?.sessionUpdate) {
     // a switch on the agent's side (a warm process, a model chosen in the chat): the bar says which model runs now
@@ -988,6 +1000,15 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
         }
         if (!c.sessionId || params.sessionId !== c.sessionId || c.turn?.cancelling) return;
         if (c.expiredPromptSession === params.sessionId) return;
+        if (params.update?._meta?.parentToolCallId != null) {
+          // A child can reuse the parent's tool IDs. Keep its stream out of the
+          // parent's permission, editor, MCP and verification bookkeeping.
+          if (withoutId && c.turn) for (const event of acpEvents(params.update)) {
+            if (c.turn.promptIdle?.progress(event)) c.turn.promptIdle.refresh();
+            c.turn.emit(event, params.update);
+          }
+          return;
+        }
         if (c.turn?.permissionTools && params.update && (c.turn.workspaceFence ||
             params.update._meta?.toolName === 'run_shell_command' || c.turn.permissionTools.has(params.update.toolCallId))) {
           observePermissionTool(c.turn.permissionTools, params.update);
@@ -1533,6 +1554,7 @@ export function createAcp({ onFileWritten, onWarm = () => {}, onIdleEvents = () 
             if (nativeShells) return gigaShellPermission(nativeShells, params, c.sessionId);
           },
           emit(ev, update) {
+            if (ev.parentToolId) return emit(ev);
             if (ev.type === 'tool_identity') return o.onEvent(ev); // not progress or a new operation
             if (this.compressionOnly) {
               if (ev.type === 'text') {

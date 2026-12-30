@@ -12,7 +12,8 @@ import { openFolder } from './WorktreeMenu'
 import { togglePanel, panelChatId, panelContext, panelOverviewDefault, panelPreference, selectPanelTab, setState, useActiveCwd, useFeature, useStore, wtKey } from '../store'
 import { basename } from '../lib/format'
 import { refreshGit, useGit } from '../lib/git'
-import { worktreeHead } from '../lib/workContext'
+import { projectLabels, worktreeHead } from '../lib/workContext'
+import { useSbPrefs } from './WorkspaceParams'
 import { Branch } from './bits'
 import { BranchPicker } from './pickers/BranchPicker'
 import { TeamTrees } from './panel/TeamTrees'
@@ -35,6 +36,7 @@ export function WorkspacePanel() {
   const panelId = useId()
   const panelWidth = useStore((s) => s.panelWidth)
   const workspaces = useStore((s) => s.workspaces)
+  const aliases = useSbPrefs().projectNames
   const wtOwner = useStore((s) => (cwd ? Object.entries(s.worktrees).find(([, list]) => list.some((w) => wtKey(w.path) === wtKey(cwd)))?.[0] : undefined))
   const tree = useStore(s => cwd && wtOwner ? s.worktrees[wtOwner]?.find(w => wtKey(w.path) === wtKey(cwd)) : undefined)
   const project = cwd ? workspaces.find((w) => w.id === wtOwner) ?? ownerWorkspace(workspaces, cwd) : undefined
@@ -54,7 +56,8 @@ export function WorkspacePanel() {
 
   if (!cwd) return null
   const showTree = project && wtKey(project.path) !== wtKey(cwd) && !/^plan-[a-f0-9]{6}-/i.test(basename(cwd))
-  const name = shared ? 'Общая папка' : showTree ? `${project.name} / ${basename(cwd)}` : project?.name ?? basename(cwd)
+  const projectName = project && projectLabels(workspaces, aliases).get(project.id)
+  const name = shared ? 'Общая папка' : showTree ? `${projectName} / ${basename(cwd)}` : projectName ?? basename(cwd)
 
   const tabs = [
     { key: 'overview' as const, label: 'Работа', Icon: LayoutList, count: issues, countLabel: 'открытых замечаний', countClass: 'count-fail' },

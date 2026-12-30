@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { ScrollList } from '../components/ScrollList'
-import { useHistoryCutoff } from '../components/WorkspaceParams'
+import { useHistoryCutoff, useSbPrefs } from '../components/WorkspaceParams'
+import { duplicateChatLabels, projectLabels } from '../lib/workContext'
 import { HistoryList } from '../components/HistoryList'
 import { Copy, FolderOpen, FolderTree, GitBranch, GitCompareArrows, MessageSquarePlus, SquareTerminal } from 'lucide-react'
 import { openSession, openTask, sessionWorktree, showPanel, useFeature, useStore, wtKey } from '../store'
@@ -22,6 +23,9 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
   const agents = useStore((s) => s.agents)
   const tasks = useStore((s) => s.tasks)
   const workspaces = useStore((s) => s.workspaces)
+  const { projectNames } = useSbPrefs()
+  const names = useMemo(() => projectLabels(workspaces, projectNames), [workspaces, projectNames])
+  const duplicates = useMemo(() => duplicateChatLabels(sessions), [sessions])
   const worktrees = useStore((s) => s.worktrees)
   const git = useGit(cwd)
   const now = useNow()
@@ -33,7 +37,7 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
   const ws = workspaces.find((w) => w.id === wsId)
   const wt = wsId ? worktrees[wsId]?.find((w) => wtKey(w.path) === p) : undefined
   const main = wt?.main ?? (!!ws && wtKey(ws.path) === p)
-  const branch = git?.status?.branch ?? wt?.branch ?? null
+  const branch = git?.status ? git.status.branch : wt?.branch
   const createdFrom = wt?.meta?.createdFrom
   const changed = git?.status?.files.filter((f) => !f.service).length ?? 0
 
@@ -77,15 +81,15 @@ export function WorktreeHome({ cwd }: { cwd: string }) {
         const label = s.title?.trim()
         const autoTitle = !label || label === s.agent || label === agentNames.get(s.agent)
         const fallback = terminal ? 'Терминал' : task?.title || 'Чат без названия'
-        const title = autoTitle ? fallback : chatDisplayTitle(label, task)
+        const title = (autoTitle ? fallback : chatDisplayTitle(label, task)) + (duplicates.get(s.id)?.slice(s.title.length) ?? '')
         return { s, title, rank, terminal, outside: outside.has(s.id), status: statusText(s) }
       })
       .sort((a, b) => a.rank - b.rank || b.s.lastActivityAt - a.s.lastActivityAt)
-  }, [here, elsewhere, linked, agents])
+  }, [here, elsewhere, linked, agents, duplicates])
   const visibleIds = useMemo(() => new Set(rows.map(({ s }) => s.id)), [rows])
   const cutoff = useHistoryCutoff()
   const origin = !main && !wt?.orphan && createdFrom
-  const name = ws?.name ?? basename(cwd)
+  const name = names.get(wsId ?? '') ?? basename(cwd)
 
   return (
     <div className="wt-home" key={p}>

@@ -334,13 +334,13 @@ export function ChangesTab({ cwd, inline = false }: { cwd: string; inline?: bool
           <LineCounts added={totals.added} removed={totals.removed} />
         )}
       </div>}
-      <CompareOrigin key={reviewKey} cwd={cwd} status={status} blocked={gitBlocked} enabled={compareOn} base={confirmedBase}
+      {(logError || !!log?.length) && <CompareOrigin key={reviewKey} cwd={cwd} status={status} blocked={gitBlocked} enabled={compareOn} base={confirmedBase}
         afterPush={() => {
           const previous = lastPush.current
           lastPush.current = { cwd, pushes }
           return autoFetch && previous.cwd === cwd && previous.pushes !== pushes
         }}
-        onAlign={available => setCollapsedAt(available ? reviewKey : '')} />
+        onAlign={available => setCollapsedAt(available ? reviewKey : '')} />}
 
       {!!status.files.length && <div className="scm-local">
         <button type="button" className="scm-diff-row" onClick={() => {

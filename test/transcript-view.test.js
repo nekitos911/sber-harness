@@ -7,7 +7,24 @@ import { startTestServer, waitFor } from './helpers.js';
 import { startServer } from '../server/index.js';
 import { registerSessionRoutes } from '../server/session-routes.js';
 import assert from 'node:assert/strict';
-import { transcriptPage, transcriptSearch, transcriptRefs, transcriptContext, transcriptSkillActivity } from '../server/transcript-view.js';
+import { peerMessageId, transcriptPage, transcriptSearch, transcriptRefs, transcriptContext, transcriptSkillActivity } from '../server/transcript-view.js';
+
+test('links the exact direct tool delivery in either direction and ignores incomplete or conflicting calls', () => {
+  const receipt = 'agent-' + '7'.repeat(40);
+  const incoming = { kind: 'user', id: 'm_in', from: 's_a', clientMessageId: receipt, text: 'again' };
+  const tool = { name: 'tool', mcpCall: 'mcp__harness__send_message', status: 'ok', input: { to: 'parent', body: 'again' },
+    output: JSON.stringify({ accepted: true, target: 's_b', receipt: { clientMessageId: receipt } }) };
+  const sender = { kind: 'tool', id: 'm_out', tool };
+  const messages = id => id === 's_a' ? [{ ...sender, id: 'other', tool: { ...tool, output: '{}' } }, sender]
+    : [{ ...incoming, id: 'other', clientMessageId: 'earlier' }, incoming];
+  assert.equal(peerMessageId(messages, 's_a', 's_b', receipt), sender.id);
+  assert.equal(peerMessageId(messages, 's_b', 's_a', receipt), incoming.id);
+  for (const mismatch of [{ status: 'running' }, { mcpCall: 'external.send_message' }, { input: { to: 's_c' } },
+    { mcpIdentityConflict: true }, { name: 'read_file' }, { output: '{' }, { outputTruncated: true }]) {
+    sender.tool = { ...tool, ...mismatch };
+    assert.equal(peerMessageId(messages, 's_b', 's_a', receipt), undefined);
+  }
+});
 
 const list = Array.from({ length: 10 }, (_, n) => ({
   id: 'm' + n, at: n, turn: n, sessionId: 's', kind: n === 0 ? 'user' : 'assistant', text: 'line ' + n,

@@ -1,4 +1,72 @@
 import type { Session, Workspace, Worktree } from '../types'
+import { isClipboardDirectory } from './attachments.ts'
+import { basename } from './format.ts'
+
+/** Qualify only colliding display names, using the shortest distinguishing path suffix. */
+export function projectLabels(workspaces: Workspace[], aliases: Record<string, string>) {
+  const labels = new Map<string, string>()
+  const groups = new Map<string, Workspace[]>()
+  for (const ws of workspaces) {
+    const name = ws.kind === 'root' ? 'Общая папка' : aliases[ws.id] || ws.name
+    labels.set(ws.id, name)
+    const key = name.toLowerCase()
+    const group = groups.get(key)
+    if (group) group.push(ws)
+    else groups.set(key, [ws])
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const paths = group.map(ws => {
+      const parts = ws.path.split(/[\\/]+/).filter(Boolean)
+      if (parts.at(-1) === labels.get(ws.id)) parts.pop()
+      return parts
+    })
+    let depth = 1
+    const suffix = (parts: string[]) => parts.slice(-depth).join('/')
+    while (paths.some(p => p.length > depth) && new Set(paths.map(suffix)).size < group.length) depth++
+    group.forEach((ws, i) => {
+      if (ws.kind !== 'root') labels.set(ws.id, labels.get(ws.id) + ' · ' + (suffix(paths[i]) || ws.path))
+    })
+  }
+  return labels
+}
+
+// The tab strip, sidebar and multiple mounted chats share one immutable store snapshot.
+const labelsBySnapshot = new WeakMap<Session[], Map<string, string>>()
+
+/** Disambiguate siblings in creation order, before search, sorting or pagination. */
+export function duplicateChatLabels(sessions: Session[]) {
+  const cached = labelsBySnapshot.get(sessions)
+  if (cached) return cached
+  const families = new Map<string, typeof sessions>()
+  for (const s of sessions) {
+    if (s.system || s.continuityRootId || s.kind !== 'chat') continue
+    const key = JSON.stringify([!!s.archived, !!s.virtual, s.parentId, wtKey(s.worktreePath || s.cwd), s.title])
+    const family = families.get(key)
+    if (family) family.push(s)
+    else families.set(key, [s])
+  }
+  const labels = new Map<string, string>()
+  for (const family of families.values()) {
+    if (family.length < 2) continue
+    family.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    family.forEach((s, i) => labels.set(s.id, s.title + ' №' + (i + 1)))
+  }
+  labelsBySnapshot.set(sessions, labels)
+  return labels
+}
+
+/** A pasted-text preview has a tab, but its storage directory isn't a workspace. */
+export function newChatDirectory(active: string | null, root?: Workspace) {
+  return active && !isClipboardDirectory(active) ? active : root?.path ?? null
+}
+
+export function newChatPlace(cwd: string, workspace?: Workspace, tree?: Worktree, branch?: string | null, alias?: string) {
+  const main = workspace && wtKey(cwd) === wtKey(workspace.path)
+  if (main && workspace.kind === 'root') return { name: 'Общая папка', branch: '', shared: true }
+  const name = workspace && (main || tree) ? alias || workspace.name : basename(cwd)
+  return { name, branch: branch === null && tree?.branch ? 'Detached HEAD' : branch || tree?.branch || (tree && worktreeHead(tree)) || '', shared: false }
+}
 
 /** Git can report either an empty or an all-zero object ID before the first commit. */
 export function worktreeHead(tree: Worktree) {
@@ -152,30 +220,47 @@ export function containingWorktree(cwd: string, paths: string[]): string | null 
     index = { paths: paths.slice(), roots }
     rootsByList.set(paths, index)
   }
+  return lookupRoot(cwd, index.roots)
+}
+
+function lookupRoot(cwd: string, roots: Map<string, string>) {
   let key = wtKey(cwd)
   for (;;) {
-    const match = index.roots.get(key)
+    const match = roots.get(key)
     if (match !== undefined) return match
     const slash = key.lastIndexOf('/')
     if (slash < 0) return null
-    if (slash === 0) return index.roots.get('/') ?? null
+    if (slash === 0) return roots.get('/') ?? null
     key = key.slice(0, slash)
   }
 }
 
-/** Git placement and team membership have different lifetimes; this lookup only identifies the physical copy. */
-export function chatLocation(session: Pick<Session, 'cwd' | 'worktreePath' | 'worktreeKind' | 'workspaceId'>,
-  workspaces: Workspace[], trees: Record<string, Worktree[]>) {
-  const recorded = session.worktreePath
-  const rows = Object.entries(trees).flatMap(([workspaceId, list]) => list.map(tree => ({ workspaceId, tree })))
-  const root = recorded || containingWorktree(session.cwd, rows.map(row => row.tree.path))
-  const matched = root ? rows.find(row => wtKey(row.tree.path) === wtKey(root)) : undefined
-  const workspace = workspaces.find(ws => ws.id === matched?.workspaceId)
-    ?? workspaces.find(ws => ws.id === session.workspaceId)
-    ?? workspaces.find(ws => wtKey(ws.path) === wtKey(root || session.cwd))
-  const kind = matched ? matched.tree.main ? 'main' : 'linked'
-    : recorded && session.worktreeKind ? session.worktreeKind
-    : root ? 'tree'
-    : workspace?.kind === 'root' && wtKey(session.cwd) === wtKey(workspace.path) ? 'root' : 'folder'
-  return { workspace, tree: matched?.tree, root: root || session.cwd, kind } as const
+type ChatPath = Pick<Session, 'cwd' | 'worktreePath' | 'worktreeKind' | 'workspaceId'>
+
+/** Use the physical copy even if the session still points to an earlier project or branch. */
+export function chatPlaces(workspaces: Workspace[], trees: Record<string, Worktree[]>, labels: Map<string, string>) {
+  const projects = new Map(workspaces.map(ws => [ws.id, ws]))
+  const direct = new Map(workspaces.map(ws => [wtKey(ws.path), ws]))
+  const copies = new Map(Object.entries(trees).flatMap(([id, list]) => list.map(tree => [wtKey(tree.path), { id, tree }] as const)))
+  const paths = new Map([...copies].map(([key, { tree }]) => [key, tree.path]))
+  return (session: ChatPath & { branch?: string | null }) => {
+    const recorded = session.worktreePath
+    const root = recorded || lookupRoot(session.cwd, paths)
+    const key = wtKey(root || session.cwd)
+    const match = copies.get(key)
+    const tree = match?.tree
+    const workspace = projects.get(match?.id ?? '') ?? direct.get(key) ?? projects.get(session.workspaceId ?? '')
+    const kind = tree ? tree.main ? 'main' : 'linked'
+      : recorded && session.worktreeKind ? session.worktreeKind
+      : root ? 'tree'
+      : workspace?.kind === 'root' && wtKey(session.cwd) === wtKey(workspace.path) ? 'root' : 'folder'
+    const name = workspace ? labels.get(workspace.id) || workspace.name : basename(root || session.cwd) || 'Вне проектов'
+    const branch = tree ? tree.branch || worktreeHead(tree) : session.branch
+    return { workspace, tree, root: root || session.cwd, kind, name, branch } as const
+  }
+}
+
+export function chatLocation(session: ChatPath, workspaces: Workspace[], trees: Record<string, Worktree[]>) {
+  const { workspace, tree, root, kind } = chatPlaces(workspaces, trees, new Map())(session)
+  return { workspace, tree, root, kind }
 }

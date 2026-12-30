@@ -16,3 +16,14 @@ test('лимиты ресурсов находятся по названию п�
   }
   assert.equal(matchesSettingSearch('Профиль новых чатов', 'память'), false)
 })
+
+test('поиск понимает автозакрытие, ё и разные дефисы в тайм-ауте', () => {
+  const label = 'Автозакрытие · Показывать завершённых исполнителей'
+  for (const q of ['завершенные исполнители', 'автозакрытие субагентов', 'автоскрытие workers']) {
+    assert.ok(matchesSettingSearch(label, q), q)
+  }
+  for (const q of ['тайм-аут', 'тайм‑аут', 'timeout']) {
+    assert.ok(matchesSettingSearch('Ожидание первого ответа', q), q)
+  }
+  assert.equal(matchesSettingSearch('Завершённые проверки', 'завершенные исполнители'), false)
+})

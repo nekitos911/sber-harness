@@ -126,6 +126,15 @@ test('chat file diff follows the file into its worktree and treats its name lite
   const gone = path.join('removed', 'file.txt');
   assert.deepEqual((await target(root, path.join(wt, gone))).body, { cwd: wt, path: 'removed/file.txt' });
   assert.match((await target(root, 'notes.txt')).body.error, /вне рабочего дерева Git/);
+  const viewer = (cwd, file) => h.api('GET', '/api/git/file-target?' + new URLSearchParams({ cwd, path: file, view: 'file' }));
+  const plainFile = path.join(root, 'not-a-repo', 'notes.txt');
+  fs.mkdirSync(path.dirname(plainFile), { recursive: true });
+  fs.writeFileSync(plainFile, 'One tab');
+  for (const address of [plainFile, path.relative(root, plainFile)]) {
+    assert.deepEqual((await viewer(root, address)).body, { cwd: root, path: 'not-a-repo/notes.txt' });
+  }
+  assert.deepEqual((await viewer(root, path.join(wt, filename))).body, { cwd: wt, path: filename });
+  assert.equal((await viewer(repoA, path.join(root, 'outside.txt'))).status, 400);
   assert.equal((await target(repoA, path.join(root, 'outside.txt'))).status, 400);
   assert.equal((await h.api('GET', '/api/git/diff?' + q(root))).body.error, 'В этой папке нет рабочего дерева Git.');
 });

@@ -71,11 +71,11 @@ function ConnectionLimits({ form, update }: Props) {
   return <section className="settings-section" data-search="ресурсы нагрузка профиль чаты в памяти таймер простой ACP CLI запуск процессов">
     <h2>Подключения агентов</h2>
     <div className="set-rows">
-      <Row label="Профиль" hint="Выберите, для какого агента изменить лимиты. Агент по умолчанию останется прежним.">
+      <Row label="Профиль" scope hint="Выберите, для какого агента изменить лимиты. Агент по умолчанию останется прежним.">
         <Select label="Профиль для настройки ресурсов" value={id} onChange={setPicked} disabled={ids.length === 1}
           options={ids.map(key => ({ value: key, label: agents.find(a => a.id === key)?.label ?? key }))} />
       </Row>
-      {profile.maxStarting !== undefined && <Row label="Одновременных запусков" hint="Сколько новых процессов могут подключаться одновременно. Уже работающие агенты сюда не входят.">
+      {profile.maxStarting !== undefined && <Row label="Одновременных запусков" field={['agents', id, 'maxStarting']} hint="Сколько новых процессов могут подключаться одновременно. Уже работающие агенты сюда не входят.">
         <Select label="Одновременных запусков" value={String(profile.maxStarting)} options={startCounts}
           onChange={v => set({ maxStarting: Number(v) })} />
       </Row>}

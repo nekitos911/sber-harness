@@ -2,9 +2,10 @@ import { MoreRows } from '../components/ScrollList'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FolderGit2, GitBranch, LayoutList, Search, Square, UsersRound } from 'lucide-react'
 import { tryApi } from '../api'
-import { getState, openDialog, openSession, openTask, openWorktree, setState, showPanel, useFeature, useStore, useThrottledStore, wtKey } from '../store'
+import { getState, openDialog, openSession, openTask, openWorktreeOverview, setState, showPanel, useFeature, useStore, useThrottledStore, wtKey } from '../store'
 import { useSbPrefs } from '../components/WorkspaceParams'
-import { workerName, workerPlan } from '../lib/workerName'
+import { builtInLabel, workerName, workerPlan } from '../lib/workerName'
+import { loadWorktreesOf } from '../ws'
 import { PlanProgress } from '../components/PlanProgress'
 import { taskReports } from '../components/board/taskReportData'
 import { safeToolText } from '../lib/toolRun'
@@ -21,8 +22,9 @@ import { useStateLine } from '../lib/live'
 import { archiveMany, archiveSession, reconnectMcp, sessionMenu, stopSession } from '../lib/sessionActions'
 import { sidebarModel } from '../lib/sidebarAgents'
 import { isSettledSubagent, showFinishedSubagents } from '../lib/finishedSubagents'
-import { agentRows, agentStep, agentTaskKey, agentWorkTitle, archivable, CAT_LABEL, catOf, countCats, groupRows, inFilter, reviewSources, searchRank, type Filter, type GroupBy, type Row, type TeamMember } from '../lib/agentsBoard'
-import type { Session, Task, Worktree, Workspace } from '../types'
+import { agentRows, agentStep, agentTaskKey, agentWorkTitle, archivable, CAT_LABEL, catOf, countCats, groupRows, inFilter, RANK, reviewSources, searchRank, type Filter, type GroupBy, type Row, type TeamMember } from '../lib/agentsBoard'
+import { chatPlaces, duplicateChatLabels, projectLabels } from '../lib/workContext'
+import type { Session, Task } from '../types'
 
 const GROUPS: Record<GroupBy, string> = { status: 'Статус', project: 'Проект', none: 'Нет' }
 const FILTERS: Filter[] = ['all', 'run', 'you', 'review', 'blocked', 'fail', 'done', 'archive']
@@ -56,21 +58,9 @@ function olderThan(row: Row, cutoff: number) {
 }
 
 type Detail = { root: string; reply?: string }
-type LocationOf = (s: Session) => { name: string; repo: boolean }
+type LocationOf = ReturnType<typeof chatPlaces>
 
 const openPanel = (id: string, tab: 'overview' | 'changes') => { openSession(id); showPanel(tab) }
-
-function locationOf(workspaces: Workspace[], trees: Record<string, Worktree[]>, names: Record<string, string>): LocationOf {
-  const projects = new Map(workspaces.map((w) => [w.id, w]))
-  const owners = new Map(Object.entries(trees).flatMap(([id, list]) => list.map((w) => [wtKey(w.path), id] as const)))
-  return (s) => {
-    const worktree = wtKey(s.worktreePath || s.cwd)
-    const project = projects.get(owners.get(worktree) || s.workspaceId || '')
-      ?? workspaces.find((w) => wtKey(w.path) === worktree)
-    return project ? { name: project.kind === 'root' ? 'Общая папка' : names[project.id] || project.name, repo: project.isGit }
-      : { name: basename(s.worktreePath || s.cwd) || 'Вне проектов', repo: false }
-  }
-}
 
 function taskLookup(tasks: Task[]) {
   const keys = new Map(tasks.map((t) => [(t.externalId ?? t.id).toUpperCase(), t.id]))
@@ -133,7 +123,8 @@ export function AgentsView() {
   const archive = filter === 'archive'
   const grouping = archive && group === 'status' ? 'none' : group
   const { projectNames, chatsMaxAgeDays } = useSbPrefs()
-  const project = useMemo(() => locationOf(workspaces, trees, projectNames), [workspaces, trees, projectNames])
+  const project = useMemo(() => chatPlaces(workspaces, trees, projectLabels(workspaces, projectNames)), [workspaces, trees, projectNames])
+  const duplicates = useMemo(() => duplicateChatLabels(sessions), [sessions])
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks])
   const taskOf = useMemo(() => taskLookup(tasks), [tasks])
   const reviews = useMemo(() => reviewSources(tasks, notices), [tasks, notices])
@@ -152,9 +143,9 @@ export function AgentsView() {
   const archived = useMemo(() => agentRows(sessions, sessionVisualState, true, options), [sessions, options])
   const fields = (s: Session) => {
     const task = taskMap.get(taskOf(s) ?? '')
-    const name = project(s).name
-    return [s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], ...(s.orchestrationPlan?.nodes.flatMap(n => [n.goal, n.reason]) ?? []),
-      name === basename(s.worktreePath || s.cwd) ? null : name, s.branch,
+    const { name, branch } = project(s)
+    return [duplicates.get(s.id) || s.title, s.agent, s.model, s.cliModel, s.role && ROLE[s.role], ...(s.orchestrationPlan?.nodes.flatMap(n => [n.goal, n.reason]) ?? []),
+      name === basename(s.worktreePath || s.cwd) ? null : name, branch,
       task?.id, task?.externalId, task?.title, agentTaskKey(s.title)]
   }
   const showFinished = useStore(st => showFinishedSubagents(st.settings))
@@ -181,7 +172,14 @@ export function AgentsView() {
   const visible = archive ? matchingArchive : filter === 'all' ? (overview ? important : all) : matching.filter(r => inFilter(r, filter))
   const groups = query.trim() ? ['В названии', 'Другие совпадения', 'В пути'].map((label, rank) => ({
     key: String(rank), label, rows: visible.filter(r => hits.get(r)?.rank === rank),
-  })) : groupRows(visible, grouping, (s) => project(s).name)
+  })) : groupRows(visible, grouping, s => {
+    const { workspace, root } = project(s)
+    return workspace?.id ?? wtKey(root)
+  })
+  if (!query.trim() && grouping === 'project') {
+    for (const group of groups) group.label = project(group.rows[0].s).name
+    groups.sort((a, b) => RANK[a.rows[0].cat] - RANK[b.rows[0].cat] || a.label.localeCompare(b.label, 'ru'))
+  }
   let remaining = PAGE + more
   const renderedGroups = groups.map((g) => ({ ...g, total: g.rows.length, rows: overview ? g.rows.slice(0, 3) : g.rows.filter(() => {
     if (remaining <= 0) return false
@@ -189,6 +187,18 @@ export function AgentsView() {
     return true
   }) }))
   const rendered = renderedGroups.flatMap((g) => g.rows)
+  // Collapsed projects have no inventory on cold start. Read just the copies needed on this page.
+  const missing = new Set<string>()
+  for (const row of rendered) {
+    for (const chat of [row.s, ...row.kids, ...row.related]) {
+      const { workspace } = project(chat)
+      if (workspace?.isGit && !trees[workspace.id]) missing.add(workspace.id)
+    }
+  }
+  const missingIds = [...missing].sort().join(',')
+  useEffect(() => {
+    if (missingIds) void loadWorktreesOf(missingIds.split(','))
+  }, [missingIds])
   // Только один видимый вопрос получает историю, при явном сворачивании detail равен null.
   const firstQuestion = dashboard && detail === undefined ? rendered.find(r =>
     r.cat === 'you' && r.who.waitingFor === 'answer' && waitsForMe(r.who)) : undefined
@@ -352,7 +362,7 @@ export function AgentsView() {
             </h2>}
               <ul className="ag-items">
                 {g.rows.map((r) => (
-                  <AgentRow key={r.s.id} r={r} pathHit={hits.get(r)?.path} missing={missingReports.has(r.who.id)} task={r.taskId ? taskMap.get(r.taskId) : undefined} project={project}
+                  <AgentRow duplicates={duplicates} key={r.s.id} r={r} pathHit={hits.get(r)?.path} missing={missingReports.has(r.who.id)} task={r.taskId ? taskMap.get(r.taskId) : undefined} project={project}
                     titleQuery={hits.get(r)?.rank === 0 ? phrase : undefined}
                     overview={overview} issue={issues.get(r.who.id)?.text}
                     detail={expanded?.root === r.s.id ? expanded : null} onDetail={setDetail}
@@ -384,8 +394,8 @@ function Model({ session }: { session: Session }) {
   </span>
 }
 
-function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPick, pathHit, titleQuery, missing, overview, issue }: {
-  overview: boolean; issue?: string
+function AgentRow({ r, duplicates, task, project, detail, onDetail, selecting, picked, onPick, pathHit, titleQuery, missing, overview, issue }: {
+  duplicates: Map<string, string>; overview: boolean; issue?: string
   pathHit?: string; titleQuery?: string; missing: boolean
   r: Row; task?: Task; project: LocationOf; detail: Detail | null; onDetail: (d: Detail | null) => void
   selecting: boolean; picked: boolean; onPick: () => void
@@ -401,12 +411,12 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
   const ownPlan = useStore(st => workerPlan(s, st.sessions))
   const delegatePlan = useStore(st => workerPlan(who, st.sessions))
   const ownName = ownPlan && workerName(s, ownPlan)
-  const title = ownName?.primary || agentWorkTitle(s.title, selectingTask)
+  const title = ownName?.primary || agentWorkTitle(duplicates.get(s.id) || s.title, selectingTask)
   const titleHit = titleQuery && !title.toLowerCase().includes(titleQuery)
     ? [s, ...r.kids, ...r.related].find(x => x.title.toLowerCase().includes(titleQuery)) : undefined
   const key = selectingTask?.key ?? agentTaskKey(s.title)
   const position = project(s)
-  const repos = [...new Set([s, ...r.kids].map(project).filter((p) => p.repo).map((p) => p.name))]
+  const repos = [...new Map([s, ...r.kids].map(project).filter(p => p.workspace?.isGit).map(p => [p.workspace?.id, p.name])).values()]
   const waiting = !s.archived && state !== 'auth' && (waitsForMe(who) || questionsForMe(who))
   const recipient = detail?.reply ? [s, ...r.kids, ...r.related].find(x => x.id === detail.reply && (waitsForMe(x) || questionsForMe(x))) : null
   const open = !!detail && (!detail.reply || !!recipient)
@@ -444,7 +454,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
     (who.errorKind === 'not_started' ? 'Агент не смог запуститься' : 'Ход прервался. Подробности в чате.')) : ''
   const context = problem || (!s.archived && step !== stateLabel && step) || (checkWork && report) ||
     (s.role && s.role !== 'solo' ? ROLE[s.role] : null)
-  const branch = who.branch || (who === s && task?.assigneeSessionId === s.id ? task.branch : null)
+  const branch = position.branch || (!position.tree && task?.assigneeSessionId === s.id ? task.branch : null)
   const { busy, queued, attention } = r
   const progress = teamProgress(r.kids, s.orchestrationPlan)
   const teamLabel = [progress.summary, busy > 0 && `В работе ${busy}`, queued > 0 && `В очереди ${queued}`, attention > 0 && `Требуют внимания ${attention}`].filter(Boolean).join(' · ')
@@ -514,13 +524,14 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
             {ownName?.teamRole && <span className="ellipsis" data-tip={ownName.teamRole}>{ownName.teamRole}</span>}
             {pathHit && <span className="ellipsis" data-tip={pathHit}>{pathHit}</span>}
             {(!overview || !['fail', 'review'].includes(r.cat)) && <span className="ag-state">{!s.archived && who.report?.status === 'failed' ? `${stateLabel} · ошибка в отчёте` : stateLabel}</span>}
-            <span data-tip={repos.length > 1 ? repos.join('\n') : s.worktreePath ?? s.cwd}>{repos.length > 1 ? `${repos.length} ${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}` : repos[0] ?? position.name}</span>
+            <span data-tip={position.root}>{position.name}</span>
+            {repos.length > 1 && <span data-tip={repos.join('\n')}>{repos.length} {plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}</span>}
             {branch && <span className="ag-branch mono muted" data-tip={branch}><GitBranch aria-label="Ветка" /><span className="ellipsis">{branch}</span></span>}
             {who !== s && who !== titleHit && !s.archived && <span className="ag-who" data-tip={who.title}>{workerName(who, delegatePlan).primary || who.id}</span>}
             {s.queued > 0 && <span>В очереди {s.queued}</span>}
           </div>
           {titleHit && <button type="button" className="ag-workplace ag-match" onClick={() => openSession(titleHit.id)}>
-            {titleHit.title}{titleHit.archived && ' · в архиве'}
+            {duplicates.get(titleHit.id) || titleHit.title}{titleHit.archived && ' · в архиве'}
           </button>}
         </div>
         <div className="ag-context">
@@ -550,7 +561,7 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
           }
         }}>
         {recipient.id !== s.id && <button className="link ag-recipient" type="button" onClick={() => openSession(recipient.id)}>
-          Ответ для исполнителя · {recipient.title || recipient.id}
+          Ответ для исполнителя · {duplicates.get(recipient.id) || recipient.title || recipient.id}
         </button>}
         <WaitingItem key={recipient.id} s={recipient} compact />
       </div>}
@@ -561,41 +572,42 @@ function AgentRow({ r, task, project, detail, onDetail, selecting, picked, onPic
           <button type="button" className="btn btn-sm" onClick={() => openSession(s.id)}>Открыть чат и полный ответ</button>
           <button type="button" className="btn btn-sm btn-ghost" onClick={() => openPanel(s.id, 'changes')}><FolderGit2 aria-hidden />Файлы и изменения</button>
           {r.related.length > 0 && <details className="ag-related"><summary>Связанные чаты ({r.related.length})</summary>
-            <ul>{r.related.map((x) => <li key={x.id}><button type="button" className="btn btn-sm btn-ghost" onClick={() => openSession(x.id)}>{agentWorkTitle(x.title)} <span className="muted">{project(x).name}</span></button></li>)}</ul>
+            <ul>{r.related.map((x) => <li key={x.id}><button type="button" className="btn btn-sm btn-ghost" onClick={() => openSession(x.id)}>{agentWorkTitle(x.title)} <span className="muted">{[project(x).name, project(x).branch].filter(Boolean).join(' · ')}</span></button></li>)}</ul>
           </details>}
         </div>
         {s.orchestrationPlan && <PlanProgress plan={s.orchestrationPlan} />}
         {r.team.some((n) => !n.s.archived) && <section aria-label="Команда">
           <h3>Команда</h3>
-          <TeamList nodes={r.team.filter((n) => !n.s.archived)} project={project} onReply={replyTo} />
+          <TeamList duplicates={duplicates} nodes={r.team.filter((n) => !n.s.archived)} project={project} onReply={replyTo} />
         </section>}
         {r.team.some((n) => n.s.archived) && <details className="ag-archive-team">
           <summary>Исполнители в архиве ({r.team.filter((n) => n.s.archived).length})</summary>
-          <TeamList nodes={r.team.filter((n) => n.s.archived)} project={project} />
+          <TeamList duplicates={duplicates} nodes={r.team.filter((n) => n.s.archived)} project={project} />
         </details>}
       </div>}
     </li>
   )
 }
 
-function TeamList({ nodes, project, onReply }: { nodes: TeamMember[]; project: LocationOf; onReply?: (id: string) => void }) {
+function TeamList({ nodes, project, onReply, duplicates }: { duplicates: Map<string, string>; nodes: TeamMember[]; project: LocationOf; onReply?: (id: string) => void }) {
   const sessions = useThrottledStore(st => st.sessions, 300)
   const [limit, setLimit] = useState(TEAM_PAGE)
   return <>
     <ul className="ag-team">
       {nodes.slice(0, limit).map(({ s, depth }) => {
-        const path = s.worktreePath ?? s.cwd
+        const { root: path, name: place, branch, kind } = project(s)
+        const folder = kind === 'linked' || kind === 'tree' ? basename(path) : ''
         const name = workerName(s, workerPlan(s, sessions))
         return (
         <li key={s.id} className={`ag-member ag-depth-${Math.min(depth, 3)}`} data-depth={depth}>
           <StatusIcon session={s} />
           <div className="ag-member-main">
-            <button type="button" className="ag-name" onClick={() => openSession(s.id)} data-tip={name.details}>{agentWorkTitle(name.primary)}</button>
+            <button type="button" className="ag-name" onClick={() => openSession(s.id)} data-tip={name.details}>{duplicates.get(s.id) || agentWorkTitle(name.primary)}</button>
             {name.secondary && <span className="muted">{name.secondary}</span>}
             <div className="ag-meta">
-              {s.role && <span>{name.teamRole || ROLE[s.role]}</span>}
-              <button type="button" className="ag-workplace" data-tip={path} onClick={() => openWorktree(path)}>
-                {project(s).name}{s.worktreePath && basename(path) !== project(s).name && ` / ${basename(path)}`}{s.branch && ` · ${s.branch}`}
+              {s.role && <span>{s.virtual ? builtInLabel(s) : name.teamRole || ROLE[s.role]}</span>}
+              <button type="button" className="ag-workplace" data-tip={path} onClick={() => openWorktreeOverview(path)}>
+                {place}{folder && folder !== branch && folder !== place && ` / ${folder}`}{branch && ` · ${branch}`}
               </button>
               <MemberStatus session={s} />
               <Model session={s} />

@@ -5,6 +5,8 @@ import { closeDialog, dirtyKey, getState, hasFeature, openDialog, openSession, o
 import { basename, COLUMNS, normPath } from '../lib/format'
 import { archiveMany } from '../lib/sessionActions'
 import { cliLive } from '../lib/sessionState'
+import { duplicateChatLabels, projectLabels } from '../lib/workContext'
+import { useSbPrefs } from './WorkspaceParams'
 import { isMac } from '../lib/keys'
 import { moveTask, newChat, newTerminal, sessionActionKey } from '../lib/actions'
 import { runAction, useActionJob } from '../lib/jobs'
@@ -78,7 +80,9 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
   const canOpen = hasFeature('open')
   const canMeta = hasFeature('worktree-meta')
   const where = { cwd: wt.path, workspaceId: ws.id }
-  const chats = getState().sessions.filter((s) => s.kind === 'chat' && wtKey(s.worktreePath || s.cwd) === wtKey(wt.path))
+  const { sessions } = getState()
+  const duplicates = duplicateChatLabels(sessions)
+  const chats = sessions.filter((s) => s.kind === 'chat' && wtKey(s.worktreePath || s.cwd) === wtKey(wt.path))
   const finished = chats.filter((s) => s.status === 'done' && !s.archived && !cliLive(s))
   const external = chats.some(cliLive)
   const more: MenuItem[] = [
@@ -103,7 +107,9 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
     { label: 'Открыть обзор рабочего дерева', icon: <Info />, onSelect: () => { setUnread(wt.path, false); openWorktreeOverview(wt.path) } },
     ...(canOpen ? [{ label: 'Открыть папку', icon: <FolderOpen />, onSelect: () => openFolder(wt.path) }] : []),
     { label: 'Новый чат', icon: <MessageSquarePlus />, actionKey: sessionActionKey('chat', where), onSelect: () => void newChat(where) },
-    ...(chats.length ? [{ label: 'Связанные чаты', children: chats.map((s) => ({ label: s.title, onSelect: () => openSession(s.id) })) }] : []),
+    ...(chats.length ? [{ label: 'Связанные чаты', children: chats.map((s) => ({
+      label: duplicates.get(s.id) || s.title || s.id, hint: s.archived ? 'Архив' : undefined, onSelect: () => openSession(s.id),
+    })) }] : []),
     ...(task ? [{ label: 'Открыть задачу', onSelect: () => openTask(task.id) }] : []),
     ...(task?.pr?.url && task.workspaceId === ws.id && task.branch && task.branch === wt.branch && /^https?:\/\//i.test(task.pr.url) ? [{ label: 'Открыть PR', onSelect: () => { window.open(task.pr!.url, '_blank', 'noopener,noreferrer') } }] : []),
     { label: 'Открыть изменения', onSelect: () => { openWorktreeOverview(wt.path); showPanel('changes') } },
@@ -116,7 +122,7 @@ export function worktreeMenu(ws: Workspace, wt: Worktree, task: Task | undefined
 }
 
 /** Project row menu. */
-export function projectMenu(ws: Workspace): MenuItem[] {
+export function projectMenu(ws: Workspace, name = ws.name): MenuItem[] {
   return [
     { label: !ws.isGit || ws.kind === 'root' || ws.kind === 'folder' ? 'Открыть обзор папки' : 'Открыть обзор проекта',
       icon: <Info />, onSelect: () => openWorktreeOverview(ws.path) },
@@ -128,19 +134,19 @@ export function projectMenu(ws: Workspace): MenuItem[] {
     { label: 'Ещё', icon: <Ellipsis />, children: [
       { label: 'Копировать путь', icon: <ClipboardCopy />, onSelect: () => copy(ws.path, 'путь') },
     ] },
-    ...(ws.kind !== 'root' ? [{ label: 'Убрать проект из списка…', icon: <FolderMinus />, danger: true, divider: true, onSelect: () => removeProject(ws) }] : []),
+    ...(ws.kind !== 'root' ? [{ label: 'Убрать проект из списка…', icon: <FolderMinus />, danger: true, divider: true, onSelect: () => removeProject(ws, name) }] : []),
   ]
 }
 
 /** Only the registration goes: the folder, its worktrees and chats stay on disk; «Добавить проект» brings it back. */
-function removeProject(ws: Workspace) {
+function removeProject(ws: Workspace, name: string) {
   openDialog({
-    kind: 'confirm', danger: true, ok: 'Убрать проект', title: `Убрать проект ${ws.name} из списка?`,
+    kind: 'confirm', danger: true, ok: 'Убрать проект', title: `Убрать проект «${name}» из списка?`,
     text: `Папка ${ws.path} и её рабочие деревья на диске не изменятся. Вернуть проект можно через «Добавить проект».`,
     wait: true, onConfirm: async () => {
       await api('DELETE', `/workspaces/${encodeURIComponent(ws.id)}`)
       setState((s) => ({ workspaces: s.workspaces.filter((w) => w.id !== ws.id) }))
-      toast(`Проект «${ws.name}» убран из списка`, 'ok')
+      toast(`Проект «${name}» убран из списка`, 'ok')
       return true
     },
   })
@@ -326,6 +332,8 @@ const CleanupIdentity = memo(function CleanupIdentity({ row, source, preview, se
 
 export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
   const all = useStore((s) => s.workspaces)
+  const { projectNames } = useSbPrefs()
+  const names = useMemo(() => projectLabels(all, projectNames), [all, projectNames])
   const projects = useMemo(() => all.filter((w) => w.isGit && (!workspaceId || w.id === workspaceId)), [all, workspaceId])
   const [inventory, setInventory] = useState<CleanupInventoryRow[] | null>(null)
   const [missing, setMissing] = useState<string[]>([])
@@ -371,8 +379,8 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
   const needle = query.trim().toLowerCase()
   const visible = useMemo(() => {
     if (!needle) return inventory ?? []
-    return (inventory ?? []).filter(row => [row.project, row.label, row.branch, row.path].some(v => v?.toLowerCase().includes(needle)))
-  }, [inventory, needle])
+    return (inventory ?? []).filter(row => [names.get(row.workspaceId), row.project, row.label, row.branch, row.path].some(v => v?.toLowerCase().includes(needle)))
+  }, [inventory, needle, names])
   const rows = results ?? preview?.rows ?? visible
   const chosen = useMemo(() => (inventory ?? []).filter(row => selection.has(cleanupKey(row))), [inventory, selection])
   const runnable = preview?.rows.filter((row) => !row.reasons.length).length ?? 0
@@ -429,7 +437,7 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
   const submitLabel = results ? (pending.length ? 'Проверить оставшиеся' : 'Готово') : preview
     ? `${preview.operation === 'remove' ? 'Удалить' : 'Скрыть'} (${runnable})`
     : <span>Проверить<span className="cleanup-wide"> перед удалением</span></span>
-  const project = workspaceId ? projects[0]?.name : null
+  const project = workspaceId ? names.get(workspaceId) : null
   return (
     <Dialog title="Рабочие деревья"
       submitLabel={submitLabel} cancelLabel={null} wide busy={!!busy} lockWhileBusy progress={busy}
@@ -499,7 +507,7 @@ export function CleanupDialog({ workspaceId }: { workspaceId?: string }) {
             if (workspaceId) return list
             const selectedCount = group.filter(row => selection.has(cleanupKey(row))).length
             return <details key={id} className="cleanup-project" open={!!preview || !!query || groups.size <= 5}>
-              <summary>{group[0].project || id} <span className="muted num">{group.length}</span>
+              <summary>{names.get(id) || group[0].project || id} <span className="muted num">{group.length}</span>
                 {!preview && selectedCount > 0 && <span className="muted"> · выбрано {selectedCount}</span>}
               </summary>
               {list}

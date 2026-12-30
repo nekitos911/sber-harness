@@ -12,8 +12,16 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'cleanup-settings-ui-'));
 const profile = path.join(temp, 'profile');
 const requests = [];
-const settings = { defaultAgent: 'mock', agents: { mock: { launcher: 'mock' } }, sessions: {}, git: {}, tasks: {} };
+const agent = { launcher: 'mock', approvalModes: ['default', 'auto'], approvalMode: 'default',
+  modelGrades: {}, allowedGrades: [], models: [] };
+const settings = { defaultAgent: 'mock', agents: { mock: agent, second: agent }, sessions: {}, git: {}, tasks: {},
+  orchestration: { showFinishedSubagents: false }, mcp: { acpStartTimeoutMs: 30000 } };
+let failSave = true;
 const workspace = { id: 'mock-repo', name: 'Проект A', path: path.join(temp, 'repo'), isGit: true, kind: 'repo' };
+const accessPath = '/api/projects/mock-repo/hooks';
+const servicePath = '/api/mcp/servers/mock-tasks';
+const access = { trusted: true, hooks: 'inherit' };
+const service = { name: 'mock-tasks', transport: 'stdio', enabled: false, roles: ['tasks'] };
 const tree = (branch, reasons = []) => ({
   workspaceId: workspace.id, project: workspace.name, path: path.join(temp, branch), branch, reasons,
 });
@@ -37,7 +45,8 @@ const fixture = `
   import '/src/styles/layout.css';
   import '/src/styles/views.css';
   import '/src/styles/ui.css';
-  setState({ conn: 'open', settingsCategory: 'Рабочее место', settings: ${JSON.stringify(settings)}, workspaces: ${JSON.stringify([workspace])} });
+  setState({ conn: 'open', features: ['integrations-check', 'mcp-connections'],
+    settingsCategory: 'Рабочее место', settings: ${JSON.stringify(settings)}, workspaces: ${JSON.stringify([workspace])} });
   createRoot(document.querySelector('#root')).render(React.createElement('div', { className: 'app', 'data-settings': true },
     React.createElement('main', { className: 'main' }, React.createElement('div', { className: 'panels' },
       React.createElement('section', { className: 'tabpanel' }, React.createElement(SettingsView)))),
@@ -57,7 +66,45 @@ const server = http.createServer(async (req, res) => {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined;
     requests.push({ method: req.method, url: req.url, body });
     let result = null;
-    if (req.url === '/api/settings') result = settings;
+    if (req.url === accessPath) {
+      if (req.method === 'PUT') {
+        Object.assign(access, body);
+        // Запись уже принята, но браузер не получит ответа до тайм-аута.
+        return;
+      }
+      result = access;
+    }
+    if (req.url === '/api/mcp/config') result = { servers: [service] };
+    if (req.url === '/api/integrations/check?kind=tasks') {
+      if (requests.filter(row => row.url === req.url).length === 1) return;
+      result = { tasks: { server: service.name, found: true, checked: true, ok: true, missing: [] }, servers: [service.name] };
+    }
+    if (req.url === '/api/integrations/check?passive=1') result = {
+      tasks: { server: service.name, found: true, checked: false, ok: false, missing: [],
+        error: service.enabled ? 'Ошибка проверки источника' : 'сервер выключен в настройках' },
+      pr: { server: null, found: false, checked: false, ok: false, missing: [] },
+      servers: service.enabled ? [service.name] : [],
+    };
+    if (req.url === servicePath && req.method === 'PUT') {
+      service.enabled = body.backendEnabled;
+      // Заголовки уже дошли. Обрыв соединения до заголовков Chromium может повторить сам.
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': 16 });
+      res.write('{');
+      setTimeout(() => res.destroy(), 50);
+      return;
+    }
+    if (req.url === '/api/settings') {
+      if (req.method === 'PUT') {
+        if (failSave) {
+          failSave = false;
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Ошибка записи' }));
+          return;
+        }
+        Object.assign(settings.orchestration, body.orchestration);
+      }
+      result = settings;
+    }
     if (req.url === policyPath) {
       if (req.method === 'PUT') policy = { ...policy, ...body, nextRunAt: body.enabled ? Date.now() + 3600000 : null };
       result = policy;
@@ -162,10 +209,61 @@ try {
   await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await call('Page.navigate', { url: 'http://127.0.0.1:' + server.address().port });
   await waitFor(() => evaluate('!!document.querySelector("#set-chats")'), 'Settings did not render');
+  const search = async value => {
+    await evaluate(`document.querySelector('.settings-search input').select()`);
+    await call('Input.insertText', { text: value });
+  };
+  await search('полный доступ');
+  await waitFor(() => visible('#set-access [aria-label="Режим подтверждений"]', 'Спрашивать разрешение'), 'Режим должен находиться и по невыбранному варианту');
+  assert.ok(await visible('#set-access [aria-label="Профиль для настройки доступа"]', 'mock'));
+  await search('тайм-аут MCP');
+  await waitFor(() => visible('.settings-links button', 'Время ожидания ответа MCP'), 'Переход к вложенному разделу должен быть видим');
+  await search('автозакрытие');
+  const showFinished = '[aria-label="Показывать завершённых исполнителей"]';
+  await waitFor(() => visible('#set-chats', '2 минуты'), 'Поиск должен показывать срок автозакрытия');
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+  assert.ok(await evaluate(`document.activeElement.matches('${showFinished}')`));
+  await click(showFinished);
+  await waitFor(() => visible('.settings-failures', 'Не сохранено'), 'Нужна ошибка записи');
+  assert.equal(settings.orchestration.showFinishedSubagents, false);
+  await click('.settings-failures');
+  await click('#settings-failures button', 'Повторить');
+  await waitFor(() => settings.orchestration.showFinishedSubagents && writes('/api/settings').length === 2, 'Повтор не сохранил поле');
+  for (const { body } of writes('/api/settings')) assert.deepEqual(body, { orchestration: { showFinishedSubagents: true } });
+  await click('button[aria-label="Очистить поиск настроек"]');
   await click('#set-chats .disclosure-toggle', 'Хранение истории чатов');
   await click('button[aria-label="Автоархив неактивных чатов"]');
   assert.ok(await visible('[role=option]', '5 дней'));
   await click('button[aria-label="Автоархив неактивных чатов"]');
+  await click('button[aria-label="Проекты"]');
+  await click('.project-entry');
+  const trust = '[aria-label="Доверять папке в Harness"]';
+  await waitFor(() => visible(trust, ''), 'Не загрузился доступ к проекту');
+  // Ускоряем только ожидание ответа PUT в этой тестовой вкладке.
+  await evaluate(`window.restoreDeadline = AbortSignal.timeout;
+    AbortSignal.timeout = ms => window.restoreDeadline(ms === 15000 ? 500 : ms)`);
+  await click(trust);
+  await waitFor(() => visible(trust + '[aria-checked=false]:enabled', ''), 'После тайм-аута нужно перечитать доступ');
+  await evaluate('AbortSignal.timeout = window.restoreDeadline');
+  assert.ok(await evaluate('document.querySelector(\'[aria-label="Хуки GigaCode"]\').disabled'));
+  assert.deepEqual(writes(accessPath).map(r => r.body), [{ trusted: false }]);
+  await click('button[aria-label="Интеграции"]');
+  await click('#set-tracker .disclosure-toggle');
+  await waitFor(() => visible('#set-tracker .connection-state', 'Сервер выключен'), 'Нет статуса сервера');
+  assert.equal(await visible('#set-tracker .field-error', 'сервер выключен в настройках'), false);
+  await click('#set-tracker [role=switch]');
+  await waitFor(() => visible('#set-tracker [role=switch][aria-checked=true]:enabled', ''), 'Состояние сервера не перечитано после потери подтверждения');
+  await waitFor(() => visible('#set-tracker .field-error', 'Ошибка проверки источника'), 'Ошибки включённого сервера должны оставаться видимыми');
+  assert.deepEqual(writes(servicePath).map(r => r.body), [{ backendEnabled: true }]);
+  // An unresponsive catalogue must not leave the check button disabled.
+  await evaluate('AbortSignal.timeout = ms => window.restoreDeadline(ms === 60000 ? 500 : ms)');
+  await click('#set-tracker button', 'Проверить');
+  await waitFor(() => visible('#set-tracker .field-error', 'срок ожидания'), 'Зависшая проверка источника должна завершиться сообщением', 3500);
+  await evaluate('AbortSignal.timeout = window.restoreDeadline');
+  await click('#set-tracker button', 'Проверить');
+  await waitFor(() => visible('#set-tracker .connection-state', 'Доступен'), 'Повтор проверки должен восстановить статус');
+  assert.equal(requests.filter(row => row.url === '/api/integrations/check?kind=tasks').length, 2);
+  assert.equal(writes(servicePath).length, 1);
   await click('button[aria-label="Проекты и Git"]');
   await waitFor(() => visible('#set-worktree-cleanup h2', 'Очистка рабочих пространств'), 'Cleanup settings unavailable from Projects and Git');
   await waitFor(() => evaluate('!!document.querySelector(\'[aria-label="Автоматическая очистка"][aria-checked="false"]\')'), 'Policy defaults did not load');

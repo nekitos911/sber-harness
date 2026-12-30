@@ -222,6 +222,7 @@ export interface Session {
   ownership?: { state: 'harness' | 'external_active' | 'external_idle' | 'unknown' | 'handoff'; provider: string;
     externalSessionId: string | null; workspaceId: string | null; cwd: string; lastSyncAt: number | null }
   routingId?: string | null
+  atRoot?: boolean
   transport?: 'headless' | 'acp'
   workRoute?: { strategy?: 'direct' | 'inspect' | 'delegate' | 'reuse'; workspaceIds?: string[]; state: string; targets?: PlanTarget[]; executionMode?: 'solo' | 'team' | 'plan'; preference?: 'adaptive' | 'solo' | 'team' | 'plan'; assessmentPending?: boolean; assessmentStatus?: 'pending' | 'working' | 'ended' | 'inactive' | 'selection_required' | 'unresolved'; reason?: string; candidates?: ResumeChoice[]; questionId?: string; targetId?: string; completed?: boolean }
   nativeWorkflow?: {
@@ -312,6 +313,13 @@ export interface Session {
   startFailStreak?: number
   revive?: { due?: number | null; count?: number; gaveUp?: boolean } | null
   continuedTo?: string
+  branchedFrom?: { sessionId: string; turn: number }
+  continuation?: {
+    sourceSessionId: string; sourceTurn: number; goalExcerpt?: string | null
+    notes?: { revisions: string[]; progress: string[]; done: string[]; open: string[]; edited: string[]
+      succeeded: string[]; uncertain: string[]; interrupted: boolean }
+    tree: { cwd: string; branch: string | null; head: string | null; changedCount: number | null }
+  }
   userInputRestriction?: string | null
   continuityRootId?: string
   acpRecovery?: {
@@ -336,6 +344,7 @@ export interface Session {
   startRetryNotBefore?: number | null
   startRetryAt?: number | null // the harness retries starting the agent by itself at that time
   cliRecorded?: boolean // read-only child projected from an external recording
+  nativeSource?: string // provider of a built-in assistant
   cliPending?: boolean // recording contains a launch but no final result
   cliLiveAt?: number | null // a CLI-origin chat GigaCode itself wrote to (in a terminal outside the harness) at that time
   lastEventAt?: number | null // last stdout event of the current turn (newer servers)
@@ -510,6 +519,7 @@ export interface Message extends PlanDelivery {
   reply?: MessageReply
   planTasks?: { id: string; title: string; role?: string; project?: string; sessionId?: string; verification?: string; summary?: string }[]
   systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission' | 'operation-review' | 'tool-stop'
+  branchSource?: { sessionId: string; turn: number; queued: number }
   stoppedToolMessageId?: string | null
   toolSyntaxError?: boolean
   autoPermissionToolId?: string

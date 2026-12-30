@@ -48,7 +48,7 @@ import { readRegistry } from './registry.js';
 import { delegatedSessionId, delegationSource } from './delegation.js';
 import { acpProviderId, createAcp, questionTool } from './acp.js';
 import { pendingMutations } from './integrations/mutations.js';
-import { continuationCheckpoint, continuationEvidence, inspectContinuationTree } from './chat-continuation.js';
+import { continuationCheckpoint, continuationEvidence, continuationPrompt, continuationTitle, inspectContinuationTree } from './chat-continuation.js';
 import { deliveryHash, deliveryKey, deliveryReceipt, detachRetiredReceipts, freshUserInput, holdsAcpReceipt } from './delivery.js';
 import { acpFailureDisposition, acpHookTimedOut, acpHttpStatus, acpIdleWorkScope, acpPromptIdleTimeout, acpRetryAt, acpRecoveryContext, acpRecoveryReason, acpRecoveryVerified, acpTransportInterrupted, compressionCheckpoint, preparingAcpRecovery, RECOVERY_PROMPT, recoveryDiagnostic, recoveryReference, redactHistory } from './acp-recovery.js';
 import { createSessionContext } from './session-context.js';
@@ -1783,7 +1783,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const now = Date.now();
     const info = virtualInfo(ev.name, ev.input, s.agent, s.cwd);
     const v = {
-      id, kind: 'chat', virtual: true, nativeSource: 'gigacode', title: info.title, agent: s.agent, launcherId: null,
+      id, kind: 'chat', virtual: true, readOnly: true, nativeSource: config.agents[s.agent]?.launcher, title: info.title, agent: s.agent, launcherId: null,
       ...(s.virtual && { nativeRootId: s.nativeRootId ?? s.parentId }),
       cwd: s.cwd, workspaceId: s.workspaceId, worktreePath: s.worktreePath ?? null, worktreeKind: s.worktreeKind ?? null, system: !!s.system, branch: s.branch, role: 'subagent', parentId: s.id, taskId: s.taskId, status: 'running',
       externalSessionId: null, settingsPath: null, model: info.model, approvalMode: null,
@@ -1874,8 +1874,10 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       emit(v);
       return;
     }
-    addMessage(v, { kind: ev.isError ? 'error' : bg ? 'system' : 'assistant', text: ev.output || '(no output)' });
-    Object.assign(v, { status: ev.isError ? 'failed' : 'done', preview: (ev.output || '').slice(-200), lastActivityAt: Date.now() });
+    const streamed = runtime(s.id).cur?.virtual?.get(v.id)?.assistant?.text;
+    const repeated = !ev.isError && !bg && streamed?.trim() && (!ev.output || streamed.trim() === ev.output.trim());
+    if (!repeated) addMessage(v, { kind: ev.isError ? 'error' : bg ? 'system' : 'assistant', text: ev.output || '(no output)' });
+    Object.assign(v, { status: ev.isError ? 'failed' : 'done', preview: (ev.output || streamed || '').slice(-200), lastActivityAt: Date.now() });
     // a call the CLI refused before it ran (a deferred harness tool called without tool_search: «not found in registry»)
     // was no sub-agent: no row of its own beside the parent; the parent's step says it
     if (ev.isError && /not found in registry/i.test(ev.output || '')) v.archived = true;
@@ -1964,13 +1966,17 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       updateMessage(owner, parent);
     }
     const v = find(parent.tool.subSessionId);
-    if (!v?.virtual || v.parentId !== owner.id) return;
-    if (sandboxToolFailure(s, ev, c.subTools.get(ev.id), c.subInputs?.get(ev.id))) ev = { ...ev, isError: true };
+    if (!v?.virtual || v.parentId !== owner.id || v.status !== 'running') return;
+    const toolKey = JSON.stringify([v.id, ev.id]);
+    if (sandboxToolFailure(s, ev, c.subTools.get(toolKey), c.subInputs?.get(toolKey))) ev = { ...ev, isError: true };
     applyVirtual(s, c, ev, v);
-    if (ev.type === 'tool_call') (c.subInputs ||= new Map()).set(ev.id, ev.input);
+    if (ev.type === 'tool_call' || ev.type === 'tool_input') {
+      if (ev.name) c.subTools.set(toolKey, ev.name);
+      if (ev.input != null) (c.subInputs ||= new Map()).set(toolKey, ev.input);
+    }
     if (ev.type === 'tool_result') {
-      const denied = denialOf(config.agents[s.agent], ev, c.subTools.get(ev.id));
-      if (denied) permissionCard(s, { toolId: ev.id, tool: denied.tool, input: c.subInputs?.get(ev.id) ?? null, reason: denied.reason, sub: { id: v?.id ?? null, type: v?.title?.split(' · ')[0] || 'agent' } });
+      const denied = denialOf(config.agents[s.agent], ev, c.subTools.get(toolKey));
+      if (denied) permissionCard(s, { toolId: ev.id, tool: denied.tool, input: c.subInputs?.get(toolKey) ?? null, reason: denied.reason, sub: { id: v.id, type: v.title?.split(' · ')[0] || 'agent' } });
     }
     const short = (v, n = 160) => {
       const t = (typeof v === 'string' ? v : JSON.stringify(v) ?? '').replace(/\s+/g, ' ').trim();
@@ -1979,9 +1985,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     let line = null;
     if (ev.type === 'text') line = short(ev.text, 200);
     else if (ev.type === 'tool_call') {
-      c.subTools.set(ev.id, ev.name);
       line = `→ ${ev.name} ${short(ev.input, 120)}`;
-    } else if (ev.type === 'tool_result') line = `${ev.isError ? '✗' : '✓'} ${c.subTools.get(ev.id) || 'tool'} ${short(ev.output, 120)}`;
+    } else if (ev.type === 'tool_result') line = `${ev.isError ? '✗' : '✓'} ${c.subTools.get(toolKey) || 'tool'} ${short(ev.output, 120)}`;
     else if (ev.type === 'error') line = `✗ ${short(ev.text)}`;
     if (!line) return;
     parent.tool = { ...parent.tool, progress: [...(parent.tool.progress || []), line].slice(-50) };
@@ -2054,7 +2059,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (r.closedEarly) return;
     const c = r.cur;
     // A second frame for the settled lookup makes the receipt ambiguous.
-    if (c.planLookupResult && ev.id === c.planLookupResult.tool.id) c.planLookupResult = null;
+    if (!ev.parentToolId && c.planLookupResult && ev.id === c.planLookupResult.tool.id) c.planLookupResult = null;
     // A provider contradiction disqualifies a display label. It cannot certify a receipt.
     if (!ev.parentToolId && ev.id && hasExternalMcpServer(ev)) {
       (c.externalMcpIds ??= new Set()).add(ev.id);
@@ -2069,7 +2074,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     if (ev.type === 'tool_identity') return;
     // ACP observes its own prompt (excluding session/load replay). Headless
     // and autonomous turns only have the normalized events at this boundary.
-    if (!c.acpUsage && (ev.type === 'usage' || ev.type === 'tool_result')) {
+    if (!ev.parentToolId && !c.acpUsage && (ev.type === 'usage' || ev.type === 'tool_result')) {
       if (ev.type === 'usage') c.usage ??= turnTokenUsage();
       c.usage?.observe(ev);
     }
@@ -5301,6 +5306,12 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         plan: null, reviewAttempt: null, delegatedApprovalMode: null, includeDirs: [] });
       // Investigation forces the launcher's read-only mode independently of the user's selectable modes.
       if (restricted && !dialogue && !s.investigationOnly) checkMode(agentCfg, turnSession.approvalMode);
+      // Only seed an independent provider from a fresh human request. Keep
+      // the historical data out of routing, command parsing and receipts.
+      if (s.branchedFrom && !s.externalSessionId && request && !request.agentMessage && !dialogue &&
+          !r.compressing && !r.recoveringAcp && !recoveryReadOnly && !s.workflow && !s.orchestrationPlan) {
+        prompt = continuationPrompt(s, prompt);
+      }
       if (agentCfg.transport !== 'acp' && prompt.length + (prompt.match(/["\\]/g)?.length ?? 0) + (methodContext?.text?.length ?? 0) > ARGV_PROMPT_MAX) {
         // the CLI reads files only inside its workspace dirs: the prompt's own folder joins them for this turn
         const dir = path.join(runDir(s.id), 'prompts');
@@ -6345,7 +6356,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       for (const m of store.messages(v.id)) {
         if (!m.tool) continue;
         tools.set(m.tool.id, m);
-        r.cur.subTools.set(m.tool.id, m.tool.name);
+        r.cur.subTools.set(JSON.stringify([v.id, m.tool.id]), m.tool.name);
         if (delegationSource(m.tool.name)) (r.cur.nestedCalls ??= new Map()).set(m.tool.id, m);
       }
       (r.cur.virtual ??= new Map()).set(v.id, { assistant: null, thought: null, tools });
@@ -8218,8 +8229,8 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
       db.sessions.push(s);
       if (o.directSubmission) {
-        const { key, hash } = o.directSubmission;
-        (db.directSubmissions ??= {})[key] = { hash, sessionId: s.id };
+        const { key, hash, folderIdentity } = o.directSubmission;
+        (db.directSubmissions ??= {})[key] = { hash, sessionId: s.id, ...(folderIdentity && { folderIdentity }) };
       }
       emit(s);
       if (!dormant && !s.branch) {
@@ -9078,7 +9089,13 @@ ${note.trim()}` : text });
         else if (!runtime(s.id).running && s.status === 'error') api.revive(sid);
         return s;
       }
-      if (s.parentId || s.readOnly || s.role === 'reviewer') fail(400, 'Выберите самостоятельный чат агента');
+      // Shared-folder coordinators use readOnly for their routing boundary.
+      // A branch takes no assignment or grants. Retain the selected project fence.
+      const run = s.atRoot && routedCoordinator(s) && db.workRuns?.[s.routingId];
+      const shared = run && run.owner === s.id && run.rootId === s.workspaceId &&
+        db.workspaces.some(w => w.kind === 'root' && w.id === run.rootId && samePath(w.path, s.cwd));
+      if (s.parentId || s.readOnly && !shared || s.role === 'reviewer' || s.workflow?.intent === 'draft-sdd' ||
+          s.sddParticipant || s.workflowVerifier) fail(400, 'Выберите самостоятельный чат агента');
       if (s.orchestrationPlan && !s.orchestrationPlan.settledAt) fail(409, 'План нужно продолжить в чате его координатора');
       const r = runtime(sid);
       if (r.running || r.continuing || s.bgShells?.length || liveBackgrounds(sid).length) {
@@ -9091,14 +9108,23 @@ ${note.trim()}` : text });
         const tree = await inspectContinuationTree(s.cwd);
         if (find(sid) !== s || r.running || s.bgShells?.length || liveBackgrounds(sid).length) fail(409, 'Исходный чат изменился во время подготовки');
         const checkpoint = continuationCheckpoint(s, transcript, tree);
-        const evidence = redactHistory(continuationEvidence(checkpoint, s, transcript));
+        if (shared) {
+          checkpoint.shared = { rootId: run.rootId, workspaceIds: [...run.workspaceIds],
+            workspaceBindings: structuredClone(run.workspaceBindings ?? {}) };
+        } else if (s.branchedFrom && s.continuation?.shared) {
+          checkpoint.shared = structuredClone(s.continuation.shared);
+        }
+        const evidence = continuationEvidence(checkpoint, s);
+        const modes = config.agents[s.agent]?.approvalModes;
         const next = await api.create({
-          kind: 'chat', agent: s.agent, cwd: s.cwd, workspaceId: s.workspaceId, includeDirs: s.includeDirs,
-          branch: tree.branch, autoIncludeDirs: true, model: s.model, approvalMode: s.approvalMode, title: `Ответвление · ${s.title}`,
+          kind: 'chat', agent: s.agent, cwd: s.cwd, workspaceId: s.workspaceId, branch: tree.branch, model: s.model,
+          approvalMode: modes?.includes('default') ? 'default' : null, title: continuationTitle(s.title), deferSetup: true,
         });
         next.continuation = checkpoint;
         next.branchedFrom = { sessionId: s.id, turn: checkpoint.sourceTurn };
-        addMessage(next, { kind: 'system', text: evidence });
+        addMessage(next, { kind: 'system', text: evidence, branchSource: {
+          ...next.branchedFrom, queued: s.queue.filter(item => item.from === 'user' && !item.agentMessage).length,
+        } });
         store.flush();
         return emit(next);
       } finally {
@@ -9108,6 +9134,7 @@ ${note.trim()}` : text });
 
     async restart(sid, { keepContext = false } = {}) {
       const s = get(sid);
+      if (s.virtual) fail(409, 'Встроенный субагент перезапускается вместе с родительским чатом');
       if (externalCli(s)) fail(409, 'Владение CLI не подтверждено. Можно создать независимое ответвление');
       checkWorktreeReservation(s);
       const r = runtime(sid);
@@ -9116,7 +9143,6 @@ ${note.trim()}` : text });
       if (keepContext && s.kind === 'chat') {
         // «Переподключить MCP»: a new agent process (its MCP servers start again) on the SAME CLI session — ACP loads it
         // with session/load, headless resumes it with --resume. A running turn is cut and continued in the new process.
-        if (s.virtual) fail(409, 'внутренний субагент перезапускается вместе с родительским чатом');
         // a turn still waiting for its start slot has no process yet: it starts a fresh one anyway
         if (r.running && r.handle) {
           revokeMcpAttempt(s, r);

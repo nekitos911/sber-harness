@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { resolveExternalSdd } from '../server/external-sdd.js';
+import { installOpenSpecFixture } from './fixtures/synthetic-openspec.js';
 import { createNativeWorkflow } from '../server/native-workflow.js';
 import { createOrchestration } from '../server/orchestration.js';
 import { canCallTool } from '../server/orchestration-policy.js';
@@ -112,6 +113,41 @@ test('external SDD reading ignores project schema and custom settings without lo
   const custom = await readWith('unrelated: true\n');
   assert.deepEqual(custom.artifacts, result.artifacts);
   assert.doesNotMatch(JSON.stringify(custom), /local metadata/);
+});
+
+test('a pinned external fork uses the CLI inventory, rejects incomplete and extra files and ignores working-copy changes', async t => {
+  const f = await fixture(t);
+  const schema = 'team-work';
+  const outputsById = { proposal: 'brief/overview.md', specs: 'contracts/**/*.md', design: 'choices.md', tasks: 'steps.md' };
+  const cli = installOpenSpecFixture(path.join(f.tmp, 'trusted'), { schema, outputsById });
+  const old = process.env.PATH;
+  t.after(() => { process.env.PATH = old; });
+  process.env.PATH = cli.bin + path.delimiter + old;
+  await f.writeChange('.openspec.yaml', 'schema: ' + schema + '\n');
+  await f.write(f.root, 'openspec/schemas/' + schema + '/schema.yaml', 'name: team-work\n# private schema note\n');
+  f.git('rm', '-qr', base + '/specs');
+  f.git('rm', '-q', ...['design', 'tasks', 'proposal'].map(name => base + '/' + name + '.md'));
+  await f.writeChange('brief/overview.md', 'Goal');
+  await f.writeChange('contracts/v1/flow.md', '## Specification');
+  await f.writeChange('choices.md', 'Decision');
+  const commit = () => { f.git('add', '.'); f.git('commit', '-qm', 'fork'); return f.git('rev-parse', 'HEAD'); };
+  await assert.rejects(f.read(commit()), { status: 409 });
+  await f.writeChange('steps.md', '- [ ] Check scope');
+  const pinned = commit();
+  const result = await f.read(pinned);
+  assert.equal(result.externalSdd.schemaName, schema);
+  assert.equal(result.externalSdd.source, 'worktree');
+  assert.deepEqual(result.artifacts.map(a => a.path).sort(),
+    ['brief/overview.md', 'choices.md', 'contracts/v1/flow.md', 'steps.md'].map(n => base + '/' + n));
+  assert.doesNotMatch(JSON.stringify(result), /private schema note/);
+  await f.writeChange('outside.md', 'unrelated');
+  await assert.rejects(f.read(commit()), { status: 409 });
+  const past = await f.read(pinned);
+  assert.equal(past.externalSdd.source, 'git-object');
+  assert.equal(past.externalSdd.digest, result.externalSdd.digest);
+  assert.deepEqual(past.artifacts, result.artifacts);
+  const calls = (await fs.readFile(cli.calls, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.ok(calls.length >= 4 && calls.every(a => a[0] === 'status'), 'historical input must never run a workflow');
 });
 
 test('source rejects aliases, replacement objects, non-commits and out-of-scope artifact types', async t => {

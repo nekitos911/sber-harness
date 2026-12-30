@@ -10,6 +10,7 @@ import { basename } from '../lib/format'
 import { useActionJob } from '../lib/jobs'
 import { catalogModel, modelChoices, pickerModels } from '../lib/models'
 import { listedChat } from '../lib/pending'
+import { duplicateChatLabels } from '../lib/workContext'
 import type { AgentInfo, ModelEntry } from '../types'
 import { REQUEST_PLACEHOLDER, useComposerSuggest } from './chat/Suggest'
 import { Button, Popover } from './ui'
@@ -84,17 +85,19 @@ function QuickTabContent({ cwd, tabs, describe, close, markdown, drafts }: Props
   const termJob = useActionJob(sessionActionKey('terminal', where))
   const enabled = agents.filter(a => a.enabled).sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred))
   const recent = useMemo(() => {
+    const labels = duplicateChatLabels(sessions)
     const opened = new Set(tabs.flatMap(t => t.kind === 'session' ? [t.id] : []))
     return sessions.filter(s => listedChat(s) && !s.continuedTo && !opened.has(s.id) && wtKey(s.worktreePath || s.cwd) === wtKey(cwd))
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+      .map(({ id, title, agent }) => ({ id, title: labels.get(id) || title || id, agent }))
   }, [sessions, tabs, cwd])
   const matches = (text: string) => text.toLowerCase().includes(query)
   const rows = !query ? [] : [
     ...tabs.map(tab => ({
       ...describe(tab), group: 'Открытые вкладки', run: () => activateTab(cwd, tabKey(tab)),
     })).filter(r => matches(r.title + ' ' + r.hint)),
-    ...recent.filter(s => matches(s.title + ' ' + s.agent)).slice(0, query ? 20 : 5).map(s => ({
-      title: s.title || s.id, hint: s.agent, icon: <MessageSquare />, group: 'Недавние чаты', run: () => openSession(s.id),
+    ...recent.filter(s => matches(s.title + ' ' + s.agent)).slice(0, 20).map(s => ({
+      title: s.title, hint: s.agent, icon: <MessageSquare />, group: 'Недавние чаты', run: () => openSession(s.id),
     })),
     ...(result?.paths ?? []).filter(path => !tabs.some(t => t.kind === 'file' && t.path === path)).map(path => ({
       title: basename(path), hint: path, icon: <FileText />, group: 'Файлы', run: () => openTab({ kind: 'file', cwd, path }),

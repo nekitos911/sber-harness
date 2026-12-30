@@ -4,12 +4,16 @@ import { useStore } from '../../store'
 import { Button, Select } from '../ui'
 import { Row } from './Row'
 import { WorkAreaEditor, workAreaHelp } from './WorkAreaEditor'
+import { useSbPrefs } from '../WorkspaceParams'
+import { ScopePicker } from './ScopePicker'
+import { settingsProjects } from './projectSettings'
 
 type Preferences = NonNullable<Settings['orchestration']>
 type Props = { form: Settings; update: (next: Settings) => void }
 
 export function WorkArea({ form, update, workspaceId }: Props & { workspaceId?: string }) {
-  const projects = useStore(s => s.workspaces).filter(w => !w.kind)
+  const projects = settingsProjects(useStore(s => s.workspaces))
+  const { projectNames } = useSbPrefs()
   const [selected, select] = useState('')
   const project = projects.find(w => w.id === (workspaceId ?? selected))
   const areas = form.orchestration?.workAreaByWorkspace
@@ -21,11 +25,12 @@ export function WorkArea({ form, update, workspaceId }: Props & { workspaceId?: 
       : { workAreaDefault: text ?? '' }
     update({ ...form, orchestration: { ...form.orchestration, ...patch } })
   }
-  return <Row label="Моя зона работы" hint={workAreaHelp} wide>
-    {!workspaceId && <Select label="Проект для зоны работы" value={project?.id ?? ''} disabled={!projects.length}
-      placeholder={projects.length ? 'Выберите проект' : 'Нет открытых проектов'} onChange={select}
-      options={[...(common !== undefined ? [{ value: '', label: 'По умолчанию для всех проектов' }] : []),
-        ...projects.map(w => ({ value: w.id, label: w.name, hint: w.path }))]} />}
+  return <Row label="Моя зона работы" hint={workAreaHelp} wide
+    field={project ? ['orchestration', 'workAreaByWorkspace', project.id] : ['orchestration', 'workAreaDefault']}>
+    {!workspaceId && projects.length > 0 && <ScopePicker label="Проект для зоны работы" value={project?.id ?? ''} onChange={select}
+      options={[{ value: '', label: common !== undefined ? 'По умолчанию для всех проектов' : 'Выберите проект' },
+        ...projects.map(w => ({ value: w.id, label: projectNames[w.id] || w.name, detail: w.path }))]} />}
+    {!workspaceId && !projects.length && common === undefined && <span className="set-hint">Нет открытых проектов</span>}
     {project && common !== undefined && <div className="work-area-source">
       <span>{local === null ? 'Зона работы отключена для этого проекта' : local ? 'Своя зона работы для этого проекта'
         : 'Общая настройка. Правки сохранятся только в этом проекте.'}</span>

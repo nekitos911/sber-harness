@@ -31,6 +31,41 @@ async function setup(t) {
   return { h, state, root, alpha, beta, tool, submit, node };
 }
 
+test('a shared-folder coordinator can continue in a fresh chat without resuming the old route or broadening its projects', async t => {
+  const { h, state, root, alpha, beta } = await setup(t);
+  const read = async id => (await state()).sessions.find(s => s.id === id);
+  const history = async id => (await h.api('GET', '/api/sessions/' + id + '/messages')).body;
+  for (const workspaceIds of [[], [alpha.id]]) {
+    const text = 'Сверь контракт возврата ' + (workspaceIds.length ? 'альфа' : 'в службах') + ' без изменений.';
+    const { body: source } = await h.api('POST', '/api/sessions', {
+      cwd: root.path, kind: 'chat', prompt: text, ...(workspaceIds.length && { workspaceIds }),
+    });
+    const from = await waitFor(async () => {
+      const s = await read(source.id);
+      return s?.turnCount && !s.turnClosing && s.status === 'idle' && s;
+    }, { what: 'shared folder source' });
+    assert.ok(from.readOnly && from.routingId && from.atRoot);
+    const old = await history(source.id);
+    const { body: branch, status } = await h.api('POST', '/api/sessions/' + from.id + '/continue-in-new-chat', { branch: true });
+    assert.equal(status, 200, JSON.stringify(branch));
+    assert.ok(!branch.turnCount && !branch.externalSessionId && !branch.routingId && !branch.taskId);
+    assert.equal(branch.cwd, root.path);
+    assert.equal(branch.branchedFrom.sessionId, from.id);
+    assert.ok((await history(branch.id)).some(m => m.branchSource?.sessionId === from.id && m.text.includes(text)));
+    const send = extra => h.api('POST', '/api/sessions/' + branch.id + '/messages', {
+      text: 'Продолжи в этом чате', clientMessageId: 'branch-' + branch.id, ...extra,
+    });
+    if (workspaceIds.length) assert.equal((await send({ workspaceIds: [beta.id] })).status, 409);
+    assert.equal((await send({ manualSend: !workspaceIds.length })).status, 200);
+    await waitFor(async () => (await read(branch.id)).turnCount === 1);
+    const next = await read(branch.id);
+    assert.notEqual(next.routingId, from.routingId);
+    assert.equal(next.role, 'coordinator');
+    assert.deepEqual(next.workRoute.workspaceIds, workspaceIds);
+    assert.deepEqual(await history(from.id), old);
+  }
+});
+
 test('обычный вход допускает один план с двумя repo, дубль не открывает новые чаты, продолжение сохраняет результаты', async (t) => {
   const { h, state, root, alpha, beta, tool, submit, node } = await setup(t);
   const request = { cwd: root.path, kind: 'chat', prompt: 'Обнови общий контракт и проверь оба сервиса', workspaceIds: [alpha.id, beta.id] };

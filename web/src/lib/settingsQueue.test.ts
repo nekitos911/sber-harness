@@ -53,3 +53,25 @@ test('a failed field can retry while other settings keep saving', async () => {
   assert.deepEqual(sent, ['one', 'two', 'one'])
   assert.deepEqual(queue.entries(), [])
 })
+
+test('пустая инструкция остаётся в черновике, её можно сбросить без записи и без потери новой правки', async () => {
+  const sent: unknown[] = []
+  const queue = createSettingsQueue(async edit => { sent.push(edit.value) }, () => {})
+  const path = ['recovery', 'message']
+  const change = (value: string) => queue.edit([{ path, value }], 'Сообщение для продолжения', true)
+  queue.start()
+  change('   ')
+  queue.flush()
+  const [failed] = queue.entries()
+  assert.match(failed.error ?? '', /Введите сообщение/)
+  queue.discardInvalid(failed)
+  assert.deepEqual(queue.entries(), [])
+  change('')
+  queue.flush()
+  const [stale] = queue.entries()
+  change('Проверь последние изменения.')
+  queue.discardInvalid(stale)
+  queue.flush()
+  await committed()
+  assert.deepEqual(sent, ['Проверь последние изменения.'])
+})

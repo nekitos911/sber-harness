@@ -99,6 +99,9 @@ test('project order: manual keeps the dragged order, new ones after; drag moves 
   assert.equal(ids({}), 'abc')
   assert.equal(ids({ projectOrder: ['c', 'a'] }), 'cab')
   assert.equal(ids({ order: 'alpha' }), 'bca')
+  assert.equal(ids({ order: 'alpha', projectNames: { a: 'Ананас' } }), 'abc')
+  assert.equal(orderProjects(list, { ...DEFAULT_PREFS, order: 'alpha' }, () => 0,
+    new Map([['a', 'Сервис · Север'], ['b', 'Сервис · Юг']])).map(x => x.id).join(''), 'cab')
   assert.equal(ids({ order: 'activity' }), 'bca')
   assert.deepEqual(moveTo(['a', 'b', 'c', 'd'], 'a', 'c'), ['b', 'c', 'a', 'd'])
   assert.deepEqual(moveTo(['a', 'b', 'c', 'd'], 'd', 'b'), ['a', 'd', 'b', 'c'])

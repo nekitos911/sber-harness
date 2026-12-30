@@ -185,9 +185,14 @@ export function compareRows(sort: SortBy): (a: RowFacts, b: RowFacts) => number 
   }
 }
 
+const projectCollator = new Intl.Collator('ru', { numeric: true })
+
 /** Projects in the chosen order; manual = the dragged order, projects it does not know yet after, as the server lists them. */
-export function orderProjects<T extends { id: string; name: string }>(list: T[], p: SbPrefs, lastOf: (x: T) => number): T[] {
-  if (p.order === 'alpha') return [...list].sort((a, b) => a.name.localeCompare(b.name, 'ru', { numeric: true }))
+export function orderProjects<T extends { id: string; name: string }>(list: T[], p: SbPrefs, lastOf: (x: T) => number, labels?: ReadonlyMap<string, string>): T[] {
+  if (p.order === 'alpha') {
+    const name = (w: T) => labels?.get(w.id) || p.projectNames[w.id] || w.name
+    return [...list].sort((a, b) => projectCollator.compare(name(a), name(b)))
+  }
   if (p.order === 'activity') {
     const last = new Map(list.map(w => [w.id, lastOf(w)]))
     return [...list].sort((a, b) => last.get(b.id)! - last.get(a.id)!)

@@ -15,14 +15,21 @@
 .chat-mail[data-kind="error"] { --mail-ink: var(--lamp-fail); }
 .chat-mail-head {
   position: relative; display: grid;
-  grid-template-columns: var(--event-icon) fit-content(45%) minmax(0, 1fr) auto var(--event-arrow);
+  grid-template-columns: var(--event-icon) fit-content(54%) minmax(0, 1fr) auto var(--event-arrow);
   align-items: center; column-gap: var(--event-gap); min-height: 29px;
   padding: 3px var(--event-inset); border-radius: var(--r-2);
   font-size: var(--fs-md); line-height: 20px; color: var(--ink-3);
 }
 .chat-mail-head:hover, .chat-mail-head:focus-within, .chat-mail-head:has([aria-expanded="true"]) { background: var(--deck-2); }
 .chat-mail-icon { width: var(--event-icon); height: var(--event-icon); color: var(--mail-ink); }
-.chat-mail-name { display: flex; gap: 4px; min-width: 0; font-weight: 500; color: var(--ink); }
+.chat-mail-name { display: flex; align-items: center; gap: 5px; min-width: 0; font-weight: 500; color: var(--ink); }
+.chat-mail-name > svg { width: 13px; height: 13px; flex: none; color: var(--ink-3); }
+.chat-mail-self { color: var(--ink-2); }
+.chat-mail-name > .ellipsis { min-width: 0; }
+.participant-label { display: flex; align-items: baseline; min-width: 0; max-width: 100%; }
+.participant-label > .num { flex: none; white-space: pre; }
+.chat-mail-peer .participant-label { pointer-events: none; }
+.chat-mail-name .chat-mail-peer:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
 .chat-mail-head:has([aria-expanded="true"]) .chat-mail-name { grid-column: 2 / 5; }
 .chat-mail-name .chat-mail-peer { position: relative; z-index: 1; text-align: left; color: inherit; }
 .chat-mail-status { grid-column: 4; color: var(--mail-ink); font-size: var(--fs-sm); }
@@ -60,7 +67,10 @@
 .chat-mail summary { cursor: pointer; }
 .chat-mail pre { white-space: pre-wrap; max-height: 180px; overflow: auto; }
 @container mail (max-width: 500px) {
-  .chat-mail-head { grid-template-columns: var(--event-icon) fit-content(41%) minmax(0, 1fr) var(--event-arrow); }
+  .chat-mail-head { grid-template-columns: var(--event-icon) fit-content(58%) minmax(0, 1fr) var(--event-arrow); }
+  .chat-mail-head:has(.chat-mail-self) .chat-mail-name { grid-column: 2 / 4; }
+  .chat-mail-head:has(.chat-mail-self) .chat-mail-preview { grid-row: 2; grid-column: 2 / 4; }
+  .chat-mail-head:has(.chat-mail-self) .chat-mail-status { grid-row: 3; }
   .chat-mail-status { grid-area: 2 / 2 / auto / -1; }
   .chat-mail-toggle { grid-column: 4; }
   .chat-mail-head:has([aria-expanded="true"]) .chat-mail-name { grid-column: 2 / 4; }

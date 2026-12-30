@@ -79,7 +79,18 @@ export function reconnectMcp(s: Pick<Session, 'id'>) {
   }, { confirmOutcome: true })
 }
 
-/** «Новая сессия CLI» (was «Сбросить статус»): a fresh CLI session; the transcript stays, the agent's memory of it does not. */
+export const BRANCH_CHAT_LABEL = 'Продолжить в новом чате'
+export const BRANCH_CHAT_TIP = 'Открыть новый чат в этой папке со сводкой цели, прогресса и оставшихся шагов. Очередь и черновик останутся здесь. Агент запустится после вашего сообщения.'
+
+export function canBranchChat(s: Session) {
+  const shared = s.atRoot && s.role === 'coordinator' && !!s.routingId
+  return s.kind === 'chat' && !s.parentId && !s.virtual && (!s.readOnly || shared) && s.role !== 'reviewer' &&
+    !isLive(s) && !s.stopping && !s.executionQueued && !s.bgShells?.length &&
+    (!s.orchestrationPlan || !!s.orchestrationPlan.settledAt) &&
+    (!!s.turnCount || !!s.queue?.length || !!s.preview || !!s.interrupted || !!s.acpRecovery || !!s.branchedFrom)
+}
+
+/** Explicit branching opens a draft. An ordinary recovery keeps the existing chat. */
 export function continueInNewChat(s: Session, branch = false) {
   return runAction(`continue:${s.id}:${branch}`, branch ? 'Создаём ответвление чата' : 'Создаём продолжение чата', async () => {
     const next = await api<Session>('POST', `/sessions/${encodeURIComponent(s.id)}/continue-in-new-chat`, branch ? { branch: true } : undefined)
@@ -345,9 +356,10 @@ export function WorkerCloseNotice({ session: s, hasDraft }: { session: Session; 
 
 /** The one menu of a session (sidebar row, agents card): rename, stop, archive, delete. */
 export function sessionMenu(s: Session, rename?: () => void): MenuItem[] {
+  if (s.virtual) return s.parentId ? [{ label: 'К родительскому чату', onSelect: () => openSession(s.parentId!) }] : []
   const lock = cliLive(s) ? { disabled: true, tip: CLI_LIVE_TIP } : {}
   return [
-    ...(s.kind === 'chat' && !s.virtual && !isLive(s) ? [{ label: 'Создать отдельное ответвление', onSelect: () => void continueInNewChat(s, true), ...lock }] : []),
+    ...(canBranchChat(s) ? [{ label: BRANCH_CHAT_LABEL, tip: BRANCH_CHAT_TIP, actionKey: `continue:${s.id}:true`, onSelect: () => void continueInNewChat(s, true) }] : []),
     ...(rename ? [{ label: 'Переименовать', icon: <Pencil />, onSelect: rename }] : []),
     ...(s.status === 'running' ? [{ label: 'Остановить', icon: <Square />, actionKey: `stop:${s.id}`, onSelect: () => stopSession(s) }] : []),
     ...(canKeepWorker(s) ? [{ label: workerLabel(s), actionKey: workerAction(s), onSelect: () => void toggleWorkerKeep(s) }] : []),

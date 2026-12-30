@@ -28,6 +28,7 @@ test('each feature flag has a working route with the expected response or explic
       'handoff-task-ids': ['POST', '/api/handoff', b => typeof b.error === 'string', { input: 'batch', taskIds: [] }],
       'routed-delivery': ['DELETE', `/api/sessions/${chat.id}/delivery/feature-cancel-probe`, (b) => b.receipt?.state === 'cancelled'],
       'workspace-create': ['POST', '/api/workspaces/create', 400, { name: '' }],
+      'workspace-first-chat': ['POST', '/api/workspaces/start', 400, { name: 'Без ключа' }],
       branches: ['GET', `/api/git/branches?cwd=${q}`, b => Array.isArray(b.branches)],
       'fs-search': ['GET', `/api/fs/search?cwd=${q}&q=read`, Array.isArray],
       'pr-status': ['GET', `/api/git/pr-status?cwd=${q}`, 501],

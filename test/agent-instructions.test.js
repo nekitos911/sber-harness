@@ -109,6 +109,16 @@ test('a native team must prepare the coverage before dispatch, including a singl
   assert.doesNotMatch(prompt, /scopeFromNodes:true|Если плана нет, сверь workspace_list и поручи/);
 });
 
+test('shared-folder leads resolve exact service names from an SDD or the user before choosing a project', () => {
+  for (const strategy of ['direct', 'inspect', 'delegate']) {
+    const ctx = { route: { id: 'r', strategy } };
+    const lead = { role: 'coordinator', atRoot: true };
+    const prompt = buildAgentInstructions(lead, ctx);
+    assert.match(prompt, /SDD.*workspace_list\(names:.*точн/);
+    assert.doesNotMatch(buildAgentInstructions({ ...lead, atRoot: false }, ctx), /workspace_list\(names:/);
+  }
+});
+
 test('native execution includes the built-in method with custom skills absent', () => {
   const instructions = buildAgentInstructions({ parentId: 'owner' }, { native: true, managed: false });
   assert.match(instructions, /минимальное достаточное изменение/);

@@ -255,6 +255,28 @@ export function takeSearchHit(sessionId: string) {
   return hit?.sessionId === sessionId ? hit.messageId : undefined
 }
 
+let mailNavigation = 0
+export async function openPeerMessage(from: string, to: string, receipt?: string) {
+  const sequence = ++mailNavigation
+  const origin = getState()
+  if (visibleSession() !== from) return
+  const linked = receipt && /^agent-[a-f0-9]{40}$/.test(receipt)
+  let messageId: string | undefined
+  if (linked) {
+    try {
+      const path = '/sessions/' + encodeURIComponent(to) + '/peer-message' + qs({ peer: from, receipt })
+      messageId = (await api<{ messageId?: string }>('GET', path, undefined, { timeoutMs: 3500 })).messageId
+    } catch { /* Queued mail and older runtimes may only have one side. */ }
+    if (sequence !== mailNavigation || getState().back !== origin.back || visibleSession() !== from) return
+  }
+  if (!getState().sessions.some(s => s.id === to)) return
+  if (messageId) openSearchHit(to, messageId)
+  else openSession(to)
+  if (visibleSession() !== to) return
+  setState({ mailLink: { from, to, receipt: messageId ? receipt : undefined } })
+  if (linked && !messageId) toast('Чат открыт. Связанное сообщение пока недоступно.')
+}
+
 export async function searchTranscript(id: string, q: string, offset = 0, signal?: AbortSignal): Promise<TranscriptSearchPage> {
   const snapshot = await api<TranscriptSearchPage | LegacyTranscript>('GET', endpoint(id) + qs({ view: 'search', q, offset }),
     undefined, { signal, timeoutMs: PAGE_TIMEOUT_MS })

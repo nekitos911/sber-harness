@@ -17,7 +17,7 @@ if (typeof document !== 'undefined') {
   })
 }
 
-type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'report' | 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'waitingForCoordinator' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending'>>
+type StatusLike = Pick<Session, 'status' | 'kind'> & Partial<Pick<Session, 'report' | 'deferredQuestionCount' | 'phase' | 'waitingFor' | 'waitingForCoordinator' | 'stalled' | 'interrupted' | 'finishedAt' | 'preview' | 'externalSessionId' | 'bgShells' | 'workerLiveness' | 'executionQueued' | 'startWait' | 'openQuestionCount' | 'turnCount' | 'queued' | 'origin' | 'cliPending' | 'branchedFrom'>>
 
 function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   if (s.cliPending) return { state: 'unknown' as const, label: 'В журнале CLI ещё нет результата' }
@@ -36,6 +36,9 @@ function indicator(s: StatusLike, kidsWorking: number, hasMessages = false) {
   if (state === 'interrupted' && s.workerLiveness?.state === 'lost') return { state, label: 'Попытка прервана' }
   if (state === 'interrupted' && needsPullReview(s)) return { state, label: 'Нужно сверить PR', icon: GitPullRequest }
   if (state === 'interrupted' && s.interrupted?.noticeOnly) return { state, label: 'Есть предупреждение', icon: TriangleAlert }
+  if (state === 'idle' && !s.turnCount && !s.queued && s.branchedFrom && !s.externalSessionId) {
+    return { state, label: 'Контекст готов' }
+  }
   if (state === 'idle' && !s.turnCount && !hasMessages && !s.queued && s.origin !== 'cli' && !s.preview && !s.finishedAt && !s.externalSessionId) {
     return { state, label: 'Ждёт первого сообщения' }
   }

@@ -47,6 +47,7 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
           <div className="notice-heading" role="note"><TriangleAlert aria-hidden /><div>{m.text}</div></div>
           <ErrorDetails label="Подробнее" text={stopDetails} warning />
         </div>
+      : m.kind === 'system' && m.branchSource ? <BranchNote sessionId={m.sessionId} source={m.branchSource} text={m.text} />
       : m.kind === 'system' ? <><SystemNote text={m.systemInfo === 'operation-review' && !m.text.startsWith('⚠') ? '⚠ ' + m.text : m.text}
           count={count} launcher={launcher} at={m.at} contextCompactions />{m.link && <LinkButton href={m.link} />}<ReconnectButton m={m} /></>
         : <MessageBody m={m} launcher={launcher} reply={reply} />
@@ -60,6 +61,33 @@ export const MessageItem = memo(function MessageItem({ m, fresh = false, until, 
     </div>
   )
 })
+
+function BranchNote({ sessionId, source, text }: { sessionId: string; source: NonNullable<Message['branchSource']>; text: string }) {
+  const original = useStore(st => st.sessions.find(s => s.id === source.sessionId))
+  const context = useStore(st => st.sessions.find(s => s.id === sessionId)?.continuation)
+  const notes = context?.sourceSessionId === source.sessionId && context.sourceTurn === source.turn && context.notes
+  const group = (title: string, lines: string[]) => lines?.length ? <div>
+    <dt>{title}</dt><dd>{lines.map((line, i) => <p key={i}>{line}</p>)}</dd>
+  </div> : null
+  return <Disclosure className="branch-summary" chevron="end" label="Контекст из предыдущего чата"
+    summary={<><CornerUpLeft aria-hidden /><span className="ellipsis">Контекст из предыдущего чата</span></>}
+    actions={original && <Button variant="ghost" size="sm" tip={original.title} onClick={() => openSession(original.id)}>
+      Исходный чат
+    </Button>}>
+    {context && notes ? <dl className="branch-details" tabIndex={0}>
+      {context.goalExcerpt && group('Цель', [context.goalExcerpt])}
+      {group('Уточнения', notes.revisions)}
+      {group('Последние ответы', notes.progress)}
+      {group('Выполнено по плану', notes.done)}
+      {group('Осталось проверить', notes.open)}
+      {group('Файлы с правками', notes.edited)}
+      {group('Действия без подтверждённого результата', notes.uncertain)}
+      {notes.interrupted && <div><dt>Предыдущий ход прервался</dt><dd>Перед повтором стоит сверить результат.</dd></div>}
+      {group('Рабочая папка', [[context.tree.cwd, context.tree.branch, context.tree.head?.slice(0, 8)].filter(Boolean).join(' · ')])}
+      {source.queued > 0 && <div><dt>В очереди исходного чата · {source.queued}</dt><dd>Эти сообщения остались там.</dd></div>}
+    </dl> : <pre tabIndex={0}>{text}</pre>}
+  </Disclosure>
+}
 
 function ReplyButton({ m, reply }: { m: Message; reply?: (value: MessageReply) => void }) {
   if (!reply || (m.kind !== 'assistant' && m.kind !== 'user') || (m.from && m.from !== 'user' && m.kind === 'user')) return null
@@ -267,7 +295,7 @@ function UserMessage({ m, reply }: { m: Message; reply?: (value: MessageReply) =
     </>
     const delivery = <MessageDelivery message={m} text={text} paths={paths} attachments={!!(paths.length || pasted.refs.length)} />
     if (!notice) return <>
-      <ChatMail incoming source={m.sessionId} at={m.at} text={text} targets={[m.from!]} senderRole={m.agentMessage?.senderRole}
+      <ChatMail incoming source={m.sessionId} at={m.at} text={text} targets={[m.from!]} senderRole={m.agentMessage?.senderRole} receiptId={m.clientMessageId}
         subtype={m.agentMessage?.subtype} label={m.agentMessage?.priority === 'important' ? 'Важно · ' + label : label}>
         {attachments}
       </ChatMail>

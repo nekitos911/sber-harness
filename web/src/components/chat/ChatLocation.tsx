@@ -7,7 +7,8 @@ import { useGitPushes } from '../../lib/git'
 import { getState, openSession, openTask, openWorktreeOverview, showPanel, useFeature, useStore, wtKey } from '../../store'
 import { basename, ROLE } from '../../lib/format'
 import { newTerminal } from '../../lib/actions'
-import { chatLocation, worktreeCaption } from '../../lib/workContext'
+import { chatLocation, projectLabels, worktreeCaption } from '../../lib/workContext'
+import { builtInLabel } from '../../lib/workerName'
 import { Menu } from '../ui/Menu'
 import { BranchPicker } from '../pickers/BranchPicker'
 import { BranchStatus } from './BranchStatus'
@@ -75,10 +76,10 @@ export function ChatLocation({ session }: { session: Session }) {
   const branch = observed !== undefined ? observed : tree ? tree.branch : git ? session.branch : null
   const detached = git && !branch && (tree?.detached || observed === null && !!tree?.head)
   const projectNames = useSbPrefs().projectNames
-  const repo = workspace ? projectNames[workspace.id] || workspace.name : undefined
+  const repo = useMemo(() => workspace && projectLabels(spaces, projectNames).get(workspace.id), [workspace, spaces, projectNames])
   const location = workspace?.kind === 'root' && wtKey(workspace.path) === wtKey(root) ? 'Общая папка' : kind === 'linked' && repo ? repo + (tree && worktreeCaption(tree) !== branch ? ' / ' + worktreeCaption(tree) : '')
     : workspace && wtKey(workspace.path) === wtKey(root) ? repo : basename(root)
-  const role = session.virtual ? 'Внутренний субагент CLI' : session.system ? 'Служебный агент'
+  const role = session.virtual ? builtInLabel(session) : session.system ? 'Служебный агент'
     : session.role !== 'solo' ? ROLE[session.role] : null
   const taskId = session.taskId
   const LocationIcon = kind === 'main' ? House : kind === 'linked' ? GitBranch : Folder

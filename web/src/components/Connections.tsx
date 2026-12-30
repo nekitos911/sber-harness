@@ -3,8 +3,9 @@ import { createPortal } from 'react-dom'
 import { Plus, GitPullRequest, ListChecks, RefreshCw } from 'lucide-react'
 import { SettingHelp } from './settings/Row'
 import { McpAccessTable, type McpEntry } from './settings/McpAccessTable'
-import { api, errorText } from '../api'
+import { api, ApiError, errorText } from '../api'
 import { loadSettings } from '../lib/agents'
+import { settingsTimeoutMs } from '../lib/settingsAutosave'
 import { mcpAccessDisplay } from '../lib/mcpPresentation'
 import { toast, useFeature } from '../store'
 import { Modal } from './ui/Dialog'
@@ -67,28 +68,38 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
   const [pending, setPending] = useState<Set<string>>(new Set())
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [open, setOpen] = useState<Record<string, boolean>>({})
-  const request = useRef(0)
+  const request = useRef<AbortController | null>(null)
   const actions = useRef(new Set<string>())
   const reload = async () => {
-    const id = ++request.current
-    const cfg = await api<{ servers: Connection[]; serversFrom?: ServersFrom; secrets?: { writable: boolean } }>('GET', '/mcp/config')
-    if (id !== request.current) return
-    setServers(cfg.servers)
-    setFrom(cfg.serversFrom ?? null)
-    setCredentialsWritable(cfg.secrets?.writable !== false)
-    setErrors((previous) => ({ ...previous, list: '' }))
+    request.current?.abort()
+    request.current = new AbortController()
+    const { signal } = request.current
+    try {
+      const cfg = await api<{ servers: Connection[]; serversFrom?: ServersFrom; secrets?: { writable: boolean } }>(
+        'GET', '/mcp/config', undefined, { signal, timeoutMs: settingsTimeoutMs })
+      if (signal.aborted) return
+      setServers(cfg.servers)
+      setFrom(cfg.serversFrom ?? null)
+      setCredentialsWritable(cfg.secrets?.writable !== false)
+      setErrors(previous => ({ ...previous, list: '' }))
+    } catch (e) {
+      if (signal.aborted) return
+      setServers(null)
+      setErrors(previous => ({ ...previous, list: 'Не удалось обновить подключения. ' + errorText(e) }))
+    }
   }
   useEffect(() => {
     if (!supported) return
-    const refreshConnections = () => { void reload().catch((e) => setErrors((previous) => ({ ...previous, list: errorText(e) }))) }
+    const refreshConnections = () => { void reload() }
     refreshConnections()
     window.addEventListener('mcp-status-changed', refreshConnections)
-    return () => { request.current++; window.removeEventListener('mcp-status-changed', refreshConnections) }
+    return () => { request.current?.abort(); window.removeEventListener('mcp-status-changed', refreshConnections) }
   }, [supported])
 
   const refresh = async () => {
     window.dispatchEvent(new Event('mcp-changed'))
-    await Promise.all([reload(), loadSettings(true), refreshIntegration()])
+    void refreshIntegration()
+    await Promise.all([reload(), loadSettings(true)])
   }
   const run = async (key: string, fn: () => Promise<unknown>) => {
     if (actions.current.has(key)) return
@@ -99,17 +110,23 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     catch (e) { setErrors((previous) => ({ ...previous, [key]: errorText(e) })) }
     finally { actions.current.delete(key); setPending(new Set(actions.current)) }
   }
-  const write = (key: string, server: Connection, patch: object) => void run(key, async () => {
-    await api('PUT', '/mcp/servers/' + encodeURIComponent(server.name), patch)
+  const save = (key: string, path: string, patch: object) => void run(key, async () => {
+    try {
+      await api('PUT', path, patch, { timeoutMs: settingsTimeoutMs })
+    } catch (e) {
+      if (!(e instanceof ApiError && e.responseLost)) throw e
+      // Не даём повторно переключить сервер, пока не знаем фактическое состояние.
+      setServers(null)
+      toast('Ответ о сохранении не получен. Проверьте обновлённые настройки подключения.')
+    }
     await refresh()
   })
+  const write = (key: string, server: Connection, patch: object) =>
+    save(key, '/mcp/servers/' + encodeURIComponent(server.name), patch)
   const flip = (list: string[], name: string, on: boolean) => on ? list.filter((x) => x !== name) : [...new Set([...list, name])]
   const byName = new Map((servers ?? []).map((s) => [s.name, s]))
   const reveal = (id: string, value: boolean) => setOpen((old) => ({ ...old, [id]: value }))
-  const changeServer = (role: Role, name: string) => void run(role, async () => {
-    await api('PUT', '/settings', { integrations: { [role]: { server: name } } })
-    await refresh()
-  })
+  const changeServer = (role: Role, name: string) => save(role, '/settings', { integrations: { [role]: { server: name } } })
 
   const appAccess = (server: Connection, key: string) => <div className="connection-scope">
     <span>{pending.has(key) ? 'Сохраняется…' : 'Сервер'}</span>
@@ -135,8 +152,9 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
   </div>
 
   const service = (role: Role, desc: string, enabled: boolean, settings: ReactNode) => {
-    const result = integration?.[role]
-    const server = result?.server ? byName.get(result.server) : servers?.find((entry) => entry.roles?.includes(role))
+    const check = integration?.[role]
+    const server = servers?.find(entry => entry.roles?.includes(role)) ?? (check?.server ? byName.get(check.server) : undefined)
+    const result = server && server.name !== check?.server ? undefined : check
     const id = role === 'tasks' ? 'set-tracker' : 'set-pr'
     const source = result?.server || server?.name
     const absent = !!servers && !server && !!source
@@ -168,7 +186,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
         </div>}>
         <div className="connection-options">
           {server?.health?.checkedAt && !result?.checked && <p className="set-note">Последняя проверка транспорта: {new Date(server.health.checkedAt).toLocaleString()}.</p>}
-          {(result?.error || !!result?.missing.length) && <p className="field-error">{result.error || 'Сервер не предоставляет: ' + result.missing.join(', ')}</p>}
+          {verify && (result?.error || !!result?.missing.length) && <p className="field-error">{result.error || 'Сервер не предоставляет: ' + result.missing.join(', ')}</p>}
           {servers && <div className="connection-setting set-row">
             <span>
               <span>Источник для всех проектов <SettingHelp label={ROLE_LABEL[role]}>
@@ -189,7 +207,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
     </article>
   }
 
-  const listError = errors.list && <div className="connection-error"><p role="alert" className="field-error">{errors.list}</p>
+  const listError = errors.list && <div className="connection-error"><span role="alert">{errors.list}</span>
     <Button size="sm" onClick={() => void run('list', reload)}>Повторить</Button></div>
   return <>
     {scope !== 'agents' && <section className="settings-section connection-service" id="set-connections-services" data-search="OneWork SourceControl трекер задачи пулл-реквесты">
@@ -213,7 +231,7 @@ export function McpServers({ scope, agentLabel, agents, subagents, searching, ta
           : 'Список собран из настроек Harness и GigaCode.'}</p>
       </SettingHelp>} entries={entries ?? []} access={access} refreshing={!!refreshing || pending.has('list')}
         refresh={() => { refreshCatalog?.(); void run('list', reload) }}
-        add={supported && !onOpenGlobalMcp ? () => setEditor({ kind: 'add' }) : undefined}
+        add={supported && servers && !onOpenGlobalMcp ? () => setEditor({ kind: 'add' }) : undefined}
         details={entry => {
           const ref = entry.connectionRef
           const server = ref ? byName.get(ref) : undefined
@@ -246,6 +264,7 @@ function ConnectionEditor({ editor, credentialsWritable, onClose, onSaved }: { e
   const [address, setAddress] = useState('')
   const [args, setArgs] = useState<string | null>(null)
   const [created, setCreated] = useState(false)
+  const [unconfirmed, setUnconfirmed] = useState(false)
   const submitting = useRef(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -271,6 +290,10 @@ function ConnectionEditor({ editor, credentialsWritable, onClose, onSaved }: { e
   const invalid = (!authOnly && (!name.trim() || !address.trim())) ||
     (auth && source === 'value' && !credentialsWritable) ||
     (auth && source !== 'none' && (!key.trim() || (source === 'env' ? !variable.trim() : !entered)))
+  const lostResponse = () => {
+    resetPassword()
+    setUnconfirmed(true)
+  }
   const save = async () => {
     if (submitting.current) return
     submitting.current = true
@@ -279,19 +302,21 @@ function ConnectionEditor({ editor, credentialsWritable, onClose, onSaved }: { e
       if (!authOnly) {
         const def = transport === 'http' ? { url: address.trim() } : { command: address.trim(),
           ...(args !== null || !server ? { args: (args ?? '').split('\n').filter(Boolean) } : {}) }
-        await api(server ? 'PUT' : 'POST', '/mcp/servers' + (server ? '/' + encodeURIComponent(name) : ''), { name: name.trim(), transport, ...def })
+        await api(server ? 'PUT' : 'POST', '/mcp/servers' + (server ? '/' + encodeURIComponent(name) : ''),
+          { name: name.trim(), transport, ...def }, { timeoutMs: settingsTimeoutMs })
         if (!server) setCreated(true)
       }
       if (auth && (source !== 'none' || existing)) {
         const value = source === 'value' ? password.current?.value : undefined;
         resetPassword();
         await api('PUT', '/mcp/secrets/' + encodeURIComponent(name.trim()), { key: key.trim(), source,
-          ...(source === 'env' ? { variable: variable.trim(), bearer } : source === 'value' ? { value, bearer } : {}) })
+          ...(source === 'env' ? { variable: variable.trim(), bearer } : source === 'value' ? { value, bearer } : {}) }, { timeoutMs: settingsTimeoutMs })
       }
       await onSaved()
       onClose()
     } catch (e) {
-      setError(auth && source === 'value' ? 'Не удалось сохранить подключение или ключ доступа.' : errorText(e))
+      if (e instanceof ApiError && e.responseLost) lostResponse()
+      else setError(auth && source === 'value' ? 'Не удалось сохранить подключение или ключ доступа.' : errorText(e))
     } finally { submitting.current = false; setBusy(false) }
   }
   const remove = async () => {
@@ -299,11 +324,24 @@ function ConnectionEditor({ editor, credentialsWritable, onClose, onSaved }: { e
     submitting.current = true
     setBusy(true); setError('')
     try {
-      await api('DELETE', '/mcp/secrets/' + encodeURIComponent(name) + '?' + new URLSearchParams({ key }))
+      await api('DELETE', '/mcp/secrets/' + encodeURIComponent(name) + '?' + new URLSearchParams({ key }), undefined, { timeoutMs: settingsTimeoutMs })
       await onSaved()
       onClose()
-    } catch { setError('Не удалось удалить сохранённый ключ. Обновите список и проверьте состояние подключения.') }
+    } catch (e) {
+      if (e instanceof ApiError && e.responseLost) lostResponse()
+      else setError('Не удалось удалить сохранённый ключ. Обновите список и проверьте состояние подключения.')
+    }
     finally { submitting.current = false; setBusy(false) }
+  }
+  if (unconfirmed) {
+    const closeAndRefresh = () => { void onSaved(); onClose() }
+    return <Modal key="unconfirmed" title="Проверьте подключение" cancelLabel={null} submitLabel="Закрыть и обновить список"
+      focusSubmit onClose={closeAndRefresh} onSubmit={closeAndRefresh}>
+      <p role="alert" className="field-error">{created
+        ? <>Сервер «<bdi>{name}</bdi>» добавлен. Сохранение параметров доступа не подтверждено.</>
+        : <>Сервер не подтвердил изменение подключения «<bdi>{name}</bdi>».</>}</p>
+      <p className="muted">Проверьте параметры в списке перед повторной записью.</p>
+    </Modal>
   }
   return <Modal title={authOnly ? 'Ключи доступа' : server ? 'Изменить подключение' : 'Новый MCP-сервер'}
     cancelLabel={created ? 'Закрыть' : 'Отмена'}

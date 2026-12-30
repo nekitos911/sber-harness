@@ -1,11 +1,13 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Bot, ChevronRight, CircleHelp, ClipboardList, Clock3, MessageCircleQuestion, MessagesSquare, TriangleAlert } from 'lucide-react'
-import { openSession, useStore } from '../../store'
+import { ArrowRight, Bot, ChevronRight, CircleHelp, ClipboardList, Clock3, MessageCircleQuestion, MessagesSquare, TriangleAlert } from 'lucide-react'
+import { useStore } from '../../store'
+import { openPeerMessage } from '../../ws'
 import type { Message, SessionRole } from '../../types'
 import { fullTime } from '../../lib/format'
 import { useCountdown } from '../../lib/live'
 import { readDelivery } from '../../lib/outbox'
-import { planRole, workerPlan } from '../../lib/workerName'
+import { participantName } from '../../lib/workerName'
+import { mailDestination } from '../../lib/toolcall'
 import { Markdown } from '../Markdown'
 import { deliveryStatus, hasReply, mailBody, mailPreview, queuedMailCount, receivedState, resolvedDelivery, safeMailDetails, waitDeadline, type MailStatus } from './mailView'
 import { obj } from '../../lib/toolRun'
@@ -14,25 +16,40 @@ import './ChatMail.css'
 const clock = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' })
 const roles = { coordinator: 'Координатор', worker: 'Исполнитель', reviewer: 'Ревьюер', subagent: 'Субагент', solo: 'Агент' }
 
-function Peer({ id, source, senderRole }: { id: string; source: string; senderRole?: SessionRole }) {
+// On narrow screens shorten the role but keep the part that identifies the worker.
+export function ParticipantLabel({ text }: { text: string }) {
+  const suffix = / №\d+$/.exec(text)
+  return suffix ? <span className="participant-label">
+    <span className="ellipsis">{text.slice(0, suffix.index)}</span><span className="num">{suffix[0]}</span>
+  </span> : <>{text}</>
+}
+
+function Peer({ id, source, senderRole, receiptId, direction }: {
+  id: string; source: string; senderRole?: SessionRole; receiptId?: string; direction?: 'in' | 'out'
+}) {
   const peer = useStore(st => {
     const key = id === 'parent' ? st.sessions.find(s => s.id === source)?.parentId : id
     return st.sessions.find(s => s.id === key)
   })
-  const step = useStore(st => {
-    const plan = workerPlan(peer, st.sessions)
-    const node = plan?.nodes.find(n => n.id === peer?.plan?.nodeId && n.sessionId === peer?.id)
-    return plan && node ? node.goal.trim() || planRole(plan, node) : ''
+  const step = useStore(st => peer ? participantName(peer, st.sessions) : '')
+  const own = useStore(st => {
+    const self = direction && st.sessions.find(s => s.id === source)
+    return self ? participantName(self, st.sessions) : ''
   })
-  const project = useStore(st => peer?.role === 'solo' && peer.workspaceId ? st.workspaces.find(w => w.id === peer.workspaceId && !w.kind)?.name : '')
+  const project = useStore(st => peer?.workspaceId ? st.workspaces.find(w => w.id === peer.workspaceId)?.name : '')
   const role = senderRole ?? peer?.role
   const name = !id ? 'Сообщение' : id === 'user' ? 'Пользователь' : id === 'parent' || role === 'coordinator' ? 'Координатор'
     : id.startsWith('@') || id === 'affected' ? 'Команда'
     : mailPreview(step || peer?.title || '') || (role ? roles[role] : 'Агент')
-  const title = project ? name + ' · ' + mailPreview(project) : name
-  if (peer && peer.id !== source) return <button type="button" className="link ellipsis chat-mail-peer" data-tip={'Открыть чат · ' + title}
-    aria-label={'Открыть чат · ' + title} onClick={() => openSession(peer.id)}>{title}</button>
-  return <span className="ellipsis">{title}</span>
+  const title = [name, project, peer?.branch].filter(Boolean).join(' · ')
+  const link = peer && peer.id !== source
+  const hint = (receiptId ? 'Перейти к сообщению' : 'Открыть чат') + ' · ' + title
+  const person = link ? <button type="button" className="link ellipsis chat-mail-peer" data-tip={hint}
+    aria-label={hint} onClick={() => void openPeerMessage(source, peer.id, receiptId)}><ParticipantLabel text={name} /></button>
+    : <span className="ellipsis">{name}</span>
+  if (!link || !own) return person
+  const self = <span className="ellipsis chat-mail-self" data-tip={own}><ParticipantLabel text={mailPreview(own)} /></span>
+  return <>{direction === 'in' ? person : self}<ArrowRight aria-label="пишет" />{direction === 'in' ? self : person}</>
 }
 
 export function MailRun({ target, msgs, reveal, children }: {
@@ -42,13 +59,14 @@ export function MailRun({ target, msgs, reveal, children }: {
   const id = useId()
   useLayoutEffect(() => { if (reveal) setOpen(true) }, [reveal])
   const preview = mailPreview(String(obj(msgs.at(-1)?.tool?.input).body ?? ''))
+  const { receiptId } = mailDestination(target, msgs.at(-1)?.tool?.output)
   const queue = useStore(st => st.sessions.find(s => s.id === target)?.queue)
   const queued = queuedMailCount(msgs, target, queue)
   const count = 'Сообщений · ' + msgs.length + (queued ? ' · В очереди ' + queued : '')
   return <section className="chat-mail" aria-label="Переписка">
     <div className="chat-mail-head">
       <MessagesSquare aria-hidden className="chat-mail-icon" />
-      <span className="chat-mail-name" id={id + '-peer'}><Peer id={target} source={msgs[0].sessionId} /></span>
+      <span className="chat-mail-name" id={id + '-peer'}><Peer id={target} source={msgs[0].sessionId} direction="out" receiptId={receiptId} /></span>
       {!open && <span className="chat-mail-preview ellipsis">{preview}</span>}
       {!open && <span className="chat-mail-status num">{count}</span>}
       <button className="chat-mail-toggle" type="button" aria-expanded={open} aria-controls={id}
@@ -120,6 +138,14 @@ export function ChatMail({ text, targets, label, incoming, source, at, senderRol
 }) {
   const [open, setOpen] = useState(targets.includes('user'))
   const id = useId()
+  const toggle = useRef<HTMLButtonElement>(null)
+  const link = useStore(st => receiptId && st.mailLink?.to === source && st.mailLink.receipt === receiptId &&
+    st.mailLink.from === targets[0] ? st.mailLink : null, !!receiptId)
+  useLayoutEffect(() => {
+    if (!link) return
+    setOpen(true)
+    toggle.current?.focus({ preventScroll: true })
+  }, [link])
   const { body, details } = mailBody(text)
   const requestId = status?.questionId ?? (!status && !incoming && !state ? receiptId : undefined)
   const answered = useStore(st => !!requestId && hasReply(st.messages[source], source, targets[0], requestId), !!requestId)
@@ -167,12 +193,12 @@ export function ChatMail({ text, targets, label, incoming, source, at, senderRol
       <Icon aria-hidden className="chat-mail-icon" />
       {Number.isFinite(at) && <time className="chat-mail-at num" title={fullTime(at)}>{clock.format(at)}</time>}
       <span className="chat-mail-name" id={id + '-peer'}>
-        <Peer id={targets[0]} source={source} senderRole={senderRole} />
+        <Peer id={targets[0]} source={source} senderRole={senderRole} direction={incoming ? 'in' : 'out'} receiptId={receiptId} />
         {targets.length > 1 && <span className="num">+{targets.length - 1}</span>}
       </span>
       {!open && <span className="chat-mail-preview ellipsis">{preview}</span>}
       {!open && (priority || answered || status?.questionId || track && current) && <span className="chat-mail-status">{important && !delivery?.priority ? kind : delivery?.label}</span>}
-      <button className="chat-mail-toggle" type="button" aria-expanded={open} aria-controls={id}
+      <button ref={toggle} className="chat-mail-toggle" type="button" aria-expanded={open} aria-controls={id}
         aria-label={[open ? 'Свернуть' : 'Развернуть', kind, preview, delivery?.label, direction].filter(Boolean).join(' · ')}
         aria-describedby={id + '-peer'} onClick={() => setOpen(!open)}>
         <ChevronRight className="chev" aria-hidden />

@@ -589,7 +589,10 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
     const statusQuery = workControlIntent(query) === 'status';
     const verbatim = delivery.cut || query.startsWith('/') || statusQuery;
     const keepOwner = options.keepOwner === true;
-    const ref = keepOwner ? { taskIds: [], workspaceIds: [] } : selectors(addressInput, scope);
+    const branch = keepOwner && current?.branchedFrom && !current.turnCount && current.continuation?.shared;
+    const ref = keepOwner ? { taskIds: [], workspaceIds: [...(branch?.workspaceIds ?? [])] } : selectors(addressInput, scope);
+    if (branch && (root.id !== branch.rootId || canonical(current.cwd) !== canonical(root.path) ||
+        ref.workspaceIds.some(id => !workspace(id)))) fail(409, 'Проекты исходного чата изменились. Сверьте рабочую папку.');
     // A single, unquoted tracker URL can supply context for a read-only investigation.
     // It does not choose a chat, start a writer or assign an existing task.
     if (investigating && !ref.taskIds.length && !ref.sessionId && !ref.runId && !/[\r\n]/u.test(addressInput)) {
@@ -762,6 +765,7 @@ export function createWorkRouting({ store, sessions, config, projectSettings }) 
       : !blocked && simple && decision.executionMode === 'solo' ? 'direct' : 'inspect';
     const agentOptions = blocked ? {} : configureAgent({ ...options, agent: options.agent ?? current?.agent });
     const bindings = blocked ? {} : Object.fromEntries(await Promise.all(ref.workspaceIds.map(async id => [id, await projectIdentity(workspace(id))])));
+    if (branch && !blocked) for (const id of ref.workspaceIds) assertWorkspaceBinding(branch, id, bindings[id]);
     if (cancelled()) return cancelledResult();
     const run = { id: randomUUID(), rootId: root.id, owner: null, taskId: ref.taskIds.length === 1 ? findTask(ref.taskIds[0])?.id ?? null : null,
       workspaceIds: ref.workspaceIds.filter((id) => workspace(id)), workspaceBindings: bindings, ...(targets ? { targets } : {}), strategy, ...decision, reason, assessmentPending: !blocked && decision.assessmentPending, state: blocked ? 'selection_required' : 'ready', revision: 1,

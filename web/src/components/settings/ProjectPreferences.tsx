@@ -8,7 +8,7 @@ import { worktreeCaption, worktreeHead } from '../../lib/workContext'
 import { useSbPrefs } from '../WorkspaceParams'
 import { ProjectIcon, ProjectIdentity } from '../ProjectIdentity'
 import { ProjectAgentAccess } from '../ProjectAgentAccess'
-import { Button, Select } from '../ui'
+import { Button, Input, Select } from '../ui'
 import { WorkArea } from './OrchestrationPreferences'
 import { ProjectPath } from './ProjectPicker'
 import { Row } from './Row'
@@ -34,13 +34,28 @@ export function TerminalSettings({ form, update, workspaceId }: Props & { worksp
   </section>
 }
 
-export function ProjectDirectory({ open }: { open: (id: string) => void }) {
+export function ProjectDirectory({ open, filter, onFilter }: {
+  open: (id: string) => void; filter?: string; onFilter: (value: string) => void
+}) {
   const projects = settingsProjects(useStore(s => s.workspaces))
   const { projectNames } = useSbPrefs()
-  return <section id="set-projects" className="settings-section project-directory" data-search="настройки проекта название значок папка репозиторий">
+  const query = filter?.toLowerCase().trim()
+  const shown = query ? projects.filter(ws => [projectNames[ws.id], ws.name, ws.path]
+    .some(field => field?.toLowerCase().includes(query))) : projects
+  return <section id="set-projects" className="settings-section project-directory" data-search="настройки проекта название значок папка репозиторий доверие папке">
     <h2>Проекты</h2>
+    {filter !== undefined && (projects.length > 4 || filter) && <div className="project-filter">
+      <Input type="search" aria-label="Найти проект" placeholder="Название или путь" value={filter}
+        onChange={e => onFilter(e.target.value)}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing) return
+          if (e.key === 'Escape' && filter) { e.preventDefault(); onFilter('') }
+          if (e.key === 'Enter') { e.preventDefault(); if (shown.length === 1) open(shown[0].id) }
+        }} />
+      <span role="status">{shown.length ? `${shown.length} из ${projects.length}` : 'Нет совпадений'}</span>
+    </div>}
     {projects.length ? <div className="set-rows">
-      {projects.map(ws => <button key={ws.id} type="button" className="set-row project-entry" onClick={() => open(ws.id)} data-tip={ws.path}>
+      {shown.map(ws => <button key={ws.id} type="button" className="set-row project-entry" onClick={() => open(ws.id)} data-tip={ws.path}>
         <ProjectIcon workspace={ws} />
         <span className="project-entry-text"><strong>{projectNames[ws.id] || ws.name}</strong>
           <span className="git-path mono" dir="rtl"><bdi dir="ltr">{ws.path}</bdi></span></span>

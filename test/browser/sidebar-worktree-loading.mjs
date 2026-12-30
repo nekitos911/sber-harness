@@ -297,6 +297,38 @@ try {
   await evaluate('fixture.setSbPrefs({ showTime: false })')
   await waitFor(() => evaluate(`${times}.length === 0`), 'hide time without hiding the menu')
   assert.ok(await evaluate(`!!${probe}.querySelector('.actions button')`))
+  // Пустая папка открывается без создания чата. Скрытие папок не меняет адрес общего обзора.
+  await evaluate(`fixture.setState({ workspaces: [
+    { id: 'root', name: 'Общая папка', kind: 'root', path: '/synthetic' },
+    { id: 'plain', name: 'Договоры', kind: 'folder', path: '/synthetic/contracts' },
+    ...fixture.getState().workspaces,
+  ] })`)
+  const plain = 'document.querySelector("#sidebar-projects .project-target")'
+  await waitFor(() => evaluate(`${plain}?.innerText === "Договоры"`), 'пустая папка')
+  await evaluate(`${plain}.click()`)
+  assert.deepEqual(await evaluate('fixture.getState().view'), { kind: 'wt', cwd: '/synthetic/contracts', overview: true })
+  await evaluate('fixture.setSbPrefs({ folders: false })')
+  await waitFor(() => evaluate('!document.querySelector(".tree-group[data-root]")'), 'скрытая общая папка')
+  await evaluate('document.querySelector(".sb-shared").click()')
+  assert.deepEqual(await evaluate('fixture.getState().view'), { kind: 'wt', cwd: '/synthetic', overview: true })
+  await evaluate('fixture.setSbPrefs({ folders: true })')
+  await evaluate('document.querySelector(".sb-search input").focus()')
+  await call('Input.insertText', { text: 'Договоры' })
+  await waitFor(() => evaluate(`!!${plain}?.dataset.match`), 'поиск папки без чатов')
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+  assert.equal(await evaluate('fixture.getState().view.cwd'), '/synthetic/contracts')
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+  assert.equal(await evaluate('document.querySelector(".sb-search input").value'), '')
+  await evaluate('fixture.setSbPrefs({ projectNames: { fast: "Платежи", slow: "Платежи" } })')
+  await evaluate('document.querySelector(".sb-params").click()')
+  const projectFilter = '[...document.querySelectorAll(".sbp-row")].find(row => row.textContent.includes("Видимые проекты"))'
+  await waitFor(() => evaluate(`!!${projectFilter}`), 'фильтр проектов')
+  await evaluate(`${projectFilter}.click()`)
+  await waitFor(() => evaluate('document.activeElement.matches(".sbp-sub input[type=search]")'), 'фокус поиска в фильтре')
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".sbp-project button")].map(b => b.ariaLabel)
+    .filter(label => label.startsWith("Только Платежи"))`), ['Только Платежи · fast', 'Только Платежи · slow'])
+  await evaluate('document.querySelector(".sbp-back").click()')
+  assert.equal(await evaluate(`document.activeElement === ${projectFilter}`), true)
   console.log('Sidebar cold start, independent enrichment and retry passed')
 } finally {
   releaseFast()

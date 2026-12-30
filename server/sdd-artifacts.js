@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -339,6 +340,51 @@ function confirmOutputPaths(data, plan, artifact, files) {
   }).sort();
   if (artifact.status !== 'skipped' && JSON.stringify(reported) !== JSON.stringify(actual)) {
     fail(`Файлы артефакта изменились во время чтения статуса OpenSpec: ${artifact.id}.`);
+  }
+}
+
+/** Ask the installed CLI about a pinned layout, never about the possibly different
+ * checkout. Only names and declarative schema metadata enter this temporary root.
+ * The transport separately verifies the bytes of every Markdown blob. */
+export async function historicalSddLayout({ cwd, changeId, paths, metadata, schemas }) {
+  const launcher = openSpecLauncher(cwd, process.env);
+  if (!launcher || !metadata || !validChangeId(changeId) || !paths.length ||
+      paths.some(name => !validPath(name)) || schemas.some(s => !validPath(s.name, { markdown: false }) || s.name.includes('/'))) {
+    fail('Для этого состава файлов нужен полный стандартный комплект или OpenSpec CLI и метаданные схемы в выбранной ревизии.');
+  }
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'harness-sdd-status-')));
+  const changeDir = path.join(root, 'openspec', 'changes', changeId);
+  const put = (file, contents) => {
+    if (!inside(root, file)) fail('Путь вне снимка OpenSpec.');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, contents, { flag: 'wx', mode: 0o600 });
+  };
+  try {
+    put(path.join(changeDir, '.openspec.yaml'), metadata);
+    for (const { name, text } of schemas) put(path.join(root, 'openspec', 'schemas', name, 'schema.yaml'), text);
+    for (const name of paths) put(path.join(changeDir, name), '\n');
+    const env = Object.fromEntries(Object.entries(process.env)
+      .filter(([key]) => /^(?:PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|LANG)$/i.test(key)));
+    Object.assign(env, { HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, XDG_CONFIG_HOME: root,
+      XDG_DATA_HOME: root, TEMP: root, TMP: root, TMPDIR: root, CI: 'true' });
+    const status = await openSpecJson(launcher, env, root, ['status', '--change', changeId]);
+    const scope = { root, changeDir, changeId };
+    const { artifacts, cliComplete, schemaName } = readStatus(status, scope);
+    if (!cliComplete || !artifactName.test(schemaName)) fail('Внешний комплект OpenSpec не готов по данным CLI.');
+    const files = [];
+    for (const item of artifacts) {
+      const matches = paths.filter(name => pathMatcher(item.pattern).test(name));
+      if (item.status === 'skipped' && !matches.length) continue;
+      if (item.status !== 'done' || !matches.length) fail('Не подтверждён артефакт OpenSpec: ' + item.id);
+      files.push(...matches.map(relativePath => ({ relativePath, artifactId: item.id })));
+      confirmOutputPaths(status.artifactPaths?.[item.id], scope, item, files);
+    }
+    if (files.length !== paths.length || new Set(files.map(f => f.relativePath)).size !== paths.length) {
+      fail('Схема OpenSpec должна однозначно описывать все документы выбранного изменения.');
+    }
+    return { schemaName, files };
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 

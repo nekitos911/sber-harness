@@ -5,7 +5,8 @@ import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowLeft, ChevronUp, Clipboard, Clock, Folder, MessageCircle, MessageSquare, FolderGit2, SquareTerminal, TriangleAlert, Users, X } from 'lucide-react'
 import { openSession, openWorktree, showPanel, useStore } from '../../store'
 import { PlanProgress } from '../PlanProgress'
-import { workerName, workerPlan } from '../../lib/workerName'
+import { builtInLabel, workerName, workerPlan } from '../../lib/workerName'
+import { duplicateChatLabels } from '../../lib/workContext'
 import { ensureMessages } from '../../ws'
 import { basename, fullTime, ROLE } from '../../lib/format'
 import { useCurrentTool, useElapsed } from '../../lib/live'
@@ -250,7 +251,9 @@ function AgentRowView({ session: s, indent, connected }: { session: Session; ind
   const tool = useCurrentTool(s)
   const plan = useStore(st => workerPlan(s, st.sessions))
   const name = workerName(s, plan)
-  const title = name.primary || s.id
+  const duplicate = useStore(st => duplicateChatLabels(st.sessions).get(s.id))
+  const title = duplicate || name.primary || s.id
+  const role = s.virtual ? builtInLabel(s) + ' · только чтение' : name.teamRole
   const tree = s.worktreePath
   const status = workerState(s, tool, connected)
   const model = sidebarModel(s)
@@ -264,13 +267,13 @@ function AgentRowView({ session: s, indent, connected }: { session: Session; ind
   return (
     <li className={`chat-activity-row chat-activity-depth-${Math.min(indent, 3)}`}>
       <button type="button" className="chat-activity-entry" aria-label={`Открыть чат «${title}»`}
-        aria-description={[name.teamRole || ROLE[s.role], modelName, status].filter(Boolean).join('. ')} onClick={() => openSession(s.id)}>
+        aria-description={[role || ROLE[s.role], modelName, status].filter(Boolean).join('. ')} onClick={() => openSession(s.id)}>
         {icon}
         <span className="chat-activity-text">
           <strong className="ellipsis" data-tip={title} data-tip-trunc>{title}</strong>
           <span className="chat-activity-meta worker-meta">
             <span className="ellipsis" data-tip={status} data-tip-trunc>{status}</span>
-            {name.teamRole && <span className="ellipsis" data-tip={name.teamRole}>{name.teamRole}</span>}
+            {role && <span className="ellipsis" data-tip={role}>{role}</span>}
             <span className="ellipsis" data-tip={modelName}>{model.id || model.source}</span>
             {tree && <span className="ellipsis" data-tip={tree}>{basename(tree)}</span>}
           </span>

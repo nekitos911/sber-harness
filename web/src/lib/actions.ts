@@ -1,5 +1,6 @@
 import { api } from '../api'
 import { runAction } from './jobs'
+import { newChatDirectory } from './workContext'
 import { expectedBinding, settleTask } from './tasks'
 import { containingWorktree, getState, openSession, setState, toast, upsert, upsertSession, wtKey } from '../store'
 import type { Session, Task, TaskStatus, Workspace } from '../types'
@@ -93,12 +94,11 @@ export function workspaceFor(cwd: string): string | null {
 }
 
 /** Folder for «new chat here»: the worktree or folder on screen, else the projects folder (when the server has one). */
-export function currentWhere(): { workspaceId: string | null; cwd: string | null } {
-  const st = getState()
-  const cwd = st.view.kind === 'wt' ? st.view.cwd : null
-  if (cwd) return { workspaceId: workspaceFor(cwd), cwd }
-  const root = st.workspaces.find((w) => w.kind === 'root')
-  return root ? { workspaceId: root.id, cwd: root.path } : { workspaceId: null, cwd: null }
+export function currentWhere(view = getState().view): { workspaceId: string | null; cwd: string | null } {
+  const root = getState().workspaces.find((w) => w.kind === 'root')
+  const cwd = newChatDirectory(view.kind === 'wt' ? view.cwd : null, root)
+  const workspaceId = cwd && root && wtKey(cwd) === wtKey(root.path) ? root.id : cwd && workspaceFor(cwd)
+  return { workspaceId, cwd }
 }
 
 /** «Новый чат в папке…»: register the folder (non-git is fine) and start an instant chat there. */

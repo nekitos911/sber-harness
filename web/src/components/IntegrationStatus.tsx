@@ -5,37 +5,44 @@ import { openScreen, setState, useFeature } from '../store'
 import { loadSettings } from '../lib/agents'
 import { loadDraft, saveDraft } from '../lib/draft'
 import { openPrSettings } from '../lib/pr'
+import { settingsTimeoutMs } from '../lib/settingsAutosave'
 import { Button, IconButton, Select } from './ui'
 
 interface One { server: string | null; found: boolean; ok: boolean; missing: string[]; checked?: boolean; checkedAt?: number; error?: string }
 interface Check { tasks: One; pr: One; servers: string[] }
 
+// A live probe may need to start MCP and then enumerate its tools.
+const catalogueTimeoutMs = 60_000
+
 export function useIntegrationsCheck() {
   const on = useFeature('integrations-check')
   const [r, setR] = useState<Check | null | undefined>(undefined)
   const [pending, setPending] = useState<'tasks' | 'pr' | null>(null)
-  const request = useRef(0)
+  const request = useRef<AbortController | null>(null)
   const reload = async (kind?: 'tasks' | 'pr') => {
     if (!on) return
-    const id = ++request.current
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
     setPending(kind ?? null)
     try {
-      const result = await api<Check>('GET', '/integrations/check?' + (kind ? 'kind=' + kind : 'passive=1'))
-      if (request.current !== id) return
+      const result = await api<Check>('GET', '/integrations/check?' + (kind ? 'kind=' + kind : 'passive=1'),
+        undefined, { signal: controller.signal, timeoutMs: kind ? catalogueTimeoutMs : settingsTimeoutMs })
+      if (controller.signal.aborted) return
       setR((previous) => kind && previous ? { ...previous, [kind]: result[kind], servers: result.servers } : result)
     } catch (error) {
-      if (request.current !== id) return
+      if (controller.signal.aborted) return
       setR(previous => kind && previous ? {
         ...previous,
         [kind]: { ...previous[kind], checked: false, checkedAt: undefined, ok: false, missing: [], error: errorText(error) },
       } : null)
     }
-    finally { if (request.current === id) setPending(null) }
+    finally { if (!controller.signal.aborted) setPending(null) }
   }
   useEffect(() => {
     if (!on) return
     void reload()
-    return () => { request.current++ }
+    return () => request.current?.abort()
   }, [on])
   return { r: on ? r : null, pending, refresh: () => reload(), recheck: (kind: 'tasks' | 'pr') => reload(kind) }
 }
@@ -56,7 +63,8 @@ export function IntegrationSource({ kind, current, options, disabled, onApply }:
   useEffect(() => {
     if (!candidate) return
     const controller = new AbortController()
-    api<{ candidate: One }>('GET', '/integrations/check' + qs({ kind, candidate }), undefined, { signal: controller.signal })
+    api<{ candidate: One }>('GET', '/integrations/check' + qs({ kind, candidate }), undefined,
+      { signal: controller.signal, timeoutMs: catalogueTimeoutMs })
       .then(({ candidate: checked }) => {
         if (checked?.server !== candidate) throw new Error('Обновите сервер Harness для проверки перед сменой подключения.')
         if (!controller.signal.aborted) setResult(checked)

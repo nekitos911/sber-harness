@@ -552,7 +552,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     return result;
   }
 
-  async function source(s, input, cwd, { directory = false, expectedFile, sourceFloor } = {}) {
+  async function source(s, input, cwd, { directory = false, expectedFile, sourceFloor, artifactId } = {}) {
     if (typeof input?.path !== 'string' || !input.path || !['sa', 'sdd'].includes(input.kind) || input.path.length > 2000) fail(400, 'Источник должен быть СА или SDD');
     if (!directory && /^https?:\/\//i.test(input.path)) {
       let url;
@@ -641,7 +641,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       }
     }
     return { kind: input.kind, path: input.path, file, workspaceId: workspace?.id, ...change,
-      digest: sha(bytes), lines: normativeLines(bytes.toString('utf8'), input.kind, file) };
+      digest: sha(bytes), lines: normativeLines(bytes.toString('utf8'), input.kind, file, artifactId) };
   }
 
   async function changeCandidates(s, cwd) {
@@ -675,7 +675,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           inventory.artifacts.some(({ id, status }) => status !== 'skipped' && !inventory.files.some(file => file.artifactId === id))) {
         fail(409, 'Нужен полный актуальный комплект OpenSpec');
       }
-      return { method: plan.schemaName, files: inventory.files.map(({ relativePath, digest }) => [relativePath, digest]) };
+      return { method: plan.schemaName, files: inventory.files.map(({ relativePath, digest, artifactId }) =>
+        artifactId === 'tasks' && !/(?:^|\/)tasks\.md$/i.test(relativePath)
+          ? [relativePath, digest, artifactId] : [relativePath, digest]) };
     }
     if (previous && previous.method !== null) fail(409, 'Для повторной сверки комплекта нужен OpenSpec');
     const listing = await fs.readdir(changeDirectory, { withFileTypes: true });
@@ -691,9 +693,9 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
     return { method: null, files: files.sort().map(file => [file, null]) };
   }
 
-  function normativeLines(text, kind, file) {
+  function normativeLines(text, kind, file, artifactId) {
     const output = [];
-    const tasks = kind === 'sdd' && /(?:^|[/\\])tasks\.md$/i.test(file);
+    const tasks = kind === 'sdd' && (artifactId === 'tasks' || /(?:^|[/\\])tasks\.md$/i.test(file));
     const record = (line, value) => output.push({ line, text: redactHistory(value).slice(0, 360) });
     const markdown = text.replace(/^\uFEFF/, '').replace(/<!--[\s\S]*?(?:-->|$)/g, (comment) => comment.replace(/[^\r\n]/g, ' '));
     const lines = markdown.split(/\r?\n/);
@@ -1321,7 +1323,8 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       if (gitSources.length) {
         const entry = gitSources[0];
         const repo = projects().find(ws => ws.id === entry.workspaceId && ws.isGit);
-        const changePath = /^openspec\/changes\/([a-z0-9_-]+)(?:\/(?:proposal\.md|design\.md|tasks\.md|specs\/[a-z0-9_-]+\/spec\.md))?$/;
+        // The exact member path is checked against the pinned inventory below.
+        const changePath = /^openspec\/changes\/([a-z0-9_-]+)(?:\/.+\.md)?$/;
         const changeId = changePath.exec(entry.path)?.[1];
         const request = sessions.messages(s.id).find(m => m.kind === 'user' && m.from === 'user' &&
           !m.answerTo && !m.agentMessage && !m.imported && record.user?.includes(m.queueId));
@@ -1381,7 +1384,7 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
           const address = 'git:' + externalSdd.repository + '@' + externalSdd.commit + ':' + artifact.path;
           const artifactDigest = externalSdd.artifacts[index].sha256;
           entries.push({ kind: 'sdd', path: address, digest: artifactDigest,
-            lines: normativeLines(artifact.text, 'sdd', artifact.path) });
+            lines: normativeLines(artifact.text, 'sdd', artifact.path, artifact.artifactId) });
           sourceInventory.push({ kind: 'sdd', path: address, digest: artifactDigest, status: 'read', classification: 'required', required: true });
         }
       }
@@ -1424,12 +1427,13 @@ export function createNativeWorkflow({ store, sessions, config, workspaces, task
       let wholeChange;
       if (changeDirectory && (automaticVerify || directories.length || !targets.length)) {
         const proof = await changeArtifacts({ change, changeDirectory });
-        for (const [file, digest] of proof.files) {
+        for (const [file, digest, artifactId] of proof.files) {
           const address = path.join(changeDirectory, file);
-          const scanned = await source(s, { kind: 'sdd', path: address }, cwd, { expectedFile: address });
+          const scanned = await source(s, { kind: 'sdd', path: address }, cwd, { expectedFile: address, artifactId });
           if (digest && scanned.digest !== digest) fail(409, 'Комплект OpenSpec изменился во время чтения');
           const present = entries.find(entry => entry.file && samePath(entry.file, address) && entry.kind === 'sdd');
           if (present && present.digest !== scanned.digest) fail(409, 'Комплект OpenSpec изменился во время чтения');
+          if (present && artifactId) present.lines = scanned.lines;
           if (!present) {
             entries.push(scanned);
             sourceInventory.push({ kind: 'sdd', path: scanned.path, digest: scanned.digest, status: 'read', classification: 'required', required: true });

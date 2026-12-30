@@ -8,12 +8,24 @@ test('краткая цель оставляет расширения файло
   assert.equal(planHeadline('Review v1.2.3 in a new branch'), 'Review v1.2.3 in a new branch')
   assert.ok(planHeadline('Очень длинная строка '.repeat(15)).length <= 90)
 })
-import { attemptLabel, planRole, workerName } from './workerName.ts'
+import { attemptLabel, participantName, planRole, workerName } from './workerName.ts'
 import type { Session, SessionPlan } from '../types'
 
 const first = { id:'step-0', goal:'Проверить API', sessionId:'worker', workspaceId:'a', workspace:'Contracts', state:'running' as const }
 const plan: SessionPlan = { id:'p', revision:1, nodes:[first,{...first,id:'step-1',sessionId:undefined,workspaceId:'b',workspace:'Ledger'}] }
 const worker = {id:'worker',title:'Задание step-0: Проверить API',plan:{planId:'p',nodeId:'step-0'}} as Session
+
+test('переписка различает одинаковые роли по действующему плану', () => {
+  const other = { ...worker, id: 'peer', plan: { ...worker.plan!, nodeId: 'step-1' } }
+  const lead = { id: 'owner', orchestrationPlan: { ...plan, nodes: plan.nodes.map((n, i) => ({
+    ...n, sessionId: i ? other.id : worker.id, teamRoleLabel: 'Аналитик',
+  })) } } as Session
+  const team = [lead, other, worker]
+  assert.equal(participantName(lead, team), 'Координатор')
+  assert.equal(participantName(worker, team), 'Аналитик №1')
+  assert.equal(participantName(other, team), 'Аналитик №2')
+  assert.equal(participantName({ ...other, id: 'replaced' }, team), other.title)
+})
 
 test('заменённый чат отделён от действующего шага даже при одинаковом названии', () => {
   const active = { ...worker, planTitleAuto: true, plan: { ...worker.plan!, revision: 1 } }

@@ -1,6 +1,14 @@
 .settings-body .project-directory, .settings-body .project-heading {
   grid-template-columns: minmax(0, 1fr);
 }
+.project-directory .project-filter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  color: var(--ink-2);
+  font-size: var(--fs-sm);
+}
 .settings-body #set-projects > .set-rows {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

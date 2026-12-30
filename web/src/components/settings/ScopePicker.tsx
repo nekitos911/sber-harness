@@ -10,13 +10,13 @@ export function ScopePicker({ label, value, options, onChange }: {
   const button = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const current = options.find(o => o.value === value) ?? options[0]
-  const Icon = label === 'Проект' ? value ? Folder : Globe : GitBranch
+  const Icon = label === 'Рабочее дерево' ? GitBranch : value ? Folder : Globe
   const close = () => setOpen(false)
   return <>
     <button ref={button} className="select-trigger scope-picker" type="button" aria-label={label}
-      aria-haspopup="dialog" aria-expanded={open} data-tip={current.detail || label}
+      aria-haspopup="dialog" aria-expanded={open} aria-description={current.label} data-tip={current.detail || label}
       onClick={() => setOpen(v => !v)} onKeyDown={e => {
-        if (e.key === 'ArrowDown') { e.preventDefault(); setOpen(true) }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setOpen(true) }
       }}>
       <Icon aria-hidden /><span className="select-value">{current.label}</span><ChevronDown className="select-chev" aria-hidden />
     </button>

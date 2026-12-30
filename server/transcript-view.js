@@ -1,4 +1,30 @@
-import { commandTool } from './command-tools.js';
+import { commandTool, harnessDisplayMethod } from './command-tools.js';
+
+// A send_message call can itself be the sender's history entry. Text, names and
+// turn numbers are not unique, especially when several workers share a role.
+function sentTo(m, target, receipt) {
+  const sent = m.outgoingMessage;
+  if (sent) return sent.receiptId === receipt && sent.targets?.length === 1 && sent.targets[0] === target;
+  const t = m.tool;
+  if (m.kind !== 'tool' || !t || t.status !== 'ok' || t.execution || t.mcpIdentityConflict ||
+      t.outputTruncated || t.unconfirmed || typeof t.output !== 'string' || t.output.length > 65536 ||
+      (t.input?.to !== target && t.input?.to !== 'parent')) return false;
+  if (t.mcpCall && harnessDisplayMethod(t.mcpCall) !== 'send_message') return false;
+  if (harnessDisplayMethod(t.name) !== 'send_message' && !(t.mcpCall ? t.name === 'tool' : t.name === 'send_message')) return false;
+  try {
+    const result = JSON.parse(t.output);
+    return result?.accepted === true && result.target === target && result.receipt?.clientMessageId === receipt;
+  } catch { return false; }
+}
+
+/** Match both ends of a direct delivery. Never search an unrelated team member's transcript. */
+export function peerMessageId(messages, id, peer, receipt) {
+  if (id === peer || typeof receipt !== 'string' || !/^agent-[a-f0-9]{40}$/.test(receipt)) return;
+  const received = (m, from) => m.kind === 'user' && m.from === from && m.clientMessageId === receipt;
+  const source = messages(peer);
+  if (source.some(m => received(m, id))) return messages(id).find(m => sentTo(m, peer, receipt))?.id;
+  if (source.some(m => sentTo(m, id, receipt))) return messages(id).find(m => received(m, peer))?.id;
+}
 
 /** Folded read-only previews for the browser. The stored message remains
  * unchanged for agents, searches, diagnostics and the detailed view. */

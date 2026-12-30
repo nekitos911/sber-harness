@@ -138,6 +138,7 @@ function routedWork(s, ctx) {
 }
 
 export function buildAgentInstructions(s, ctx) {
+  const serviceHint = s.atRoot && !s.parentId && 'Названия сервисов из запроса и SDD сверяй через workspace_list(names:[...]). Используй точное имя и путь. Отличай хранилище SDD от проекта реализации. При совпадении имён проверь путь и ветку до правок.';
   if (ctx.strategy === 'plan' && !s.parentId) return [
     '[harness] Режим планирования. Изучи цель на чтение и представь пользователю план, зависимости и критерии проверки.',
     scopeHint(ctx, true),
@@ -150,6 +151,7 @@ export function buildAgentInstructions(s, ctx) {
   if (s.blindReview) return [SEARCH, COMMON, 'Проверь назначенный снимок на чтение и передай worker_done с reviewAttempt и проверенными критериями. Вопросы адресуй пользователю через ask.'].join('\n\n');
   if (ctx.route?.strategy === 'direct' && !ctx.native) return [
     '[harness] Ответь на вопрос пользователя. При необходимости изучи указанные материалы на чтение.',
+    serviceHint,
     ctx.procedures && 'Для сверки кода по OpenSpec используй inspect_context(include_procedures:true) и workflow_procedure с этапом verify. Этап validate проверяет только спецификацию.',
     ctx.skillSelection && SKILLS,
     ctx.hints, ctx.links,
@@ -162,6 +164,7 @@ export function buildAgentInstructions(s, ctx) {
     ctx.route.targets && 'Включи все карточки из inspect_context.workRun.targets через их точные taskId и workspaceId. Лимит активных запусков не меняет состав плана.', ctx.brief && BRIEF_GUIDANCE,
     s.atRoot && !ctx.rootShell && 'В этом ходе общей папки нет shell и назначенного дерева проекта. Не ищи shell через tool_search. Сверь доступ через inspect_context с include_facilities:true и workspace_id.',
     s.atRoot && ctx.native && s.workflow?.intent === 'implement-sdd' && 'Если SDD есть в другом локальном Git-проекте, укажи в workflow_prepare.sources один объект {kind:"sdd",workspaceId,path:"openspec/changes/<change>",revision:"<SHA>"}. Возьми SHA из подтверждённого источника. В workspaceIds включай проекты реализации. Переключение ветки не нужно.',
+    serviceHint,
     'Сверь workspace_list и границы допуска. ' + routedWork(s, ctx),
     'Сверь уже запущенное, не повторяй фоновые команды. Если известен ID карточки Harness, сразу вызови task_get(id). Для обзора используй task_list(brief:true), затем task_get по нужному ID. Собери краткие сводки и доказательства. Читай нужные фрагменты, не копируй целые файлы, Base64 и журналы в чат. При блокере заверши доступные шаги.',
     TEAM, REUSE, SUPERVISE, autonomyPreference[ctx.autonomy], ctx.autonomyProposal && AUTONOMY_SOURCE,

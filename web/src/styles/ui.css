@@ -414,6 +414,10 @@ button.link:hover { text-decoration: underline; }
 .workspace-fields { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; height: clamp(100px, calc(100dvh - 228px), 192px); overflow-y: auto; overscroll-behavior: contain; margin: -2px; padding: 2px; }
 .workspace-fields :is(.field-error, .field-hint) { margin: 0; }
 .workspace-fields > .field-error { order: -1; }
+.workspace-fields[data-start] { height: auto; max-height: max(100px, calc(100dvh - 228px)); }
+.workspace-fields[data-start] textarea { min-height: 60px; resize: vertical; }
+.project-start-status { display: grid; gap: 5px; justify-items: start; overflow-wrap: anywhere; }
+.project-start-status .mono { color: var(--ink-2); font-size: var(--fs-sm); }
 .workspace-form .segmented { user-select: none; }
 .fp-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 

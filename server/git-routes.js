@@ -91,15 +91,20 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
     return { ok: true };
   });
   route('GET', '/api/git/file-target', async ({ query }) => {
-    check(query, { cwd: 'string', path: 'string' });
+    check(query, { cwd: 'string', path: 'string', view: 'string?' });
     const file = path.resolve(query.cwd, query.path);
     const scope = insidePath(query.cwd, file) ? query.cwd : await openableRoot(file);
     if (!scope) fail(400, 'Файл находится за пределами рабочих папок.');
-    const { abs } = wfs.resolveInside(scope, path.relative(scope, file));
+    const { abs, root } = wfs.resolveInside(scope, path.relative(scope, file));
     // A deletion may have removed the file's parent directories as well.
     let dir = path.dirname(abs);
     while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
     const result = await git.git(dir, ['rev-parse', '--show-toplevel'], { ok: [0, 128] });
+    // The file tree and a tool's absolute file argument must share one editor.
+    // Diff requests still require a Git checkout.
+    if (result.code && query.view === 'file' && scope === query.cwd) {
+      return { cwd: scope, path: path.relative(root, abs).split(path.sep).join('/') };
+    }
     if (result.code) fail(400, 'Файл вне рабочего дерева Git. Правку агента можно раскрыть в чате.');
     const cwd = path.normalize(result.stdout.replace(/\r?\n$/, ''));
     const realFile = path.resolve(fs.realpathSync(dir), path.relative(dir, abs));

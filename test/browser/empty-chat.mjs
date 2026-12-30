@@ -1823,7 +1823,7 @@ async function verifyUnknownPr(server, evaluate) {
       el.querySelector('[aria-expanded=false]').click();
       await new Promise(resolve => setTimeout(resolve, 60));
       const evidence = el.innerText.includes('Connection error') && el.innerText.includes('Открыть изменения Git') &&
-        el.innerText.includes('Создать отдельное ответвление');
+        el.innerText.includes('Продолжить в новом чате');
       const check = Array.from(el.querySelectorAll('button')).find(b => b.textContent === 'Повторить сверку');
       check.click();
       check.click();

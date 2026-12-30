@@ -1,0 +1,11 @@
+{
+  "_comment": "Обезличенные поля session/update из локального вызова Explore. Идентификаторы заменены, одинаковые фрагменты свёрнуты. Содержимое, параметры и пути исключены.",
+  "updates": [
+    { "sessionUpdate": "tool_call", "toolCallId": "id_1", "kind": "other", "status": "pending", "_meta": { "toolName": "agent", "provenance": "builtin" } },
+    { "sessionUpdate": "agent_thought_chunk", "_meta": { "parentToolCallId": "id_1" } },
+    { "sessionUpdate": "tool_call", "toolCallId": "id_3", "kind": "read", "status": "pending", "_meta": { "toolName": "read_file", "parentToolCallId": "id_1", "subagentId": "id_2" } },
+    { "sessionUpdate": "tool_call_update", "toolCallId": "id_3", "status": "completed", "_meta": { "toolName": "read_file", "parentToolCallId": "id_1", "subagentId": "id_2" } },
+    { "sessionUpdate": "agent_message_chunk", "_meta": { "parentToolCallId": "id_1", "subagentId": "id_2" } },
+    { "sessionUpdate": "tool_call_update", "toolCallId": "id_1", "status": "completed", "_meta": { "toolName": "agent", "provenance": "builtin" } }
+  ]
+}

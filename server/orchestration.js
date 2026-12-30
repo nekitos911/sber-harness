@@ -5906,9 +5906,16 @@ export function createOrchestration({ config, store, bus, tasks, sessions, routi
     },
     {
       name: 'workspace_list',
-      description: 'Workspaces [{id, name, path, isGit, kind?}]. Plan only in registered projects without kind, including isGit=false. If any target has a work area, include workScope for all projects in a writing plan.',
-      inputSchema: obj({}),
-      run: () => db.workspaces,
+      description: 'Workspaces [{id, name, path, isGit, kind?}]. Optional names returns all exact matches, including duplicates. Plan only in registered projects without kind, including isGit=false. If any target has a work area, include workScope for all projects in a writing plan.',
+      inputSchema: obj({ names: { ...strArr('Exact service names from the request or SDD'), minItems: 1, maxItems: 50 } }),
+      run: ({ names }) => {
+        if (names === undefined) return db.workspaces;
+        if (!Array.isArray(names) || !names.length || names.length > 50 || names.some(n => typeof n !== 'string' || !n.trim())) {
+          fail(400, 'Укажите от 1 до 50 имён проектов или вызовите workspace_list без фильтра');
+        }
+        const wanted = new Set(names.map(n => n.trim()));
+        return db.workspaces.filter(w => !w.kind && wanted.has(w.name));
+      },
     },
     {
       name: 'task_create',

@@ -149,6 +149,8 @@ export interface State extends Prefs {
   dialog: DialogRequest | null
   back: Loc[]
   forward: Loc[]
+  // Only for the current hop. Never persist message references in tab preferences.
+  mailLink?: { from: string; to: string; receipt?: string }
   desktop: DesktopBridge | null // set only in the desktop window, which has no native title bar of its own
 }
 
@@ -250,10 +252,10 @@ function readHistory(): Pick<State, 'back' | 'forward'> {
   }
 }
 
-type TabNavigation = Pick<State, 'view' | 'wt' | 'settingsCategory' | 'settingsModelAgent'>
+type TabNavigation = Pick<State, 'view' | 'wt' | 'settingsCategory' | 'settingsModelAgent' | 'settingsProject'>
 
-function saveTabNavigation({ view, wt, settingsCategory, settingsModelAgent }: TabNavigation) {
-  try { sessionStorage.setItem(TAB_NAV_KEY, JSON.stringify({ view, wt, settingsCategory, settingsModelAgent })) } catch { /* storage unavailable */ }
+function saveTabNavigation({ view, wt, settingsCategory, settingsModelAgent, settingsProject }: TabNavigation) {
+  try { sessionStorage.setItem(TAB_NAV_KEY, JSON.stringify({ view, wt, settingsCategory, settingsModelAgent, settingsProject })) } catch { /* storage unavailable */ }
 }
 
 type SharedPrefs = Partial<Prefs>
@@ -320,7 +322,7 @@ function commitPrefs(shared: SharedPrefs) {
   pendingDrafts.clear()
 }
 
-function readPrefs(): Prefs & Pick<State, 'settingsCategory' | 'settingsModelAgent'> {
+function readPrefs(): Prefs & TabNavigation {
   // A new window inherits the latest worktree. Reloads restore this window's own navigation.
   let shared: SharedPrefs = {}
   let own: Partial<TabNavigation> = {}
@@ -371,7 +373,11 @@ function readPrefs(): Prefs & Pick<State, 'settingsCategory' | 'settingsModelAge
   const settingsCategory = category && settingsCategories.includes(category)
     ? category : 'Рабочее место'
   const settingsModelAgent = typeof own.settingsModelAgent === 'string' ? own.settingsModelAgent : null
-  const prefs = { ...defaultPrefs, ...shared, view, wt, settingsCategory, settingsModelAgent }
+  const project = own.settingsProject
+  const settingsProject = typeof project?.id === 'string' && project.id &&
+    (settingsCategory === 'Проекты' || settingsCategory === 'MCP' && (project.tool === 'mcp' || project.tool === 'hooks'))
+    ? { id: project.id, ...(settingsCategory === 'MCP' && { tool: project.tool }) } : undefined
+  const prefs = { ...defaultPrefs, ...shared, view, wt, settingsCategory, settingsModelAgent, settingsProject }
   saveTabNavigation(prefs)
   return prefs
 }
@@ -410,6 +416,7 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   const next = typeof patch === 'function' ? patch(state) : patch
   const prev = state
   state = { ...state, ...next }
+  if (state.mailLink && activeTabOfView(state) !== 's:' + state.mailLink.to) state.mailLink = undefined
   if (state.settings !== prev.settings && showFinishedSubagents(state.settings) !== showFinishedSubagents(prev.settings)) {
     state = { ...state, sessions: state.sessions.map(s => s.workerAutoClosed ? localSession({ ...s, sidebarHidden: true }) : s) }
   }
@@ -420,7 +427,8 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   if (state.motion !== prev.motion) applyMotion()
   if (state.scheme !== prev.scheme) document.documentElement.dataset.theme = state.scheme
   savePrefs(prev)
-  if (state.view !== prev.view || state.wt !== prev.wt || state.settingsCategory !== prev.settingsCategory || state.settingsModelAgent !== prev.settingsModelAgent) saveTabNavigation(state)
+  if (state.view !== prev.view || state.wt !== prev.wt || state.settingsCategory !== prev.settingsCategory ||
+      state.settingsModelAgent !== prev.settingsModelAgent || state.settingsProject !== prev.settingsProject) saveTabNavigation(state)
   if (prev.back !== state.back || prev.forward !== state.forward) {
     try { sessionStorage.setItem(HISTORY_KEY, JSON.stringify({ back: state.back, forward: state.forward })) } catch { /* storage unavailable */ }
   }
@@ -513,7 +521,7 @@ systemScheme?.addEventListener?.('change', () => {
 
 export type Feature = 'copy-file' | 'memory-reclaim' | 'workflow-tools' | 'workspace-create' | 'sdd' | 'subagents' | 'virtual-sessions' | 'worker-run' | 'pr-status' | 'branches' | 'fs-search'
   | 'queue-send-one' | 'agent-access-rules' | 'composer-catalog'
-  | 'launch-autonomy'
+  | 'launch-autonomy' | 'workspace-first-chat'
   | 'agent-info' | 'models-refresh' | 'tracker-links' | 'worktree-meta' | 'open' | 'board-columns' | 'review-loop' | 'skills-install' | 'demo'
   | 'assistant-reply' | 'reply-excerpt' | 'fs-raw' | 'rework' | 'tracker-import' | 'folders' | 'include-dirs' | 'acp' | 'pr-decline' | 'questions' | 'permissions' | 'activity' | 'recovery' | 'cli-history' | 'prs-mine' | 'git-generate' | 'git-via-agent' | 'git-stage' | 'git-compare' | 'handoff' | 'release-resolve' | 'handoff-dry-run' | 'cli-adopt' | 'integrations-check' | 'pick-folder' | 'checks' | 'revive' | 'bind-task' | 'open-file' | 'pr-actions' | 'pr-detail' | 'pr-exact-status' | 'pin' | 'mcp-connections' | 'agent-reconnect' | 'cli-live' | 'review-retry' | 'prs-filters'
 

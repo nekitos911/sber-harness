@@ -1,6 +1,12 @@
 type Field = { path: string[]; value: unknown }
 export type Edit = Field & { label: string; error?: string; due: number }
 
+export function validationError({ path, value }: Field) {
+  if (path.join('.') === 'recovery.message' && typeof value === 'string' && !value.trim()) {
+    return 'Введите сообщение для продолжения или верните сохранённый текст.'
+  }
+}
+
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -41,6 +47,13 @@ export function createSettingsQueue(send: (edit: Edit) => Promise<void>, changed
       timer = setTimeout(pump, edit.due - Date.now())
       return
     }
+    const invalid = validationError(edit)
+    if (invalid) {
+      pending.set(key, { ...edit, error: invalid })
+      changed()
+      pump()
+      return
+    }
     active = edit
     changed()
     void send(edit).then(
@@ -66,6 +79,12 @@ export function createSettingsQueue(send: (edit: Edit) => Promise<void>, changed
     flush() {
       for (const edit of pending.values()) if (!edit.error) edit.due = 0
       pump()
+    },
+    discardInvalid(edit: Edit) {
+      const key = edit.path.join('\0')
+      if (pending.get(key) !== edit || !edit.error || !validationError(edit)) return
+      pending.delete(key)
+      changed()
     },
     retry(edit: Edit) {
       const key = edit.path.join('\0')
