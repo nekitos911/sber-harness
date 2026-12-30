@@ -1,10 +1,12 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronLeft, ChevronRight, Folder, FolderTree, Search } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ChevronLeft, ChevronRight, Folder, FolderTree, Maximize2, Minimize2, Search } from 'lucide-react'
+import { api, qs } from '../api'
 import { IconButton, Input } from '../components/ui'
-import type { PrDiffFile as DiffFile, PrFileChange } from '../lib/pr-diff'
+import { withPrContext, type PrDiffFile as DiffFile, type PrFileChange } from '../lib/pr-diff'
 import { splitPath } from '../lib/git'
 import { useMedia } from '../lib/useMedia'
 import { DiffMode, FileDiff } from './DiffView'
+import { FileComparison } from './FileComparison'
 
 type FolderNode = { name: string; entries: (FolderNode | DiffFile)[] }
 export type PrTarget = { path: string; line?: number | null }
@@ -114,8 +116,11 @@ function commentRow(file: DiffFile, line: number) {
   return index < 0 ? file.lines.findIndex(row => row.old === line) : index
 }
 
-export function PrChanges({ files, cwd, openSource, target, onTarget, split, onSplit }: {
+const comparable = (f: DiffFile) => !f.change.binary && !!f.change.counts && f.added + f.removed > 0
+
+export function PrChanges({ files, cwd, openSource, target, onTarget, split, onSplit, workspaceId, base, head, local }: {
   files: DiffFile[]; cwd: string; openSource: boolean
+  workspaceId?: string | null; base?: string; head?: string; local?: boolean
   target: PrTarget | null; onTarget: (target: PrTarget) => void
   split: boolean; onSplit: (split: boolean) => void
 }) {
@@ -123,6 +128,8 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
   const [drafts, setDrafts] = useState(() => new Map<DiffFile, number>())
   const narrow = useMedia('(max-width: 860px)')
   const [treeOpen, setTreeOpen] = useState<boolean>()
+  const [expanded, setExpanded] = useState(false)
+  const [context, setContext] = useState<{ patch: DiffFile; full: DiffFile } | null>(null)
   const { root, ordered } = useMemo(() => fileTree(files, query), [files, query])
   const file = files.find(f => f.path === target?.path) ?? files[0]
   const index = ordered.indexOf(file)
@@ -131,6 +138,18 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
   const destination = useRef<HTMLDivElement>(null)
   const line = file.path === target?.path ? target.line : undefined
   const row = useMemo(() => line ? commentRow(file, line) : -1, [file, line])
+  useEffect(() => {
+    if (!workspaceId || !base || !head || !file.blobs || !comparable(file) || context?.patch === file) return
+    const request = new AbortController()
+    const query = qs({ workspaceId, base, head, path: file.path, ...file.blobs })
+    void api<{ diff: string | null }>('GET', '/prs/file' + query, undefined, { signal: request.signal }).then(result => {
+      if (!request.signal.aborted && result.diff) {
+        const full = withPrContext(file, result.diff)
+        if (full) setContext({ patch: file, full })
+      }
+    }).catch(() => { /* An offline or older Runtime still has the original patch. */ })
+    return () => request.abort()
+  }, [workspaceId, base, head, file, context])
   const select = (f: DiffFile) => {
     // Keep an unfinished inline comment mounted when stepping through other files.
     const editing = destination.current?.querySelector<HTMLTextAreaElement>('.agent-comment textarea')?.value
@@ -146,6 +165,10 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
   useLayoutEffect(() => {
     const panel = destination.current
     if (!target || !panel) return
+    if (comparable(file)) {
+      if (target.line != null) panel.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      return
+    }
     const toggle = panel.querySelector<HTMLButtonElement>('.diff-file > .disclosure-head > .disclosure-toggle')
     if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click()
     // Split rows pair additions and deletions. Match the displayed number on the correct side.
@@ -165,7 +188,10 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
     toggle?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [target, file, line, row, split])
 
-  return <div className="pr-changes">
+  return <div className="pr-changes" data-expanded={expanded || undefined}
+    onKeyDown={e => {
+      if (expanded && e.key === 'Escape' && !e.defaultPrevented) { e.stopPropagation(); setExpanded(false) }
+    }}>
     <div className="pr-diff-toolbar">
       {multiple && <>
         <IconButton size="sm" label={tree ? 'Скрыть дерево файлов' : 'Показать дерево файлов'} icon={<FolderTree />}
@@ -179,7 +205,12 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
       <span className="pr-file-operation" data-change={file.change.status} data-tip={describeFile(file)}>
         {operations[file.change.status][1]}
       </span>
-      <DiffMode split={split} onSplit={onSplit} />
+      {comparable(file)
+        ? <span className="muted pr-file-context">{context?.patch === file || file.status === 'added' || file.status === 'deleted'
+          ? 'Файл целиком' : local ? 'Участки из локальных веток' : 'Участки из PR'}</span>
+        : <DiffMode split={split} onSplit={onSplit} />}
+      <IconButton size="sm" label={expanded ? 'Вернуться к обзору PR' : 'Развернуть сравнение'}
+        icon={expanded ? <Minimize2 /> : <Maximize2 />} aria-pressed={expanded} onClick={() => setExpanded(!expanded)} />
     </div>
     <div className="pr-diff-layout" data-tree={tree || undefined}>
       {tree && <nav className="dp-files" aria-label="Изменённые файлы">
@@ -197,10 +228,14 @@ export function PrChanges({ files, cwd, openSource, target, onTarget, split, onS
       {files.map((f, i) => {
         if (f !== file && !drafts.has(f)) return null
         const reveal = Math.max(f === file ? row : -1, drafts.get(f) ?? -1)
+        const full = context?.patch === f ? context.full : null
         return <div key={f.path + ':' + i} className="dp-file-diff" hidden={f !== file}
           id={'prf-' + i} ref={f === file ? destination : null}>
-          <FileDiff cwd={cwd} openSource={openSource} f={f} change={f.change} open split={split}
-            limit={reveal >= 1500 ? reveal + 20 : undefined} hideZeroCounts />
+          {comparable(f) ? <FileComparison cwd={cwd} path={f.path} file={full ?? f} scope="tree" openSource={openSource}
+            target={f === file ? target : null} fragments={!full && f.status !== 'added' && f.status !== 'deleted'}
+            split={split} onSplit={onSplit} busy={false} error={null} />
+            : <FileDiff cwd={cwd} openSource={openSource} f={f} change={f.change} open split={split}
+                limit={reveal >= 1500 ? reveal + 20 : undefined} hideZeroCounts />}
         </div>
       })}
     </div>

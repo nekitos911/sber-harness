@@ -167,6 +167,34 @@ try {
     await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(visible)})?.textContent.includes('v04')`), { what: 'fresh diff on manual refresh' });
     console.log('Passed: scoped requests and revalidation after Git refresh, reopen and manual refresh');
 
+    await call('Emulation.setDeviceMetricsOverride', { width: 1300, height: 760, deviceScaleFactor: 1, mobile: false });
+    const button = label => evaluate(`document.querySelector('.file-comparison button[aria-label="${label}"]').click()`);
+    const comparison = () => evaluate(`(() => {
+      const root = document.querySelector('.tabpanel:not([hidden]) .file-comparison');
+      if (!root) return null;
+      const rail = root.querySelector('.comparison-map');
+      const body = root.querySelector('.comparison-body');
+      return { area: root.clientHeight - body.clientHeight, count: Number(rail.ariaValueMax),
+        position: Number(rail.ariaValueNow), panes: root.querySelectorAll('.comparison-pane').length,
+        top: root.querySelector('.cm-scroller').scrollTop, overflow: root.scrollWidth - root.clientWidth };
+    })()`);
+    await waitFor(async () => (await comparison())?.count === 300, { what: 'all changes in the full file' });
+    const first = await comparison();
+    assert.ok(first.area <= 40 && !first.overflow, 'a single compact bar leaves the comparison at full height');
+    await button('Следующее изменение');
+    await waitFor(async () => (await comparison())?.top > first.top, { what: 'next change' });
+    await button('Сравнивать рядом');
+    await waitFor(async () => (await comparison())?.panes === 2, { what: 'side by side comparison' });
+    await evaluate("document.querySelector('.comparison-map').focus()");
+    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+    await waitFor(async () => (await comparison())?.top > 100000, { what: 'last marker in a large comparison' });
+    const last = await comparison();
+    await button('Открыть вкладку файла');
+    await waitFor(() => evaluate("!!document.querySelector('.tabpanel:not([hidden]) button[aria-label=\"Вернуться к сравнению\"]')"), { what: 'source file tab' });
+    await evaluate("document.querySelector('.tabpanel:not([hidden]) button[aria-label=\"Вернуться к сравнению\"]').click()");
+    await waitFor(async () => (await comparison())?.top > last.top - 100, { what: 'return to the same part of the diff' });
+    console.log('Passed: full-height comparison, navigation and source tab round trip');
+
     // The minimum desktop window at 125% zoom leaves a viewport of 720 × 480 CSS pixels.
     await call('Emulation.setDeviceMetricsOverride', { width: 720, height: 480, deviceScaleFactor: 1.25, mobile: false });
     await evaluate("fixture.store.openDialog({ kind: 'pr', cwd: fixture.tab.cwd, base: 'main' })");

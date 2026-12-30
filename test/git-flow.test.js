@@ -51,6 +51,55 @@ test('a child worktree starts at the task checkout commit', async () => {
   assert.equal(child.head, gitIn(parent.path, 'rev-parse', 'HEAD').trim());
 });
 
+test('a single file can request its whole comparison without mixing revisions or widening the path', async () => {
+  const cwd = makeRepo(path.join(root, 'file-context'));
+  const rel = '[a].txt';
+  const file = path.join(cwd, rel);
+  const body = value => ['first', ...Array(24).fill('unchanged'), value, ...Array(24).fill('tail'), 'last'].join('\n') + '\n';
+  fs.writeFileSync(file, body('base'));
+  fs.writeFileSync(path.join(cwd, 'a.txt'), 'other path\n');
+  gitIn(cwd, 'add', '-A');
+  gitIn(cwd, 'commit', '-qm', 'base files');
+  gitIn(cwd, 'switch', '-qc', 'feature/compare');
+  fs.writeFileSync(file, body('committed'));
+  gitIn(cwd, 'commit', '-qam', 'change');
+  const rev = gitIn(cwd, 'rev-parse', 'HEAD');
+  fs.writeFileSync(file, body('staged'));
+  gitIn(cwd, 'add', '-A');
+  fs.writeFileSync(file, body('worktree'));
+  fs.writeFileSync(path.join(cwd, 'a.txt'), 'unrelated\n');
+  const get = async extra => {
+    const r = await h.api('GET', '/api/git/diff?' + q(cwd, extra));
+    assert.equal(r.status, 200);
+    return r.body.diff;
+  };
+  const target = '&path=' + encodeURIComponent(rel);
+  for (const [source, value, old] of [['', 'worktree', 'committed'], ['&scope=staged', 'staged', 'committed'],
+    ['&scope=base', 'committed', 'base'], ['&rev=' + rev, 'committed', 'base']]) {
+    const patch = await get(target + '&context=full' + source);
+    assert.match(patch, /^ first$/m);
+    assert.match(patch, /^ last$/m);
+    assert.deepEqual(patch.split('\n').filter(l => /^[+-][a-z]/.test(l)), ['-' + old, '+' + value]);
+    assert.doesNotMatch(await get(target + source), /^ first$/m);
+  }
+  assert.doesNotMatch(await get('&context=full'), /^ first$/m);
+  const { body: ws } = await h.api('POST', '/api/workspaces', { path: cwd });
+  const before = gitIn(cwd, 'rev-parse', 'develop:' + rel).slice(0, 9);
+  const after = gitIn(cwd, 'rev-parse', 'HEAD:' + rel).slice(0, 9);
+  const context = (patch = {}) => h.api('GET', '/api/prs/file?' + new URLSearchParams({
+    workspaceId: ws.id, head: 'feature/compare', base: 'develop', path: rel, before, after, ...patch,
+  }));
+  const verified = await context();
+  assert.equal(verified.status, 200);
+  assert.match(verified.body.diff, /^ first$/m);
+  assert.match(verified.body.diff, /^\+committed$/m);
+  assert.doesNotMatch(verified.body.diff, /worktree|staged|unrelated/);
+  assert.equal((await context({ after: before })).body.diff, null);
+  assert.equal((await context({ head: 'missing' })).body.diff, null);
+  assert.equal((await context({ path: '../README' })).status, 400);
+  assert.equal((await context({ head: 'HEAD~' })).body.diff, null);
+});
+
 test('git diff separates the index, checkout and committed branch changes', async () => {
   const cwd = makeRepo(path.join(root, 'diff-scopes'));
   gitIn(cwd, 'switch', '-qc', 'feature/review');

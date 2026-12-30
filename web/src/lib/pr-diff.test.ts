@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parsePrDiff } from './pr-diff.ts'
+import { parsePrDiff, withPrContext } from './pr-diff.ts'
+
+test('PR context requires both original blob IDs, the same path and unchanged edits', () => {
+  const prefix = 'diff --git a/a.txt b/a.txt\nindex 1234567..7654321 100644\n--- a/a.txt\n+++ b/a.txt\n'
+  const [file] = parsePrDiff(prefix + '@@ -2 +2 @@\n-old\n+new\n')
+  const full = prefix.replace('1234567..7654321', '123456789..765432100') + '@@ -1,3 +1,3 @@\n top\n-old\n+new\n end\n'
+  assert.equal(withPrContext(file, full)?.lines[1].text, 'top')
+  assert.equal(withPrContext(file, full)?.lines.at(-1)?.text, 'end')
+  for (const mismatch of [full.replace('1234567', '4444444'), full.replace('7654321', '1111111'), full.replace('+new', '+wrong'),
+    full.replaceAll('a.txt', 'b.txt'), full + full, full.replace('@@ -1,3', '@@ -4,3')]) {
+    assert.equal(withPrContext(file, mismatch), null)
+  }
+})
 
 test('PR preserves the operation and previous path for files without hunks', () => {
   const files = parsePrDiff([

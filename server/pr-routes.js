@@ -182,6 +182,29 @@ export function registerPrRoutes({ route, config, db, tasks, orch, mcp, wss, ses
       return { pr: null, error: e.message, mutation: prMutationState(config, target) };
     }
   });
+  // Fill the omitted context for one file, only from the two Git blobs
+  // identified by the hosting service. Never substitute the checkout.
+  route('GET', '/api/prs/file', async ({ query }) => {
+    const { workspaceId, base, head, path, before, after } = check(query, {
+      workspaceId: 'string', base: 'string', head: 'string', path: 'string', before: 'string', after: 'string',
+    });
+    const ws = db.workspaces.find(w => w.id === workspaceId && w.isGit) || fail(404, 'Проект не найден');
+    if (!path || path.includes('\0') || /^(?:[a-z]:|[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(path) ||
+        ![before, after].every(hash => /^[a-f0-9]{7,64}$/.test(hash) && !/^0+$/.test(hash)))
+      fail(400, 'Не удалось определить обе версии файла');
+    const resolve = async name => {
+      if (!name || name.startsWith('-') || name.includes('\0') ||
+          (await git.git(ws.path, ['check-ref-format', 'refs/heads/' + name], { ok: [0, 1, 128] })).code) return null;
+      return await git.resolveCommit(ws.path, 'refs/remotes/origin/' + name) ?? await git.resolveCommit(ws.path, 'refs/heads/' + name);
+    };
+    const [from, to] = await Promise.all([resolve(base), resolve(head)]);
+    if (!from || !to) return { diff: null };
+    const result = await git.git(ws.path, ['--no-replace-objects', '--no-lazy-fetch', 'diff', '--no-ext-diff', '--no-textconv',
+      '--no-color', '--full-index', '--unified=1000000', from + '...' + to, '--', ':(literal)' + path],
+      { ok: [0, 1, 128], maxBuffer: 8 * 1024 * 1024 }).catch(() => null);
+    const ids = result && /^index ([a-f0-9]+)\.\.([a-f0-9]+)(?: \d+)?$/m.exec(result.stdout);
+    return { diff: ids && ids[1].startsWith(before) && ids[2].startsWith(after) ? result.stdout : null };
+  });
   route('GET', '/api/prs/detail', async ({ query }) => {
     check(query, { workspaceId: 'string', index: 'string' });
     if ([query.head, query.base].some((b) => typeof b === 'string' && b.startsWith('-'))) fail(400, 'head/base: имя ветки');

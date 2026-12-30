@@ -255,6 +255,7 @@ export function PrPage({ pr, viewer }: { pr: PrItem; viewer?: string | null }) {
             {ok && (!problem || hasContent) && (tab === 'files' ? (
                 <>
                   {files.length > 0 && <PrChanges files={files} cwd={headCwd ?? cwd} openSource={!!headCwd}
+                    workspaceId={it.workspaceId} base={it.base} head={it.head} local={!!ok.diff.local}
                     target={target} onTarget={setTarget} split={split} onSplit={setSplit} />}
                   {files.length > 0 && <p className="muted pr-diff-source">{ok.diff.local ? 'Сравнение локальных веток' : 'Изменения из пулл-реквеста'}</p>}
                   {files.length === 0 && <p className="muted pr-drawer-note">Изменений нет.</p>}

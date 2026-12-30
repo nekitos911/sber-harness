@@ -12,6 +12,7 @@ import { Skeleton } from '../components/bits'
 import { DiffLines } from '../components/DiffLines'
 import { Disclosure, IconButton, RefreshButton, Segmented, Select } from '../components/ui'
 import { openChatFile, splitPath, useBranchCheck, useGit } from '../lib/git'
+import { FileComparison } from './FileComparison'
 import './DiffView.css'
 
 const FILE_LINES = 1500 // render cap per file until the user asks for the rest
@@ -61,7 +62,7 @@ export function DiffView({ cwd, path, rev, scope: fixed }: { cwd: string; path: 
       setLoading(true)
       setError(null)
       try {
-        const query = qs({ cwd, path, rev, scope: rev || scope === 'tree' ? undefined : scope, origin })
+        const query = qs({ cwd, path, rev, scope: rev || scope === 'tree' ? undefined : scope, origin, context: path ? 'full' : undefined })
         const r = await api<Result>('GET', `/git/diff${query}`, undefined, { signal: request.signal })
         if (scope === 'base' && !r.base) throw new Error('Сравнение с базой недоступно')
         if (!request.signal.aborted) setResult({ ...r, scope })
@@ -102,6 +103,14 @@ export function DiffView({ cwd, path, rev, scope: fixed }: { cwd: string; path: 
     if (scroll.current) scroll.current.scrollTop = 0
   }
 
+  const allFiles = () => openTab({ kind: 'diff', cwd, path: null, rev, scope: scope === 'base' ? scope : undefined })
+  const single = path && files.length === 1 ? files[0] : null
+  if (single && path && single.status !== 'binary' && (single.added || single.removed)) {
+    return <FileComparison key={scope + ':' + path} cwd={cwd} path={path} file={single}
+      source={rev || scope === 'base' ? title : undefined} scope={scope} onScope={rev || fixed ? undefined : setScope}
+      onAll={allFiles} split={split} onSplit={setSplit} busy={loading} error={error} refresh={() => setTick(tick + 1)} />
+  }
+
   return (
     <div className="diff-view git-diff-view">
       <div className="file-bar git-diff-bar">
@@ -112,7 +121,7 @@ export function DiffView({ cwd, path, rev, scope: fixed }: { cwd: string; path: 
           </span>
         )}
         <span className="grow" />
-        {path && <button type="button" className="btn btn-ghost btn-sm" onClick={() => openTab({ kind: 'diff', cwd, path: null, rev, scope: scope === 'base' ? scope : undefined })}>Все файлы</button>}
+        {path && <button type="button" className="btn btn-ghost btn-sm" onClick={allFiles}>Все файлы</button>}
         {!rev && !fixed && <Select<typeof scope> size="sm" label="Источник изменений" value={scope} onChange={(next) => {
           if (next === 'base' && !path) return openTab({ kind: 'diff', cwd, path: null, scope: next })
           setScope(next)

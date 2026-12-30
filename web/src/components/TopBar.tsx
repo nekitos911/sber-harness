@@ -381,7 +381,7 @@ function describeTab(t: Tab, s: Session | undefined, plan: SessionPlan | undefin
       ? { icon: <GitCompare />, title: 'Дифф с базой', hint: 'Коммиты текущей ветки от общей истории с базой' }
       : t.rev
       ? { icon: <GitCompare />, title: `${t.rev.slice(0, 7)} ${t.path ? basename(t.path) : 'коммит'}`, hint: `Коммит ${t.rev.slice(0, 7)}: ${t.path ?? 'все файлы'}` }
-      : { icon: <GitCompare />, title: t.path ? basename(t.path) : 'Все изменения', hint: `Изменения: ${t.path ?? 'все файлы'}` }
+        : { icon: <GitCompare />, title: t.path ? `${basename(t.path)} (сравнение)` : 'Все изменения', hint: `Изменения: ${t.path ?? 'все файлы'}` }
     case 'recorded-diff': return { icon: <History />, title: `Правка: ${basename(t.path)}`, hint: `Дифф на момент правки\n${t.path}` }
     case 'history': return { icon: <History />, title: `История: ${t.title || t.id}`, hint: `Сессия из CLI (только чтение)\n${t.title}` }
   }

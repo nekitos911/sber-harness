@@ -1,0 +1,6 @@
+{
+  "commit": "cd /d \"{root}\" && git add README.md && git commit -F .git\\message.txt && git log -1 --pretty=%H && git show --stat --oneline HEAD | find /c /v \"\" && git show --name-only --pretty=format: HEAD | findstr /V \"README.md\" | find /c /v \"\" && git status --porcelain=v1 --untracked-files=all",
+  "push": "cd /d \"{root}\" && git show --name-only --pretty=format: HEAD | find /c /V \"\" && del .git\\message.txt && git push origin HEAD:refs/heads/main && git ls-remote origin refs/heads/main && git status --porcelain=v1 --untracked-files=all",
+  "commitExit": 1,
+  "pushExit": 0
+}

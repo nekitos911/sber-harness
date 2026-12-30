@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { basicSetup } from 'codemirror'
-import { EditorView, keymap } from '@codemirror/view'
+import { EditorView, highlightWhitespace, keymap } from '@codemirror/view'
 import { Compartment, EditorState, Prec, Transaction, type Text } from '@codemirror/state'
 import { syntaxHighlighting } from '@codemirror/language'
 import { gotoLine, openSearchPanel } from '@codemirror/search'
-import { Check, ClipboardCopy, Ellipsis, FileWarning, FolderOpen, ListOrdered, MessageSquarePlus, Save, Search, WrapText } from 'lucide-react'
+import { Check, ClipboardCopy, Ellipsis, FileWarning, FolderOpen, GitCompare, ListOrdered, MessageSquarePlus, Pilcrow, Save, Search, WrapText } from 'lucide-react'
 import { api, ApiError, errorText, isSystemFailure, qs } from '../api'
-import { dirtyKey, openDialog, setDirty, setState, tabKey, toast, useFeature, useStore } from '../store'
+import { dirtyKey, openDialog, openTab, setDirty, setState, tabKey, toast, useFeature, useStore, wtKey } from '../store'
 import type { FsFile } from '../types'
 import { Loading } from '../components/bits'
 import { FileComment } from '../components/panel/FileComment'
@@ -26,6 +26,7 @@ const fileModes = [
 ] as const
 
 const wrapping = new Compartment()
+const spaces = new Compartment()
 
 const theme = EditorView.theme({
   '&': { height: '100%', backgroundColor: 'var(--canvas)', color: 'var(--ink)', fontSize: '13px' },
@@ -57,10 +58,18 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
   const extension = path.match(/\.([^./\\]+)$/)?.[1].toLowerCase() ?? ''
   const isMarkdown = extension === 'md' || extension === 'markdown'
   const canReveal = useFeature('open-file')
+  const comparison = useStore(s => {
+    const tabs = s.wt[wtKey(cwd)]?.tabs
+    const previous = s.back.at(-1)
+    const last = previous && 'cwd' in previous && wtKey(previous.cwd) === wtKey(cwd) ? previous.tab : null
+    return tabs?.find(t => t.kind === 'diff' && t.path === path && tabKey(t) === last)
+      ?? tabs?.find(t => t.kind === 'diff' && t.path === path)
+  })
   const untitled = /(?:^|[\\/])untitled(?:-\d+)?\.md$/i.test(path)
   const [mode, setMode] = useState<'read' | 'source'>(untitled ? 'source' : 'read')
   const focusSource = useRef(untitled)
   const [wrap, setWrap] = useState(isMarkdown)
+  const [whitespace, setWhitespace] = useState(false)
   const reading = isMarkdown && mode === 'read'
   const jump = useStore(s => active && s.fileJump?.view === s.view ? s.fileJump : undefined)
   const [draft, setDraft] = useState<string | null>(null)
@@ -237,7 +246,8 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
         doc: load.file.content,
         extensions: [
           basicSetup,
-          wrapping.of(isMarkdown ? EditorView.lineWrapping : []),
+          wrapping.of(wrap ? EditorView.lineWrapping : []),
+          spaces.of(whitespace ? highlightWhitespace() : []),
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
           EditorView.contentAttributes.of(readOnly
@@ -329,6 +339,7 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
         {readOnly && <span className="muted file-save-state">Только чтение</span>}
         {dirty ? <span className="muted file-save-state">Не сохранён</span> : diskUpdated && <span className="muted" role="status">Обновлён с диска</span>}
         <span className="grow" />
+        {comparison && <IconButton size="sm" label="Вернуться к сравнению" icon={<GitCompare />} onClick={() => openTab(comparison)} />}
         {isMarkdown && <Segmented value={mode} options={[...fileModes]} onChange={switchMode} label="Режим Markdown" size="sm" />}
         {!reading && <>
           <IconButton size="sm" label="Поиск по файлу" icon={<Search />}
@@ -363,6 +374,11 @@ export default function FileView({ cwd, path, active }: { cwd: string; path: str
             onSelect: () => {
               view.current?.dispatch({ effects: wrapping.reconfigure(wrap ? [] : EditorView.lineWrapping) })
               setWrap(!wrap)
+            } },
+          { label: 'Показывать пробельные символы', icon: whitespace ? <Check /> : <Pilcrow />, hint: whitespace ? 'Вкл.' : 'Выкл.',
+            onSelect: () => {
+              view.current?.dispatch({ effects: spaces.reconfigure(whitespace ? [] : highlightWhitespace()) })
+              setWhitespace(!whitespace)
             } },
         ]} />}
       </div>

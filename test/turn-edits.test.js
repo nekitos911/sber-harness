@@ -20,6 +20,7 @@ test('a late page and a search window find the same earlier edits by their origi
   const list = [
     write('old-other-turn', 1, 'other.js'),
     write('early', 2, 'src/a.js'),
+    write('metadata', 2, 'C:/sample/repo/.git/message.txt'),
     ...Array.from({ length: 155 }, (_, i) => message('middle-' + i, 2, { text: 'synthetic result' })),
     patch,
     write('repeat', 2, 'c:\\sample\\repo\\SRC\\a.js'),

@@ -117,19 +117,20 @@ export function registerGitRoutes({ route, config, store, sessions, tasks, orch,
   });
   // ?rev=<hash>: that commit's changes (the commits list of the changes panel); only a hash, never an option for git
   route('GET', '/api/git/diff', async ({ query }) => {
+    const full = query.context === 'full' && !!query.path;
     if (query.rev === undefined) {
       const cwd = cwdOf(query);
-      if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined);
+      if (query.scope === 'staged') return git.stagedDiff(cwd, query.path || undefined, full);
       if (query.scope === 'base') {
         const { base } = await orch.gitSuggest(cwd, undefined, 'base');
-        return git.branchDiff(cwd, base, query.path || undefined, query.origin === base ? 'active' : config.git.autoFetch);
+        return git.branchDiff(cwd, base, query.path || undefined, query.origin === base ? 'active' : config.git.autoFetch, full);
       }
       if (query.scope !== undefined) fail(400, 'scope: staged или base');
-      return git.diff(cwd, query.path || undefined);
+      return git.diff(cwd, query.path || undefined, full);
     }
     if (!/^[0-9a-f]{7,64}$/i.test(String(query.rev))) fail(400, 'rev: хеш коммита');
     if (query.summary === 'files' && !query.path) return git.commitDiffFiles(cwdOf(query), query.rev);
-    return git.commitDiff(cwdOf(query), query.rev, query.path || undefined);
+    return git.commitDiff(cwdOf(query), query.rev, query.path || undefined, full);
   });
   route('GET', '/api/git/log', ({ query }) => git.log(cwdOf(query), Math.min(Math.max(Number(query.n) || 50, 1), 1000)));
   route('GET', '/api/git/suggest', ({ query }) => orch.gitSuggest(cwdOf(query), query.base, query.view === 'base' ? 'base' : undefined));

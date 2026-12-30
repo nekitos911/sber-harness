@@ -62,7 +62,7 @@ import { canCarryAdvice, splitAdviceEcho, steerInput, steerNotice, steerReply } 
 import { assertPlainAccess, autonomyDirective, autonomyModes, autonomyProposal, nativeScratchRoot, workspaceAreas, workspaceAttempt, workspaceFenced } from './workspace-operations.js';
 import { nextMcpAssignment } from './mcp-assignment.js';
 import * as git from './git.js';
-import { captureLocalCommit, reconcileLocalCommit } from './verified-commit-result.js';
+import { captureLocalCommit, publishedCommit, reconcileLocalCommit } from './verified-commit-result.js';
 import { recordGitWrite } from './commit-scope.js';
 import { projectCliHistory } from './cli-history-agents.js';
 import { backgroundLaunch, backgroundResult, backgroundShell, backgroundSteps, outputFileIn, readShellStatus } from './background-agents.js';
@@ -872,8 +872,11 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     return true;
   }
 
-  function reconcileRejectedPush(s) {
-    if (s.interrupted?.reason !== 'unknown_result' || !s.interrupted.lastActivity?.includes('push') ||
+  const publicationNote = proof => 'Коммит ' + proof.head.slice(0, 12) + ' подтверждён в ' + proof.remote + '/' + proof.branch +
+    '. Проверка после коммита вернула код ' + proof.failed.tool.exitCode + '.';
+
+  async function reconcileRecordedGit(s) {
+    if (s.interrupted?.reason !== 'unknown_result' || !/\b(?:push|commit)\b/.test(s.interrupted.lastActivity ?? '') ||
         !Number.isFinite(s.interrupted.at) || s.interrupted.at >= startupAt || s.interrupted.cancelled || s.interrupted.queued ||
         s.incompleteTurn === s.turnCount || s.reconciliation || s.workerLiveness?.state === 'unverifiable' ||
         s.errorKind !== 'turn' || s.lastAcpTurn?.turn !== s.turnCount || s.lastAcpTurn.stopReason !== 'end_turn' ||
@@ -890,11 +893,23 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     const receipt = records[deliveryKey(source.clientMessageId)];
     if (receipt?.state !== 'completed' || receipt.turnOutcome === 'stopped_by_user' ||
         receipt.id !== source.queueId || receipt.clientMessageId !== source.clientMessageId) return;
-    const failed = recordedOptionRetry(turn);
+    const previous = s.interrupted;
+    const cwd = s.cwd;
+    let failed = recordedOptionRetry(turn), proof;
+    if (!failed && !s.queue.length && !s.atRoot && s.workspaceId && chatAccess(s).trusted) {
+      proof = await publishedCommit(turn, cwd);
+      if (!proof || find(s.id) !== s || previous !== s.interrupted || s.cwd !== cwd ||
+          !canReviewPublication(s) || !chatAccess(s).trusted || closed) return;
+      failed = proof.failed.tool;
+    }
     if (!failed || s.interrupted.lastActivity !== (failed.name + ' ' + brief(failed.input)).trim()) return;
     const prior = { interrupted: s.interrupted, status: s.status, errorKind: s.errorKind };
     Object.assign(s, { interrupted: null, status: 'idle', errorKind: null });
     try { store.commitDb(); } catch { Object.assign(s, prior); return; }
+    if (proof) {
+      const notice = turn.findLast(m => m.kind === 'system' && m.systemInfo === 'operation-review');
+      if (notice) updateMessage(s, { ...notice, text: publicationNote(proof), systemInfo: undefined });
+    }
     emit(s);
   }
 
@@ -6228,7 +6243,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       }
     }
     if (res.sawResult && !res.error) r.hookRetried = false; // a good turn: the next hook timeout gets its retry again
-    if (r.cur?.localCommit && failedMutation(r.cur) && res.sawResult && !res.error && !res.detached &&
+    if (r.cur && failedMutation(r.cur) && res.sawResult && !res.error && !res.detached &&
         !res.stopped && !r.stopRequested && !s.stopping && !s.bgShells?.length && !res.untrackedSideEffect &&
         !r.recoveringAcp && !s.acpRecovery && !s.interrupted && !s.startBlocked && !s.archived &&
         fullAccess(s) && chatAccess(s).trusted && smartEnabled(config, 'followThrough')) {
@@ -6237,6 +6252,16 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       if (head && current === r.cur && find(s.id) === s && !r.stopRequested && !s.stopping) {
         addMessage(s, { kind: 'system', text: 'Git подтвердил локальный коммит ' + head.slice(0, 12) + '. Рабочее дерево чистое. Повторный запуск не потребовался.' });
       } else if (head) current.recoveredGit.delete(current.tools.get(current.localCommit.id)?.tool);
+      else if (!s.atRoot && s.workspaceId && !s.parentId && !s.plan && !s.workflow && !s.orchestrationPlan &&
+          !current.unsettledStep && !current.acpConflicts?.size && !current.acpOrphans?.size && !current.prIdentityConflict) {
+        const cwd = s.cwd;
+        const proof = await publishedCommit([...current.tools.values()], cwd).catch(() => null);
+        if (proof && current === r.cur && find(s.id) === s && s.cwd === cwd && !r.stopRequested && !s.stopping &&
+            !s.interrupted && chatAccess(s).trusted && failedMutation(current) === proof.failed.tool) {
+          (current.recoveredGit ??= new Map()).set(proof.failed.tool, { message: proof.pushed, proof: proof.pushed.tool });
+          addMessage(s, { kind: 'system', text: publicationNote(proof) });
+        }
+      }
     }
     if (!res.detached) finishTurn(s, res);
   }
@@ -9623,9 +9648,10 @@ ${note.trim()}` : text });
       }
       const drains = runs.map((s, i) => (find(s.id) ? reattach(s, ours[i]) : null));
       await Promise.all(drains.filter((d, i) => d && !ours[i])); // not adopted: only the file is read, at once
-      // Check stored receipts only, never send a command or repair an unknown delivery.
+      // Only local refs and recorded outcomes. Never contact a remote or replay a delivery.
       for (const s of db.sessions) {
-        try { reconcileRejectedPush(s); } catch { /* incomplete history keeps the original hold */ }
+        if (s.interrupted?.reason !== 'unknown_result') continue;
+        try { await reconcileRecordedGit(s); } catch { /* incomplete history keeps the original hold */ }
       }
       const cut = db.sessions.filter((s) => !recoveringPlanChats.has(s.id) && s.interrupted && s.interrupted.at >= startupAt && !s.interrupted.queued);
       const protectedLeads = new Set(db.sessions.filter((s) => !recoveringPlanChats.has(s.id) &&

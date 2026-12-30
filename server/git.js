@@ -393,9 +393,13 @@ async function discardFiles(cwd, paths, snapshot, remove, checkWriter) {
   for (const f of deleted) remove(f.path);
 }
 
+// Both sides must come from the same Git comparison. Reading the file from
+// disk would splice unstaged text into an index, branch or historical diff.
+const contextArgs = (file, full) => file && full ? ['--no-color', '--no-ext-diff', '--no-textconv', '--unified=1000000'] : [];
+
 /** A commit's own changes (its first parent's view for a merge), as the diff of a working tree: { diff }. */
-export async function commitDiff(cwd, rev, file) {
-  const r = await git(cwd, ['show', '--format=', '--no-color', '--first-parent', '-m', rev, ...(file ? ['--', ':(literal)' + file] : [])], { ok: [0, 128] });
+export async function commitDiff(cwd, rev, file, full = false) {
+  const r = await git(cwd, ['show', '--format=', '--no-color', '--first-parent', '-m', ...contextArgs(file, full), rev, ...(file ? ['--', ':(literal)' + file] : [])], { ok: [0, 128] });
   if (r.code) throw Object.assign(new Error(`нет такого коммита: ${rev}`), { status: 404 });
   return { diff: r.stdout };
 }
@@ -421,9 +425,9 @@ export async function commitDiffFiles(cwd, rev) {
   }) };
 }
 
-export async function stagedDiff(cwd, file) {
+export async function stagedDiff(cwd, file, full = false) {
   const spec = file ? ['--', ':(literal)' + file] : ['--'];
-  return { diff: (await git(cwd, ['diff', '--cached', ...spec])).stdout };
+  return { diff: (await git(cwd, ['diff', '--cached', ...contextArgs(file, full), ...spec])).stdout };
 }
 
 async function branchRange(cwd, base, autoFetch) {
@@ -443,24 +447,25 @@ export async function branchSummary(cwd, base, autoFetch) {
   return { ...range, ahead, behind };
 }
 
-export async function branchDiff(cwd, base, file, autoFetch) {
+export async function branchDiff(cwd, base, file, autoFetch, full = false) {
   const spec = file ? ['--', ':(literal)' + file] : ['--'];
   const range = await branchRange(cwd, base, autoFetch);
   const mergeBase = await git(cwd, ['merge-base', range.head, range.baseHead], { ok: [0, 1, 128] });
   if (mergeBase.code) fail(404, 'Не удалось определить общую историю с базовой веткой ' + base);
-  return { ...range, diff: (await git(cwd, ['diff', mergeBase.stdout.trim(), range.head, ...spec])).stdout };
+  return { ...range, diff: (await git(cwd, ['diff', ...contextArgs(file, full), mergeBase.stdout.trim(), range.head, ...spec])).stdout };
 }
 
-export async function diff(cwd, file) {
+export async function diff(cwd, file, full = false) {
   const spec = file ? ['--', `:(literal)${file}`] : ['--'];
+  const args = [...contextArgs(file, full), ...spec];
   const [tracked, others] = await Promise.all([
-    diffHead(cwd, spec),
+    diffHead(cwd, args),
     git(cwd, ['ls-files', '--others', '--exclude-standard', '-z', ...spec], { ok: [0, 128] }),
   ]);
   if (others.code) fail(400, (others.stderr || others.stdout).trim());
   let text = tracked;
   if (text === null) {
-    text = (await git(cwd, ['diff', '--cached', ...spec])).stdout + (await git(cwd, ['diff', ...spec])).stdout;
+    text = (await git(cwd, ['diff', '--cached', ...args])).stdout + (await git(cwd, ['diff', ...args])).stdout;
   }
   // Keep Git's ordering and binary/attribute handling. Limit fan-out across repositories.
   const untracked = others.stdout.split('\0', UNTRACKED_MAX.files).filter(Boolean);

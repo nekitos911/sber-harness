@@ -2,6 +2,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { emphasis, parseDiff, splitDiffRows } from './diff.ts'
+import { changeAt, compareRows } from './comparison.ts'
+
+test('one full hunk yields individual navigable changes in both layouts', () => {
+  const [file] = parseDiff(['--- a/example.ts', '+++ b/example.ts', '@@ -1,6 +1,6 @@',
+    ' first', '-old', '-extra', '+new', ' same', '+insert', '+more', ' tail', '-remove'].join('\n'))
+  for (const split of [false, true]) for (const folded of [false, true]) {
+    const { rows, changes } = compareRows(file.lines, split, folded)
+    assert.deepEqual(changes.map(b => [b.added, b.removed]), [[1, 2], [2, 0], [0, 1]])
+    assert.equal(rows.length, (split ? 5 : 6) + (folded ? 0 : 3))
+    for (const [i, block] of changes.entries()) {
+      assert.equal(changeAt(changes, block.from), i)
+      assert.equal(changeAt(changes, block.to), i)
+    }
+    assert.equal(changeAt(changes, 1000), 2)
+    assert.equal(rows[changes[2].from].old, 9)
+  }
+})
 
 test('split diff aligns replacements and retains original row indexes', () => {
   const [file] = parseDiff([

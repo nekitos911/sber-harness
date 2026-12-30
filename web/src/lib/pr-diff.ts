@@ -7,7 +7,7 @@ export type PrFileChange = {
   counts: { added: number; removed: number } | null
 }
 
-export type PrDiffFile = DiffFile & { change: PrFileChange }
+export type PrDiffFile = DiffFile & { change: PrFileChange; blobs?: { before: string; after: string } }
 
 const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: |$)/
 const emptyBlobs = [
@@ -36,7 +36,7 @@ function newSection(start: number, git: boolean) {
     start, git, headers: false, oldPath: null as string | null, newPath: null as string | null,
     previousPath: null as string | null, destination: null as string | null,
     status: 'unknown' as PrFileChange['status'], binary: false,
-    empty: false, hasHunk: false, incomplete: false, oldLeft: 0, newLeft: 0,
+    empty: false, hasHunk: false, incomplete: false, oldLeft: 0, newLeft: 0, blobs: undefined as PrDiffFile['blobs'],
   }
 }
 
@@ -64,6 +64,7 @@ export function parsePrDiff(text: string): PrDiffFile[] {
       ...file, path, oldPath: previousPath ?? (oldPath === '/dev/null' ? null : oldPath ?? file.oldPath),
       status: operation === 'unknown' || operation === 'copied' ? file.status : operation,
       change: { status: operation, previousPath, binary, counts },
+      ...(counts && section.blobs && { blobs: section.blobs }),
     })
   }
 
@@ -138,6 +139,9 @@ export function parsePrDiff(text: string): PrDiffFile[] {
         const [, oldHash, newHash] = index.map(value => value.toLowerCase())
         const absentBefore = /^0+$/.test(oldHash)
         const absentAfter = /^0+$/.test(newHash)
+        if (!absentBefore && !absentAfter && [oldHash, newHash].every(id => id.length >= 7 && id.length <= 64)) {
+          section.blobs = { before: oldHash, after: newHash }
+        }
         section.empty = (absentBefore && emptyBlob(newHash)) || (absentAfter && emptyBlob(oldHash))
         if (section.status === 'unknown' && oldHash !== newHash) {
           section.status = absentBefore ? 'added' : absentAfter ? 'deleted' : 'modified'
@@ -147,4 +151,22 @@ export function parsePrDiff(text: string): PrDiffFile[] {
   }
   finish(lines.length)
   return files
+}
+
+// Different diff algorithms can pair lines differently even for identical
+// blobs. A comment must still point at the same side, text and line number.
+export function withPrContext(source: PrDiffFile, patch: string): PrDiffFile | null {
+  if (!source.blobs || !source.change.counts) return null
+  const [file, other] = parsePrDiff(patch)
+  if (other || !file?.blobs || file.path !== source.path || !file.change.counts ||
+    !file.blobs.before.startsWith(source.blobs.before) || !file.blobs.after.startsWith(source.blobs.after) ||
+    file.added !== source.added || file.removed !== source.removed) return null
+  let at = 0
+  for (const row of source.lines) {
+    if (row.kind === 'hunk' || row.kind === 'note') continue
+    while (at < file.lines.length && (file.lines[at].old !== row.old || file.lines[at].new !== row.new)) at++
+    if (file.lines[at]?.kind !== row.kind || file.lines[at]?.text !== row.text) return null
+    at++
+  }
+  return { ...source, lines: file.lines }
 }
