@@ -1,11 +1,31 @@
 // Put back what a half-finished `npm install` leaves behind: `node_modules/electron` without its package files (npm
 // writes them into `node_modules/.electron-<hash>` first, and Windows may hold one of the old ones), and
 // `node_modules/.bin` without its shims — `npm run build` then dies with «'vite' is not recognized» before it starts.
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const WIN = process.platform === 'win32';
+
+// An updated checkout may still contain Vite and Electron from an older
+// version. Check the runtime packages even when the UI is already built.
+export function desktopState(root) {
+  const json = file => JSON.parse(readFileSync(join(root, file), 'utf8').replace(/^\uFEFF/, ''));
+  const pkg = existsSync(join(root, 'package.json')) ? json('package.json') : {};
+  let build = !existsSync(join(root, 'web/dist/index.html'));
+  if (!build && pkg.version) {
+    try { build = json('web/dist/build.json').version !== pkg.version; }
+    catch { build = true; }
+  }
+  const expected = { ...pkg.dependencies, ...(build && pkg.devDependencies) };
+  const install = Object.entries(expected).some(([name, version]) => {
+    try {
+      const current = json(join('node_modules', name, 'package.json'));
+      return /^\d+\.\d+\.\d+$/.test(version) && current.version !== version;
+    } catch { return true; }
+  });
+  return { build, install };
+}
 
 /** Every file under `dir`, as paths relative to it. */
 export function walk(dir) {
@@ -94,5 +114,6 @@ export function ensureBin(root = resolve(dirname(fileURLToPath(import.meta.url))
 // `npm run build` starts this file first; anything else imports the functions above
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const made = ensureBin();
+  if (process.argv.includes('--desktop') && desktopState(resolve(dirname(fileURLToPath(import.meta.url)), '..')).install) process.exitCode = 1;
   if (made.length && process.env.npm_lifecycle_event) console.log(`Восстановил в node_modules: ${made.join(', ')}`);
 }

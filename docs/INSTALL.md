@@ -8,7 +8,7 @@
 
 | Что | Зачем | Проверка |
 |---|---|---|
-| Node.js ≥ 22 | сервер, тесты, сборка UI | `node -v` |
+| Node.js ≥ 22.12 | сервер, тесты, сборка UI | `node -v` |
 | git | рабочие деревья, диффы, коммиты, PR | `git --version` |
 | GigaCode CLI | настоящий агент (без него работает демо-агент `mock`) | `gigacode --version` |
 | npm-зеркало банка | `npm install` во внутренней сети | `npm config get registry` |

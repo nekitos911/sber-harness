@@ -102,13 +102,14 @@ export function electronBinary(root = ROOT, requireFrom, inside = isElectron()) 
 // Installation and build output belong to the checkout, even across different data directories.
 export async function prepareDesktopFiles(root) {
   const { withLaunchLock } = await import('./launch-lock.js');
-  const { ensureBin } = await import('./ensure-bin.js');
+  const { ensureBin, desktopState } = await import('./ensure-bin.js');
   return withLaunchLock(root, () => {
     const options = { cwd: root, windowsHide: true, stdio: 'inherit' };
     const vite = join(root, 'node_modules', 'vite', 'bin', 'vite.js');
     const electron = join(root, 'node_modules', 'electron');
     ensureBin(root);
-    if (!existsSync(vite) || !existsSync(join(electron, 'package.json')) || !existsSync(join(electron, 'index.js'))) {
+    const state = desktopState(root);
+    if (state.install || !existsSync(vite) || !existsSync(join(electron, 'package.json')) || !existsSync(join(electron, 'index.js'))) {
       console.log('Устанавливаю зависимости проекта…');
       execSync('npm install --no-audit --no-fund', options);
       ensureBin(root);
@@ -120,7 +121,7 @@ export async function prepareDesktopFiles(root) {
       execFileSync(process.execPath, [join(electron, 'install.js')], options);
       load(electron);
     }
-    if (!existsSync(join(root, 'web', 'dist', 'index.html'))) {
+    if (state.build) {
       console.log('Собираю интерфейс…');
       execFileSync(process.execPath, [vite, 'build', '--mode', 'desktop'], options);
     }

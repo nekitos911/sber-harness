@@ -32,7 +32,7 @@ rem Keep the original argument list (CALL reparses quoted values).
 goto :prepare
 
 :prepare
-set "HARNESS_NODE_CHECK=process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)"
+set "HARNESS_NODE_CHECK=const [major,minor]=process.versions.node.split('.').map(Number);process.exit(major>22 || major===22 && minor>=12 ? 0 : 1)"
 node -e "%HARNESS_NODE_CHECK%" >nul 2>nul && goto :node-ready
 rem Prefer the system GigaCode installation. SETLOCAL keeps PATH local to this launch.
 if not defined ProgramFiles goto :user-node
@@ -66,7 +66,8 @@ set "HARNESS_CLI_ROOT="
 set "HARNESS_NODE_CHECK="
 
 rem repairs what a killed install leaves behind: node_modules\.bin, the Electron package, a half-downloaded binary
-node scripts\ensure-bin.js
+node scripts\ensure-bin.js --desktop
+if errorlevel 1 goto :install
 if not exist "node_modules\.bin\vite.cmd" goto :install
 node -e "require('electron')" >nul 2>nul
 if errorlevel 1 goto :install
@@ -87,12 +88,12 @@ echo Собираю интерфейс...
 node scripts\ensure-bin.js
 if exist "node_modules\.bin\vite.cmd" goto :vite
 rem npm's `vite build` needs the shim npm itself puts in .bin, so the build is asked of npm in that case
-call npm run build
+call npm run build -- --mode desktop
 if errorlevel 1 goto :error
 goto :desktop
 
 :vite
-call "node_modules\.bin\vite.cmd" build
+call "node_modules\.bin\vite.cmd" build --mode desktop
 if errorlevel 1 goto :error
 
 :desktop
@@ -100,7 +101,7 @@ node scripts\desktop.js --ui %*
 exit /b %errorlevel%
 
 :node-missing
-echo Не найден Node.js 22 или новее - без него харнес не запустить.
+echo Не найден Node.js 22.12 или новее - без него харнес не запустить.
 echo Установите его с https://nodejs.org и запустите ярлык снова.
 if defined HARNESS_CONSOLE pause
 exit /b 1

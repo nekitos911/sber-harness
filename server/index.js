@@ -1921,8 +1921,9 @@ export function describeConfig(config) {
 export function checkSetup(config, { nodeVersion = process.versions.node } = {}) {
   const checks = [];
   const add = (name, ok, detail) => checks.push({ name, ok, detail });
-  const major = Number(String(nodeVersion).split('.')[0]);
-  add('node', major >= 22, `node ${nodeVersion}${major >= 22 ? '' : ' — нужен Node >= 22 (/docs/GUIDE.md → «Быстрый старт»)'}`);
+  const [major, minor] = String(nodeVersion).split('.').map(Number);
+  const supported = major > 22 || major === 22 && minor >= 12;
+  add('node', supported, `node ${nodeVersion}${supported ? '' : ' — нужен Node >= 22.12 (/docs/GUIDE.md → «Быстрый старт»)'}`);
   add('ui build', fs.existsSync(path.join(config.root, 'web', 'dist', 'index.html')),
     fs.existsSync(path.join(config.root, 'web', 'dist', 'index.html')) ? 'web/dist собран' : 'web/dist нет — выполните npm run build (или npm run dev)');
   const enabled = Object.entries(config.agents || {}).filter(([, a]) => a?.enabled !== false);

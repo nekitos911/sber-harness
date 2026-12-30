@@ -4,37 +4,15 @@ import { profileGrade, resolveSubagentModel } from './models.js';
 import { executionPolicy } from './orchestration-policy.js';
 import { validationOperation } from './integrations/bound-source.js';
 import { installedProfiles } from './extension-catalog.js';
+import { parseProfile, ProfileError } from './profile-header.js';
 
-/** Agent profile (~/.gigacode/agents/<name>.md): YAML frontmatter with scalar keys and a `tools` list, then the role prompt. */
-export function parseProfile(text) {
-  const m = String(text).replace(/^\uFEFF/, '').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  if (!m) return { meta: {}, body: String(text).trim() };
-  const meta = {};
-  let list = null;
-  for (const line of m[1].split(/\r?\n/)) {
-    const item = line.match(/^\s+-\s+(.*)$/);
-    if (item && list) {
-      meta[list].push(item[1].trim().replace(/^["']|["']$/g, ''));
-      continue;
-    }
-    const kv = line.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
-    if (!kv) continue;
-    const [, key, raw] = kv;
-    list = null;
-    if (raw === '') {
-      meta[key] = [];
-      list = key;
-    } else if (/^\[.*\]$/.test(raw)) meta[key] = raw.slice(1, -1).split(',').map((x) => x.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
-    else meta[key] = raw.trim().replace(/^["']|["']$/g, '');
-  }
-  return { meta, body: m[2].trim() };
-}
+export { parseProfile };
 
 export function createWorkerProfiles({ config, routing, mcp, sessions, tasks, findWs }) {
   function loadProfile(agentCfg, cwd, name) {
     const text = agentProfileText(agentCfg, cwd, name);
     if (text == null) return null;
-    const profile = parseProfile(text);
+    const profile = parseProfile(text, { name, approvalModes: agentCfg.approvalModes });
     return { ...profile, meta: { name, ...profile.meta } };
   }
 
@@ -45,11 +23,12 @@ export function createWorkerProfiles({ config, routing, mcp, sessions, tasks, fi
     if (write && (config.orchestration?.strategy === 'plan' || routedCoordinator(owner) && !routing?.writerApproval(owner, ws.id))) return [];
     return profiles.filter(p => {
       if (p.source === 'provider' || p.role && p.role !== 'worker' || write && p.approvalMode === 'plan') return false;
-      const selected = loadProfile(config.agents[agent], cwd, p.name);
-      if (!selected) return false;
       let actor;
-      try { actor = assignmentActor(owner, { ...node, profile: p.name }, cwd, agent, selected); }
-      catch { return false; }
+      try {
+        const selected = loadProfile(config.agents[agent], cwd, p.name);
+        if (!selected) return false;
+        actor = assignmentActor(owner, { ...node, profile: p.name }, cwd, agent, selected);
+      } catch { return false; }
       if (write && actor.readOnly) return false;
       return (node.requiredMcp ?? []).every(req => {
         const { server, tool } = req;
@@ -117,12 +96,18 @@ export function createWorkerProfiles({ config, routing, mcp, sessions, tasks, fi
     if (!node.profile || !owner || !cwd) return null;
     const agent = node.agent ?? owner.agent;
     const agentCfg = config.agents[agent];
-    const profile = loadProfile(agentCfg, cwd, node.profile);
-    if (profile && (node.access !== 'write' || profile.meta.approvalMode !== 'plan')) return null;
+    let reason;
+    try {
+      const profile = loadProfile(agentCfg, cwd, node.profile);
+      if (profile && (node.access !== 'write' || profile.meta.approvalMode !== 'plan')) return null;
+      reason = profile ? `Профиль ${node.profile} подходит только для чтения.` : `Профиль ${node.profile} не найден в выбранном репозитории.`;
+    } catch (error) {
+      if (!(error instanceof ProfileError)) throw error;
+      reason = error.message;
+    }
     const alternatives = profileChoices(owner, node, cwd, agent, installedProfiles({ agentCfg, cwd, projectDirs: [cwd] }));
-    const reason = profile ? `Профиль ${node.profile} подходит только для чтения` : `Профиль ${node.profile} не найден в выбранном репозитории`;
     return { profile: node.profile, alternatives,
-      reason: `${reason}. ${alternatives.length ? 'Доступны: ' + alternatives.join(', ') + '. ' : ''}Уточните профиль в revise_plan или опустите его, если он необязателен.` };
+      reason: `${reason} ${alternatives.length ? 'Доступны: ' + alternatives.join(', ') + '. ' : ''}Уточните профиль в revise_plan или опустите его, если он необязателен.` };
   }
 
   /** Refreshes the catalogue of an agent before a sub-agent gets a model by grade (fresh = no extra CLI run). */

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Harness in its own window (Linux and macOS: a terminal, or the menu entry / app that `npm run shortcut` makes).
-# Needs Node.js >= 22; the first run installs and builds everything by itself, nothing has to be installed by hand.
+# Needs Node.js >= 22.12. The first run installs and builds the application.
 CDPATH='' cd "$(dirname "$0")" || exit 1
 
 # no terminal (a desktop entry, Finder): what would be printed goes to a log instead of nowhere
@@ -20,7 +20,7 @@ fail() {
   exit 1
 }
 
-node_ok() { node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' >/dev/null 2>&1; }
+node_ok() { node -e 'const [major,minor]=process.versions.node.split(".").map(Number);process.exit(major>22 || major===22 && minor>=12 ? 0 : 1)' >/dev/null 2>&1; }
 if ! node_ok; then
   # a desktop entry or Finder starts with a bare PATH: try the login shell's PATH, then where Homebrew, Volta, asdf,
   # fnm and nvm keep node (nvm is loaded by an interactive shell only, so its folders are named here)
@@ -34,7 +34,7 @@ if ! node_ok; then
     PATH=$base
   done
   export PATH
-  node_ok || fail "Не найден Node.js 22 или новее — без него харнес не запустить: https://nodejs.org"
+  node_ok || fail "Для запуска нужен Node.js 22.12 или новее. https://nodejs.org"
 fi
 
 exec node scripts/desktop.js --ui "$@"

@@ -770,3 +770,20 @@ test('a context detail placeholder is quiet only for the exact command and exact
     assert.deepEqual(buildItems(pair, null, null).map(row => row.kind), ['msg', 'msg'])
   }
 })
+test('confirmed Git results stay in technical details while unresolved warnings and agent replies are visible', () => {
+  const saved = { id: 'notice', kind: 'system', turn: 1, at: 20,
+    text: 'Коммит 1234abcd1234 подтверждён в origin/release/main. Проверка после коммита вернула код 1.' } as Message
+  for (const note of [saved, { ...saved, systemInfo: 'git-confirmed' as const, text: 'Git подтвердил отправку.' },
+    { ...saved, text: 'Git подтвердил локальный коммит 1234abcd1234. Рабочее дерево чистое. Повторный запуск не потребовался.' }]) {
+    assert.deepEqual(buildItems([note], null, null), [])
+    for (const mode of ['detailed', 'diagnostic'] as const) {
+      const row = buildItems([note], null, null, 0, undefined, undefined, mode)[0]
+      assert.equal(row.kind, 'technical')
+      assert.deepEqual(row.msgs, [note])
+    }
+  }
+  for (const m of [{ ...saved, systemInfo: 'operation-review' as const }, { ...saved, kind: 'assistant' as const },
+    { ...saved, text: 'Не удалось подтвердить отправку Git.' }]) {
+    assert.equal(buildItems([m], null, null)[0].kind, 'msg')
+  }
+})

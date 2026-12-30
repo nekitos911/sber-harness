@@ -1,5 +1,12 @@
 # Передача дел: что сделано и как это работает
 
+## 0.1.120
+
+1. Требуется Node.js 22.12 или новее. Обновите зависимости по lock-файлу. Для Runtime нужны `yaml` и `eventsource-parser`. Сборка использует `@floating-ui/dom`. При запуске настольного приложения проверяются установленные пакеты и версия собранного интерфейса.
+2. Файл профиля с `approvalMode: plan # комментарий` сохраняет режим чтения. При ошибке заголовка запуск отклоняется до создания исполнителя. Проверьте `test/profile-header.test.js`.
+3. Проверьте stdio, HTTP с JSON и HTTP с SSE в `test/mcp.test.js`. Адрес, авторизация и транспорт задаются отдельно для каждого подключения. При смене транспорта проверьте секреты старого подключения до первого запроса.
+4. Для проверки интерфейса есть `test/browser/find-bar.mjs`, `test/browser/floating.mjs` и `web/src/components/chat/turnItems.test.ts`. При перемещении вкладки с клавиатуры проверьте фокус и сохранность черновика.
+
 ## 0.1.119
 
 1. В этой версии добавилась зависимость сборки `monaco-editor`. Перед сборкой обновите зависимости по lock-файлу. Каталог готового интерфейса содержит редактор, локализацию, подсветку и фоновый обработчик. Для просмотра отдельное подключение к npm не требуется.
@@ -328,7 +335,7 @@
 ## 1. Что это
 
 Локальная лёгкая IDE для кодовых агентов (прежде всего GigaCode CLI) и задач, построенная по образцу Orca. Она кроссплатформенная
-(Windows, Linux, macOS), Node ≥ 22, без Docker, без CDN и без телеметрии. Сервер слушает `127.0.0.1` и
+(Windows, Linux, macOS), Node ≥ 22.12, без Docker, без CDN и без телеметрии. Сервер слушает `127.0.0.1` и
 защищён токеном плюс проверкой Host.
 
 | Область | Что получает пользователь |
@@ -422,7 +429,7 @@
 Ярлык `run-harness.cmd` (Windows) и `start-harness.sh` (Linux, macOS) запускают это окно (при необходимости дотягивают
 `npm install` / `npm run build`). Без терминала оба пишут журнал (`%TEMP%` / `$TMPDIR` → `sber-harness-desktop.log`) и
 при сбое до окна показывают его хвост (окно сообщения в Windows и macOS, `notify-send` в Linux). `start-harness.sh` при
-пустом `PATH` (Finder, пункт меню) ищет Node ≥ 22 в `PATH` login-оболочки, Homebrew, Volta, asdf, fnm и nvm. Ярлыки делает
+пустом `PATH` (Finder, пункт меню) ищет Node ≥ 22.12 в `PATH` login-оболочки, Homebrew, Volta, asdf, fnm и nvm. Ярлыки делает
 `npm run shortcut` (`scripts/shortcut.js`): `.lnk` (Windows), `.desktop` с `Exec=/bin/sh "…"` (Linux), пакет
 `~/Applications/sber-harness.app` с `LSUIElement` и иконкой из `sips` (macOS). В Linux без рабочих user namespaces и без
 setuid-`chrome-sandbox` окно стартует с `--no-sandbox` (`sandboxSwitches` в `scripts/desktop.js`), иначе Chromium падает

@@ -42,6 +42,14 @@ function setup(t) {
   return { ...scope, put, read, old, next };
 }
 
+test('a bundled Monaco font may be updated only with a fingerprinted asset name', t => {
+  const x = setup(t);
+  x.next.dist['web/dist/assets/codicon-MIjLT6Vj.ttf'] = digest('font');
+  assert.doesNotThrow(() => livePlan(x.old, x.next));
+  x.next.dist['web/dist/assets/codicon.ttf'] = digest('other');
+  assert.throws(() => livePlan(x.old, x.next), /fingerprinted/);
+});
+
 test('Windows launcher migration checks both paths and can roll back the rename', async t => {
   const x = setup(t);
   const old = 'start-harness.cmd', next = 'run-harness.cmd';

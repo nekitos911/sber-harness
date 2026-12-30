@@ -1,3 +1,4 @@
+import { autoUpdate, computePosition, flip, offset, shift, size } from '@floating-ui/dom'
 import { createPortal } from 'react-dom'
 import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { ErrorBoundary } from '../ErrorBoundary'
@@ -18,18 +19,28 @@ interface Props {
   role?: string
   /** Element to focus when the popover opens (default: first focusable inside). */
   initialFocus?: RefObject<HTMLElement | null>
+  onPosition?: () => void
   children: ReactNode
 }
 
 const GAP = 4
 const MARGIN = 8
 
+function setRoom(el: HTMLElement, height: number) {
+  el.style.maxHeight = `${Math.max(0, height)}px`
+  el.style.setProperty('--list-room', `${Math.max(0, height - 8)}px`)
+}
+
+function clamp(value: number, min: number, max: number) {
+  return Math.max(min, Math.min(value, max))
+}
+
 /**
  * Anchored floating panel in the browser's top layer (the popover API), so it is never clipped by
  * scroll containers and still shows above an open <dialog>. Outside click and Esc close it; Esc returns
  * focus to the anchor. It flips above/below and stays inside the viewport.
  */
-export function Popover({ anchor, open, onClose, placement = 'bottom-start', preferAbove, matchWidth, className, style, label, role = 'dialog', initialFocus, children }: Props) {
+export function Popover({ anchor, open, onClose, placement = 'bottom-start', preferAbove, matchWidth, className, style, label, role = 'dialog', initialFocus, onPosition, children }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const close = useRef(onClose)
   close.current = onClose
@@ -39,72 +50,84 @@ export function Popover({ anchor, open, onClose, placement = 'bottom-start', pre
     const a = anchor.current
     if (!open || !el || !a) return
     try { el.showPopover() } catch { /* already shown or unsupported: stays inline */ }
-    const place = () => {
+    const column = placement === 'top-center' ? a.closest('.chat-col') : null
+    const parent = placement === 'beside-parent' ? a.closest('.popover') : null
+    const dialog = a.closest('dialog')
+    let revision = 0
+    const place = async () => {
+      const current = ++revision
+      const valid = () => current === revision && anchor.current === a && el.isConnected && a.isConnected
       if (!a.isConnected || a.closest('[hidden], [inert]')) { close.current(); return }
-      const r = a.getBoundingClientRect()
-      const column = placement === 'top-center' ? a.closest('.chat-col')?.getBoundingClientRect() : undefined
-      if (column) el.style.maxWidth = Math.max(0, column.width - 24) + 'px'
       const vw = window.innerWidth
       const vh = window.innerHeight
-      if (matchWidth) el.style.setProperty('--anchor-width', `${Math.max(0, Math.min(a.offsetWidth, vw - 2 * MARGIN))}px`)
-      const beside = placement === 'right-start' || placement === 'beside-parent'
-      const above = r.top - GAP - MARGIN
-      const below = vh - r.bottom - GAP - MARGIN
-      const wantTop = placement.startsWith('top')
-      const preferred = wantTop ? above : below
-      const other = wantTop ? below : above
-      const full = Math.max(el.offsetHeight, el.scrollHeight)
-      const flipped = !(preferAbove && wantTop && above >= 80) && preferred < full && preferred < other
-      const top = flipped ? !wantTop : wantTop
-      // The anchor can be partly outside the viewport during a resize.
-      const available = Math.max(0, vh - 2 * MARGIN)
-      const room = beside ? available : Math.min(available, Math.max(0, top ? above : below))
-      el.style.maxHeight = `${room}px`
-      el.style.setProperty('--list-room', `${Math.max(0, room - 8)}px`)
-      const w = el.offsetWidth
-      const h = el.offsetHeight
-      let x = placement === 'top-center' ? r.left + (r.width - w) / 2 : placement.endsWith('end') ? r.right - w : r.left
-      let y = top ? r.top - GAP - h : r.bottom + GAP
-      if (placement === 'beside-parent') {
-        const parent = a.closest('.popover')?.getBoundingClientRect() ?? r
-        if (parent.right + GAP + w <= vw - MARGIN) x = parent.right + GAP
-        else if (parent.left - GAP - w >= MARGIN) x = parent.left - GAP - w
-        else x = Math.max(parent.right - w, Math.min(parent.left, vw - w - MARGIN))
-        y = parent.top
-      } else if (beside) {
-        x = r.right + w - 2 <= vw - MARGIN ? r.right - 2 : r.left - w + 2
-        y = r.top - 4
+      const available = vh - 2 * MARGIN
+      const bounds = column?.getBoundingClientRect()
+      if (bounds) el.style.maxWidth = Math.max(0, bounds.width - 24) + 'px'
+      if (matchWidth) el.style.setProperty('--anchor-width', `${clamp(a.offsetWidth, 0, vw - 2 * MARGIN)}px`)
+
+      if (placement === 'right-start' || placement === 'beside-parent') {
+        // Submenus overlap their row or align to the whole parent, including the narrow-screen fallback.
+        setRoom(el, available)
+        const r = a.getBoundingClientRect()
+        const w = el.offsetWidth
+        let x = r.right + w - 2 <= vw - MARGIN ? r.right - 2 : r.left - w + 2
+        let y = r.top - 4
+        if (placement === 'beside-parent') {
+          const box = parent?.getBoundingClientRect() ?? r
+          if (box.right + GAP + w <= vw - MARGIN) x = box.right + GAP
+          else if (box.left - GAP - w >= MARGIN) x = box.left - GAP - w
+          else x = Math.max(box.right - w, Math.min(box.left, vw - w - MARGIN))
+          y = box.top
+        }
+        el.style.left = `${clamp(x, MARGIN, vw - w - MARGIN)}px`
+        el.style.top = `${clamp(y, MARGIN, vh - el.offsetHeight - MARGIN)}px`
+        el.dataset.side = x < r.left ? 'left' : 'right'
+      } else {
+        const keepAbove = preferAbove && placement.startsWith('top') && a.getBoundingClientRect().top - GAP - MARGIN >= 80
+        const result = await computePosition(a, el, {
+          strategy: 'fixed',
+          placement: placement === 'top-center' ? 'top' : placement,
+          middleware: [
+            offset(GAP),
+            !keepAbove && flip({ padding: MARGIN, crossAxis: false, flipAlignment: false }),
+            shift({ padding: MARGIN }),
+            size({ padding: MARGIN, apply({ availableHeight, rects }) {
+              if (!valid()) return
+              // Cap at the larger side so async items can outgrow the shorter side and trigger flip.
+              // Using the whole viewport here would change the overflow ranking during remeasurement.
+              const other = available - rects.reference.height - 2 * GAP - availableHeight
+              setRoom(el, keepAbove ? availableHeight : Math.max(availableHeight, other))
+            } }),
+          ],
+        })
+        if (!valid()) return
+        const x = bounds ? clamp(result.x, bounds.left + 12, bounds.right - el.offsetWidth - 12) : result.x
+        el.style.left = `${clamp(x, MARGIN, vw - el.offsetWidth - MARGIN)}px`
+        el.style.top = `${clamp(result.y, MARGIN, vh - el.offsetHeight - MARGIN)}px`
+        el.dataset.side = result.placement.startsWith('top') ? 'top' : 'bottom'
       }
-      if (column) x = Math.max(column.left + 12, Math.min(x, column.right - w - 12))
-      el.style.left = `${Math.max(MARGIN, Math.min(x, vw - w - MARGIN))}px`
-      el.style.top = `${Math.max(MARGIN, Math.min(y, vh - h - MARGIN))}px`
-      el.dataset.side = beside ? (x < r.left ? 'left' : 'right') : top ? 'top' : 'bottom'
+      onPosition?.()
     }
-    place()
+    const stop = autoUpdate(parent ?? a, el, place)
     const target = initialFocus?.current ?? el.querySelector<HTMLElement>('input:enabled, button:enabled, [tabindex="0"]')
     target?.focus({ preventScroll: true })
-    // Resizing an observed popover to its anchor inside the same notification can loop.
-    let frame: number | undefined
-    const ro = new ResizeObserver(() => {
-      if (frame === undefined) frame = requestAnimationFrame(() => { frame = undefined; place() })
+    // A column-only resize can change the width watched by autoUpdate in the same delivery.
+    let frame = 0
+    const columnResize = column && new ResizeObserver(() => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(place)
     })
-    ro.observe(el)
-    ro.observe(a)
-    // A centred dialog moves as its data arrives and its opening scale settles.
-    const dialog = a.closest('dialog')
-    if (dialog) ro.observe(dialog)
+    if (column) columnResize?.observe(column)
     dialog?.addEventListener('animationend', place)
-    window.addEventListener('resize', place)
-    window.addEventListener('scroll', place, true)
     return () => {
-      ro.disconnect()
-      if (frame !== undefined) cancelAnimationFrame(frame)
+      revision++
+      stop()
+      columnResize?.disconnect()
+      cancelAnimationFrame(frame)
       dialog?.removeEventListener('animationend', place)
-      window.removeEventListener('resize', place)
-      window.removeEventListener('scroll', place, true)
       try { el.hidePopover() } catch { /* not shown */ }
     }
-  }, [open, anchor, placement, preferAbove, matchWidth, initialFocus])
+  }, [open, anchor, placement, preferAbove, matchWidth, initialFocus, onPosition])
 
   useEffect(() => {
     if (!open) return

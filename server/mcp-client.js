@@ -9,6 +9,7 @@ import tls from 'node:tls';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { Agent } from 'undici';
+import { createParser } from 'eventsource-parser';
 import { deepMerge, expandHome } from './config.js';
 import { readRpcFrames, rpcWrite, RPC_MAX_BYTES, validRpcMessage } from './rpc-frames.js';
 import { resolveCommand, endChild, spawnOptions } from './runner.js';
@@ -621,26 +622,25 @@ function stdioTransport(name, cfg, root, disconnected) {
 async function readSseResponse(response, id) {
   const decoder = new TextDecoder();
   let size = 0;
-  let partialLine = '';
-  let data = [];
+  let reply = null;
+  const parser = createParser({
+    onEvent({ data }) {
+      // One network chunk can contain several events. Once matched, a
+      // duplicate or a later notification must not replace the first reply.
+      if (reply) return;
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      if (validRpcMessage(msg) && msg.id === id && !Object.hasOwn(msg, 'method')) reply = msg;
+    },
+  });
   // Returning from the stream iterator cancels the unread body.
   for await (const chunk of response.body || []) {
     size += chunk.byteLength;
     if (size > RPC_MAX_BYTES) throw new Error('MCP response exceeds byte limit');
-    const lines = decoder.decode(chunk, { stream: true }).split('\n');
-    lines[0] = partialLine + lines[0];
-    partialLine = lines.pop();
-    for (const raw of lines) {
-      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-      if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-      if (line || !data.length) continue;
-      const event = data.join('\n');
-      data = [];
-      let msg;
-      try { msg = JSON.parse(event); } catch { continue; }
-      if (validRpcMessage(msg) && msg.id === id && !Object.hasOwn(msg, 'method')) return msg;
-    }
+    parser.feed(decoder.decode(chunk, { stream: true }));
+    if (reply) return reply;
   }
+  // EOF is not an event boundary. Never consume an unfinished message.
   return null;
 }
 

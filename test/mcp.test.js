@@ -53,6 +53,43 @@ test('stdio client: list and call tools on mock-mcp', async () => {
   assert.deepEqual([row.ok, row.tools.length], [true, 3]);
 });
 
+test('tracker and PR connections can independently use stdio, HTTP JSON or streamed HTTP', async t => {
+  const server = http.createServer((req, res) => {
+    let text = '';
+    req.on('data', chunk => { text += chunk; });
+    req.on('end', () => {
+      if (req.method !== 'POST') return res.end();
+      const { id, method } = JSON.parse(text);
+      if (id == null) return res.writeHead(202).end();
+      const result = method === 'initialize'
+        ? { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'local', version: '1' } }
+        : { tools: [{ name: 'from_http' }] };
+      const reply = JSON.stringify({ jsonrpc: '2.0', id, result });
+      if (req.url === '/stream') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        return res.end('data: ' + reply + '\r\r');
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(reply);
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const json = { url: url + '/json' };
+  const stream = { transport: 'streamable-http', url: url + '/stream' };
+  for (const [tracker, hosting] of [[MOCK, stream], [json, MOCK], [stream, json], [MOCK, MOCK]]) {
+    const config = baseConfig({ mcpServers: { issues: tracker, code: hosting },
+      integrations: { tasks: { server: 'issues' }, pr: { server: 'code' } } });
+    const mcp = createMcpManager(config);
+    try {
+      const names = await Promise.all(['tasks', 'pr'].map(async key =>
+        (await mcp.listTools(config.integrations[key].server))[0].name));
+      assert.deepEqual(names, [tracker, hosting].map(def => def === MOCK ? 'list_issues' : 'from_http'));
+    } finally { mcp.close(); }
+  }
+});
+
 test('toolResultValue prefers structuredContent, then JSON text, then text', () => {
   assert.deepEqual(toolResultValue({ structuredContent: { a: 1 }, content: [{ type: 'text', text: '{"a":2}' }] }), { a: 1 });
   assert.deepEqual(toolResultValue({ content: [{ type: 'text', text: '{"a":2}' }] }), { a: 2 });
@@ -559,4 +596,48 @@ test('MCP attempt expiration and key purposes are deterministic', async () => {
   assert.equal(validMcpLease(lease, 120), false);
   assert.notEqual(deriveMcpToken('mock-key', 'session', lease.id), deriveMcpToken('mock-key', 'session', lease.id, 'bridge'));
   assert.notEqual(deriveMcpToken('mock-key', 'session', lease.id), deriveMcpToken('mock-key', 'session', 'attempt-b'));
+});
+
+test('HTTP MCP delivers the first matching SSE result once across split CRLF, bare CR and UTF-8 fragments', async t => {
+  const init = JSON.parse(fs.readFileSync(new URL('./fixtures/mcp-http-initialize.live.json', import.meta.url), 'utf8'));
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    let text = '';
+    req.on('data', chunk => { text += chunk; });
+    req.on('end', () => {
+      if (req.method !== 'POST') return res.end();
+      const { id, method, params } = JSON.parse(text);
+      if (id == null) return res.writeHead(202).end();
+      if (method === 'initialize') return res.writeHead(200, { 'content-type': init.contentType }).end(init.body);
+      const name = params.name;
+      calls.push(name);
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      const reply = (value, key = id) => JSON.stringify({ jsonrpc: '2.0', id: key,
+        result: { content: [{ type: 'text', text: JSON.stringify({ value }) }] } });
+      if (name === 'unfinished') return res.end('data: ' + reply('partial') + '\r');
+      const eol = name === 'bare' ? '\r' : name === 'split' ? '\r\n' : '\n';
+      const event = '\uFEFF:data: ' + reply('comment') + eol + eol + 'data: ' + reply('other', 9999) + eol + eol +
+        'data: ' + reply('текст 🐾').replace(',"result"', ',' + eol + 'data: "result"') +
+        eol + (name === 'mixed' ? '\r' : eol) + 'data: ' + reply('duplicate') + eol + eol;
+      const bytes = Buffer.from(event);
+      const cut = bytes.indexOf(Buffer.from('🐾')) + 1;
+      const split = bytes.indexOf(Buffer.from('data: "result"')) - 1;
+      res.write(bytes.subarray(0, split));
+      setImmediate(() => {
+        if (res.destroyed) return;
+        res.write(bytes.subarray(split, cut));
+        setImmediate(() => { if (!res.destroyed) res.write(bytes.subarray(cut)); });
+      });
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const mcp = createMcpManager(baseConfig({ mcpServers: {
+    local: { url: 'http://127.0.0.1:' + server.address().port + '/mcp', timeoutMs: 2000 },
+  } }));
+  t.after(() => { mcp.close(); server.closeAllConnections(); server.close(); });
+  for (const name of ['bare', 'split', 'mixed']) {
+    assert.deepEqual(toolResultValue(await mcp.callTool('local', name, {})), { value: 'текст 🐾' });
+  }
+  await assert.rejects(mcp.callTool('local', 'unfinished', {}), /JSON-RPC/);
+  assert.deepEqual(calls, ['bare', 'split', 'mixed', 'unfinished']);
 });

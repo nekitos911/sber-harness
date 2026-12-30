@@ -41,7 +41,7 @@ test('the Windows launcher preserves the current PowerShell policy and propagate
   assert.match(helper, /-Launcher "%~dp0\.\.\\run-harness\.cmd"/i);
 });
 
-test('Windows shortcut selects Node 22+ for preparation and desktop', { skip: process.platform !== 'win32' }, async t => {
+test('Windows shortcut selects Node 22.12+ for preparation and desktop', { skip: process.platform !== 'win32' }, async t => {
   const dir = fixture({
     'Harness Test/run-harness.cmd': readFileSync(path.join(ROOT, 'run-harness.cmd')),
     'Harness Test/node_modules/.bin/vite.cmd': '',
@@ -53,7 +53,7 @@ test('Windows shortcut selects Node 22+ for preparation and desktop', { skip: pr
     'Harness Test/version.cjs': [
       'const bundled = process.execPath === process.env.BUNDLED;',
       'const major = bundled ? process.env.BUNDLED_MAJOR : process.env.PATH_MAJOR;',
-      'if (major) Object.defineProperty(process.versions, "node", { value: major + ".0.0" });',
+      'if (major) Object.defineProperty(process.versions, "node", { value: major.includes(".") ? major : major + ".0.0" });',
     ].join('\n'),
   });
   const cwd = path.join(dir, 'Harness Test');
@@ -70,8 +70,9 @@ test('Windows shortcut selects Node 22+ for preparation and desktop', { skip: pr
 
   const system32 = path.join(process.env.SystemRoot, 'System32');
   for (const [name, onPath, inBundle, expected, hidden, version] of [
-    ['keeps supported PATH unchanged', 22, 26, process.execPath],
-    ['hidden launch uses system GigaCode with spaces and no Node on PATH', null, 22, bundled, true],
+    ['keeps supported PATH unchanged', '22.12.0', 26, process.execPath],
+    ['replaces Node 22.11 on PATH with a supported runtime', '22.11.0', '22.16.0', bundled],
+    ['hidden launch uses system GigaCode with spaces and no Node on PATH', null, '22.16.0', bundled, true],
     ['replaces outdated Node on PATH', 21, 26, bundled],
     ['rejects outdated GigaCode Node', null, 21, null],
     ['reports missing Node', null, null, null],

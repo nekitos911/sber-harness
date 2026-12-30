@@ -908,7 +908,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
     try { store.commitDb(); } catch { Object.assign(s, prior); return; }
     if (proof) {
       const notice = turn.findLast(m => m.kind === 'system' && m.systemInfo === 'operation-review');
-      if (notice) updateMessage(s, { ...notice, text: publicationNote(proof), systemInfo: undefined });
+      if (notice) updateMessage(s, { ...notice, text: publicationNote(proof), systemInfo: 'git-confirmed' });
     }
     emit(s);
   }
@@ -6250,7 +6250,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
       const current = r.cur;
       const head = await reconcileLocalCommit(current, s.cwd).catch(() => null);
       if (head && current === r.cur && find(s.id) === s && !r.stopRequested && !s.stopping) {
-        addMessage(s, { kind: 'system', text: 'Git подтвердил локальный коммит ' + head.slice(0, 12) + '. Рабочее дерево чистое. Повторный запуск не потребовался.' });
+        addMessage(s, { kind: 'system', systemInfo: 'git-confirmed', text: 'Git подтвердил локальный коммит ' + head.slice(0, 12) + '. Рабочее дерево чистое. Повторный запуск не потребовался.' });
       } else if (head) current.recoveredGit.delete(current.tools.get(current.localCommit.id)?.tool);
       else if (!s.atRoot && s.workspaceId && !s.parentId && !s.plan && !s.workflow && !s.orchestrationPlan &&
           !current.unsettledStep && !current.acpConflicts?.size && !current.acpOrphans?.size && !current.prIdentityConflict) {
@@ -6259,7 +6259,7 @@ export function createSessions({ config, store, bus, getUrl, catalog = null, cra
         if (proof && current === r.cur && find(s.id) === s && s.cwd === cwd && !r.stopRequested && !s.stopping &&
             !s.interrupted && chatAccess(s).trusted && failedMutation(current) === proof.failed.tool) {
           (current.recoveredGit ??= new Map()).set(proof.failed.tool, { message: proof.pushed, proof: proof.pushed.tool });
-          addMessage(s, { kind: 'system', text: publicationNote(proof) });
+          addMessage(s, { kind: 'system', text: publicationNote(proof), systemInfo: 'git-confirmed' });
         }
       }
     }

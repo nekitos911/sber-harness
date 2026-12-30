@@ -5,7 +5,7 @@ import { expandHome } from './config.js';
 import { redactHistory } from './acp-recovery.js';
 import { cliReadsMcpFile, composerCommands, describeSkillSources, gigacodeFacilities, installedCommandPaths, resolveMcpAccess, routedCoordinator } from './launchers.js';
 import { credentialScope, loadSecrets, mcpConnectionState, mcpIntegrationRoles, sameMcpConnection, serverDefs } from './mcp-client.js';
-import { parseProfile } from './orchestration.js';
+import { parseProfile, PROFILE_HEADER_BYTES } from './profile-header.js';
 import { executionPolicy } from './orchestration-policy.js';
 import { insidePath, samePath } from './workspace-paths.js';
 import { scopedOperationCatalog } from './integrations/bound-source.js';
@@ -27,15 +27,16 @@ function sourceOf(file, configured, cwd, projectDirs) {
   return undefined;
 }
 
-function profileMetadata(item) {
+function profileMetadata(item, agentCfg) {
   if (!item.file) return item;
   let fd;
   try {
     fd = fs.openSync(item.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-    if (!fs.fstatSync(fd).isFile()) return item;
-    const bytes = Buffer.alloc(4096);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return item;
+    const bytes = Buffer.alloc(Math.min(stat.size, agentCfg ? PROFILE_HEADER_BYTES + 1 : 4096));
     const text = bytes.toString('utf8', 0, fs.readSync(fd, bytes, 0, bytes.length, null));
-    const { meta } = parseProfile(text);
+    const { meta } = parseProfile(text, { approvalModes: agentCfg?.approvalModes });
     return { ...item, description: label(meta.description), model: keyword(meta.model), role: keyword(meta.role),
       approvalMode: keyword(meta.approvalMode), tools: Array.isArray(meta.tools) ? meta.tools.map(keyword).filter(Boolean).slice(0, 24) : [] };
   } catch { return item; }
@@ -43,7 +44,7 @@ function profileMetadata(item) {
 }
 
 export function installedProfiles({ agentCfg, cwd, projectDirs, session }) {
-  return gigacodeFacilities({ agentCfg, cwd, projectDirs, session, extensions: true }).profiles.map(profileMetadata);
+  return gigacodeFacilities({ agentCfg, cwd, projectDirs, session, extensions: true }).profiles.map(item => profileMetadata(item, agentCfg));
 }
 
 /** No MCP probes, secret loading or full instruction bodies on the typing path. */
@@ -209,7 +210,7 @@ export function extensionCatalog({ config, mcp, agentId, agentCfg, session, work
     Object.assign(row, mcpConnectionState(row.reported, row.verified));
   }
   return {
-    commands, skills, profiles: (facilities?.profiles ?? []).map(profileMetadata), hooks: facilities?.hooks ?? [],
+    commands, skills, profiles: (facilities?.profiles ?? []).map(item => profileMetadata(item, agentCfg)), hooks: facilities?.hooks ?? [],
     mcp: rows, scopedOperations: scopedOperationCatalog(config, actor, defs), system: { name: 'harness', reported: facilities?.mcp.find((entry) => entry.name === 'harness')?.status ?? null },
     openSpecCli: !!locate('openspec'), sddStorage: typeof agentCfg.sddStorage === 'string' ? agentCfg.sddStorage : null,
   };

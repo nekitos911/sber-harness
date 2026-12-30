@@ -520,7 +520,7 @@ export interface Message extends PlanDelivery {
   attemptId?: string
   reply?: MessageReply
   planTasks?: { id: string; title: string; role?: string; project?: string; sessionId?: string; verification?: string; summary?: string }[]
-  systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission' | 'operation-review' | 'tool-stop'
+  systemInfo?: 'provider' | 'work-run' | 'closed-plan' | 'auto-permission' | 'operation-review' | 'tool-stop' | 'git-confirmed'
   branchSource?: { sessionId: string; turn: number; queued: number }
   stoppedToolMessageId?: string | null
   toolSyntaxError?: boolean

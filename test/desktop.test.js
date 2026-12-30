@@ -47,6 +47,8 @@ test('setup accepts a fresh GigaCode profile and flags invalid or explicitly mis
   assert.equal(fresh.ok, true);
   assert.match(fresh.checks.find(c => c.name === 'user MCP settings').detail, /необязател/);
   assert.equal(checkSetup(cfg, { nodeVersion: '20.0.0' }).ok, false);
+  assert.equal(checkSetup(cfg, { nodeVersion: '22.11.0' }).ok, false);
+  assert.equal(checkSetup(cfg, { nodeVersion: '22.12.0' }).ok, true);
   assert.equal(checkSetup({ ...cfg, mcpServersFrom: 'missing.json' }).ok, false);
   const file = path.join(root, '.gigacode', 'settings.json');
   fs.mkdirSync(path.dirname(file));

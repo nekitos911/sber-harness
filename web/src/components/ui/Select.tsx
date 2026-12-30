@@ -1,4 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { autoUpdate } from '@floating-ui/dom'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 import { Popover, type Placement } from './Popover'
 import { useActiveRow, useListNav } from './listNav'
@@ -41,11 +42,12 @@ function OptionHint({ list, index, children }: { list: RefObject<HTMLDivElement 
   const ref = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const tip = ref.current
-    const row = list.current?.querySelector<HTMLElement>(`[data-i="${index}"]`)
-    if (!tip || !row) return
+    const menuList = list.current
+    const row = menuList?.querySelector<HTMLElement>(`[data-i="${index}"]`)
+    if (!tip || !menuList || !row) return
     const place = () => {
       const r = row.getBoundingClientRect()
-      const menu = list.current!.getBoundingClientRect()
+      const menu = menuList.getBoundingClientRect()
       const w = tip.offsetWidth, h = tip.offsetHeight
       let x = menu.right + 10
       const y = r.top + (r.height - h) / 2
@@ -55,13 +57,14 @@ function OptionHint({ list, index, children }: { list: RefObject<HTMLDivElement 
       tip.style.top = `${Math.round(Math.max(8, Math.min(y, innerHeight - h - 8)))}px`
     }
     // The parent popover positions itself after child layout effects.
-    const frame = requestAnimationFrame(() => { tip.showPopover?.(); place() })
-    window.addEventListener('resize', place)
-    window.addEventListener('scroll', place, true)
+    let stop: (() => void) | undefined
+    const frame = requestAnimationFrame(() => {
+      tip.showPopover?.()
+      stop = autoUpdate(row, tip, place)
+    })
     return () => {
       cancelAnimationFrame(frame)
-      window.removeEventListener('resize', place)
-      window.removeEventListener('scroll', place, true)
+      stop?.()
       tip.hidePopover?.()
     }
   }, [list, index, children])
@@ -76,16 +79,10 @@ export function Select<T extends string>({ value, options, onChange, label, desc
   const list = useRef<HTMLDivElement>(null)
   const [inline, setInline] = useState(false)
   const compactHints = compact && !inline
-  useLayoutEffect(() => {
-    if (!open || !compact) return
-    const measure = () => {
-      const r = list.current?.getBoundingClientRect()
-      if (r) setInline(Math.max(r.left, innerWidth - r.right) < 230)
-    }
-    measure()
-    window.addEventListener('resize', measure)
-    return () => window.removeEventListener('resize', measure)
-  }, [open, compact])
+  const measure = useCallback(() => {
+    const r = list.current?.getBoundingClientRect()
+    if (r) setInline(Math.max(r.left, innerWidth - r.right) < 230)
+  }, [])
   const hold = useRef(0)
   const held = useRef(false)
   useEffect(() => () => window.clearTimeout(hold.current), [open])
@@ -138,7 +135,8 @@ export function Select<T extends string>({ value, options, onChange, label, desc
         <ChevronDown className="select-chev" aria-hidden /></>}
       </button>
       {description && <span className="sr-only" id={`${id}-description`}>{description}</span>}
-      <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} matchWidth role="presentation" initialFocus={list}>
+      <Popover anchor={btn} open={open} onClose={() => setOpen(false)} placement={placement} matchWidth role="presentation" initialFocus={list}
+        onPosition={compact ? measure : undefined}>
         <div
           ref={list}
           id={id}
@@ -197,7 +195,7 @@ export function Select<T extends string>({ value, options, onChange, label, desc
           ))}
           {!options.length && <div className="option-empty">Нет вариантов</div>}
         </div>
-        {open && compactHints && hint && <OptionHint list={list} index={nav.active}>{hint}</OptionHint>}
+        {open && compactHints && hint && <OptionHint key={options[nav.active].value} list={list} index={nav.active}>{hint}</OptionHint>}
       </Popover>
     </>
   )

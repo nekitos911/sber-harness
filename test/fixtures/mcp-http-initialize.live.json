@@ -1,0 +1,4 @@
+{
+  "contentType": "text/event-stream",
+  "body": "event: message\ndata: {\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"mcp-sourcecontrol\",\"version\":\"9.15.1\"}},\"jsonrpc\":\"2.0\",\"id\":1}\n\n"
+}

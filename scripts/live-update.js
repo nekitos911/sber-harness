@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const index = 'web/dist/index.html';
 const stamp = 'web/dist/build.json';
-const chunk = /^web\/dist\/assets\/[\w.-]+-[a-zA-Z0-9_-]{8,}\.(?:css|js|mjs|woff2?|svg|png|webp)$/;
+const chunk = /^web\/dist\/assets\/[\w.-]+-[a-zA-Z0-9_-]{8,}\.(?:css|js|mjs|woff2?|ttf|svg|png|webp)$/;
 const product = /^(?:(?:scripts|server|mcp|test|docs|skills|commands|build|web\/src|web\/public)\/.+|(?:package(?:-lock)?\.json|vite\.config\.js|web\/(?:index\.html|tsconfig\.json)|README\.md|AGENTS\.md|start-harness\.(?:cmd|sh)|run-harness\.cmd))$/;
 const digest = value => value == null ? null : createHash('sha256').update(value).digest('hex');
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);

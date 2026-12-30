@@ -105,6 +105,7 @@ export function WindowControls() {
 
 /** Browsers may keep Ctrl/⌘+W for themselves; Alt+W always reaches the app. */
 const CLOSE_KEYS = `${shortcut('W')} · Alt+W`
+const TAB_DRAG_TYPE = 'application/x-harness-tab'
 
 /** The tab strip of one worktree: its chats, terminals, files and diffs. */
 const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
@@ -139,6 +140,8 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
   const [canScrollLeft, setCanScrollLeft] = useState(false)
   const [canScrollRight, setCanScrollRight] = useState(false)
   const [renaming, setRenaming] = useState<string | null>(null)
+  const [announcement, setAnnouncement] = useState('')
+  const movedFocus = useRef<HTMLElement | null>(null)
 
   // Only tabs opened while this strip is on screen animate in; switching worktrees must not replay every tab.
   const seen = useRef<Set<string> | null>(null)
@@ -146,12 +149,25 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
   useLayoutEffect(() => { for (const t of tabs) seen.current!.add(`${k}|${tabKey(t)}`) })
 
   const tabButton = useCallback((key: string) => document.getElementById('tab-' + tabDomId(cwd, key)), [cwd])
-  const updateScroll = useCallback((reveal = false) => {
+  const move = useCallback((source: string, target: string) => {
+    const state = getState()
+    if (state.view.kind !== 'wt' || wtKey(state.view.cwd) !== k || source === target) return
+    const current = state.wt[k]?.tabs
+    const button = tabButton(source)
+    if (!button || !current?.some(t => tabKey(t) === source)) return
+    const to = current.findIndex(t => tabKey(t) === target)
+    if (to < 0) return
+    // Reordering a keyed DOM node can drop its focus. Never select an inactive tab to restore it.
+    movedFocus.current = document.activeElement === button ? button : null
+    moveTab(cwd, source, target)
+    setAnnouncement(`${button.getAttribute('aria-label')}. Позиция ${to + 1} из ${current.length}.`)
+  }, [cwd, k, tabButton])
+  const updateScroll = useCallback((reveal = false, moved?: HTMLElement | null) => {
     const bar = tabBar.current
     const frame = tabWindow.current
     if (!bar || !frame) return
     if (reveal) {
-      const current = bar.querySelector('.tab[data-active]')
+      const current = moved?.closest('.tab') ?? bar.querySelector('.tab[data-active]')
       if (current) {
         const viewport = bar.getBoundingClientRect()
         const tab = current.getBoundingClientRect()
@@ -166,7 +182,10 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
     setCanScrollRight(bar.scrollLeft < bar.scrollWidth - bar.clientWidth - 1)
   }, [])
   useLayoutEffect(() => {
-    updateScroll(true)
+    const moved = movedFocus.current
+    movedFocus.current = null
+    moved?.focus({ preventScroll: true })
+    updateScroll(true, moved)
   }, [view, entry, renaming, overflow, updateScroll])
   useLayoutEffect(() => {
     const frame = tabWindow.current
@@ -217,6 +236,16 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
   const [menu, setMenu] = useState<{ key: string; el: HTMLElement } | null>(null)
   const menuAnchor = useRef<HTMLElement | null>(null)
   menuAnchor.current = menu?.el ?? null
+  const moveItems = (key: string, inList = false): MenuItem[] => {
+    const i = tabs.findIndex(t => tabKey(t) === key)
+    const action = inList ? 'Сдвинуть активную' : 'Сдвинуть'
+    return [
+      { label: `${action} влево`, icon: <ArrowLeft />, divider: true, disabled: i <= 0,
+        hint: inList ? undefined : 'Ctrl+Shift+←', onSelect: () => move(key, tabKey(tabs[i - 1])) },
+      { label: `${action} вправо`, icon: <ArrowRight />, disabled: i < 0 || i === tabs.length - 1,
+        hint: inList ? undefined : 'Ctrl+Shift+→', onSelect: () => move(key, tabKey(tabs[i + 1])) },
+    ]
+  }
   const menuItems = (key: string): MenuItem[] => {
     const i = tabs.findIndex((t) => tabKey(t) === key)
     const t = tabs[i]
@@ -238,6 +267,7 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
         : []),
       ...(id ? [{ label: 'Копировать ID', icon: <ClipboardCopy />, divider: !s || !!s.virtual, onSelect: () => copy(id, 'ID') }] : []),
       ...(path ? [{ label: 'Копировать путь', icon: <ClipboardCopy />, divider: true, onSelect: () => copy(path, path) }] : []),
+      ...moveItems(key),
     ]
   }
 
@@ -250,11 +280,11 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
         {tabs.map(t => {
           const key = tabKey(t)
           const session = t.kind === 'session' ? byId.get(t.id) : undefined
-          return <TabButton key={key} tab={t} cwd={cwd} tabs={tabs} active={key === active} tabbable={key === tabbable}
+          return <TabButton key={key} tab={t} cwd={cwd} active={key === active} tabbable={key === tabbable}
             enter={!seen.current!.has(`${k}|${key}`)} dirty={!!dirty[dirtyKey(cwd, key)]} session={session}
             label={tabLabel(session)} plan={workerPlan(session, sessions)} status={t.kind === 'file' ? git?.status ?? null : null}
             dragging={dragging} renaming={renaming === key} setRenaming={setRenaming}
-            close={close} tabButton={tabButton} setMenu={setMenu} />
+            close={close} move={move} tabButton={tabButton} setMenu={setMenu} />
         })}
         </div>
         {overflow && <button type="button" className="tab-scroll" aria-label="Прокрутить вкладки вправо" disabled={!canScrollRight}
@@ -268,7 +298,9 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
           return { label: title, icon, hint: key === active ? 'Активная' : undefined, onSelect: () => activateTab(cwd, key) }
         }),
         ...(recent ? [{ label: 'Восстановить закрытую вкладку', icon: <Undo2 />, divider: tabs.length > 0, onSelect: () => reopenClosedTab(cwd) }] : []),
+        ...(active && tabs.length > 1 ? moveItems(active, true) : []),
       ]} />}
+      <span className="sr-only" role="status">{announcement}</span>
       <QuickNewTab cwd={cwd} tabs={tabs} describe={describe} />
       <QuickCommands cwd={cwd} />
       <div className="grow" />
@@ -277,12 +309,13 @@ const TabBar = memo(function TabBar({ cwd }: { cwd: string }) {
 })
 
 // Updating the selected tab or another agent must not redraw the rest of the strip.
-const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, enter, dirty, session, label, plan, status,
-  dragging, renaming, setRenaming, close, tabButton, setMenu }: {
-  tab: Tab; cwd: string; tabs: Tab[]; active: boolean; tabbable: boolean; enter: boolean; dirty: boolean
+const TabButton = memo(function TabButton({ tab, cwd, active, tabbable, enter, dirty, session, label, plan, status,
+  dragging, renaming, setRenaming, close, move, tabButton, setMenu }: {
+  tab: Tab; cwd: string; active: boolean; tabbable: boolean; enter: boolean; dirty: boolean
   session?: Session; label?: string; plan?: SessionPlan; status: GitStatus | null
   dragging: RefObject<string | null>; renaming: boolean; setRenaming: (key: string | null) => void
   close: (key: string) => void; tabButton: (key: string) => HTMLElement | null
+  move: (source: string, target: string) => void
   setMenu: (menu: { key: string; el: HTMLElement }) => void
 }) {
   const key = tabKey(tab)
@@ -300,8 +333,9 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
       onDrop={(e) => {
         if (!dragging.current) return
         e.preventDefault()
-        moveTab(cwd, dragging.current, key)
+        const source = dragging.current
         dragging.current = null
+        if (e.dataTransfer.getData(TAB_DRAG_TYPE) === source) move(source, key)
       }}>
       <button
         type="button" className="tab-select" role="tab" id={`tab-${id}`}
@@ -309,13 +343,14 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
         onDragStart={(e) => {
           dragging.current = key
           e.dataTransfer.effectAllowed = 'move'
-          e.dataTransfer.setData('application/x-harness-tab', key)
+          e.dataTransfer.setData(TAB_DRAG_TYPE, key)
         }}
         onDragEnd={() => { dragging.current = null }}
         tabIndex={tabbable && !renamed ? 0 : -1}
-        aria-selected={active} aria-controls={`panel-${id}`} aria-keyshortcuts="Delete Shift+F10"
+        aria-selected={active} aria-controls={`panel-${id}`} aria-haspopup="menu"
+        aria-keyshortcuts="Delete Shift+F10 Control+Shift+ArrowLeft Control+Shift+ArrowRight"
         aria-label={dirty ? `${title}, не сохранено` : title}
-        aria-description={[hint, 'Delete закрывает вкладку. Shift+F10 открывает меню.'].filter(Boolean).join(' ')}
+        aria-description={[hint, 'Delete закрывает вкладку. Shift+F10 открывает меню. Ctrl+Shift со стрелкой влево или вправо перемещает вкладку.'].filter(Boolean).join(' ')}
         data-tip={tab.kind === 'session' ? title : hint || title} data-tip-trunc={tab.kind === 'session' || undefined}
         onClick={(event) => {
           if ((event.target as Element).closest('.tab-close')) close(key)
@@ -327,8 +362,19 @@ const TabButton = memo(function TabButton({ tab, cwd, tabs, active, tabbable, en
         onKeyDown={(e) => {
           if (isMenuKey(e)) { e.preventDefault(); setMenu({ key, el: e.currentTarget }); return }
           if (e.key === 'Delete') { e.preventDefault(); close(key); return }
-          if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+          const reorder = e.ctrlKey && e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+          if (e.altKey || e.metaKey || (!reorder && (e.ctrlKey || e.shiftKey))) return
+          // Read the order only on demand so moving a tab does not invalidate every memoized button.
+          const tabs = getState().wt[wtKey(cwd)]?.tabs
+          if (!tabs) return
           const index = tabs.findIndex((tab) => tabKey(tab) === key)
+          if (index < 0) return
+          if (reorder) {
+            e.preventDefault()
+            const target = tabs[index + (e.key === 'ArrowLeft' ? -1 : 1)]
+            if (target) move(key, tabKey(target))
+            return
+          }
           const targets: Record<string, number> = {
             ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
             Home: 0, End: tabs.length - 1,

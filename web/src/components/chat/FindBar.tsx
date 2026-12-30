@@ -2,35 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 import { ChevronDown, ChevronUp, X } from 'lucide-react'
 import { IconButton } from '../ui'
 import { firstIndex } from '../../lib/sorted'
+import { findRanges } from './findRanges'
 import type { TranscriptSearchPage } from '../../ws'
 import { TRANSCRIPT_SEARCH_LIMIT } from '../../../../server/transcript-view.js'
 
 // CSS Custom Highlight API: matches are painted without touching the DOM React renders (styles: ::highlight(chat-find))
 const hl = typeof Highlight !== 'undefined' && typeof CSS !== 'undefined' && 'highlights' in CSS ? CSS.highlights : null
 const clearMarks = (mark: string) => { hl?.delete(mark); hl?.delete(`${mark}-cur`) }
-
-/**
- * Every occurrence of `q` in the rendered transcript, in order. Text inside a folded block (inert) is not on screen:
- * skipped. shortcut: a match split across elements (`**полу**жирный`) is not found; a text index of the messages would be needed.
- */
-function findRanges(root: HTMLElement, q: string): Range[] {
-  const out: Range[] = []
-  const needle = q.toLowerCase()
-  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    // folded (inert), hidden tabs and the find bar itself are not on screen
-    acceptNode: (n) => (n.parentElement?.closest('[inert], [aria-hidden="true"], [hidden], .chat-find, script, style') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
-  })
-  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
-    const t = (n.nodeValue ?? '').toLowerCase()
-    for (let i = t.indexOf(needle); i >= 0; i = t.indexOf(needle, i + needle.length)) {
-      const r = document.createRange()
-      r.setStart(n, i)
-      r.setEnd(n, i + needle.length)
-      out.push(r)
-    }
-  }
-  return out
-}
 
 /**
  * Ctrl/⌘+F: the chat can hand off matching across unloaded pages, while page-wide find uses rendered text.
@@ -94,7 +72,10 @@ export function FindBar({ root, focusKey, search, jump, onClose, label = 'Най
     const run = () => { timer = 0; setRanges(findRanges(el, needle)) }
     run()
     const mo = new MutationObserver(() => { if (!timer) timer = window.setTimeout(run, 150) })
-    mo.observe(el, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['inert'] })
+    mo.observe(el, {
+      childList: true, subtree: true, characterData: true,
+      attributeFilter: ['inert', 'hidden', 'aria-hidden', 'open', 'class', 'style'],
+    })
     return () => { mo.disconnect(); window.clearTimeout(timer) }
   }, [q, root])
 

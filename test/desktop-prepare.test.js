@@ -5,6 +5,29 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { rmrf, tmpDir } from './helpers.js';
+import { desktopState } from '../scripts/ensure-bin.js';
+
+test('desktop detects missing runtime dependencies and stale assets after an update', t => {
+  const root = tmpDir();
+  t.after(() => rmrf(root));
+  const put = (file, value) => {
+    const dest = path.join(root, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, JSON.stringify(value));
+  };
+  put('package.json', { version: '1.0.2', dependencies: { parser: '4.1.4' }, devDependencies: { '@ui/dom': '1.8.1' } });
+  put('web/dist/index.html', 'old');
+  put('web/dist/build.json', { version: '1.0.1' });
+  assert.deepEqual(desktopState(root), { build: true, install: true });
+  put('node_modules/parser/package.json', { version: '4.1.4' });
+  assert.equal(desktopState(root).install, true);
+  put('node_modules/@ui/dom/package.json', { version: '1.8.1' });
+  assert.deepEqual(desktopState(root), { build: true, install: false });
+  put('web/dist/build.json', { version: '1.0.2' });
+  assert.deepEqual(desktopState(root), { build: false, install: false });
+  put('node_modules/parser/package.json', { version: '3.1.1' });
+  assert.equal(desktopState(root).install, true);
+});
 
 test('parallel desktop launches prepare the Electron binary and missing UI once for the checkout', async t => {
   const root = tmpDir();
